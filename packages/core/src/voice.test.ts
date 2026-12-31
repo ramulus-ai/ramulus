@@ -50,3 +50,112 @@ describe("voice vocabulary contracts", () => {
     expect(VOICE_ASR_HOTWORDS_MAX).toBe(64);
   });
 });
+
+import { Buffer } from "node:buffer";
+import {
+  CLOUD_STT_PRESETS,
+  CloudSttTestRequest,
+  CloudSttTestResult,
+  DASHSCOPE_REALTIME_MODELS,
+  DashScopeModelProtocol,
+  DictationChunk,
+  RetiredCloudSttPresetId,
+  VOICE_ACCEPT_HEADER,
+  VOICE_VOCABULARY_ACCEPT,
+  VoiceConfig,
+  VoiceConfigUpdate,
+} from "./voice.ts";
+
+describe("cloud STT contracts", () => {
+  it("matches the three realtime presets and defaults", () => {
+    expect(CLOUD_STT_PRESETS.map((p) => p.id)).toEqual(["volcengine", "dashscope", "openai"]);
+    expect(CLOUD_STT_PRESETS.flatMap((p) => p.suggestedModels)).toEqual([
+      "seed-asr-realtime-2.5-261225",
+      "seed-asr-realtime-2.0",
+      "qwen3-asr-flash-realtime",
+      "qwen-audio-3.1-asr-flash-streaming",
+      "qwen-audio-3.1-asr-flash-message",
+      "qwen-audio-3.0-asr-flash-streaming",
+      "fun-asr-realtime",
+      "fun-asr-realtime-2026-02-28",
+      "fun-asr-flash-8k-realtime",
+      "fun-asr-flash-8k-realtime-2026-01-28",
+      "paraformer-realtime-v2",
+      "paraformer-realtime-8k-v2",
+      "gpt-live-transcribe",
+    ]);
+    expect(CLOUD_STT_PRESETS.map((p) => p.protocol)).toEqual([
+      "volcengine_realtime",
+      "dashscope_realtime",
+      "openai_realtime",
+    ]);
+    expect(CLOUD_STT_PRESETS.map((p) => p.streaming)).toEqual([true, true, true]);
+    expect(CLOUD_STT_PRESETS.map((p) => p.supportsLanguage)).toEqual([false, true, true]);
+    expect(CLOUD_STT_PRESETS[2]?.optionalAppId).toBeUndefined();
+    expect(VoiceConfig.parse({}).cloudStt).toEqual({ preset: "volcengine", fallbackToLocal: true });
+  });
+  it("keeps DashScope model protocol and sample-rate metadata typed", () => {
+    expect(DashScopeModelProtocol.options).toEqual(["qwen_asr_session", "run_task_binary"]);
+    expect(DASHSCOPE_REALTIME_MODELS).toHaveLength(10);
+    expect(DASHSCOPE_REALTIME_MODELS[0]).toMatchObject({
+      id: "qwen3-asr-flash-realtime",
+      protocol: "qwen_asr_session",
+      transport: "json_base64",
+      endpointSuffix: "/realtime",
+      supportedSampleRates: [8000, 16000],
+    });
+    expect(DASHSCOPE_REALTIME_MODELS.filter((model) => model.sampleRate === 8_000).map((model) => model.id)).toEqual([
+      "fun-asr-flash-8k-realtime",
+      "fun-asr-flash-8k-realtime-2026-01-28",
+      "paraformer-realtime-8k-v2",
+    ]);
+    expect(DASHSCOPE_REALTIME_MODELS.find((model) => model.id.endsWith("-message"))).toMatchObject({
+      intermediateResultEnabled: true,
+      supportsInterim: true,
+      sampleRate: 16_000,
+    });
+  });
+  it("keeps retired preset IDs outside the active schema", () => {
+    expect(RetiredCloudSttPresetId.options).toEqual(["siliconflow", "groq", "custom_openai"]);
+    expect(VoiceConfig.safeParse({ cloudStt: { preset: "siliconflow" } }).success).toBe(false);
+    expect(VoiceConfigUpdate.safeParse({ cloudStt: { preset: "custom_openai" } }).success).toBe(false);
+  });
+  it("keeps secrets write-only", () => {
+    const parsed = VoiceConfig.parse({ cloudSttApiKey: "secret", cloudSttAppId: "app" });
+    expect(parsed).not.toHaveProperty("cloudSttApiKey");
+    expect(parsed).not.toHaveProperty("cloudSttAppId");
+    expect(VoiceConfigUpdate.parse({ cloudSttApiKey: "secret", cloudSttAppId: null })).toMatchObject({
+      cloudSttApiKey: "secret",
+      cloudSttAppId: null,
+    });
+  });
+  it("preserves partial cloud STT updates without defaults", () => {
+    expect(VoiceConfigUpdate.parse({ cloudStt: { fallbackToLocal: false } }).cloudStt).toEqual({
+      fallbackToLocal: false,
+    });
+    expect(
+      VoiceConfigUpdate.safeParse({ cloudStt: { presets: { dashscope: { model: "fun-asr-realtime" } } } }).success,
+    ).toBe(true);
+  });
+  it("validates test request and result", () => {
+    expect(CloudSttTestRequest.parse({ preset: "openai", apiKey: "draft" }).preset).toBe("openai");
+    expect(
+      CloudSttTestResult.parse({
+        ok: true,
+        latencyMs: 12,
+        preset: "openai",
+        model: "gpt-live-transcribe",
+        message: "ok",
+      }).ok,
+    ).toBe(true);
+  });
+  it("keeps the CORS Accept header within 128 bytes and includes vocabulary", () => {
+    expect(Buffer.byteLength(VOICE_ACCEPT_HEADER, "utf8")).toBeLessThanOrEqual(128);
+    expect(VOICE_ACCEPT_HEADER.includes(VOICE_VOCABULARY_ACCEPT)).toBe(true);
+  });
+  it("accepts dictation chunk indexes through 2048 and rejects larger values", () => {
+    const session = "00000000-0000-4000-8000-000000000000";
+    expect(DictationChunk.safeParse({ session, index: 2048, final: false, pcm: "AA==" }).success).toBe(true);
+    expect(DictationChunk.safeParse({ session, index: 2049, final: false, pcm: "AA==" }).success).toBe(false);
+  });
+});

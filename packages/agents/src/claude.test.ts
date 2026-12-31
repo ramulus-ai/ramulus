@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentSession, LibraryLaunch, ResolvedAttachment } from "@ramulus/core";
+import { AgentEvent, type AgentSession, type LibraryLaunch, type ResolvedAttachment } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   claudeArgs,
@@ -23,6 +23,7 @@ import {
   toClaudeModels,
 } from "./claude.ts";
 import { ClaudeShells } from "./internal/claude-shells.ts";
+import { ClaudeSubscriptionObservation } from "./internal/claude-subscription.ts";
 import { ClaudeTaskPlan } from "./internal/claude-tasks.ts";
 import { binaryOverrideVar } from "./internal/process.ts";
 import { EventLog, fixtureEnv, startOptions } from "./testing/harness.ts";
@@ -43,6 +44,158 @@ async function open(mode: "ask" | "auto" | "full" = "ask") {
 }
 
 const text = (t: string) => ({ text: t, mentions: [] });
+
+describe("Claude subscription measurements", () => {
+  const model = "claude-opus-4-6";
+  const now = 1_800_000_000_000;
+  const info = {
+    status: "allowed",
+    rateLimitType: "seven_day_opus",
+    isUsingOverage: false,
+    utilization: 0.125,
+    resetsAt: now / 1000 + 500_000,
+  };
+  const result = {
+    type: "result",
+    session_id: "s",
+    subtype: "success",
+    is_error: false,
+    stop_reason: "end_turn",
+    modelUsage: { [model]: { outputTokens: 1 } },
+  };
+  const assistant = { type: "assistant", uuid: "reply", session_id: "s", message: { model } };
+  const sample = { type: "rate_limit_event", session_id: "s", rate_limit_info: info };
+  function read(frames: object[], changes: object = {}, apiKeySource = "none") {
+    const observation = new ClaudeSubscriptionObservation();
+    observation.observe({ type: "system", subtype: "init", session_id: "s", apiKeySource, model }, "s", now);
+    for (const frame of frames) observation.observe({ ...frame }, "s", now);
+    return observation.completed({ ...result, ...changes }, now + 1);
+  }
+
+  it("requires measured, non-overage headroom with one unambiguous reset and category", () => {
+    expect(read([sample, assistant])).toMatchObject({
+      rateLimitStatus: "allowed",
+      usedPercent: 12.5,
+      claudeSubscription: { model, nativeTurnId: "reply", resetsAt: now + 500_000_000, isUsingOverage: false },
+    });
+    for (const patch of [
+      { status: "allowed_warning" },
+      { status: "rejected" },
+      { status: "success" },
+      { rateLimitType: "seven_day" },
+      { rateLimitType: undefined },
+      { rate_limit_type: "seven_day_sonnet" },
+      { isUsingOverage: true },
+      { isUsingOverage: undefined },
+      { is_using_overage: true },
+      { utilization: undefined },
+      { utilization: "0.2" },
+      { utilization: -0.1 },
+      { utilization: Number.NaN },
+      { utilization: 1 },
+      { resetsAt: undefined, retryAfter: 60 },
+      { resetsAt: now },
+      { resets_at: now + 10 },
+      { resetsAt: now + 8 * 86_400_000 },
+    ]) {
+      expect(
+        read([{ ...sample, rate_limit_info: { ...info, ...patch } }, assistant]),
+        JSON.stringify(patch),
+      ).toBeNull();
+    }
+  });
+
+  it("discards partial, retried, mixed, child, wrong-session and key-billed responses", () => {
+    for (const frames of [
+      [assistant],
+      [sample],
+      [assistant, sample, sample],
+      [assistant, assistant, sample],
+      [assistant, { ...sample, session_id: "other" }],
+      [assistant, { ...sample, parent_tool_use_id: "child" }],
+      [sample, { ...assistant, message: { model: "other" } }],
+      [sample, { type: "system", subtype: "model_fallback" }, assistant],
+      [sample, { type: "system", subtype: "api_retry" }, assistant],
+      [sample, { ...assistant, error: "rate_limit" }],
+    ])
+      expect(read(frames)).toBeNull();
+    for (const patch of [
+      { session_id: "other" },
+      { subtype: "error" },
+      { is_error: true },
+      { is_error: undefined },
+      { errors: ["error"] },
+      { stop_reason: "max_tokens" },
+      { permission_denials: [{}] },
+      { modelUsage: {} },
+      { modelUsage: { [model]: { outputTokens: 1 }, other: { outputTokens: 1 } } },
+      { modelUsage: { [model]: { outputTokens: -1 } } },
+      { modelUsage: { [model]: { outputTokens: 0 } } },
+    ])
+      expect(read([sample, assistant], patch)).toBeNull();
+    expect(read([sample, assistant], {}, "user")).toBeNull();
+  });
+
+  it("passes a weekly denial and a later absolute reading through the native process only at successful completion", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-weekly-"));
+    tempDirs.push(dir);
+    const binary = join(dir, "fixture.mjs");
+    const resetsAt = Date.now() + 5 * 86_400_000;
+    writeFileSync(
+      binary,
+      `#!${process.execPath}
+import { createInterface } from "node:readline";
+const send = frame => console.log(JSON.stringify(frame));
+createInterface({input:process.stdin}).on("line", line => {
+  const input = JSON.parse(line);
+  if (input.type === "control_request") {
+    send({type: "control_response", response:{subtype:"success", request_id:input.request_id, response:{commands:[]}}});
+    return;
+  }
+  if (input.type !== "user") return;
+  const session_id = input.session_id;
+  const prompt = input.message.content[0].text;
+  const model = "${model}";
+  send({type:"system",subtype:"init",model,session_id,apiKeySource:"none"});
+  const status = prompt === "deny" ? "rejected" : "allowed";
+  send({type:"rate_limit_event",session_id,rate_limit_info:{status,rateLimitType:"seven_day_opus",utilization:0.25,isUsingOverage:false,resetsAt:${resetsAt}}});
+  if (prompt !== "deny") send({type:"assistant",session_id,uuid:"response",message:{id:"m",role:"assistant",model,content:[{type:"text",text:"reply"}]}});
+  if (prompt !== "ok") send({type:"result",session_id,subtype:"error_during_execution",is_error:true,api_error_status:429,errors:["Account rate limit"]});
+  else send({type:"result",session_id,subtype:"success",is_error:false,stop_reason:"end_turn",modelUsage:{[model]:{outputTokens:2}}});
+});
+`,
+      { mode: 0o700 },
+    );
+    const adapter = createClaudeAdapter({
+      env: { HOME: dir, CLAUDE_CONFIG_DIR: dir, PATH: "", [binaryOverrideVar("claude")]: binary },
+    });
+    const session = await adapter.start(startOptions(dir, { model }));
+    sessions.push(session);
+    const events = new EventLog(session);
+    await session.send(text("deny"));
+    await events.waitFor("error");
+    expect(events.of("status.notice")).toContainEqual(
+      expect.objectContaining({
+        rateLimitStatus: "rejected",
+        claudeSubscription: expect.objectContaining({ model, resetsAt }),
+      }),
+    );
+    events.events.length = 0;
+    await session.send(text("failed"));
+    await events.waitFor("error");
+    expect(events.of("status.notice").some((item) => item.rateLimitStatus === "allowed")).toBe(false);
+    events.events.length = 0;
+    await session.send(text("ok"));
+    await events.waitFor("turn.done");
+    expect(events.of("status.notice")).toEqual([
+      expect.objectContaining({
+        rateLimitStatus: "allowed",
+        usedPercent: 25,
+        claudeSubscription: expect.objectContaining({ model, resetsAt, nativeTurnId: "response" }),
+      }),
+    ]);
+  });
+});
 
 describe("claude adapter", () => {
   it("publishes only effort during a prompt and declines changes after interruption", async () => {
@@ -2131,18 +2284,35 @@ rl.on("line", (line) => {
     expect(err.code).toBe("rate_limited");
     expect(err.retryAfterSec).toBeGreaterThan(0);
 
-    const notices = events.of("status.notice");
+    const notices = events.of("status.notice").map((event) => {
+      const parsed = AgentEvent.parse(event);
+      if (parsed.type !== "status.notice") throw new Error("Unexpected event type");
+      return parsed;
+    });
     expect(notices).toHaveLength(2);
     expect(notices[0]).toMatchObject({
       level: "warning",
       title: "Rate limit warning",
       code: "rate_limited",
+      rateLimitStatus: "allowed_warning",
+      rateLimitType: "five_hour",
+      usedPercent: 85,
       message: expect.stringMatching(/Approaching Claude Code 5-hour rate limit \(85% used\), resets in /),
     });
+    expect(notices[0]).not.toHaveProperty("retryDelayMs");
+    const legacy = AgentEvent.parse({
+      type: "status.notice",
+      level: "warning",
+      code: "rate_limited",
+      message: "Warning",
+    });
+    expect(legacy.type === "status.notice" && legacy.rateLimitStatus).toBeUndefined();
     expect(notices[1]).toMatchObject({
       level: "warning",
       title: "Rate limit reached",
       code: "rate_limited",
+      rateLimitStatus: "rejected",
+      retryDelayMs: expect.any(Number),
       message: expect.stringMatching(/Claude Code 5-hour rate limit reached \(resets in /),
     });
     expect(notices.some((n) => n.title === "Permission denied")).toBe(false);

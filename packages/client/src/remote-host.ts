@@ -1,10 +1,11 @@
 import {
   type CloudHostDirectoryEntry,
   cloudClaimProofPayload,
+  cloudClaimRefusalPayload,
   DeviceGrant,
   deviceProofPayload,
   HostAccessRoutes,
-  type HostBindingsDocument,
+  HostBindingsDocument,
   HostInvitation,
   HostProof,
   type HostProofDirectCapabilities,
@@ -19,6 +20,7 @@ import {
   normalizeShortInviteCode,
   PeerRelayDescriptor,
   type PeerRelayTransport,
+  type PendingCloudClaim,
   type PendingRedemption,
   parseCloudHostRoutes,
   peerIceAddress,
@@ -26,12 +28,13 @@ import {
   RELAY_INITIAL_PROOF,
   RELAY_INITIAL_READ,
   RELAY_RESUME_DIGEST_PREFERENCE,
-  type RemoteHostBinding,
+  RemoteHostBinding,
   type RouteKind,
   Routes,
   supportsDirectTransport,
   tailscaleRoutePayload,
 } from "@ramulus/core";
+import { cloudLoginKey, loadStoredCloudSession, normalizeCloudOrigin } from "./cloud-client.ts";
 import { createDirectPath, type DirectPathDiagnostics, type DirectRtc, type UdpPeerLink } from "./direct-path.ts";
 import { createHostClient, HostRequestError, type RestoringTail, SNAPSHOT_CACHE_WAIT_MS } from "./host-client.ts";
 import {
@@ -42,6 +45,7 @@ import {
   type LowBandwidthMode,
 } from "./link-quality.ts";
 import { PeerDownloadHistory, readWithStandby } from "./peer-downloads.ts";
+import { RelayStandby } from "./relay-standby.ts";
 import { SseTimeoutError } from "./sse.ts";
 
 type BoundIdentity = Pick<HostInvitation, "hostId" | "dataEpoch" | "publicKey">;
@@ -72,6 +76,7 @@ export type RouteFetch = ((route: HostRoute, hostId: string) => typeof fetch) & 
   ) =>
     | {
         connected?: () => boolean;
+        lifetime?: () => AbortSignal | undefined;
         pacingLegacyDownloads?: () => boolean;
         probe?: (timeoutMs: number) => Promise<number>;
         idle: () => Promise<void> | undefined;
@@ -257,11 +262,54 @@ const decode = (value: string): Uint8Array<ArrayBuffer> =>
   Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
 const secret = () => encode(crypto.getRandomValues(new Uint8Array(32)));
 const originOf = (route: HostRoute) => (route.kind === "relay" ? VIRTUAL_ORIGIN : route.origin);
-const deviceHeaders = (binding: RemoteHostBinding, token = binding.token) => ({
+const deviceHeaders = (binding: Pick<RemoteHostBinding, "token" | "hostId" | "dataEpoch">, token = binding.token) => ({
   authorization: `Ramulus-Device ${token}`,
   "x-ramulus-host": binding.hostId,
   "x-ramulus-epoch": binding.dataEpoch,
 });
+
+/** Compare the device and grant, independently of cached workspace data. */
+export function sameHostDevice(a?: RemoteHostBinding, b?: RemoteHostBinding): boolean {
+  return (
+    a?.token === b?.token &&
+    a?.dataEpoch === b?.dataEpoch &&
+    a?.publicKey === b?.publicKey &&
+    a?.grant.id === b?.grant.id &&
+    a?.grant.revokedAt === b?.grant.revokedAt &&
+    a?.grant.devicePublicKey === b?.grant.devicePublicKey
+  );
+}
+
+type SavedHostRow = HostBindingsDocument["hosts"][number];
+
+/** The caller must read and save under the same local storage lock. */
+export function mergeHostBinding(
+  current: HostBindingsDocument,
+  key: string,
+  known?: SavedHostRow,
+  row?: SavedHostRow,
+): HostBindingsDocument {
+  const stored = current.hosts.find((item) => item.binding.hostId === key);
+  if (
+    (row && row.binding.hostId !== key) ||
+    (known && known.binding.hostId !== key) ||
+    !sameHostDevice(known?.binding, stored?.binding) ||
+    (known &&
+      stored &&
+      (known.enabled !== stored.enabled ||
+        JSON.stringify(RemoteHostBinding.parse(known.binding)) !==
+          JSON.stringify(RemoteHostBinding.parse(stored.binding))))
+  )
+    throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+  const hosts = current.hosts.filter((item) => item !== stored);
+  if (row) {
+    const cached = sameHostDevice(stored?.binding, row.binding) ? stored?.cached : undefined;
+    hosts.push({ binding: row.binding, enabled: row.enabled, ...(cached && { cached }) });
+  }
+  const { pendingRotation, ...rest } = current;
+  const keep = pendingRotation && (pendingRotation.hostId !== key || pendingRotation.grantId === row?.binding.grant.id);
+  return { ...rest, hosts, ...(keep && { pendingRotation }) };
+}
 
 export function prepareHostTokenRotation(
   binding: RemoteHostBinding,
@@ -530,6 +578,8 @@ export function routeUnavailable(error: unknown): boolean {
   while (cur && typeof cur === "object" && !seen.has(cur) && seen.size < 8) {
     seen.add(cur);
     if (cur instanceof Error && cur.name === "RelayIdentityError") return false;
+    // Every route to this Host shares the same authorization policy.
+    if (cur instanceof HostRequestError && cur.code === "team_policy_expired") return false;
     if ("code" in cur && typeof cur.code === "string" && /CERT|TLS|SSL/.test(cur.code)) return false;
     if (
       cur instanceof TypeError ||
@@ -761,6 +811,7 @@ async function prove(
     timeoutMs?: number;
     initial?: InitialRead | undefined;
     interactive?: boolean;
+    received?: () => void;
   },
 ) {
   const access = localAccess.get(fetchRoute)?.access;
@@ -806,6 +857,7 @@ async function prove(
       ...(headers ? { headers } : {}),
       signal: requestSignal,
     });
+    options?.received?.();
     const rawRttMs =
       fetchRoute.relayResponseTime?.(response) ??
       loadedRelay?.getRelayResponseTime(response) ??
@@ -825,14 +877,15 @@ async function prove(
       payload = await response.json().catch(() => null);
     }
     requestSignal.throwIfAborted();
-    const proof = await verifyProof(payload, nonce, binding);
+    const proof = await verifyHostIdentityProof(payload, nonce, binding);
     requestSignal.throwIfAborted();
     if (inline !== null && initial) {
       if (proof.sessionOk !== true)
         throw new HostRequestError(401, "device_unauthorized", "Device authorization required");
       initial.response = response;
     }
-    return { proof, rttMs, instanceHeader: response.headers.get("x-ramulus-instance-id") };
+    const metering = response.headers.get("x-ramulus-relay-metered");
+    return { proof, rttMs, metering, instanceHeader: response.headers.get("x-ramulus-instance-id") };
   } catch (error) {
     initial?.controller.abort(error);
     throw error;
@@ -841,7 +894,7 @@ async function prove(
   }
 }
 
-async function verifyProof(payload: unknown, nonce: string, binding: BoundIdentity) {
+export async function verifyHostIdentityProof(payload: unknown, nonce: string, binding: BoundIdentity) {
   const parsed = HostProof.safeParse(payload);
   if (!parsed.success) throw new HostRequestError(409, "host_identity_changed", "Invalid Host identity proof");
   const proof = parsed.data;
@@ -1188,6 +1241,16 @@ async function selectRoute<T>(
   });
 }
 
+/** Race only identity probes. Each caller supplies its own authorized routes and proof protocol. */
+export function selectAutomaticHostRoute<T>(
+  routes: readonly HostRoute[],
+  probe: (route: HostRoute, signal: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+) {
+  const cellular = detectBrowserCellular();
+  return selectRoute(ordered(routes, "auto", cellular), probe, signal, cellular);
+}
+
 export interface InspectedInvitation {
   invitation: HostInvitation;
   preview: InvitePreview;
@@ -1443,12 +1506,75 @@ export async function prepareDeviceRedemption(
   return { ...base, devicePublicKey, proof: encode(signature) };
 }
 
+type PendingRegistration = HostBindingsDocument["pending"];
+
+/** Compare the reviewed invitation, device, routes and consent, including after a storage refresh. */
+export function assertPendingRegistration(current: PendingRegistration, expected: PendingRegistration): void {
+  const canonical = (value: PendingRegistration) => JSON.stringify(HostBindingsDocument.shape.pending.parse(value));
+  if (canonical(current) !== canonical(expected))
+    throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+}
+
+/** The directory serializes adds and calls merge under the platform storage lock before publishing. */
+export function createHostRegistration(
+  load: () => HostBindingsDocument | Promise<HostBindingsDocument>,
+  save: (update: (current: HostBindingsDocument) => HostBindingsDocument) => Promise<void>,
+  add: (binding: RemoteHostBinding) => Promise<void>,
+  fetchRoute: RouteFetch,
+) {
+  let registering: { pending: NonNullable<PendingRegistration>; binding: RemoteHostBinding } | undefined;
+  function finish(current: HostBindingsDocument, pending: NonNullable<PendingRegistration>) {
+    assertPendingRegistration(current.pending, pending);
+    return { ...current, pending: null, aiSharing: current.aiSharing ?? pending.aiSharing };
+  }
+  return {
+    async resume(pending: PendingRegistration) {
+      if (!pending) throw new Error("No pending Host registration to resume");
+      const check = async () => assertPendingRegistration((await load()).pending, pending);
+      await check();
+      const binding = await redeemHostInvitation(
+        pending.invitation,
+        pending.input,
+        fetchRoute,
+        undefined,
+        pending.name,
+        check,
+      );
+      await check();
+      registering = { binding, pending };
+      try {
+        await add(binding);
+        // An older client may already have persisted this grant before it could clear the pending record.
+        if (registering)
+          await save((current) => {
+            const stored = current.hosts.find((row) => row.binding.hostId === binding.hostId);
+            if (!sameHostDevice(stored?.binding, binding))
+              throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+            return finish(current, pending);
+          });
+        return binding.hostId;
+      } finally {
+        registering = undefined;
+      }
+    },
+    merge(current: HostBindingsDocument, key: string, known?: SavedHostRow, row?: SavedHostRow) {
+      const next = mergeHostBinding(current, key, known, row);
+      if (!registering || registering.binding.hostId !== key || !sameHostDevice(row?.binding, registering.binding))
+        return next;
+      const result = finish(next, registering.pending);
+      registering = undefined;
+      return result;
+    },
+  };
+}
+
 export async function redeemHostInvitation(
   invitation: HostInvitation,
   pending: PendingRedemption,
   fetchRoute: RouteFetch,
   signal?: AbortSignal,
   name = invitation.hostId,
+  beforeSubmit?: () => Promise<void>,
 ): Promise<RemoteHostBinding> {
   const { allowNatTraversal, ...input } = pending;
   const { route } = await selectRoute(
@@ -1456,6 +1582,7 @@ export async function redeemHostInvitation(
     (route, probeSignal) => prove(route, invitation, fetchRoute, probeSignal),
     signal,
   );
+  await beforeSubmit?.();
   const response = await requireOk(
     await fetchRoute(route, invitation.hostId)(originOf(route) + HostAccessRoutes.redeem, {
       method: "POST",
@@ -1484,6 +1611,123 @@ export async function redeemHostInvitation(
   };
 }
 
+/** No request was sent, or the verified Host refused the request before issuance.
+ * Only a new explicit Connect after end() can create a different device. */
+export class CloudClaimNotIssuedError extends HostRequestError {
+  readonly reason: "prepared" | "not_issued";
+  readonly end: () => Promise<void>;
+
+  constructor(reason: "prepared" | "not_issued", end: () => Promise<void>) {
+    super(409, "cloud_claim_not_issued", "End the unissued pairing before starting a new one");
+    this.reason = reason;
+    this.end = end;
+  }
+}
+
+function sameCloudClaim(a: PendingCloudClaim | undefined, b: PendingCloudClaim): boolean {
+  return (
+    !!a &&
+    a.phase === b.phase &&
+    a.previousGrantId === b.previousGrantId &&
+    Object.keys(b).every((key) => a[key as keyof PendingCloudClaim] === b[key as keyof PendingCloudClaim])
+  );
+}
+
+type CloudClaimRegistry = Pick<HostBindingsDocument, "hosts" | "pendingCloudClaims">;
+
+/** Retry only the local cleanup after a durable Cloud grant. A directory
+ * refresh can reach connected Hosts that no longer offer Connect. */
+export async function reconcileCloudClaims<T extends CloudClaimRegistry>(
+  known: T | undefined,
+  directory: readonly CloudHostDirectoryEntry[],
+  current: () => boolean,
+  update: (change: (latest: T) => T) => Promise<void>,
+): Promise<void> {
+  if (!known?.pendingCloudClaims?.length || !current()) return;
+  const login = loadStoredCloudSession();
+  if (!login || login.expiresAt <= Date.now()) return;
+  const origin = normalizeCloudOrigin(login.controlPlaneUrl);
+  const completed = new Map<string, { claim: PendingCloudClaim; binding: RemoteHostBinding }>();
+  for (const claim of known.pendingCloudClaims) {
+    if (claim.phase !== "submitted" || claim.accountId !== login.user.id || claim.controlPlaneUrl !== origin) continue;
+    const host = directory.find((entry) => entry.hostId === claim.hostId);
+    const binding = known.hosts.find((row) => row.binding.hostId === claim.hostId)?.binding;
+    if (
+      !host ||
+      host.boundAt !== claim.boundAt ||
+      host.hostPublicKey !== claim.publicKey ||
+      host.dataEpoch !== claim.dataEpoch ||
+      !binding ||
+      binding.publicKey !== claim.publicKey ||
+      binding.dataEpoch !== claim.dataEpoch ||
+      binding.token !== claim.deviceToken ||
+      binding.grant.id === claim.previousGrantId ||
+      binding.grant.origin !== "cloud" ||
+      binding.grant.devicePublicKey !== claim.devicePublicKey ||
+      binding.grant.name !== claim.name ||
+      binding.grant.revokedAt !== null ||
+      binding.grant.expiresAt <= Date.now()
+    )
+      continue;
+    completed.set(claim.hostId, { claim, binding });
+  }
+  if (!completed.size) return;
+
+  // The registry may have changed while waiting for another tab or the
+  // secure store. Never consume a replacement operation or rotated grant.
+  await update((latest) => {
+    const session = loadStoredCloudSession();
+    if (!current() || !session || session.expiresAt <= Date.now() || cloudLoginKey(session) !== cloudLoginKey(login))
+      return latest;
+    const claims = latest.pendingCloudClaims;
+    if (!claims?.length) return latest;
+    const remaining = claims.filter((claim) => {
+      const expected = completed.get(claim.hostId);
+      if (!expected || !sameCloudClaim(claim, expected.claim)) return true;
+      const saved = latest.hosts.find((row) => row.binding.hostId === claim.hostId)?.binding;
+      return (
+        !saved ||
+        !sameHostDevice(saved, expected.binding) ||
+        saved.grant.origin !== "cloud" ||
+        saved.grant.name !== claim.name ||
+        saved.grant.expiresAt !== expected.binding.grant.expiresAt ||
+        saved.grant.expiresAt <= Date.now()
+      );
+    });
+    return remaining.length === claims.length ? latest : { ...latest, pendingCloudClaims: remaining };
+  });
+}
+
+export interface CloudClaimStorage {
+  /** Re-read durable credentials (including on the two sides of each write). */
+  read(): Promise<{ pendingCloudClaims?: PendingCloudClaim[] | undefined; hosts: { binding: RemoteHostBinding }[] }>;
+  /** Apply synchronously to the latest durable list under the registry's write lock. */
+  update(change: (claims: PendingCloudClaim[]) => PendingCloudClaim[]): Promise<void>;
+  commit(binding: RemoteHostBinding): Promise<void>;
+  /** Host mesh has no browser login. Its caller owns the binding check. */
+  owner?: { accountId: string; controlPlaneUrl: string; assertCurrent(): void };
+}
+
+function claimOwner(accessToken: string) {
+  const session = loadStoredCloudSession();
+  if (!session || session.accessToken !== accessToken)
+    throw new HostRequestError(401, "cloud_session_changed", "Check the current Cloud login");
+  return {
+    accountId: session.user.id,
+    controlPlaneUrl: normalizeCloudOrigin(session.controlPlaneUrl),
+    assertCurrent() {
+      const current = loadStoredCloudSession();
+      if (
+        !current ||
+        cloudLoginKey(session) !== cloudLoginKey(current) ||
+        current.accessToken !== accessToken ||
+        current.expiresAt <= Date.now()
+      )
+        throw new HostRequestError(401, "cloud_session_changed", "Check the current Cloud login");
+    },
+  };
+}
+
 /**
  * 1-click zero-QR pairing for a Host discovered in the user's Layer 1 Cloud Host Directory.
  * Verifies the Host's Ed25519 identity over Happy Eyeballs (LAN → Tailscale → Noise XX Relay),
@@ -1494,8 +1738,65 @@ export async function claimCloudHost(
   accessToken: string,
   deviceName: string,
   fetchRoute: RouteFetch = defaultRouteFetch,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  storage: CloudClaimStorage,
 ): Promise<RemoteHostBinding> {
+  if (
+    !storage ||
+    typeof storage.read !== "function" ||
+    typeof storage.update !== "function" ||
+    typeof storage.commit !== "function"
+  )
+    throw new HostRequestError(409, "cloud_claim_storage_required", "Save this device before pairing");
+  const owner = storage.owner ?? claimOwner(accessToken);
+  owner.assertCurrent();
+  const conflict = () => new HostRequestError(409, "cloud_claim_changed", "Check the original device grant");
+  const read = async () => {
+    const saved = await storage.read();
+    owner.assertCurrent();
+    const pending = saved.pendingCloudClaims?.find((c) => c.hostId === entry.hostId);
+    const binding = saved.hosts.find((row) => row.binding.hostId === entry.hostId)?.binding;
+    return { pending, binding };
+  };
+  const unissued = (attempt: PendingCloudClaim) => {
+    if (attempt.phase !== "prepared" && attempt.phase !== "not_issued") throw conflict();
+    return new CloudClaimNotIssuedError(attempt.phase, async () => {
+      owner.assertCurrent();
+      await storage.update((claims) => {
+        owner.assertCurrent();
+        const saved = claims.find((c) => c.hostId === attempt.hostId);
+        if (!sameCloudClaim(saved, attempt)) throw conflict();
+        return claims.filter((c) => c !== saved);
+      });
+      if ((await read()).pending) throw conflict();
+    });
+  };
+  const transition = async (attempt: PendingCloudClaim, phase: NonNullable<PendingCloudClaim["phase"]>) => {
+    const next = { ...attempt, phase };
+    await storage.update((claims) => {
+      owner.assertCurrent();
+      const saved = claims.find((c) => c.hostId === attempt.hostId);
+      if (!sameCloudClaim(saved, attempt)) throw conflict();
+      return claims.map((c) => (c === saved ? next : c));
+    });
+    const saved = await read();
+    if (!sameCloudClaim(saved.pending, next) || saved.binding?.token !== previous?.token) throw conflict();
+    return next;
+  };
+  const { pending, binding: previous } = await read();
+  if (pending && (pending.accountId !== owner.accountId || pending.controlPlaneUrl !== owner.controlPlaneUrl))
+    throw conflict();
+  // Can be ended offline. A concurrent submit must first replace 'prepared'
+  // under the same write lock, which invalidates this end action.
+  if (pending?.phase === "prepared" || pending?.phase === "not_issued") throw unissued(pending);
+  if (
+    pending &&
+    (pending.boundAt !== entry.boundAt ||
+      pending.dataEpoch !== entry.dataEpoch ||
+      pending.publicKey !== entry.hostPublicKey)
+  )
+    throw conflict();
+
   const routes = parseCloudHostRoutes(entry.routes);
   if (routes.length === 0) {
     throw new HostRequestError(503, "no_routes", "This Host has not published any reachable routes yet");
@@ -1505,77 +1806,201 @@ export async function claimCloudHost(
     dataEpoch: entry.dataEpoch,
     publicKey: entry.hostPublicKey,
   };
-  const onCellular = detectBrowserCellular();
-  const { route } = await selectRoute(
-    ordered(routes, "auto", onCellular),
+  const { route } = await selectAutomaticHostRoute(
+    routes,
     (candidate, probeSignal) => prove(candidate, boundIdentity, fetchRoute, probeSignal),
     signal,
-    onCellular,
   );
 
-  const cleanName = deviceName.trim() || "Ramulus Web";
-  const deviceToken = secret();
-  let devicePublicKey = "";
-  let proof = "";
-
-  const subtle = globalThis.crypto?.subtle;
-  let signedWithSubtle = false;
-  if (subtle) {
-    try {
-      const key = await subtle.generateKey("Ed25519", false, ["sign", "verify"]);
-      if ("publicKey" in key && "privateKey" in key) {
-        devicePublicKey = encode(new Uint8Array(await subtle.exportKey("spki", key.publicKey)));
-        const sig = await subtle.sign(
-          "Ed25519",
-          key.privateKey,
-          cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken }),
-        );
-        proof = encode(new Uint8Array(sig));
-        signedWithSubtle = true;
-      }
-    } catch (err) {
-      if (!isSubtleEd25519Unavailable(err)) throw err;
-    }
-  }
-  if (!signedWithSubtle) {
-    const { generateAndSignEd25519Spki } = await import("@ramulus/relay-transport");
-    const { signature } = await generateAndSignEd25519Spki((spki) => {
-      devicePublicKey = encode(spki);
-      return cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken });
-    });
-    proof = encode(signature);
-  }
-
-  const response = await requireOk(
-    await fetchRoute(route, entry.hostId)(originOf(route) + HostAccessRoutes.cloudClaim, {
-      method: "POST",
+  const send = (path: string, init: RequestInit) => {
+    signal?.throwIfAborted();
+    owner.assertCurrent();
+    return fetchRoute(route, entry.hostId)(originOf(route) + path, {
+      ...init,
       credentials: "omit",
       redirect: "error",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        accessToken,
+      cache: "no-store",
+      signal: deadline(signal),
+    });
+  };
+  // A second explicit Connect recovers by reading the grant. A 401 is ambiguous
+  // (including expiry or revocation), so it never falls through to issuance.
+  let claim = pending;
+  let response: Response;
+  try {
+    if (
+      previous &&
+      (!previous.grant.origin || previous.publicKey !== entry.hostPublicKey || previous.dataEpoch !== entry.dataEpoch)
+    )
+      throw conflict();
+    if (previous && (previous.grant.revokedAt !== null || previous.grant.expiresAt <= Date.now()))
+      throw new HostRequestError(409, "cloud_claim_inactive", "Request a new invitation for this device");
+    if (claim || previous?.grant.origin === "cloud") {
+      if (claim && previous?.token !== claim.deviceToken && previous?.grant.id !== claim.previousGrantId)
+        throw conflict();
+      const token = claim?.deviceToken ?? previous?.token;
+      if (!token) throw conflict();
+      response = await requireOk(
+        await send(HostAccessRoutes.sessionGrant, {
+          headers: deviceHeaders({ ...boundIdentity, token }),
+        }),
+      );
+    } else {
+      const cleanName = (deviceName.trim() || "Ramulus Web").slice(0, 80);
+
+      const deviceToken = secret();
+      let devicePublicKey = "";
+      let proof = "";
+
+      const subtle = globalThis.crypto?.subtle;
+      let signedWithSubtle = false;
+      if (subtle) {
+        try {
+          const key = await subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+          if ("publicKey" in key && "privateKey" in key) {
+            devicePublicKey = encode(new Uint8Array(await subtle.exportKey("spki", key.publicKey)));
+            const sig = await subtle.sign(
+              "Ed25519",
+              key.privateKey,
+              cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken }),
+            );
+            proof = encode(new Uint8Array(sig));
+            signedWithSubtle = true;
+          }
+        } catch (err) {
+          if (!isSubtleEd25519Unavailable(err)) throw err;
+        }
+      }
+      if (!signedWithSubtle) {
+        const { generateAndSignEd25519Spki } = await import("@ramulus/relay-transport");
+        const { signature } = await generateAndSignEd25519Spki((spki) => {
+          devicePublicKey = encode(spki);
+          return cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken });
+        });
+        proof = encode(signature);
+      }
+
+      const prepared: PendingCloudClaim = {
+        ...boundIdentity,
+        operationId: secret(),
+        phase: "prepared",
+        ...(previous && { previousGrantId: previous.grant.id }),
+        accountId: owner.accountId,
+        controlPlaneUrl: owner.controlPlaneUrl,
+        boundAt: entry.boundAt,
         name: cleanName,
         devicePublicKey,
         deviceToken,
-        proof,
-      }),
-      signal: deadline(signal),
-    }),
-  );
-  const grant = DeviceGrant.parse(await response.json());
-  if (grant.devicePublicKey !== devicePublicKey) {
-    throw new Error("Device identity returned by Host does not match");
+      };
+      await storage.update((claims) => {
+        owner.assertCurrent();
+        if (claims.some((item) => item.hostId === entry.hostId)) throw conflict();
+        return [...claims, prepared];
+      });
+      const saved = await read();
+      if (!sameCloudClaim(saved.pending, prepared) || saved.binding?.token !== previous?.token) throw conflict();
+      const request = { accessToken, name: cleanName, devicePublicKey, deviceToken, proof };
+      // A restart beyond the dispatch boundary is ambiguous. Only this
+      // invocation can know that it has not called the transport yet.
+      const submitting = { ...prepared, phase: "submitted" as const };
+      claim = submitting;
+      try {
+        signal?.throwIfAborted();
+        await transition(prepared, "submitted");
+        signal?.throwIfAborted();
+      } catch {
+        const latest = (await read()).pending;
+        if (sameCloudClaim(latest, prepared)) throw unissued(prepared);
+        if (!sameCloudClaim(latest, submitting)) throw conflict();
+        // The registry can commit and then lose its write response. Restore
+        // 'prepared' only for this exact operation while it is still unsent.
+        throw unissued(await transition(submitting, "prepared"));
+      }
+      try {
+        response = await requireOk(
+          await send(HostAccessRoutes.cloudClaim, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(request),
+          }),
+        );
+      } catch (error) {
+        const refusal = error instanceof HostRequestError && error.detail?.refusal;
+        if (
+          error instanceof HostRequestError &&
+          typeof refusal === "string" &&
+          (await verifyHostEd25519Signature(
+            entry.hostPublicKey,
+            refusal,
+            cloudClaimRefusalPayload(entry.hostId, entry.dataEpoch, request, error.code),
+          ))
+        ) {
+          claim = await transition(claim, "not_issued");
+          throw unissued(claim);
+        }
+        throw error;
+      }
+    }
+    const grant = DeviceGrant.parse(await response.json());
+    const expectedKey = claim?.devicePublicKey ?? previous?.grant.devicePublicKey;
+    const token = claim?.deviceToken ?? previous?.token;
+    if (grant.devicePublicKey === expectedKey && (grant.revokedAt !== null || grant.expiresAt <= Date.now()))
+      throw new HostRequestError(409, "cloud_claim_inactive", "Request a new invitation for this device");
+    if (
+      !token ||
+      grant.devicePublicKey !== expectedKey ||
+      grant.name !== (claim?.name ?? previous?.grant.name) ||
+      grant.revokedAt !== null ||
+      grant.expiresAt <= Date.now() ||
+      grant.origin !== "cloud" ||
+      (!claim && grant.id !== previous?.grant.id) ||
+      !grant.paths.includes(route.kind)
+    )
+      throw conflict();
+    const binding: RemoteHostBinding = {
+      ...boundIdentity,
+      name: entry.name,
+      grant,
+      token,
+      mode: "auto",
+      routes: routes.filter((path) => grant.paths.includes(path.kind)),
+    };
+    const before = await read();
+    if ((claim ? !sameCloudClaim(before.pending, claim) : before.pending) || before.binding?.token !== previous?.token)
+      throw conflict();
+    await storage.commit(binding);
+    const saved = (await read()).binding;
+    if (
+      !saved ||
+      saved.token !== token ||
+      saved.grant.id !== grant.id ||
+      saved.grant.origin !== grant.origin ||
+      saved.grant.name !== grant.name ||
+      saved.grant.expiresAt !== grant.expiresAt ||
+      saved.dataEpoch !== entry.dataEpoch ||
+      saved.publicKey !== entry.hostPublicKey ||
+      saved.grant.devicePublicKey !== expectedKey ||
+      saved.grant.revokedAt !== null ||
+      saved.grant.expiresAt <= Date.now()
+    )
+      throw conflict();
+    const completed = claim;
+    if (completed)
+      await storage.update((claims) => {
+        owner.assertCurrent();
+        return claims.filter((c) => !sameCloudClaim(c, completed));
+      });
+    return saved;
+  } catch (error) {
+    if (
+      (!claim && previous?.grant.origin !== "cloud") ||
+      error instanceof CloudClaimNotIssuedError ||
+      (error instanceof HostRequestError &&
+        ["cloud_claim_changed", "cloud_session_changed", "cloud_claim_inactive"].includes(error.code))
+    )
+      throw error;
+    throw new HostRequestError(409, "cloud_claim_pending", "Check the saved device grant before continuing");
   }
-  return {
-    hostId: entry.hostId,
-    dataEpoch: entry.dataEpoch,
-    publicKey: entry.hostPublicKey,
-    name: entry.name,
-    grant,
-    token: deviceToken,
-    mode: "auto",
-    routes: routes.filter((path) => grant.paths.includes(path.kind)),
-  };
 }
 
 export interface RouteObservation {
@@ -1922,6 +2347,7 @@ export function createRemoteHostConnection(
   const traversalSupported = new WeakSet<HostRoute>();
   const directCapsByRoute = new WeakMap<HostRoute, HostProofDirectCapabilities>();
   const relayCapsByRoute = new WeakMap<HostRoute, HostProofRelayCapabilities>();
+  const unmeteredRelay = new WeakSet<HostRoute>();
   let backgroundIdle = false;
   let hiddenAt: number | null = null;
   let lowBandwidthMode: LowBandwidthMode = "auto";
@@ -2045,7 +2471,7 @@ export function createRemoteHostConnection(
     lastAllRoutesExhaustedAt = 0;
   };
 
-  const multiRelay = binding.routes.filter((route) => route.kind === "relay").length > 1;
+  let multiRelay = binding.routes.filter((route) => route.kind === "relay").length > 1;
   let nextRegionCheck = 0;
   let regionHoldUntil = 0;
   let lastRegionCheck = -Infinity;
@@ -2473,6 +2899,7 @@ export function createRemoteHostConnection(
       },
       changed(handoff) {
         if (current !== active) return;
+        standby.update();
         if (handoff) {
           // Keep reads and writes already sent on their original carrier.
           // Only the event stream resumes at the store's applied cursor.
@@ -2555,6 +2982,7 @@ export function createRemoteHostConnection(
   let apiRef: { recheck: (force?: boolean, opts?: RemoteRecheckOptions) => Promise<void> } | null = null;
 
   const notifyNetworkChange = () => {
+    standby.reset();
     releaseSuspended();
     if (stopped || invalid) return;
     networkScope.abort();
@@ -2660,6 +3088,7 @@ export function createRemoteHostConnection(
       const onVisibility = () => {
         if (active) syncDirect(active);
         schedulePreferredCheck();
+        standby.update();
         if (globalThis.document.visibilityState === "hidden") {
           hiddenAt = Date.now();
           clearNetworkConfirmation();
@@ -2706,6 +3135,7 @@ export function createRemoteHostConnection(
     if (!send || !transport) return;
     return {
       connected: () => transport.getRelayFetchTelemetry(send)?.connected === true,
+      lifetime: () => transport.relaySessionLifetime(send),
       pacingLegacyDownloads: () => transport.getRelayFetchTelemetry(send)?.pacingLegacyDownloads === true,
       probe: (ms: number) => transport.probeRelayFetch(send, ms),
       ping: (timeoutMs: number) => transport.pingRelayHost(send, timeoutMs),
@@ -2713,10 +3143,74 @@ export function createRemoteHostConnection(
       suspend: (ms: number) => transport.suspendRelayFetch(send, ms),
     };
   }
+  const openingProofs = new Map<
+    HostRoute,
+    { lifetime: AbortSignal; instanceId: string; generation: number; at: number }
+  >();
+  const standby = new RelayStandby({
+    openingProof(route) {
+      const proof = openingProofs.get(route);
+      openingProofs.delete(route);
+      if (proof?.generation === networkGeneration && unmeteredRelay.has(route)) return proof;
+    },
+    current: () => active,
+    allowed: () =>
+      Boolean(
+        multiRelay &&
+          active?.route.kind === "relay" &&
+          !active.relayMetered &&
+          !active.direct?.active &&
+          mode === "auto" &&
+          !stopped &&
+          !invalid &&
+          !switching &&
+          !backgroundIdle &&
+          lowBandwidthMode !== "on" &&
+          networkType !== "cellular" &&
+          networkType !== "none" &&
+          online() &&
+          globalThis.document?.visibilityState !== "hidden" &&
+          binding.grant.revokedAt === null &&
+          binding.grant.paths.includes("relay"),
+      ),
+    expires: () => binding.grant.expiresAt,
+    select: (current) =>
+      binding.routes.find(
+        (r): r is Extract<HostRoute, { kind: "relay" }> =>
+          r.kind === "relay" &&
+          current.route.kind === "relay" &&
+          r.hostPublicKey === current.route.hostPublicKey &&
+          new URL(r.origin).origin !== new URL(current.route.origin).origin &&
+          !isCooledDown(r),
+      ),
+    session: relaySession,
+    verify: async (route, signal) => {
+      requireAccess();
+      const proof = await check(route, signal);
+      if (!proof.sessionOk || !unmeteredRelay.has(route)) return;
+      return proof.instanceId;
+    },
+    rejected(error) {
+      // A bad alternate identity or a rejected Relay credential must not
+      // retire a verified primary. A Host denial revokes the grant everywhere.
+      if (error instanceof HostRequestError && error.status === 401 && error.code === "device_unauthorized")
+        invalidateForProofError(error);
+    },
+    promote: (route, instance) => {
+      if (!active) return;
+      markRouteCooldown(active.route);
+      change(route, instance, undefined, true);
+    },
+  });
   function suspendAlternates() {
     if (!multiRelay) return;
     for (const route of binding.routes) {
-      if (route.kind === "relay" && route !== active?.route && route !== suspendedRelay?.route) {
+      if (
+        route.kind === "relay" &&
+        route !== active?.route &&
+        route !== suspendedRelay?.route &&
+        !standby.holds(route)
+      ) {
         // A losing signed proof should not keep a second socket awake for
         // ten minutes. Allow a quick confirmation without another cold dial.
         relaySession(route)?.suspend(8_000);
@@ -2740,8 +3234,9 @@ export function createRemoteHostConnection(
     retiring.add(finish);
     void idle.then(finish, finish);
   }
-  const change = (route: HostRoute | null, instanceId = "", controller?: AbortController) => {
+  const change = (route: HostRoute | null, instanceId = "", controller?: AbortController, hardFailure = false) => {
     if ((active?.route === route && active.instanceId === instanceId) || (!active && !route)) return;
+    standby.reset(route ?? undefined);
     const previous = active;
     if (previous && previous.route.kind !== "relay") lastDirectUse.set(routeKey(previous.route), lastActivityAt);
     nextReadCheck = 0;
@@ -2760,7 +3255,7 @@ export function createRemoteHostConnection(
           controller: controller ?? new AbortController(),
           instanceId,
           observedRtt: null,
-          relayMetered: route.kind === "relay" && relayCapsByRoute.get(route)?.unmeteredReprDigest !== true,
+          relayMetered: route.kind === "relay" && !unmeteredRelay.has(route),
           latency: sample?.rttMs == null ? null : { ms: sample.rttMs, at: sample.checkedAt, warmSamples: [] },
           lastAuthCheckedAt: Date.now(),
           probe: null,
@@ -2787,15 +3282,17 @@ export function createRemoteHostConnection(
       previous.instanceId === instanceId
     ) {
       regionHoldUntil = Date.now() + 30_000;
-      retireRegion(previous);
+      if (hardFailure) previous.controller.abort();
+      else retireRegion(previous);
     } else {
       previous?.controller.abort();
       if (previous?.route.kind === "relay" && previous.route !== route && suspendedRelay?.route !== previous.route) {
         closeRelayRouteTransport(previous.route);
       }
     }
-    suspendAlternates();
     if (active) syncDirect(active);
+    if (active) standby.business();
+    suspendAlternates();
     schedulePreferredCheck();
     // A slow initial response deserves a warm check before the normal
     // metered Relay interval, including on transports without mux timings.
@@ -2817,6 +3314,7 @@ export function createRemoteHostConnection(
     probes.abort();
     probes = new AbortController();
     selecting = null;
+    openingProofs.clear();
     checking = null;
     invalid = null;
     change(null);
@@ -2824,7 +3322,7 @@ export function createRemoteHostConnection(
   };
 
   const routeFailed = (current: NonNullable<typeof active>) => {
-    if (active !== current) return;
+    if (active !== current || standby.takeover()) return;
     failedRoute = { route: current.route, instanceId: current.instanceId };
     markRouteCooldown(current.route);
     change(null);
@@ -3036,14 +3534,27 @@ export function createRemoteHostConnection(
       }
       // Don't carry trust in a private IP across interfaces between the two proofs.
       const authSignal = challenge ? AbortSignal.any([signal, challenge.network]) : signal;
+      const openingRelay = route.kind === "relay" && !active && standby.collecting && !!selecting;
+      const generation = networkGeneration;
+      const attempt = selecting;
+      let socket: AbortSignal | undefined;
+      let proofAt = 0;
       const run = (limit: number, read?: InitialRead) =>
         prove(route, binding, challengeRequired ? fetchRoute : scopedFetch, authSignal, {
           ...(skipAuth ? {} : { headers: deviceHeaders(binding) }),
           timeoutMs: limit,
           interactive: opts?.interactive ?? false,
           initial: read,
+          ...(openingRelay
+            ? {
+                received() {
+                  socket = relaySession(route)?.lifetime?.();
+                  proofAt = Date.now();
+                },
+              }
+            : {}),
         });
-      const { proof, rttMs } = await run(budget, initial).catch((error) => {
+      const { proof, rttMs, metering } = await run(budget, initial).catch((error) => {
         signal.throwIfAborted();
         if (challenge?.network.aborted)
           throw new HostRequestError(503, "unavailable", "LAN changed during verification");
@@ -3088,6 +3599,14 @@ export function createRemoteHostConnection(
       const instanceChanged = current && current.instanceId !== proof.instanceId;
       if (current?.direct?.active) assertMatchingInstance(current, proof);
       if (route.kind === "relay") {
+        if (
+          proof.sessionOk === true &&
+          (metering === "0" || (metering === null && proof.relayCapabilities?.unmeteredReprDigest))
+        )
+          unmeteredRelay.add(route);
+        else unmeteredRelay.delete(route);
+        if (openingRelay && attempt === selecting && !active && socket && !socket.aborted && unmeteredRelay.has(route))
+          openingProofs.set(route, { instanceId: proof.instanceId, lifetime: socket, generation, at: proofAt });
         if (proof.sessionOk === true && proof.natTraversal === true) traversalSupported.add(route);
         else traversalSupported.delete(route);
       }
@@ -3097,14 +3616,18 @@ export function createRemoteHostConnection(
       }
       if (!proof.relayCapabilities && route.kind === "relay") {
         relayCapsByRoute.delete(route);
-        if (current) current.relayCapabilities = undefined;
+        if (current) {
+          current.relayCapabilities = undefined;
+          current.relayMetered = true;
+          standby.reset();
+        }
       }
       if (proof.relayCapabilities) {
         relayCapsByRoute.set(route, proof.relayCapabilities);
         if (current) {
-          if (proof.relayCapabilities.unmeteredReprDigest) current.relayMetered = false;
-          else if (current.relayCapabilities?.unmeteredReprDigest) current.relayMetered = true;
+          if (route.kind === "relay") current.relayMetered = !unmeteredRelay.has(route);
           current.relayCapabilities = proof.relayCapabilities;
+          if (current.relayMetered) standby.reset();
         }
         if (route.kind === "relay" && proof.relayCapabilities.noiseIkKey && proof.relayCapabilities.noiseIkSig) {
           writeCachedNoiseIk(
@@ -3410,7 +3933,13 @@ export function createRemoteHostConnection(
         delete reads.timer;
         if (!reads.pending || current !== active || current.direct?.active || !canProbeInForeground()) return;
         const cooldown = nextReadCheck - Date.now();
-        if (revision !== activityRevision || current.pendingWrites || switching || checking || cooldown > 0) {
+        if (
+          (revision !== activityRevision && !standby.ready()) ||
+          current.pendingWrites ||
+          switching ||
+          checking ||
+          cooldown > 0
+        ) {
           arm(Math.max(2_000, cooldown));
           return;
         }
@@ -3423,7 +3952,7 @@ export function createRemoteHostConnection(
         });
       }, delay);
     }
-    arm(READ_CHECK_MS);
+    arm(standby.ready() ? pathWakeBudget(current, 500) : READ_CHECK_MS);
     return () => {
       if (--reads.pending) return;
       clearTimeout(reads.timer);
@@ -3441,7 +3970,8 @@ export function createRemoteHostConnection(
       active === current &&
       !current.direct?.active &&
       networkGeneration === generation &&
-      (activityRevision === revision || (reason === "read" && Date.now() - lastActivityAt >= READ_CHECK_MS)) &&
+      (activityRevision === revision ||
+        (reason === "read" && (standby.ready() || Date.now() - lastActivityAt >= READ_CHECK_MS))) &&
       (reason === "roam" || !!current.pendingReads?.pending) &&
       !current.pendingWrites &&
       !switching &&
@@ -3476,7 +4006,7 @@ export function createRemoteHostConnection(
           await Promise.race([
             checked,
             new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, pathWakeBudget(current, privateLan ? 650 : 1_000));
+              timer = setTimeout(resolve, pathWakeBudget(current, standby.ready() ? 500 : privateLan ? 650 : 1_000));
             }),
           ]);
         } finally {
@@ -3484,6 +4014,7 @@ export function createRemoteHostConnection(
         }
       }
       if (signal.aborted || !stillIdle()) return;
+      if (standby.takeover()) return;
       const available = alternatives.filter((route) => !isCooledDown(route));
       const { route, result } = await selectRoute(
         prioritizeRelayRoutesByLatency(available.length ? available : alternatives),
@@ -3634,7 +4165,10 @@ export function createRemoteHostConnection(
           throw error;
         })
         .finally(() => {
-          if (selecting?.promise === attempt) selecting = null;
+          if (selecting?.promise === attempt) {
+            selecting = null;
+            openingProofs.clear();
+          }
         });
       selecting = { promise: attempt };
       if (acceptSnapshot) {
@@ -3686,6 +4220,15 @@ export function createRemoteHostConnection(
 
   const downloads = new WeakMap<Response, (bytes: number, blob?: Blob) => void>();
   const busyDownloads = new WeakMap<typeof fetch, number>();
+  const relayDownloads = new WeakMap<ActiveRoute, number>();
+  function trackRelayDownload(current: ActiveRoute) {
+    relayDownloads.set(current, (relayDownloads.get(current) ?? 0) + 1);
+    return () => {
+      const left = (relayDownloads.get(current) ?? 1) - 1;
+      if (left) relayDownloads.set(current, left);
+      else relayDownloads.delete(current);
+    };
+  }
   function reserveDownload(send: typeof fetch, route: ActiveRoute, channelMs: number) {
     if (
       route.relayMetered ||
@@ -3844,7 +4387,31 @@ export function createRemoteHostConnection(
           (resource && current.direct?.usingPeerRelay && live && current.downloads?.preferWebSocket(resource)));
       const link = !useStandby && supportsDirectTransport(url.pathname) ? current.direct?.active : null;
       const wasPeerRelay = !!link && current.direct?.usingPeerRelay;
-      const send = link?.send ?? fetchRoute(current.route, binding.hostId);
+      // Only small, side-effect-free reads use an already authenticated
+      // second WSS. Neither file suffixes nor writes are switched here.
+      const regionalRead =
+        !link &&
+        !live &&
+        attempt === 0 &&
+        canFailoverRetry &&
+        !initial &&
+        !openingTail &&
+        relayDownloads.has(current) &&
+        (url.pathname === HostAccessRoutes.sessionGrant || /^\/api\/receipts\/[^/]+$/.test(url.pathname)) &&
+        !new Headers(init?.headers).has("range")
+          ? standby.readRoute()
+          : undefined;
+      const regionFile =
+        !live &&
+        current.route.kind === "relay" &&
+        method === "GET" &&
+        multiRelay &&
+        !current.relayMetered &&
+        !isStreaming &&
+        /^\/api\/(?:workspaces\/[^/]+\/file-preview|attachments\/[^/]+)$/.test(url.pathname);
+      const destination = regionalRead ?? current.route;
+      const send = link?.send ?? fetchRoute(destination, binding.hostId);
+      const pendingRegionFile = regionFile ? trackRelayDownload(current) : undefined;
       const unwatch = link && !isStreaming && !canFailoverRetry ? current.direct?.watchRequest(link) : undefined;
       // A file response can fill SCTP before its headers have crossed the
       // network. Cover that interval too, using recent latency from this path.
@@ -3860,7 +4427,7 @@ export function createRemoteHostConnection(
           : undefined;
       const t0 = performance.now();
       const stopReadWatch =
-        attempt === 0 && canFailoverRetry && hasOtherRoute && !live && url.pathname !== "/api/health"
+        attempt === 0 && canFailoverRetry && hasOtherRoute && !live && !regionalRead && url.pathname !== "/api/health"
           ? watchPendingRead(current)
           : undefined;
       // The SSE heartbeat watchdog starts after headers arrive.
@@ -3879,7 +4446,7 @@ export function createRemoteHostConnection(
         if (init?.signal) signals.push(init.signal);
         if (opening) signals.push(opening.signal);
         const signal = signals.length === 1 ? control : AbortSignal.any(signals);
-        const targetUrl = originOf(current.route) + url.pathname + url.search;
+        const targetUrl = originOf(destination) + url.pathname + url.search;
         const reqInit: RequestInit = {
           ...init,
           signal,
@@ -3931,11 +4498,35 @@ export function createRemoteHostConnection(
           void response.body?.cancel().catch(() => {});
           throw unauthorized;
         }
+        if (regionalRead) {
+          const instance = response.headers.get("x-ramulus-instance-id");
+          if (
+            active !== current ||
+            standby.readRoute() !== regionalRead ||
+            response.headers.get("x-ramulus-host-id") !== binding.hostId ||
+            response.headers.get("x-ramulus-data-epoch") !== binding.dataEpoch ||
+            (instance && instance !== current.instanceId) ||
+            response.status >= 502 ||
+            response.headers.get("x-ramulus-relay-metered") !== "0"
+          ) {
+            void response.body?.cancel().catch(() => {});
+            standby.retire(regionalRead);
+            continue;
+          }
+          if (response.ok) {
+            standby.business();
+            if (instance === current.instanceId) standby.verifiedRead(regionalRead);
+          }
+          return response;
+        }
         const hostAnswered = response.headers.get("x-ramulus-instance-id") === current.instanceId;
         const relayMetered = response.headers.get("x-ramulus-relay-metered");
         if (active === current && current.route.kind === "relay" && (relayMetered === "0" || relayMetered === "1")) {
           if (link && !viaRelayHedge) link.metered = relayMetered === "1";
-          else current.relayMetered = relayMetered === "1";
+          else {
+            current.relayMetered = relayMetered === "1";
+            if (current.relayMetered) standby.reset();
+          }
         }
         if (response.status >= 502 && response.status <= 504 && !hostAnswered) {
           recordQuality(null);
@@ -3968,6 +4559,16 @@ export function createRemoteHostConnection(
             }
           }
           return response;
+        }
+        if (regionFile && response.ok && active === current) {
+          binaryReaders.set(response, async () => {
+            const release = trackRelayDownload(current);
+            try {
+              return await response.blob();
+            } finally {
+              release();
+            }
+          });
         }
         if (resource && response.status === 200 && !viaRelayHedge && active === current) {
           current.downloads ??= new PeerDownloadHistory();
@@ -4062,6 +4663,7 @@ export function createRemoteHostConnection(
           }
         }
         noteActivity();
+        if (active === current && response.ok) standby.business();
         if (
           !isStreaming &&
           (response.ok || response.status === 304) &&
@@ -4112,6 +4714,10 @@ export function createRemoteHostConnection(
         }
         return response;
       } catch (error) {
+        if (regionalRead && !init?.signal?.aborted && !invalid && !stopped && routeUnavailable(error)) {
+          standby.retire(regionalRead);
+          continue;
+        }
         if (active === current && !init?.signal?.aborted && routeUnavailable(error)) recordQuality(null);
         if (
           link &&
@@ -4181,6 +4787,7 @@ export function createRemoteHostConnection(
       } finally {
         stopReadWatch?.();
         pendingDownload?.();
+        pendingRegionFile?.();
         unwatch?.();
         if (writing && --current.pendingWrites === 0) {
           for (const wake of current.writesDrained ?? []) wake();
@@ -4200,7 +4807,7 @@ export function createRemoteHostConnection(
   const baseClient = createHostClient({
     baseUrl: VIRTUAL_ORIGIN,
     fetch: routed,
-    ...(fetchRoute.peerRelay || fetchRoute.nativeDirect || fetchRoute === defaultRouteFetch
+    ...(fetchRoute.relaySession || fetchRoute.peerRelay || fetchRoute.nativeDirect || fetchRoute === defaultRouteFetch
       ? {
           onBinaryRead: (response: Response, bytes: number, blob?: Blob) => downloads.get(response)?.(bytes, blob),
           readBinaryBlob: (response: Response) => binaryReaders.get(response)?.() ?? response.blob(),
@@ -4375,6 +4982,7 @@ export function createRemoteHostConnection(
           for await (const event of events) {
             if (openedRef.current !== active || signal.aborted) break;
             noteActivity();
+            if (event.type !== "host.cursor") standby.business();
             if (openedRef.direct && event.type !== "host.cursor") active?.direct?.noteEvent(openedRef.direct);
             yield event;
           }
@@ -4459,9 +5067,14 @@ export function createRemoteHostConnection(
     supportsTerminalDuplex(): boolean {
       return Boolean(active?.relayCapabilities?.terminalDuplex);
     },
+    setRelayStandby(enabled: boolean) {
+      standby.setEnabled(enabled);
+    },
+    relayStandbyStatus: () => standby.status(),
     setBackgroundIdle(idle: boolean) {
       if (backgroundIdle === idle) return;
       backgroundIdle = idle;
+      standby.update();
       if (active) syncDirect(active);
       if (active?.direct && active.direct.state !== "active") publish();
       schedulePreferredCheck();
@@ -4476,6 +5089,7 @@ export function createRemoteHostConnection(
     setLowBandwidthMode(nextMode: LowBandwidthMode) {
       if (lowBandwidthMode === nextMode) return;
       lowBandwidthMode = nextMode;
+      standby.update();
       publish();
     },
     activeRouteKind,
@@ -4497,6 +5111,7 @@ export function createRemoteHostConnection(
       clearNetworkConfirmation();
       const controller = new AbortController();
       switching = controller;
+      standby.reset();
       const generation = networkGeneration;
       const current = active;
       let signal = current ? AbortSignal.any([controller.signal, current.controller.signal]) : controller.signal;
@@ -4547,6 +5162,7 @@ export function createRemoteHostConnection(
       } finally {
         if (target?.route.kind === "relay" && active?.route !== target.route) closeRelayRouteTransport(target.route);
         if (switching === controller) switching = null;
+        standby.update();
         if (release) {
           committingMode = null;
           release();
@@ -4563,7 +5179,24 @@ export function createRemoteHostConnection(
       switching?.abort();
       syncedOrigin = learnedOrigin;
       binding.syncedLanOrigins = lanOrigins;
+      standby.reset();
       binding.routes = [...nextRoutes];
+      multiRelay = binding.routes.filter((r) => r.kind === "relay").length > 1;
+      if (active?.route.kind === "relay") {
+        const previous = active.route;
+        if (
+          !nextRoutes.some(
+            (r) =>
+              r.kind === "relay" &&
+              r.origin === previous.origin &&
+              r.accessToken === previous.accessToken &&
+              r.hostPublicKey === previous.hostPublicKey,
+          )
+        ) {
+          change(null);
+        }
+      }
+      standby.update();
       for (const key of routeObservations.keys()) {
         if (!nextRoutes.some((route) => routeKey(route) === key)) {
           routeObservations.delete(key);
@@ -4738,6 +5371,7 @@ export function createRemoteHostConnection(
     suspend() {
       if (stopped) return;
       stopped = true;
+      standby.reset();
       failedRoute = null;
       detachEnvMonitors();
       const relay =
@@ -4756,6 +5390,7 @@ export function createRemoteHostConnection(
       if (!adapter || !loadedRelay?.suspendRelayFetch(adapter, RELAY_SUSPEND_GRACE_MS)) releaseSuspended();
     },
     stop() {
+      standby.reset();
       releaseSuspended();
       stopped = true;
       failedRoute = null;

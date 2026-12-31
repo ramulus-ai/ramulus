@@ -581,6 +581,27 @@ describe("pi adapter", () => {
     );
   });
 
+  it.each([true, false])(
+    "folds only a committed operator result into the first prompt (receipt=%s)",
+    async (hasActionResult) => {
+      const { fx, session } = await open();
+      const image = { mimeType: "image/jpeg" as const, data: "AQID" };
+      await session.send(text("hello"), undefined, async () => ({ text: "Host receipt", hasActionResult, image }));
+      const prompts = fx.inbound().filter((frame) => frame.type === "prompt" || frame.type === "steer");
+      expect(prompts).toHaveLength(1);
+      if (hasActionResult) {
+        expect(prompts[0]).toMatchObject({
+          type: "prompt",
+          message: "hello\n\nHost receipt",
+          images: [{ type: "image", ...image }],
+        });
+      } else {
+        expect(prompts[0]).toMatchObject({ type: "prompt", message: "hello" });
+        expect(prompts[0]).not.toHaveProperty("images");
+      }
+    },
+  );
+
   it("delivers in-memory pictures only while Pi is running and waits for their actual message start", async () => {
     const { fx, session, events } = await open();
     const image = { mimeType: "image/jpeg" as const, data: "AQID" };

@@ -72,3 +72,16 @@ dfcde9ea480dd4d38ee8a42294349bd183e23a65:apps/cli/src/commands/agents-orchestrat
 # Original worktree ownership test only. Two synthetic Git repository IDs.
 662be9a1b9bbdddc49ac7b13e171da1518009d4c:packages/workbench-ui/src/workbench/model/agent-ownership.test.ts:generic-api-key:59
 662be9a1b9bbdddc49ac7b13e171da1518009d4c:packages/workbench-ui/src/workbench/model/agent-ownership.test.ts:generic-api-key:85
+
+# Reviewed synthetic Cloud STT test keys only. Each exception binds one finding to its exact commit, path, rule and line.
+f36e4565120a63cc8a5232d0ad1b7ba9d30dc9a2:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:526
+bb64dbdf312842efba8c9770ad4c2b92b2ffcaaf:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:460
+72e7d71f0bfed2921d91b5aacc5445b10474a6f1:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:362
+72e7d71f0bfed2921d91b5aacc5445b10474a6f1:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:490
+b7223a01cdab5db121fa3e039d1e2c3d0311f14f:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:208
+b7223a01cdab5db121fa3e039d1e2c3d0311f14f:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:255
+b7223a01cdab5db121fa3e039d1e2c3d0311f14f:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:284
+b7223a01cdab5db121fa3e039d1e2c3d0311f14f:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:329
+b7223a01cdab5db121fa3e039d1e2c3d0311f14f:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:341
+b7223a01cdab5db121fa3e039d1e2c3d0311f14f:apps/host/src/voice/cloud-stt.test.ts:generic-api-key:489
+b7223a01cdab5db121fa3e039d1e2c3d0311f14f:apps/host/src/wave5-host.test.ts:generic-api-key:641

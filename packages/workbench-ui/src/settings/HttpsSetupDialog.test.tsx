@@ -16,7 +16,12 @@ import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { Workbench } from "../Workbench.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
 import { workbenchDest } from "../workbench/index.tsx";
-import { HTTPS_PROMPT_DISMISSED_HINT, openHttpsSetupDialog } from "./HttpsSetupDialog.tsx";
+import {
+  HTTPS_PROMPT_DISMISSED_HINT,
+  HttpsSetupBody,
+  openHttpsSetupDialog,
+  resolveHttpsAddress,
+} from "./HttpsSetupDialog.tsx";
 import { WebAppInstallSetting } from "./WebAppSettings.tsx";
 
 afterEach(() => {
@@ -247,6 +252,70 @@ describe("HttpsSetupDialog & one-time per-device Web HTTPS prompt", () => {
     expect(screen.queryByRole("button", { name: "暂不需要（不再提示）" })).toBeNull();
     cleanup();
     client.dispose();
+  });
+
+  it("withdraws a broken saved address, keeps alternate HTTPS and supports older Hosts", () => {
+    const status = makeRemoteStatus();
+    status.config.tailscaleOrigin = "https://mac.tail-example.ts.net:8444";
+    expect(resolveHttpsAddress(status)).toBe(status.config.tailscaleOrigin);
+    for (const issue of ["missing", "mismatch", "repairable", "unknown"] as const) {
+      status.tailscale.serveIssue = issue;
+      expect(resolveHttpsAddress(status)).toBeNull();
+    }
+    status.config.lanOrigin = "https://local.example.org";
+    expect(resolveHttpsAddress(status)).toBe(status.config.lanOrigin);
+    status.config.tailscaleOrigin = "https://custom.example.org";
+    expect(resolveHttpsAddress(status)).toBe(status.config.tailscaleOrigin);
+  });
+
+  it("does not guess a port and rechecks before offering repair of the original HTTPS address", async () => {
+    const status = makeRemoteStatus();
+    const origin = "https://mac.tail-example.ts.net:8444";
+    status.config.tailscaleOrigin = origin;
+    status.tailscale = {
+      installed: true,
+      running: true,
+      dnsName: "mac.tail-example.ts.net",
+      suggestedOrigin: null,
+      httpsServeActive: false,
+      serveIssue: "unknown",
+    };
+    const read = vi.fn(async () => status);
+    const enable = vi.fn(async () => ({
+      ...status,
+      tailscale: {
+        installed: true,
+        running: true,
+        dnsName: status.tailscale.dnsName,
+        suggestedOrigin: origin,
+        httpsServeActive: true,
+      },
+    }));
+    render(
+      <SettingsHarness
+        platform={{ ...webPlatform(), kind: "desktop" }}
+        clientPatch={{ getRemoteAccess: read, enableTailscaleServe: enable }}
+      >
+        <HttpsSetupBody initialStatus={status} close={() => {}} />
+      </SettingsHarness>,
+    );
+    expect(await screen.findByText(/Couldn’t check HTTPS forwarding/)).toBeTruthy();
+    expect(screen.queryByText(/--https=8443/)).toBeNull();
+    expect(screen.queryByText(origin)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Enable Tailscale HTTPS" })).toBeNull();
+    const retry = screen.getByRole("button", { name: "Refresh" });
+    await waitFor(() => expect(retry.hasAttribute("disabled")).toBe(false));
+    read.mockResolvedValue({
+      ...status,
+      tailscale: { ...status.tailscale, serveIssue: "repairable", previousHostPort: 4316 },
+    });
+    fireEvent.click(retry);
+    const repair = await screen.findByRole("button", { name: "Repair HTTPS" });
+    expect(screen.getByText(/port 4316.*4317/)).toBeTruthy();
+    fireEvent.click(repair);
+    expect(await screen.findByText("HTTPS address ready")).toBeTruthy();
+    expect(enable).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenLastCalledWith(undefined, { fresh: true });
   });
 
   it("supports 1-click Tailscale HTTPS Serve activation and displays ready URL inside the dialog", async () => {

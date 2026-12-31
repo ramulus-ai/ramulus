@@ -35,6 +35,8 @@ interface TargetPickerProps {
   compact?: boolean | undefined;
   inline?: boolean | undefined;
   resourceRow?: boolean;
+  workspaceCount?: number;
+  quick?: boolean;
   onToggle: (executor: ExecutorId, enabled: boolean) => void;
   onBatch?: ((enabled: boolean) => void) | undefined;
   onInherit?: ((executor: ExecutorId) => void) | undefined;
@@ -75,24 +77,37 @@ function groupOptions(options: readonly TargetPickerOption[]) {
   return Array.from(groups);
 }
 
-function BatchButton({ options, disabled, onBatch }: TargetPickerProps) {
+function BatchButton({
+  options,
+  disabled,
+  onBatch,
+  resourceRow,
+  label,
+  mode,
+}: TargetPickerProps & { mode?: "on" | "off" }) {
   const t = useT();
   if (!onBatch) return null;
   const available = options.filter((option) => !option.fixed && !option.reason);
-  const remove = available.every((option) => option.enabled);
+  const full = available.every((option) => option.enabled);
+  const remove = mode ? mode === "off" : full;
   const count = remove ? options.filter((option) => option.enabled && !option.fixed).length : available.length;
-  const title = remove && count ? t("library.picker.remove", { count }) : t("library.picker.assign", { count });
+  const action = t(remove && (count || mode) ? "library.bulk.disableAll" : "library.bulk.enableAll");
+  const detail =
+    remove && (count || mode) ? t("library.picker.remove", { count }) : t("library.picker.assign", { count });
+  const title = resourceRow ? [action, label, detail].join(" · ") : detail;
+  const partial = !remove && options.some((o) => o.enabled && !o.fixed);
   return (
     <button
       type="button"
       className="lib-pick-all"
-      aria-pressed={remove && count > 0}
+      aria-pressed={mode ? undefined : partial ? "mixed" : remove && count > 0}
+      aria-busy={options.some((option) => option.pending) || undefined}
       aria-label={title}
-      title={title}
-      disabled={disabled || count === 0}
+      data-tip={title}
+      disabled={disabled || count === 0 || (mode === "on" && full)}
       onClick={() => onBatch(!remove)}
     >
-      {t(remove && count ? "library.scope.removeAll" : "library.scope.assignAll")}
+      {resourceRow ? action : t(remove && count ? "library.scope.removeAll" : "library.scope.assignAll")}
     </button>
   );
 }
@@ -163,7 +178,16 @@ function PickerSheet({
         <span className="lib-pick-total" role="status">
           {t("library.picker.count", { enabled: selectedCount, total: availableCount })}
         </span>
-        {!family && !needle ? <BatchButton {...picker} /> : null}
+        {!family && !needle ? (
+          picker.resourceRow && picker.onBatch ? (
+            <div className="lib-pick-both">
+              <BatchButton {...picker} mode="on" />
+              <BatchButton {...picker} mode="off" />
+            </div>
+          ) : (
+            <BatchButton {...picker} />
+          )
+        ) : null}
       </div>
       <div className="lib-pick-results" style={{ "--lib-options": Math.max(1, candidates.length) } as CSSProperties}>
         {shown.some((o) => viaLabel(o, t)) ? (
@@ -199,7 +223,7 @@ function PickerSheet({
                           {via}
                         </span>
                       ) : null}
-                      {hint ? <span>{hint}</span> : null}
+                      {hint ? <span>{hint.replaceAll(" · ", "\u00a0· ")}</span> : null}
                       {problem ? <span className="lib-pick-problem">{problem}</span> : null}
                     </span>
                     <span className="switch lib-pick-switch" aria-hidden="true" />
@@ -305,82 +329,101 @@ export function TargetPicker(picker: TargetPickerProps) {
   const issue = options.find((option) => option.problem);
   // Keep unsupported destinations in the searchable sheet without crowding out usable icons.
   const groups = groupOptions(options).filter(([, group]) => group.some((o) => !o.reason || o.enabled || o.problem));
+  // The complete searchable list remains available for larger installations.
+  const showQuick = !picker.resourceRow || (picker.quick && groups.length <= 24 && !compact);
   const total = options.filter((o) => o.enabled || !o.reason).length;
   const count = t("library.picker.count", { enabled, total });
   const linked = options.find((o) => o.via);
-  const summary = [label, count, linked && t("library.delivery.otherSource"), picker.disabledReason, issue?.problem]
+  const workspaceOnly =
+    !enabled && picker.workspaceCount ? t("library.organize.workspaceOnly", { count: picker.workspaceCount }) : null;
+  const summary = [
+    label,
+    workspaceOnly ?? count,
+    linked && t("library.delivery.otherSource"),
+    picker.disabledReason,
+    issue?.problem,
+  ]
     .filter(Boolean)
     .join(" · ");
   return (
-    <fieldset className={`lib-picker${compact ? " is-compact" : ""}`} aria-label={label}>
-      <div
-        className="lib-pick-fan"
-        style={{ "--lib-size": groups.length } as CSSProperties}
-        role="toolbar"
-        aria-label={label}
-        onKeyDown={moveFocus}
-      >
-        {groups.map(([logo, group], index) => {
-          const option = group[0];
-          if (!option) return null;
-          const multiple = group.length > 1;
-          const active = group.filter((item) => item.enabled).length;
-          const problem = group.find((item) => item.problem)?.problem;
-          const via = group.find((o) => o.via);
-          const pending = group.some((item) => item.pending);
-          const title = multiple
-            ? [
-                formatList(
-                  group.map((item) => item.label),
-                  locale,
-                ),
-                t("library.picker.count", { enabled: active, total: group.length }),
-                via && viaLabel(via, t),
-                problem,
-              ]
-                .filter(Boolean)
-                .join(" · ")
-            : [
-                option.label,
-                !option.via && t(option.enabled ? "library.target.enabled" : "library.target.disabled"),
-                viaLabel(option, t),
-                describe(option, t),
-                picker.disabledReason,
-                problem,
-              ]
-                .filter(Boolean)
-                .join(" · ");
-          const blocked = !multiple && (disabled || locked(option));
-          return (
-            <button
-              type="button"
-              key={logo}
-              className={`lib-pick-chip${problem ? " has-problem" : ""}`}
-              style={{ "--lib-index": index } as CSSProperties}
-              data-state={multiple ? undefined : option.state}
-              data-tip={title}
-              data-via={via?.via}
-              aria-label={title}
-              aria-pressed={active && active < group.length ? "mixed" : !!active}
-              aria-haspopup={multiple || problem ? "dialog" : undefined}
-              aria-disabled={blocked || undefined}
-              aria-busy={pending || undefined}
-              tabIndex={index ? -1 : 0}
-              onMouseDown={(event) => {
-                // A pointer click must not leave the keyboard fan over adjacent controls.
-                if (!multiple && !problem) event.preventDefault();
-              }}
-              onClick={() => {
-                if (multiple || problem) open(logo);
-                else if (blocked) overlays.toast(picker.disabledReason || option.reason || title, { kind: "info" });
-                else onToggle(option.executor, !option.enabled);
-              }}
-            >
-              <ExecLogo executor={logo} />
-            </button>
-          );
-        })}
-      </div>
+    <fieldset
+      className={`lib-picker${compact ? " is-compact" : ""}`}
+      aria-label={label}
+      data-row={picker.resourceRow || undefined}
+    >
+      {showQuick ? (
+        <div
+          className="lib-pick-fan"
+          style={{ "--lib-size": groups.length } as CSSProperties}
+          role="toolbar"
+          aria-label={label}
+          onKeyDown={moveFocus}
+        >
+          {groups.map(([logo, group], index) => {
+            const option = group[0];
+            if (!option) return null;
+            const multiple = group.length > 1;
+            const active = group.filter((item) => item.enabled).length;
+            const problem = group.find((item) => item.problem)?.problem;
+            const via = group.find((o) => o.via);
+            const pending = group.some((item) => item.pending);
+            const title = multiple
+              ? [
+                  formatList(
+                    group.map((item) => item.label),
+                    locale,
+                  ),
+                  t("library.picker.count", { enabled: active, total: group.length }),
+                  via && viaLabel(via, t),
+                  problem,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : [
+                  option.label,
+                  !disabled && !locked(option) && !problem
+                    ? t(option.enabled ? "library.picker.clickDisable" : "library.picker.clickEnable")
+                    : t(option.enabled ? "library.target.enabled" : "library.target.disabled"),
+                  viaLabel(option, t),
+                  describe(option, t),
+                  picker.disabledReason,
+                  problem,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+            const blocked = !multiple && (disabled || locked(option));
+            return (
+              <button
+                type="button"
+                key={logo}
+                className={`lib-pick-chip${problem ? " has-problem" : ""}`}
+                style={{ "--lib-index": index } as CSSProperties}
+                data-state={multiple ? undefined : option.state}
+                data-tip={title}
+                data-via={via?.via}
+                aria-label={title}
+                aria-pressed={active && active < group.length ? "mixed" : !!active}
+                aria-haspopup={multiple || problem ? "dialog" : undefined}
+                aria-disabled={blocked || undefined}
+                aria-busy={pending || undefined}
+                tabIndex={index ? -1 : 0}
+                onMouseDown={(event) => {
+                  // A pointer click must not leave the keyboard fan over adjacent controls.
+                  if (!multiple && !problem) event.preventDefault();
+                }}
+                onClick={() => {
+                  if (multiple || problem) open(logo);
+                  else if (blocked) overlays.toast(picker.disabledReason || option.reason || title, { kind: "info" });
+                  else onToggle(option.executor, !option.enabled);
+                }}
+              >
+                <ExecLogo executor={logo} />
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+      {picker.resourceRow && picker.quick && !compact ? <BatchButton {...picker} /> : null}
       <button
         type="button"
         className={`lib-pick-summary${issue ? " has-problem" : ""}`}
@@ -390,20 +433,50 @@ export function TargetPicker(picker: TargetPickerProps) {
         aria-expanded={!!mount}
         onClick={() => open()}
       >
-        <span className="lib-pick-icon" aria-hidden="true">
-          <Icon name="agent" cls="xs" />
-        </span>
+        {issue ? (
+          <Icon name="info" cls="sm" />
+        ) : picker.resourceRow && enabled ? (
+          <span className="lib-assigned-logos" aria-hidden="true">
+            {groups
+              .filter(([, items]) => items.some((o) => o.enabled))
+              .slice(0, 2)
+              .map(([logo]) => (
+                <ExecLogo key={logo} executor={logo} />
+              ))}
+          </span>
+        ) : (
+          <span className="lib-pick-icon" aria-hidden="true">
+            <Icon name="agent" cls="xs" />
+          </span>
+        )}
         {linked ? <Icon name="link" cls="xs lib-pick-linked" /> : null}
-        <span className="num">
-          {!enabled && picker.resourceRow && !linked
-            ? total
-              ? t("library.scope.assigned", { count: 0 })
-              : t("library.delivery.unsupported")
-            : `${formatNumber(enabled, locale)}/${formatNumber(total, locale)}`}
+        <span className="num lib-pick-description">
+          {issue && picker.resourceRow
+            ? t("library.delivery.reviewIssues")
+            : workspaceOnly
+              ? workspaceOnly
+              : picker.resourceRow && enabled
+                ? t("library.scope.assigned", { count: enabled })
+                : !enabled && picker.resourceRow && !linked
+                  ? total
+                    ? t("library.scope.assigned", { count: 0 })
+                    : t("library.delivery.unsupported")
+                  : `${formatNumber(enabled, locale)}/${formatNumber(total, locale)}`}
         </span>
+        {picker.resourceRow && !enabled && !issue && total > 0 ? (
+          <span className="num lib-pick-zero" aria-hidden="true">
+            {workspaceOnly ? <Icon name="folder" cls="xs" /> : null}
+            {formatNumber(workspaceOnly ? (picker.workspaceCount ?? 0) : 0, locale)}
+          </span>
+        ) : null}
+        {picker.resourceRow && enabled > 0 && !issue ? (
+          <span className="num lib-pick-short" aria-hidden="true">
+            {formatNumber(enabled, locale)}
+          </span>
+        ) : null}
         <Icon name="down" cls="xs" />
       </button>
-      <BatchButton {...picker} />
+      {!picker.resourceRow ? <BatchButton {...picker} /> : null}
       {mount
         ? createPortal(<PickerSheet picker={picker} family={family} close={() => closeSheet.current?.()} />, mount)
         : null}

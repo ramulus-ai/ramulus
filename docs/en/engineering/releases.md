@@ -183,6 +183,7 @@ For a visible `ramulus.app` change, add one file under `apps/web/changes/<slug>.
 
 [Release Mobile](../../../.github/workflows/release-mobile.yml) is an asynchronous store track triggered via `workflow_dispatch` on `main` or `release/*` with the unified `version` (e.g., `0.2.0` or `0.2.0-beta.1`; no separate `mobile-v*` tags).
 - Signed Android builds set `ANDROID_VERSION_NAME` from `version` and verify embedded notices in APK/AAB.
+- Release Mobile selects Xcode 26.3 for iOS builds and TestFlight uploads. Before export, it checks that both the signed app and its share extension use the [iOS 26 SDK or later](https://developer.apple.com/app-store/submitting/). The minimum supported device OS remains iOS 16.
 - Signed iOS builds stamp `MARKETING_VERSION` from the numeric base of `version` and require `upload_testflight=true` plus human approval on the `mobile-store` environment to upload the verified IPA to App Store Connect. See [apps/mobile/README.md](../../../apps/mobile/README.md).
 
 ## Distribution notices and pinned runtimes

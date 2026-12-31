@@ -11,7 +11,7 @@ import { paneOfKey } from "../state/layout.ts";
 import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import type { HoverCardTriggerProps } from "../ui/HoverCard.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
-import { switchWorkspace, workspaceMenuItems } from "./actions.tsx";
+import { openListedTab, switchWorkspace, workspaceMenuItems } from "./actions.tsx";
 import { agentKey } from "./keys.ts";
 import type { useAgentLabel } from "./labels.ts";
 import { formatWorktreeCreator } from "./model/agent-ownership.ts";
@@ -125,7 +125,7 @@ const WorkspaceRowView = memo(function WorkspaceRowView({
         e.stopPropagation();
         const key = agentKey(creator.id);
         const pane = paneOfKey(api.group(), key);
-        api.openTab(key, { dest: "workbench", ...(pane ? { paneId: pane.id } : {}) });
+        openListedTab(api, key, pane ? { paneId: pane.id } : undefined);
       }}
     >
       <AgentMark agent={creator} label={label.mark(creator)} stateLabel={label.state(creator)} />
@@ -211,9 +211,9 @@ const WorkspaceRowView = memo(function WorkspaceRowView({
           <button
             type="button"
             className="ibtn"
-            data-tip={`${t("wb.view.start")} · ${name}`}
+            data-tip={t("ws.newAgentIn", { name })}
             data-kbd={newAgentKbd}
-            aria-label={`${t("wb.view.start")} · ${name}`}
+            aria-label={t("ws.newAgentIn", { name })}
             onClick={() => api.actions.newAgent(ws.id)}
           >
             <Icon name="plus" />

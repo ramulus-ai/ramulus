@@ -203,7 +203,9 @@ const server = serve({
       }
       let activity: ReturnType<typeof host.observeLocalActivity>;
       try {
-        activity = host.observeLocalActivity();
+        activity = hangWatchdog
+          ? hangWatchdog.withBlockingCall("host.localObservation", () => host.observeLocalActivity())
+          : host.observeLocalActivity();
       } catch {
         return new Response(null, { status: 503 });
       }
@@ -299,6 +301,7 @@ try {
 }
 let settleUpgrade: (() => void) | undefined;
 const host = createHost(config, {
+  withBlockingCall: (label, fn) => (hangWatchdog ? hangWatchdog.withBlockingCall(label, fn) : fn()),
   onUpgradeValidated(settle) {
     settleUpgrade = settle;
   },
@@ -415,10 +418,14 @@ function reserveActivity(limit: typeof idleLimit, expiresAt: number) {
   return true;
 }
 const maintenance = connectMaintenance(managed, HOST_VERSION, reserveActivity);
-app = createApp(host, { maintenance, ...(managed ? { previousAsset: previousDesktopWebAssets(config.home) } : {}) });
+app = createApp(host, {
+  maintenance,
+  hangWatchdog,
+  ...(managed ? { previousAsset: previousDesktopWebAssets(config.home) } : {}),
+});
 const resolvedAgentSocketPath = resolveAgentSocketPath(config.dataDir);
 if (resolvedAgentSocketPath) {
-  agentApp = createApp(host, { agentSocket: true });
+  agentApp = createApp(host, { agentSocket: true, hangWatchdog });
   try {
     agentSocket = await startAgentSocketServer(resolvedAgentSocketPath, (request, context) => {
       const current = agentApp;
@@ -542,7 +549,7 @@ function syncRelayRuntime(): Promise<void> {
       }
 
       try {
-        relayApp = createApp(host, { relay: true, maintenance });
+        relayApp = createApp(host, { relay: true, maintenance, hangWatchdog });
         const connector = await startConfiguredRelay(host, env, (request, relayPeer) => {
           const current = relayApp;
           return current

@@ -71,11 +71,8 @@ export function studioCaptionWords(cue: TimedText) {
   if (punctuation.test(text.slice(offset))) return words;
 }
 
-// Only a verified, unchanged sentence can be divided by a transcript edit.
-// Never search/replace a substring in an operator's edited caption.
-export function studioCaptionFragment(s: StudioSpeech, clip: Pick<StudioClip, "startMs" | "endMs">) {
-  const all = studioCaptionWords(s);
-  if (!all) return;
+type Range = Pick<StudioClip, "startMs" | "endMs">;
+function fragment(s: StudioSpeech, all: NonNullable<ReturnType<typeof studioCaptionWords>>, clip: Range) {
   const words = all.filter((w) => w.startMs < clip.endMs && clip.startMs < w.endMs);
   const first = words[0],
     last = words.at(-1);
@@ -89,15 +86,27 @@ export function studioCaptionFragment(s: StudioSpeech, clip: Pick<StudioClip, "s
   };
 }
 
-export function studioCaptionAlignment(clip: StudioClip, speech: readonly StudioSpeech[]) {
+export function studioCaptionFragment(s: StudioSpeech, clip: Range) {
+  const words = studioCaptionWords(s);
+  if (words) return fragment(s, words, clip);
+}
+
+// Match against the pre-edit interval. A previous trim may already have
+// shortened the caption. Always slice the original cue so extending the
+// clip restores its words, without guessing offsets in corrected text.
+export function studioCaptionForRange(clip: StudioClip, speech: readonly StudioSpeech[], range: Range = clip) {
   if (!clip.caption) return;
   const matches = speech.filter((s) => s.take === clip.take && s.startMs < clip.endMs && s.endMs > clip.startMs);
   const s = matches[0];
   if (!s || matches.length !== 1) return;
-  const fragment = studioCaptionFragment(s, clip);
-  if (!fragment) return;
-  if (clip.caption === s.text) return studioCaptionWords(s);
-  if (clip.caption === fragment.text) return fragment.words;
+  const words = studioCaptionWords(s);
+  if (!words || (clip.caption !== s.text && clip.caption !== fragment(s, words, clip)?.text)) return;
+  // A verified gap is different from missing or unreliable timing.
+  return fragment(s, words, range) ?? { text: "", words: [] };
+}
+
+export function studioCaptionAlignment(clip: StudioClip, speech: readonly StudioSpeech[]) {
+  return studioCaptionForRange(clip, speech)?.words;
 }
 
 const graphemes = new Intl.Segmenter("en", { granularity: "grapheme" });
@@ -145,10 +154,13 @@ export function studioCaptionPages(
   fps: StudioFrameRate,
   frames: number,
 ): StudioCaptionPage[] {
-  const lines = studioCaptionLines(clip.caption ?? "", studioCaptionLook(style).width);
+  // Older saved edits can still carry the full cue after a trim or split.
+  // Resolve text and UTF-16 marks together, even with emphasis turned off.
+  const caption = studioCaptionForRange(clip, speech);
+  const lines = studioCaptionLines(caption?.text ?? clip.caption ?? "", studioCaptionLook(style).width);
   const count = Math.ceil(lines.length / 2);
   if (!count || frames <= 0) return [];
-  const words = style?.emphasis ? studioCaptionAlignment(clip, speech) : undefined;
+  const words = style?.emphasis ? caption?.words : undefined;
   const frame = (ms: number) =>
     Math.max(0, Math.min(frames, Math.ceil(((ms - clip.startMs) * fps) / (1000 * clip.rate) - 1e-8)));
   const pages: StudioCaptionPage[] = [];

@@ -194,6 +194,7 @@ interface CompanionStore extends UnitOfWork {
   saveCompanionDefaults(defaults: HostCompanionDefaults): void;
   getKv?<T = unknown>(key: string): T | null;
   setKv?(key: string, value: unknown, now?: number): void;
+  deleteKv?(key: string): void;
   companions(): CompanionInstanceConfig[];
   companion(companionId: string): CompanionInstanceConfig | null;
   companionBySlug(slug: string): CompanionInstanceConfig | null;
@@ -332,6 +333,11 @@ export interface TurnUsageRecord {
   recordedAt: number;
 }
 
+export interface ClearedBindingLaunch {
+  customBinary: boolean;
+  envKeys: string[];
+}
+
 export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords, CompanionStore {
   subscribe(
     listener: (
@@ -370,6 +376,8 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   library(): LibraryEntry[];
   libraryEntry(id: string): LibraryEntry | null;
   saveLibraryEntry(entry: LibraryEntry): void;
+  afterRollback?(effect: () => void): void;
+  skillRevision?(entryId: string, revision: number): SkillRevision | null;
   deleteLibraryEntry(id: string): void;
   libraryEntryRevision(entryId: string, revision: number): LibraryResource | null;
   saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource): void;
@@ -398,6 +406,9 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   assignmentsByCoordination(coordinationId: string): Assignment[];
   assignment(id: string): Assignment | null;
   assignmentCompanionOrigin(assignment: Assignment): { companionId: string; turnId: string } | null;
+  assignmentOrigins(
+    assignments: ReadonlyMap<string, Assignment>,
+  ): ReadonlyMap<string, { companionId: string; turnId: string } | null>;
   saveAssignment(assignment: Assignment): void;
   reports(): AgentReport[];
   reportsByCoordination(coordinationId: string): AgentReport[];
@@ -447,8 +458,8 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   deleteItem(agentId: string, itemId: string): boolean;
   eventsSinceRaw(seq: number, limit?: number): Array<{ seq: number; data: string }>;
   receipt(commandId: string): Receipt | null;
-  receiptBinding(commandId: string): { authorityId: string; digest: string } | null;
-  bindReceipt(commandId: string, authorityId: string, digest: string): void;
+  receiptBinding(commandId: string): { authorityId: string; digest: string; ordinaryCommand?: true } | null;
+  bindReceipt(commandId: string, authorityId: string, digest: string, family?: "command"): void;
   saveReceipt(receipt: Receipt): void;
   finishReceipt(receipt: Receipt): void;
   pruneReceipts(keepCount: number): number;
@@ -462,6 +473,8 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   deleteAgentProfile(id: string): void;
   executorBindings(executor?: string): ExecutorBinding[];
   executorBinding(id: string): ExecutorBinding | null;
+  removedBindingRevision(executor: string, scope: ExecutorBinding["scope"]): number | null;
+  clearedBindingLaunch(binding: ExecutorBinding): ClearedBindingLaunch | null;
   saveExecutorBinding(binding: ExecutorBinding): void;
   deleteExecutorBinding(id: string): void;
   accountPools(executor?: string): AccountPool[];
@@ -493,6 +506,7 @@ export type WorkspaceDetails = (
 ) => Pick<Workspace, "unavailable" | "branch" | "primary" | "worktree" | "git">;
 
 export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRecords {
+  afterRollback(effect: () => void): void;
   crossQuestion(id: string): CrossAgentQuestion | null;
   agentsToRecover(): Agent[];
   libraryAdoption(agentId: string): LibraryAdoption | null;
@@ -546,3 +560,10 @@ export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRec
 export interface ExecutorEventStore extends UnitOfWork {
   executorsChanged(event: Omit<Extract<HostEvent, { type: "executors.updated" }>, "seq">): void;
 }
+
+/** Private archive descriptor. Never expose the original source or Host paths through revision lists. */
+export type SkillRevision = {
+  digest: string;
+  count: number;
+  origin?: LibraryEntry["origin"];
+};

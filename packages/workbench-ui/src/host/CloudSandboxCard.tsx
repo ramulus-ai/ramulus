@@ -3,12 +3,13 @@
 // gracefully shows an honest "Coming soon" reservation when the Control Plane has not enabled
 // hosted sandboxes yet, and switches seamlessly to 1-click launch + `pairCloudHost` once live.
 import "./remote-start.css";
-import { type CloudClient, createCloudClient } from "@ramulus/client";
+import { type CloudClient, cloudLoginKey, createCloudClient, loadStoredCloudSession } from "@ramulus/client";
 import { type CloudSandboxAvailability, type CloudSandboxHost, RAMULUS_URLS, ramulusSiteUrl } from "@ramulus/core";
 import { useEffect, useMemo, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { cloudDistribution, useStoredCloudLogin } from "../model/cloud-scope.ts";
 import {
   activeCloudUser,
   ensureFreshCloudSession,
@@ -20,6 +21,7 @@ import { openCloudSignInDialog } from "../settings/host/cloud-signin-lazy.tsx";
 import { useShell } from "../shell/context.ts";
 import { getDefaultDeviceName, triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { pairCloudHostWithReview } from "./cloud-host-setup.ts";
 import { RemoteStartIcon } from "./RemoteStartIcon.tsx";
 
 const AVAILABILITY_CACHE_TTL_MS = 60_000;
@@ -56,7 +58,18 @@ export interface CloudSandboxCardProps {
   onConnected?: (() => void) | undefined;
 }
 
-export function CloudSandboxCard({
+export function CloudSandboxCard(props: CloudSandboxCardProps) {
+  const login = useStoredCloudLogin();
+  const account = useCloudAccountState();
+  const key = JSON.stringify([
+    cloudLoginKey(login),
+    account.hostStatus?.binding?.revision,
+    props.cloudClient?.controlPlaneUrl,
+  ]);
+  return <CloudSandboxLogin key={key} {...props} />;
+}
+
+function CloudSandboxLogin({
   cloudClient: injectedClient,
   compact = false,
   skipProbe = false,
@@ -70,9 +83,15 @@ export function CloudSandboxCard({
   const cloudAcct = useCloudAccountState();
   const cloudUser = activeCloudUser(cloudAcct);
   const canPairCloud = Boolean(api.platform.remoteHosts?.pairCloudHost);
-  const cloud = useMemo(() => injectedClient ?? createCloudClient(), [injectedClient]);
-
-  const cacheKey = `${cloud.controlPlaneUrl}|${cloudUser?.id ?? "anon"}`;
+  const login = useStoredCloudLogin();
+  const origin = login?.controlPlaneUrl;
+  const cloud = useMemo(
+    () => injectedClient ?? createCloudClient(origin ? { controlPlaneUrl: origin } : {}),
+    [injectedClient, origin],
+  );
+  const key = cloudLoginKey(login);
+  const cacheKey = JSON.stringify([cloud.controlPlaneUrl, cloudDistribution(api.platform), key, cloudUser?.id]);
+  const currentLogin = () => key === cloudLoginKey(loadStoredCloudSession());
   const [availability, setAvailability] = useState<CloudSandboxAvailability>(() => {
     if (initialAvailability) return initialAvailability;
     if (
@@ -111,8 +130,9 @@ export function CloudSandboxCard({
     void (async () => {
       try {
         const session = cloudUser ? await ensureFreshCloudSession(cloud, ctrl.signal).catch(() => null) : null;
+        if (ctrl.signal.aborted || key !== cloudLoginKey(loadStoredCloudSession())) return;
         const next = await cloud.getSandboxAvailability(session?.accessToken, ctrl.signal);
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || key !== cloudLoginKey(loadStoredCloudSession())) return;
         availabilityCache = { key: cacheKey, fetchedAt: Date.now(), value: next };
         setAvailability(next);
       } catch {
@@ -122,7 +142,7 @@ export function CloudSandboxCard({
     return () => {
       ctrl.abort();
     };
-  }, [api.synthetic, cacheKey, cloud, cloudUser, initialAvailability, injectedClient, skipProbe]);
+  }, [api.synthetic, cacheKey, key, cloud, cloudUser, initialAvailability, injectedClient, skipProbe]);
 
   const activeSandboxes = availability.activeSandboxes ?? [];
   const isAvailable = availability.available;
@@ -137,12 +157,20 @@ export function CloudSandboxCard({
   };
 
   const connectSandboxEntry = async (sandbox: CloudSandboxHost, accessToken: string) => {
+    if (!currentLogin()) return;
     const pairCloudHost = api.platform.remoteHosts?.pairCloudHost;
     if (!pairCloudHost || !sandbox.hostEntry) {
       api.overlays.toast(t("cloudSandbox.pendingToast"), { kind: "info" });
       return;
     }
-    await pairCloudHost(sandbox.hostEntry, accessToken, getDefaultDeviceName(env.os, env.formFactor));
+    await pairCloudHostWithReview(
+      api,
+      pairCloudHost,
+      sandbox.hostEntry,
+      accessToken,
+      getDefaultDeviceName(env.os, env.formFactor),
+    );
+    if (!currentLogin()) return;
     api.overlays.toast(t("cloudSandbox.launchedToast", { name: sandbox.name }), { kind: "ok" });
     onConnected?.();
   };
@@ -153,18 +181,23 @@ export function CloudSandboxCard({
     setBusySandboxId(sandbox.sandboxId);
     replaceSandbox({ ...sandbox, status: "waking" });
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!currentLogin()) return;
+      const fresh = await ensureFreshCloudSession(cloud);
+      if (!currentLogin()) return;
       if (!fresh) {
         replaceSandbox(sandbox);
         openCloudSignInDialog(api);
         return;
       }
       let current = await cloud.wakeSandbox(fresh.accessToken, sandbox.sandboxId);
+      if (!currentLogin()) return;
       replaceSandbox(current);
       if (!current.hostEntry && typeof cloud.getSandbox === "function") {
         for (let attempt = 0; attempt < 3 && !current.hostEntry; attempt += 1) {
           await new Promise<void>((resolve) => setTimeout(resolve, 200));
+          if (!currentLogin()) return;
           const polled = await cloud.getSandbox(fresh.accessToken, sandbox.sandboxId);
+          if (!currentLogin()) return;
           if (!polled) break;
           current = polled;
           replaceSandbox(current);
@@ -178,6 +211,7 @@ export function CloudSandboxCard({
         void refreshCloudDirectoryAndHeal(api.host);
       }
     } catch (err) {
+      if (!currentLogin()) return;
       replaceSandbox(sandbox);
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
@@ -190,15 +224,19 @@ export function CloudSandboxCard({
     triggerHaptic(api.platform, api.ui, "selection");
     setBusySandboxId(sandbox.sandboxId);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!currentLogin()) return;
+      const fresh = await ensureFreshCloudSession(cloud);
+      if (!currentLogin()) return;
       if (!fresh) {
         openCloudSignInDialog(api);
         return;
       }
       const slept = await cloud.sleepSandbox(fresh.accessToken, sandbox.sandboxId);
+      if (!currentLogin()) return;
       replaceSandbox(slept);
       api.overlays.toast(t("cloudSandbox.sleepingToast", { name: sandbox.name }), { kind: "ok" });
     } catch (err) {
+      if (!currentLogin()) return;
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setBusySandboxId(null);
@@ -210,15 +248,19 @@ export function CloudSandboxCard({
     triggerHaptic(api.platform, api.ui, "selection");
     setBusySandboxId(sandbox.sandboxId);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!currentLogin()) return;
+      const fresh = await ensureFreshCloudSession(cloud);
+      if (!currentLogin()) return;
       if (!fresh) {
         openCloudSignInDialog(api);
         return;
       }
       await cloud.createSandboxCheckpoint(fresh.accessToken, sandbox.sandboxId);
+      if (!currentLogin()) return;
       replaceSandbox({ ...sandbox, checkpointsCount: (sandbox.checkpointsCount ?? 0) + 1 });
       api.overlays.toast(t("cloudSandbox.snapshotCreatedToast", { name: sandbox.name }), { kind: "ok" });
     } catch (err) {
+      if (!currentLogin()) return;
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setBusySandboxId(null);
@@ -230,7 +272,9 @@ export function CloudSandboxCard({
     triggerHaptic(api.platform, api.ui, "selection");
     setBusySandboxId(sandbox.sandboxId);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!currentLogin()) return;
+      const fresh = await ensureFreshCloudSession(cloud);
+      if (!currentLogin()) return;
       if (!fresh) {
         openCloudSignInDialog(api);
         return;
@@ -239,11 +283,13 @@ export function CloudSandboxCard({
       const created = await cloud.createSandboxPreviewShare(fresh.accessToken, sandbox.sandboxId, {
         port: targetPort,
       });
+      if (!currentLogin()) return;
       const merged = [created, ...(sandbox.previewUrls ?? []).filter((p) => p.port !== created.port)];
       replaceSandbox({ ...sandbox, previewUrls: merged });
       openExternalUrl(created.url, api.platform);
       api.overlays.toast(t("cloudSandbox.previewCreatedToast", { port: String(created.port) }), { kind: "ok" });
     } catch (err) {
+      if (!currentLogin()) return;
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setBusySandboxId(null);
@@ -259,12 +305,15 @@ export function CloudSandboxCard({
     }
     setLaunching(true);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!currentLogin()) return;
+      const fresh = await ensureFreshCloudSession(cloud);
+      if (!currentLogin()) return;
       if (!fresh) {
         openCloudSignInDialog(api);
         return;
       }
       const created = await cloud.createSandbox(fresh.accessToken, { region: "auto", template: "starter" });
+      if (!currentLogin()) return;
       setAvailability((prev) => ({
         ...prev,
         activeSandboxes: [created, ...(prev.activeSandboxes ?? []).filter((s) => s.sandboxId !== created.sandboxId)],
@@ -276,6 +325,7 @@ export function CloudSandboxCard({
         void refreshCloudDirectoryAndHeal(api.host);
       }
     } catch (err) {
+      if (!currentLogin()) return;
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setLaunching(false);
@@ -287,13 +337,16 @@ export function CloudSandboxCard({
     triggerHaptic(api.platform, api.ui, "selection");
     setBusySandboxId(sandbox.sandboxId);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!currentLogin()) return;
+      const fresh = await ensureFreshCloudSession(cloud);
+      if (!currentLogin()) return;
       if (!fresh) {
         openCloudSignInDialog(api);
         return;
       }
       await connectSandboxEntry(sandbox, fresh.accessToken);
     } catch (err) {
+      if (!currentLogin()) return;
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setBusySandboxId(null);
@@ -305,15 +358,19 @@ export function CloudSandboxCard({
     triggerHaptic(api.platform, api.ui, "selection");
     setBusySandboxId(sandbox.sandboxId);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!currentLogin()) return;
+      const fresh = await ensureFreshCloudSession(cloud);
+      if (!currentLogin()) return;
       if (!fresh) return;
       await cloud.stopSandbox(fresh.accessToken, sandbox.sandboxId);
+      if (!currentLogin()) return;
       setAvailability((prev) => ({
         ...prev,
         activeSandboxes: (prev.activeSandboxes ?? []).filter((s) => s.sandboxId !== sandbox.sandboxId),
       }));
       api.overlays.toast(t("cloudSandbox.stoppedToast"), { kind: "ok" });
     } catch (err) {
+      if (!currentLogin()) return;
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setBusySandboxId(null);

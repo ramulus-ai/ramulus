@@ -1,0 +1,434 @@
+/* A quiet index in the reading gutter. The track scrolls independently of the virtual transcript. */
+.conv .scroll:has(+ .turn-nav) [data-turn-anchor] {
+  scroll-margin-block: 12px;
+}
+.turn-nav {
+  /* Include the column's 32px padding and leave room for the scrollbar. */
+  --track-width: clamp(32px, (100% - var(--reading-width)) / 2 + 26px, 50px);
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+}
+.turn-track {
+  max-height: 50%;
+  width: var(--track-width);
+  container: turn-track / inline-size;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  contain: strict;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.turn-track::-webkit-scrollbar {
+  display: none;
+}
+.turn-nav[data-open="true"] .turn-track {
+  pointer-events: auto;
+}
+.turn-scale {
+  position: relative;
+}
+.turn-tick {
+  position: absolute;
+  left: 0;
+  display: flex;
+  align-items: center;
+  width: 28px;
+  padding: 0 0 0 12px;
+  pointer-events: auto;
+  color: color-mix(in oklab, var(--text) 21%, transparent);
+  background: none;
+  border: 0;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition:
+    top var(--motion-surface) var(--ease-expo),
+    height var(--motion-surface) var(--ease-expo),
+    color var(--motion-feedback) var(--ease-standard);
+}
+.turn-tick:focus-visible {
+  outline-offset: -1px;
+}
+.turn-tick > span,
+.turn-handle i {
+  height: 2px;
+  width: 7px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  position: relative;
+  pointer-events: none;
+  flex: none;
+  transition: width var(--motion-surface) var(--ease-expo);
+}
+.turn-tick[data-saved],
+.turn-handle i[data-saved="true"] {
+  color: var(--muted);
+}
+.turn-tick[data-saved] > span::after,
+.turn-handle i[data-saved="true"]::after {
+  content: "";
+  position: absolute;
+  left: calc(100% + 2px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: var(--radius-round);
+  background: currentColor;
+}
+.turn-tick[aria-current],
+.turn-handle i[data-current="true"] {
+  color: color-mix(in oklab, var(--text) 68%, transparent);
+}
+.turn-tick > span {
+  width: 6px;
+}
+.turn-tick[aria-current]:not([data-distance]) > span {
+  width: 11px;
+}
+.turn-tick[data-distance="4"] > span {
+  width: 8px;
+}
+.turn-tick[data-distance="3"] > span {
+  width: 10px;
+}
+.turn-tick[data-distance="2"] > span {
+  width: 14px;
+}
+.turn-tick[data-distance="1"] > span {
+  width: 20px;
+}
+.turn-tick[data-distance="0"] > span {
+  /* Keep the active line visible even on a partly scrolled edge button. */
+  position: sticky;
+  inset-block: 0;
+  width: 26px;
+}
+.turn-tick[data-distance="0"] {
+  color: var(--text);
+  width: 100%;
+}
+/* A full-width column or a split may leave only its own padding. Keep the
+   longest mark and its bookmark dot clear of the first letter. */
+@container turn-track (width < 50px) {
+  .turn-tick {
+    padding-left: 6px;
+  }
+  .turn-tick[data-distance="2"] > span {
+    width: 12px;
+  }
+  .turn-tick[data-distance="1"] > span {
+    width: 15px;
+  }
+  .turn-tick[data-distance="0"] > span {
+    width: 18px;
+  }
+}
+
+.turn-pop {
+  position: absolute;
+  left: calc(var(--track-width) - 2px);
+  width: 352px;
+  max-height: calc(100% - 12px);
+  padding-left: 2px;
+  transform: translateY(-50%);
+  transition: top var(--motion-feedback) var(--ease-expo);
+  pointer-events: auto;
+  display: flex;
+}
+/* A transient hover must not cover the transcript or intercept clicks. */
+.turn-pop:has(> .turn-preview:empty) {
+  display: none;
+}
+.turn-preview {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  overflow: auto;
+  border-radius: var(--radius-menu);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-pop), var(--glass-highlight);
+  transform-origin: left center;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-surface) var(--ease-expo);
+}
+@starting-style {
+  .turn-preview {
+    opacity: 0;
+    transform: translateX(-5px) scale(0.97);
+  }
+}
+.turn-pop[data-state="closing"] {
+  pointer-events: none;
+}
+.turn-pop[data-state="closing"] .turn-preview {
+  opacity: 0;
+  transform: translateX(-4px) scale(0.98);
+}
+.turn-preview-copy {
+  /* Reserve the same lines for the skeleton, short replies and long excerpts.
+     The bookmark stays put while a read completes under the pointer. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 1lh 3lh;
+  gap: 5px;
+  padding: 12px 14px 13px;
+  background: none;
+  border: 0;
+  border-radius: inherit;
+  color: var(--text);
+  text-align: start;
+  font-size: var(--text-control);
+  line-height: 1.52;
+  cursor: pointer;
+}
+.turn-preview-copy:focus-visible {
+  outline-offset: -3px;
+}
+.turn-preview-copy > strong {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  margin-right: 28px;
+  font-weight: var(--weight-semibold);
+}
+.turn-preview-answer {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.turn-bookmark.ibtn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  height: 32px;
+  width: 32px;
+  color: var(--muted);
+}
+.turn-bookmark.ibtn::before {
+  content: none;
+}
+.turn-bookmark[aria-pressed="true"] .i {
+  color: var(--text);
+  fill: currentColor;
+}
+.turn-preview-loading {
+  display: grid;
+  grid-template-rows: repeat(3, 1fr);
+  align-items: center;
+}
+.turn-preview-loading .skel {
+  height: 11px;
+}
+.turn-preview-loading .skel:nth-child(2) {
+  width: 92%;
+}
+.turn-preview-loading .skel:last-child {
+  width: 61%;
+}
+.turn-preview-title {
+  align-self: center;
+  width: 65%;
+}
+
+/* A single touch target replaces the fine ticks on roomy touchscreens. */
+.turn-handle {
+  display: none;
+  position: absolute;
+  left: calc(var(--sal, 0px) + 4px);
+  bottom: 6px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  padding: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-round);
+  background: none;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.turn-nav .turn-handle {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+.turn-handle > span {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 3px;
+  border-radius: var(--radius-round);
+  width: 34px;
+  height: 34px;
+  padding-left: 10px;
+  color: color-mix(in oklab, var(--text) 36%, transparent);
+  background: var(--glass-pop);
+  box-shadow: var(--glass-pill-shadow);
+  border: 1px solid var(--glass-border);
+}
+.turn-handle i[data-current="true"] {
+  width: 11px;
+}
+.turn-handle[aria-expanded="true"] i[data-current="true"] {
+  color: var(--text);
+}
+@media (hover: none), (pointer: coarse) {
+  .turn-nav + .conv-history-bar {
+    padding-left: calc(var(--sal, 0px) + 54px);
+  }
+  .conv .scroll:has(+ .turn-nav) > .col {
+    padding-bottom: 56px;
+  }
+  .turn-track {
+    display: none;
+  }
+  .turn-handle {
+    display: flex;
+  }
+}
+/* Leave room for the history controls when the reader jumps outside the tail. */
+.turn-nav[data-touch="true"]:has(+ .conv-history-bar) {
+  --turn-pop-bottom: min(102px, 35%);
+  z-index: 6;
+}
+.turn-nav[data-touch="true"] .turn-pop {
+  left: calc(var(--sal, 0px) + 12px);
+  bottom: var(--turn-pop-bottom, 54px);
+  max-height: calc(100% - var(--turn-pop-bottom, 54px) - 6px);
+  transform: none;
+  padding-left: 0;
+  width: min(352px, calc(100% - var(--sal, 0px) - var(--sar, 0px) - 24px));
+}
+.turn-nav[data-touch="true"] .turn-preview {
+  transform-origin: bottom left;
+  overscroll-behavior: contain;
+}
+.turn-nav[data-touch="true"] .turn-preview-copy {
+  padding: 16px 16px 8px;
+}
+.turn-nav[data-touch="true"] .turn-preview-copy > strong {
+  margin-right: 36px;
+}
+.turn-nav[data-touch="true"] .ibtn {
+  width: 44px;
+  height: 44px;
+}
+.turn-nav[data-touch="true"] .ibtn::after {
+  inset: 0;
+}
+.turn-stepper {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 8px;
+  font-size: var(--text-meta);
+  color: var(--muted);
+}
+.turn-stepper button:first-child .i {
+  transform: rotate(180deg);
+}
+.turn-scrubber {
+  position: relative;
+  display: grid;
+  flex: 1;
+  height: 44px;
+  align-content: center;
+  gap: 2px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.turn-scrubber strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.turn-ruler {
+  display: flex;
+  height: 20px;
+  margin: 0 11px;
+  align-items: center;
+  justify-content: space-between;
+  color: color-mix(in oklab, var(--text) 26%, transparent);
+}
+.turn-ruler i {
+  position: relative;
+  width: 2px;
+  height: 8px;
+  background: currentColor;
+  border-radius: var(--radius-pill);
+}
+.turn-ruler i[data-distance="2"] {
+  height: 10px;
+}
+.turn-ruler i[data-distance="1"] {
+  height: 13px;
+  color: var(--muted);
+}
+.turn-ruler i[data-distance="0"] {
+  height: 18px;
+  color: var(--text);
+}
+.turn-ruler i[data-saved]::after {
+  content: "";
+  position: absolute;
+  top: calc(50% + 11px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 3px;
+  height: 3px;
+  border-radius: var(--radius-round);
+  background: var(--text);
+}
+/* Keep the native range's full touch and keyboard surface over the decorative ticks. */
+.turn-scrubber input {
+  position: absolute;
+  inset: 0 0 auto;
+  width: 100%;
+  /* Extend the hit area over the bookmark dots below the ticks. */
+  height: calc(100% + 6px);
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  touch-action: none;
+}
+.turn-scrubber input::-webkit-slider-thumb {
+  appearance: none;
+  width: 24px;
+  height: 44px;
+  background: transparent;
+}
+.turn-scrubber input::-moz-range-thumb {
+  width: 24px;
+  height: 44px;
+  background: transparent;
+  border: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-tick,
+  .turn-tick > span,
+  .turn-handle i,
+  .turn-pop,
+  .turn-preview {
+    transition: none;
+  }
+}

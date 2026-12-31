@@ -493,6 +493,28 @@ export const ComputerLiveInstruction = z.object({
 });
 export type ComputerLiveInstruction = z.infer<typeof ComputerLiveInstruction>;
 
+/** A bound Standard Agent submits one ordered plan against a protected frame.
+ * The Live runner validates each step with the same decoder as realtime tools. */
+export const ComputerLivePlanRequest = z.strictObject({
+  liveRunId: Id.max(128),
+  planId: Id.max(128).regex(/^\S+$/u),
+  observedFrameSeq: ComputerFrameAnchor.shape.frameSeq,
+  expectedGeometryEpoch: geometryEpoch,
+  steps: z.array(z.record(z.string(), z.unknown())).min(1).max(8),
+});
+export type ComputerLivePlanRequest = z.infer<typeof ComputerLivePlanRequest>;
+
+/** Receipts cover the executed prefix only. Sent input still needs effect verification. */
+export const ComputerLivePlanResult = z
+  .object({
+    completedSteps: z.number().int().min(0).max(8),
+    results: z.array(z.object({ kind: z.string().min(1), status: z.enum(["sent", "confirmed", "matched"]) })).max(8),
+    stopped: z.string().min(1).optional(),
+    verificationPending: z.boolean(),
+  })
+  .refine((result) => result.completedSteps === result.results.length);
+export type ComputerLivePlanResult = z.infer<typeof ComputerLivePlanResult>;
+
 /** One successful pull. Host ipcUs contains the native stages, which use their own monotonic clock. */
 export const ComputerVisionCaptureMetrics = z.object({
   source: z.enum(["window_stream", "stream_still", "fresh"]),
@@ -540,6 +562,8 @@ export const ComputerLiveRunnerStatus = z.object({
   sessionId: Id,
   /** Standard Agent can opt into protected changes during one active turn. */
   standardFollow: z.boolean().optional(),
+  /** Host can handle bounded, reversible Standard speech previews locally. */
+  standardPreview: z.boolean().optional(),
   liveRunId: Id.optional(),
   running: z.boolean(),
   state: ComputerLiveRunnerState,
@@ -1727,6 +1751,7 @@ export const ComputerRoutes = {
   inspect: (id: string) => `${session(id)}/inspect`,
   act: (id: string) => `${session(id)}/act`,
   input: (id: string) => `${session(id)}/input`,
+  livePlan: (id: string) => `${session(id)}/input/live-plan`,
   batch: (id: string) => `${session(id)}/batch`,
   script: (id: string) => `${session(id)}/script`,
   wait: (id: string) => `${session(id)}/wait`,

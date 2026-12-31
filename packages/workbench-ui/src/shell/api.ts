@@ -122,8 +122,19 @@ export interface ShellApi {
   actions: WorkbenchActions;
 }
 
+export interface AddWorkspaceOptions {
+  /** Account-originated registrations stay on this Host and return to its workspace picker. */
+  accountSource?: { key: string; reference: string };
+  initialPath?: string | null;
+  initialMode?: "local" | "scan" | "clone" | "empty";
+  initialCloneUrl?: string | null;
+  initialCloneBranch?: string | null;
+  /** For setup flows that should resume in place after registering a workspace. */
+  returnLabel?: string;
+}
+
 export interface WorkbenchActions {
-  newAgent(ws?: string | null, opts?: { paneId?: string; executor?: NativeExecutor }): void;
+  newAgent(ws?: string | null, opts?: { paneId?: string; executor?: NativeExecutor; blank?: boolean }): void;
   newTerminal(ws?: string | null, opts?: { paneId?: string }): void;
   newBrowser(
     ws?: string | null,
@@ -137,15 +148,7 @@ export interface WorkbenchActions {
     },
   ): void;
   createProject(): void;
-  addWorkspace(
-    projectId?: string | null,
-    opts?: {
-      initialPath?: string | null;
-      initialMode?: "local" | "scan" | "clone" | "empty";
-      initialCloneUrl?: string | null;
-      initialCloneBranch?: string | null;
-    },
-  ): void;
+  addWorkspace(projectId?: string | null, opts?: AddWorkspaceOptions): void;
 }
 
 /**
@@ -402,6 +405,9 @@ export function observeArchivedAgentTabs(
   let previousProjects = host.getState().projects;
   let previousAgents = host.getState().agents;
   let previousWorkspaces = host.getState().workspaces;
+  // A grant update can restart one directory connection with an empty tree. Remember
+  // only the scoped ID and archive flag until that source can confirm a removal.
+  const pendingWorkspaces = new Map<string, boolean>();
   let previousTerminals = host.getState().terminals ?? [];
   let previousBrowsers = host.getState().browserSessions ?? [];
   let previousComputers = host.getState().computerSessions ?? [];
@@ -415,6 +421,7 @@ export function observeArchivedAgentTabs(
       state.projects === previousProjects &&
       state.agents === previousAgents &&
       state.workspaces === previousWorkspaces &&
+      !pendingWorkspaces.size &&
       curTerminals === previousTerminals &&
       curBrowsers === previousBrowsers &&
       curComputers === previousComputers
@@ -447,11 +454,32 @@ export function observeArchivedAgentTabs(
         }
       }
     }
-    if (state.workspaces !== beforeWorkspaces && beforeWorkspaces.length > 0) {
-      const liveWsIds = new Set(state.workspaces.map((w) => w.id));
-      for (const old of beforeWorkspaces) {
-        if (!liveWsIds.has(old.id)) deletedWsIds.add(old.id);
-      }
+    const newlyArchivedWsIds = new Set<string>();
+    if (state.workspaces !== beforeWorkspaces || pendingWorkspaces.size) {
+      const current = new Map(state.workspaces.map((ws) => [ws.id, ws]));
+      const reconcileWorkspace = (id: string, wasArchived: boolean) => {
+        const ws = current.get(id);
+        if (!ws) {
+          // sourceForWorkspace resolves the original Host, data epoch and device grant.
+          const source = host.directory?.sourceForWorkspace(id);
+          if (
+            source?.enabled &&
+            !source.local &&
+            source.capabilities?.includes("read") &&
+            (source.connection === "connecting" || source.connection === "reconnecting")
+          ) {
+            pendingWorkspaces.set(id, wasArchived);
+            return;
+          }
+          deletedWsIds.add(id);
+          newlyArchivedWsIds.add(id);
+        } else if (s.prefs.closeTabsOnArchive && !wasArchived && ws.archived) {
+          newlyArchivedWsIds.add(id);
+        }
+        pendingWorkspaces.delete(id);
+      };
+      for (const [id, wasArchived] of pendingWorkspaces) reconcileWorkspace(id, wasArchived);
+      for (const old of beforeWorkspaces) reconcileWorkspace(old.id, Boolean(old.archived));
     }
     if (state.agents !== beforeAgents && beforeAgents.length > 0) {
       const liveAgentIds = new Set(state.agents.map((a) => a.id));
@@ -482,7 +510,6 @@ export function observeArchivedAgentTabs(
     }
 
     const archivedKeys = new Set<string>(removedSessionKeys);
-    const newlyArchivedWsIds = new Set<string>(deletedWsIds);
     if (s.prefs.closeTabsOnArchive) {
       const previousArchiveTimes = new Map(beforeAgents.map((agent) => [agent.id, agent.archivedAt ?? null]));
       for (const agent of state.agents) {
@@ -492,13 +519,6 @@ export function observeArchivedAgentTabs(
         }
       }
 
-      const previousWsArchived = new Map(beforeWorkspaces.map((ws) => [ws.id, Boolean(ws.archived)]));
-      for (const ws of state.workspaces) {
-        const wasArchived = previousWsArchived.get(ws.id);
-        if (wasArchived === false && ws.archived) {
-          newlyArchivedWsIds.add(ws.id);
-        }
-      }
       if (newlyArchivedWsIds.size > 0) {
         for (const agent of state.agents) {
           if (newlyArchivedWsIds.has(agent.workspaceId)) {

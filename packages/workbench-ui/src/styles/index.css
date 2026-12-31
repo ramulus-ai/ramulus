@@ -10,6 +10,7 @@
 @import "./sidebar.css";
 @import "./effort-tiers.css";
 @import "./thread.css";
+@import "./turn-navigation.css";
 @import "./rich.css";
 @import "./workbench.css";
 @import "./empty-state.css";

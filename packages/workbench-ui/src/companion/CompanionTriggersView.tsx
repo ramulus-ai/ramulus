@@ -1,7 +1,11 @@
 import "./companion-dest-styles.ts";
-import type { CompanionNotificationRule, CompanionRef, CompanionTriggerRule, CompanionTriggerRun } from "@ramulus/core";
+import { companionNotificationPolicy } from "@ramulus/companion";
+import type { CompanionRef, CompanionSummary, CompanionTriggerRule } from "@ramulus/core";
 import { useMemo, useState } from "react";
+import { scheduleKey } from "../destinations/plan-time.ts";
+import { formatUserError } from "../errors.ts";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
+import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { copyClientText } from "../platform-io.ts";
@@ -10,13 +14,13 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
+import { reminderRunLabel, reminderSourceLabel, reminderState } from "./reminder-status.ts";
 import {
-  rawCompanionId,
-  resolveCompanionFromList,
+  sameCompanionRef,
   useCompanionNotifications,
-  useCompanionSummary,
   useCompanionsDirectory,
   useCompanionTriggers,
+  useCompanionTurns,
 } from "./use-companion.ts";
 
 function formatShortDate(ts: number, locale?: string): string {
@@ -29,26 +33,6 @@ function formatShortDate(ts: number, locale?: string): string {
     });
   } catch {
     return String(ts);
-  }
-}
-
-function formatTriggerSourceDetail(source: CompanionTriggerRule["source"]): string {
-  const pad2 = (n: number) => String(n).padStart(2, "0");
-  switch (source.type) {
-    case "schedule": {
-      const c = source.cadence;
-      const clock = "hour" in c ? `${pad2(c.hour)}:${pad2(c.minute)}` : `:${pad2(c.minute)}`;
-      const base = c.kind === "weekly" ? `weekly(d${c.weekday}) ${clock}` : `${c.kind} ${clock}`;
-      return `${base} · ${source.timeZone}`;
-    }
-    case "filesystem":
-      return `${source.basePath} (${source.globs.join(", ")})`;
-    case "ramulus_event":
-      return source.eventTypes.join(", ");
-    case "mcp":
-      return `${source.serverName} · ${source.eventKind}`;
-    case "webhook":
-      return `${source.authKind} · ${source.offlinePolicy}`;
   }
 }
 
@@ -70,22 +54,31 @@ export interface CompanionTriggersViewProps {
 }
 
 export function CompanionTriggersView({ companionRef }: CompanionTriggersViewProps) {
+  const { allCompanions, primaryCompanion } = useCompanionsDirectory();
+  const companion = companionRef
+    ? allCompanions.find((item) => sameCompanionRef(companionRef, item))
+    : primaryCompanion;
+  if (!companion) return null;
+  return (
+    <ReminderList
+      key={JSON.stringify([companion.hostId, companion.dataEpoch, companion.companionId])}
+      companion={companion}
+    />
+  );
+}
+
+function ReminderList({ companion }: { companion: CompanionSummary }) {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
   const conn = useConnectionOverview();
-
-  const { allCompanions, primaryCompanion } = useCompanionsDirectory();
-  const summaryState = useCompanionSummary(companionRef);
-  const companion =
-    summaryState.companion ??
-    resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ??
-    null;
-  const companionId = companion?.companionId ?? (companionRef ? rawCompanionId(companionRef.companionId) : null);
+  const { companionId } = companion;
+  const schedules = useHostTree((s) => s.schedules);
 
   const {
     triggers,
     runs,
+    readError,
     refresh,
     refreshRuns,
     enableTrigger,
@@ -95,7 +88,17 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
     rotatePublicHook,
   } = useCompanionTriggers(companionId);
 
-  const { rules: notifyRules, deliveries, updateRule, testWebhook } = useCompanionNotifications(companionId);
+  useEnsureDeferredSnapshot(
+    triggers.some((rule) => rule.source.type === "schedule"),
+    "activity",
+  );
+  const { turns, refresh: refreshTurns } = useCompanionTurns(runs.length ? companionId : null);
+  const notifications = useCompanionNotifications(companionId);
+  const { own, inherits, muted, effective } = companionNotificationPolicy(companionId, notifications.rules);
+  const [savingNotifications, setSavingNotifications] = useState(false);
+  const [notificationError, setNotificationError] = useState<string | null>(null);
+  const turnsById = useMemo(() => new Map(turns.map((turn) => [turn.turnId, turn])), [turns]);
+  const digests = useMemo(() => new Set(runs.flatMap((run) => run.digestOf ?? [])), [runs]);
 
   const [sampleJsonMap, setSampleJsonMap] = useState<Record<string, string>>({});
   const [previewResultMap, setPreviewResultMap] = useState<Record<string, string>>({});
@@ -126,7 +129,40 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
     return map;
   }, [triggers]);
 
-  if (!companion) return null;
+  const handleNotify = async (webhookRuleId?: string) => {
+    if (savingNotifications || (inherits && muted && !webhookRuleId)) return;
+    setNotificationError(null);
+    setSavingNotifications(true);
+    try {
+      const result = webhookRuleId
+        ? await notifications.testWebhook(webhookRuleId)
+        : await notifications.updateRule(muted ? "inherit" : "silent_inbox");
+      if (result?.error) setNotificationError(result.error);
+      else if (webhookRuleId) {
+        const ok = result?.receipt?.result?.ok;
+        if (ok === "true") api.overlays.toast(t("companion.notify.status.delivered"), { kind: "ok" });
+        else setNotificationError(t(ok === "false" ? "companion.notify.status.failed" : "plans.status.unknown"));
+      }
+    } finally {
+      setSavingNotifications(false);
+    }
+  };
+
+  const handleEnable = async (rule: CompanionTriggerRule) => {
+    setErrorMsg(null);
+    setBusyId(rule.triggerId);
+    try {
+      const result = await enableTrigger(rule.triggerId, !rule.enabled);
+      if (result.error) setErrorMsg(result.error);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const copyHook = async (path: string) => {
+    const copied = await copyClientText(path, api.platform);
+    api.overlays.toast(t(copied ? "common.copy" : "common.copyFailed"), { kind: copied ? "ok" : "err" });
+  };
 
   const handlePreview = async (ruleId: string) => {
     setErrorMsg(null);
@@ -143,10 +179,16 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
     setBusyId(ruleId);
     try {
       const res = await previewTrigger(ruleId, payload);
+      if (!res) {
+        setErrorMsg(t("err.hostResourceMissing"));
+        return;
+      }
       setPreviewResultMap((prev) => ({
         ...prev,
         [ruleId]: JSON.stringify(res, null, 2),
       }));
+    } catch (error) {
+      setErrorMsg(formatUserError(error));
     } finally {
       setBusyId(null);
     }
@@ -168,7 +210,6 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
     try {
       const res = await testTrigger(ruleId, payload);
       if (res.error) setErrorMsg(res.error);
-      else await refreshRuns();
     } finally {
       setBusyId(null);
     }
@@ -197,13 +238,21 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
           <div>
             <div className="eyebrow">
               <Icon name="bolt" cls="xs" />
-              <span>{t("companion.view.triggers")}</span>
+              <span>{companion.name}</span>
             </div>
             <h1>{t("companion.triggers")}</h1>
             <p className="lead">{t("companion.triggers.plansBoundary")}</p>
           </div>
           <div className="companion-page-head-acts">
-            <button type="button" className="btn sm" onClick={() => void refresh()}>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => {
+                void refresh();
+                void notifications.refresh();
+                void refreshTurns().catch((err) => setErrorMsg(formatUserError(err)));
+              }}
+            >
               <Icon name="reload" cls="xs" />
               <span>{t("companion.action.refresh")}</span>
             </button>
@@ -220,6 +269,11 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
           </div>
         </header>
 
+        {readError ? (
+          <div className="notice err" role="alert">
+            {readError}
+          </div>
+        ) : null}
         {errorMsg ? (
           <div className="notice err">
             <span>{errorMsg}</span>
@@ -229,7 +283,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
           </div>
         ) : null}
 
-        {triggers.length === 0 ? (
+        {!triggers.length && readError ? null : triggers.length === 0 ? (
           <EmptyState
             surface="stage"
             scene="companion"
@@ -268,7 +322,14 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                   ) : (
                     group.items.map((rule) => {
                       const testerOpen = openTesterId === rule.triggerId;
-                      const sourceDetail = formatTriggerSourceDetail(rule.source);
+                      const { label, next, blocked, plan, source } = reminderState(
+                        rule,
+                        schedules,
+                        companion.status,
+                        t,
+                        locale,
+                      );
+                      const sourceDetail = reminderSourceLabel(source, t, locale);
 
                       return (
                         <article key={rule.triggerId} className="companion-trigger-card">
@@ -277,20 +338,33 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                               <b>{rule.title}</b>
                               <span className="tag">{t(`companion.trigger.channel.${rule.source.type}`)}</span>
                               <span className="tag">{t(`companion.trigger.grantCap.${rule.grantCap}`)}</span>
-                              <span className="tag">{t(`companion.trigger.health.${rule.health}`)}</span>
+                              <span className="tag">{label}</span>
                             </div>
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <button
-                                type="button"
-                                role="switch"
-                                className="switch"
-                                aria-checked={rule.enabled}
-                                aria-label={rule.title}
-                                onClick={() => void enableTrigger(rule.triggerId, !rule.enabled)}
-                              />
+                              {plan ? (
+                                <button
+                                  type="button"
+                                  className="btn xs"
+                                  onClick={() => api.openTab(scheduleKey(plan.id), { dest: "plans" })}
+                                >
+                                  {t("companion.trigger.viewPlan")}
+                                </button>
+                              ) : null}
+                              {!blocked ? (
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  className="switch"
+                                  aria-checked={rule.enabled}
+                                  aria-label={rule.title}
+                                  disabled={busyId === rule.triggerId}
+                                  onClick={() => void handleEnable(rule)}
+                                />
+                              ) : null}
                               <button
                                 type="button"
                                 className="btn xs ghost"
+                                disabled={blocked || !rule.enabled || companion.status !== "active"}
                                 onClick={() => setOpenTesterId(testerOpen ? null : rule.triggerId)}
                               >
                                 <Icon name="play" cls="xs" />
@@ -313,6 +387,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                               <button
                                 type="button"
                                 className="btn xs danger ghost"
+                                aria-label={t("companion.trigger.remove")}
                                 onClick={() => void handleRemove(rule)}
                               >
                                 <Icon name="trash" cls="xs" />
@@ -323,11 +398,19 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                           <div className="companion-trigger-meta">
                             <span>{sourceDetail}</span>
                             <span>·</span>
-                            <span>{t(`companion.trigger.quietPolicy.${rule.quietHoursPolicy}`)}</span>
-                            {rule.nextRunAt ? (
+                            <span>
+                              {t(
+                                rule.quietHoursPolicy === "defer_digest"
+                                  ? "companion.triggers.humanQuietDefer"
+                                  : rule.quietHoursPolicy === "silence"
+                                    ? "companion.triggers.humanQuietDrop"
+                                    : "companion.triggers.humanQuietBreak",
+                              )}
+                            </span>
+                            {next ? (
                               <>
                                 <span>·</span>
-                                <span className="num">{formatShortDate(rule.nextRunAt, locale)}</span>
+                                <span className="num">{next}</span>
                               </>
                             ) : null}
                           </div>
@@ -339,6 +422,9 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                           ) : null}
 
                           <Disclosure summary={t("companion.triggers.advancedSettings")} variant="pill">
+                            {rule.source.type === "ramulus_event" ? (
+                              <div className="companion-trigger-meta mono">{rule.source.eventTypes.join(", ")}</div>
+                            ) : null}
                             <div className="companion-trigger-meta" style={{ paddingTop: 6 }}>
                               <span>{t(`companion.trigger.grantCap.${rule.grantCap}`)}</span>
                               <span>·</span>
@@ -365,8 +451,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                                   type="button"
                                   className="btn xs ghost"
                                   onClick={() => {
-                                    void copyClientText(`/api/hooks/companion/${rule.triggerId}`, api.platform);
-                                    api.overlays.toast(t("common.copy"), { kind: "ok" });
+                                    void copyHook(`/api/hooks/companion/${rule.triggerId}`);
                                   }}
                                 >
                                   <Icon name="copy" cls="xs" />
@@ -389,8 +474,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                                       if (rule.source?.type !== "webhook" || !rule.source.relayPublicHookId) {
                                         return;
                                       }
-                                      void copyClientText(`/hooks/${rule.source.relayPublicHookId}`, api.platform);
-                                      api.overlays.toast(t("common.copy"), { kind: "ok" });
+                                      void copyHook(`/hooks/${rule.source.relayPublicHookId}`);
                                     }}
                                   >
                                     <Icon name="copy" cls="xs" />
@@ -408,7 +492,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                             </div>
                           ) : null}
 
-                          {testerOpen ? (
+                          {testerOpen && !blocked && rule.enabled && companion.status === "active" ? (
                             <div className="companion-card is-subtle" style={{ padding: 12, gap: 8 }}>
                               <textarea
                                 className="input mono"
@@ -453,28 +537,39 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
         <section className="companion-card">
           <div className="companion-section-head">
             <h2>{t("companion.trigger.runs")}</h2>
-            <button type="button" className="btn xs ghost" onClick={() => void refreshRuns()}>
+            <button
+              type="button"
+              className="btn xs ghost"
+              onClick={() => {
+                void refreshRuns();
+                void refreshTurns().catch((err) => setErrorMsg(formatUserError(err)));
+              }}
+            >
               <Icon name="reload" cls="xs" />
               <span>{t("companion.action.refresh")}</span>
             </button>
           </div>
           {runs.length === 0 ? (
-            <div className="empty-note">{t("companion.trigger.empty")}</div>
+            <div className="empty-note">{t("plans.noRuns")}</div>
           ) : (
             <div className="companion-audit-list">
-              {runs.slice(0, 20).map((run: CompanionTriggerRun) => (
-                <div key={run.runId} className="companion-audit-row">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <b>{titleByTriggerId.get(run.triggerId) ?? run.triggerId}</b>
-                    <span
-                      className={`tag${run.outcome === "auth_failed" ? " err" : run.outcome === "accepted" ? " ok" : ""}`}
-                    >
-                      {t(`companion.trigger.outcome.${run.outcome}`)}
-                    </span>
+              {runs.slice(0, 20).map((run) => {
+                const turn = run.turnId ? turnsById.get(run.turnId) : undefined;
+                const failed = run.outcome === "auth_failed" || turn?.status === "failed";
+                return (
+                  <div key={run.runId} className="companion-audit-row">
+                    <div className="companion-trigger-title">
+                      <b>{titleByTriggerId.get(run.triggerId) ?? run.triggerId}</b>
+                      <span className={`tag${failed ? " err" : ""}`}>
+                        {digests.has(run.runId)
+                          ? t("companion.trigger.outcome.coalesced")
+                          : reminderRunLabel(run, turn, t)}
+                      </span>
+                    </div>
+                    <span className="muted num">{formatShortDate(run.createdAt, locale)}</span>
                   </div>
-                  <span className="muted num">{formatShortDate(run.createdAt, locale)}</span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -487,74 +582,75 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
               <span>{t("companion.notify.openGlobalSettings")}</span>
             </button>
           </div>
-          {(() => {
-            const primaryRule: CompanionNotificationRule | undefined = notifyRules[0];
-            const alertsEnabled = primaryRule ? primaryRule.mode !== "silent_inbox" : true;
-            const webhookUrl = primaryRule?.outboundWebhookUrl ?? null;
-            const webhookDeliveries = deliveries.filter((d) => d.channel === "outbound_webhook");
-            return (
-              <div className="companion-audit-list">
+          {notificationError ? (
+            <div role="alert" className="notice err">
+              {notificationError}
+            </div>
+          ) : null}
+          {notifications.error ? (
+            <div className="notice err" role="alert">
+              <span>{notifications.error}</span>
+              <button type="button" className="btn xs" onClick={() => void notifications.refresh()}>
+                {t("common.retry")}
+              </button>
+            </div>
+          ) : notifications.loading ? (
+            <p role="status">{t("common.loading")}</p>
+          ) : (
+            <div className="companion-audit-list">
+              <div className="companion-audit-row">
+                <div>
+                  <b>
+                    {inherits
+                      ? t(muted ? "companion.notify.globalMuted" : "companion.notify.mode.inherit")
+                      : own && t(`companion.notify.mode.${own.mode}`)}
+                  </b>
+                  <div className="muted">{t(muted ? "companion.notify.chatOnly" : "companion.notify.globalHint")}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  className="switch"
+                  aria-checked={!muted}
+                  aria-label={t("companion.notify.title")}
+                  disabled={savingNotifications || (inherits && muted)}
+                  onClick={() => void handleNotify()}
+                />
+              </div>
+              {effective?.outboundWebhookUrl ? (
                 <div className="companion-audit-row">
                   <div>
-                    <b>
-                      {alertsEnabled ? t("companion.notify.mode.inherit") : t("companion.notify.mode.silent_inbox")}
-                    </b>
-                    <div className="muted" style={{ fontSize: "var(--text-caption)", marginTop: 2 }}>
-                      {t("companion.notify.globalHint")}
-                    </div>
+                    <b>{t("companion.notify.webhookTitle")}</b>
+                    <div className="muted mono">{new URL(effective.outboundWebhookUrl).hostname}</div>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    className="switch"
-                    aria-checked={alertsEnabled}
-                    aria-label={t("companion.notify.title")}
-                    onClick={() =>
-                      void updateRule({
-                        companionId: companion.companionId,
-                        mode: alertsEnabled ? "silent_inbox" : "inherit",
-                      })
-                    }
-                  />
-                </div>
-                {webhookUrl && primaryRule ? (
-                  <div className="companion-audit-row">
-                    <div>
-                      <b>{t("companion.notify.webhookTitle")}</b>
-                      <div className="muted mono" style={{ fontSize: "var(--text-caption)", marginTop: 2 }}>
-                        {webhookUrl}
-                      </div>
-                    </div>
+                  {effective.companionId === companionId ? (
                     <button
                       type="button"
                       className="btn xs"
-                      onClick={() =>
-                        void testWebhook({ companionId: companion.companionId, ruleId: primaryRule.ruleId })
-                      }
+                      disabled={savingNotifications}
+                      onClick={() => void handleNotify(effective.ruleId)}
                     >
                       {t("companion.notify.testWebhook")}
                     </button>
-                  </div>
-                ) : null}
-                {webhookDeliveries.length > 0 ? (
-                  <>
-                    <div className="muted" style={{ fontSize: "var(--text-caption)" }}>
-                      {t("companion.notify.deliveries")}
-                    </div>
-                    {webhookDeliveries.slice(0, 10).map((del) => (
-                      <div key={del.deliveryId} className="companion-audit-row">
-                        <span>
-                          {t(`companion.notify.channel.${del.channel}`)} ·{" "}
-                          <span className="tag">{t(`companion.notify.status.${del.status}`)}</span>
-                        </span>
-                        <span className="muted num">{formatShortDate(del.createdAt, locale)}</span>
-                      </div>
-                    ))}
-                  </>
-                ) : null}
-              </div>
-            );
-          })()}
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          )}
+          {notifications.deliveries.length ? (
+            <div className="companion-audit-list">
+              <div className="muted">{t("companion.notify.deliveries")}</div>
+              {notifications.deliveries.slice(0, 10).map((del) => (
+                <div key={del.deliveryId} className="companion-audit-row">
+                  <span>
+                    {t(`companion.notify.channel.${del.channel}`)} ·{" "}
+                    <span className="tag">{t(`companion.notify.status.${del.status}`)}</span>
+                  </span>
+                  <span className="muted num">{formatShortDate(del.createdAt, locale)}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </section>
       </div>
     </div>

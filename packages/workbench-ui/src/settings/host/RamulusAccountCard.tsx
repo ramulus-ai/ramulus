@@ -3,9 +3,8 @@
 // Also exports `<CloudHostFleetBanner>` for Settings › Host & connections so Hosts are never duplicated across cards.
 // Strictly optional & Local-first: zero forced sign-in popups when signed out.
 import "./ramulus-account.css";
-import { type CloudClient, createCloudClient, loadStoredCloudSession, saveStoredSyncKey } from "@ramulus/client";
+import { type CloudClient, cloudLoginKey, createCloudClient, loadStoredCloudSession } from "@ramulus/client";
 import {
-  type CloudBindingStatus,
   type CloudDeviceFlowStart,
   type CloudHostDirectoryEntry,
   type CloudOAuthProvider,
@@ -26,25 +25,36 @@ import {
 } from "react";
 import { formatUserError } from "../../errors.ts";
 import { CloudSandboxCard } from "../../host/CloudSandboxCard.tsx";
-import { hasCloudRoute, recheckCloudHost } from "../../host/cloud-host-setup.ts";
+import { hasCloudRoute, pairCloudHostWithReview, recheckCloudHost } from "../../host/cloud-host-setup.ts";
 import { useCloudHostName } from "../../host/display-names.ts";
 import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
+import { cloudDistribution, isCurrentCloudLogin, useStoredCloudLogin } from "../../model/cloud-scope.ts";
 import {
   activeCloudUser,
   bindLocalHostToCloudOnce,
-  broadcastCloudAuthUpdated,
+  type CloudActionResult,
+  captureCloudTarget,
   clearPendingCloudAuthNotices,
+  cloudDeletePending,
+  cloudTargetCurrent,
   cloudUserInitials,
+  deleteConfirmedCloudAccount,
   ensureFreshCloudSession,
+  freshDirectorySession,
   getCloudAccountSnapshot,
   getRecentCloudDirectoryHosts,
+  matchingCloudBinding,
+  publishCloudLogin,
+  readCloudHostStatus,
   refreshCloudDirectoryAndHeal,
+  setCloudDirectoryHostsSnapshot,
   setCloudHostStatusSnapshot,
   signOutCloudAccount,
   unlockedCloudSyncLabel,
   useCloudAccountState,
+  useCloudDeletePending,
 } from "../../model/use-cloud-account.ts";
 import { isRemoteOnlyPlatform } from "../../platform.ts";
 import { openExternalUrl } from "../../platform-io.ts";
@@ -178,10 +188,11 @@ export function RamulusAccountCard({
   const localLive = useHostTree((s) => s.connection === "live");
   const hasHostBindingApi = !isRemoteOnly && typeof api.host.client.getCloudAccount === "function";
 
-  const [hostStatus, setHostStatus] = useState<CloudBindingStatus | null>(() => acct.hostStatus);
-  const [session, setSession] = useState<CloudSessionTokens | null>(() => loadStoredCloudSession());
+  const hostStatus = hasHostBindingApi ? acct.hostStatus : null;
+  const session = useStoredCloudLogin();
+  const loginKey = cloudLoginKey(session);
   const [providers, setProviders] = useState<CloudProvidersDiscovery | null>(null);
-  const [hosts, setHosts] = useState<CloudHostDirectoryEntry[]>(() => [...acct.hosts]);
+  const hosts = loginKey === cloudLoginKey(acct.session) ? acct.hosts : [];
   const cloudName = useCloudHostName(hosts, sources);
   const [loadingHosts, setLoadingHosts] = useState(Boolean(session || hostStatus?.bound));
   const refreshingHosts = loadingHosts || acct.loadingHosts;
@@ -206,16 +217,23 @@ export function RamulusAccountCard({
   const panelVisible = usePanelVisible();
 
   // Delete account confirmation state (App Store compliant)
-  const [showDeleteBox, setShowDeleteBox] = useState(false);
+  const [confirmation, setConfirmation] = useState<ReturnType<typeof captureCloudTarget> | null>(null);
+  const [outcome, setOutcome] = useState<CloudActionResult | null>(null);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
 
   // Action busy / feedback state
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [action, setBusyAction] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<typeof confirmation>(null);
+  const busyAction = deleting && deleting.login === loginKey ? "delete" : action;
   const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(() => readPendingAuthError() ?? acct.pendingAuthError);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const controlPlaneUrl = hostStatus?.controlPlaneUrl ?? providers?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
+  const controlPlaneUrl =
+    session?.controlPlaneUrl ??
+    hostStatus?.controlPlaneUrl ??
+    providers?.controlPlaneUrl ??
+    DEFAULT_CLOUD_CONTROL_PLANE_URL;
   const cloud = useMemo(
     () =>
       injectedClient ??
@@ -225,6 +243,31 @@ export function RamulusAccountCard({
       }),
     [api.platform.distribution, injectedClient, controlPlaneUrl],
   );
+
+  const target = captureCloudTarget(cloud, hostStatus, session);
+  const deletePending = useCloudDeletePending(target);
+  const showDeleteBox =
+    confirmation && !deletePending && cloudTargetCurrent(confirmation, cloud) && confirmation.login === loginKey;
+  const closeDeletion = () => {
+    setConfirmation(null);
+    setDeleteConfirmText("");
+  };
+  useEffect(() => {
+    if (confirmation && !showDeleteBox) {
+      setConfirmation(null);
+      setDeleteConfirmText("");
+    }
+  }, [confirmation, showDeleteBox]);
+
+  const noticeLogin = useRef(loginKey);
+  useEffect(() => {
+    if (noticeLogin.current !== loginKey && loginKey) {
+      setNotice(null);
+      setOutcome(null);
+      setError(null);
+    }
+    noticeLogin.current = loginKey;
+  }, [loginKey]);
 
   const deviceRequest = useRef<AbortController | null>(null);
   useEffect(() => () => deviceRequest.current?.abort(), []);
@@ -250,12 +293,9 @@ export function RamulusAccountCard({
   }, [resendCooldown]);
 
   const ensureValidSession = useCallback(async (): Promise<CloudSessionTokens | null> => {
-    if (!session) return null;
+    if (!isCurrentCloudLogin(session, cloud.controlPlaneUrl)) return null;
     const fresh = await ensureFreshCloudSession(cloud);
-    if (fresh && fresh !== session) {
-      setSession(fresh);
-    }
-    return fresh;
+    return isCurrentCloudLogin(session, cloud.controlPlaneUrl) ? fresh : null;
   }, [cloud, session]);
 
   const ensureValidAccessToken = useCallback(
@@ -270,9 +310,7 @@ export function RamulusAccountCard({
   const loadHostStatus = useCallback(async () => {
     if (!hasHostBindingApi || !api.host.client.getCloudAccount) return;
     try {
-      const st = await api.host.client.getCloudAccount();
-      setHostStatus(st);
-      setCloudHostStatusSnapshot(st);
+      await readCloudHostStatus(api.host.client);
     } catch {
       // Host may be starting up or older version
     }
@@ -294,18 +332,16 @@ export function RamulusAccountCard({
 
   const loadDirectoryHosts = useCallback(async () => {
     if (!session && !hostStatus?.bound) {
-      setHosts([]);
       setLoadingHosts(false);
       return;
     }
     setLoadingHosts(true);
     try {
-      const list = await refreshCloudDirectoryAndHeal(api.host, {
+      await refreshCloudDirectoryAndHeal(api.host, {
         cloudClient: cloud,
         alsoProbeVault: getCloudAccountSnapshot().vaultConfigured === null && !getRecentCloudDirectoryHosts(),
         ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
       });
-      setHosts(list);
     } catch {
       // Keep cached hosts cleanly on transient offline errors
     } finally {
@@ -317,12 +353,6 @@ export function RamulusAccountCard({
     void loadHostStatus();
   }, [loadHostStatus]);
 
-  useEffect(() => {
-    setHosts([...acct.hosts]);
-  }, [acct.hosts]);
-  useEffect(() => {
-    if (hasHostBindingApi) setHostStatus(acct.hostStatus);
-  }, [acct.hostStatus, hasHostBindingApi]);
   useEffect(() => {
     if (!hasHostBindingApi || !hostStatus?.bound) return;
     const check = () => {
@@ -352,18 +382,10 @@ export function RamulusAccountCard({
         setError(detail.error);
         return;
       }
-      const next = detail?.session !== undefined ? detail.session : loadStoredCloudSession();
-      setSession(next);
+      const next = loadStoredCloudSession();
       setError(null);
-      if (next && hasHostBindingApi && api.host.client.bindCloudAccount) {
-        void bindLocalHostToCloudOnce(api.host.client, next, cloud.controlPlaneUrl)
-          .then((st) => {
-            if (st) setHostStatus(st);
-            void loadDirectoryHosts();
-          })
-          .catch(() => {});
-      } else if (!next) {
-        setHosts([]);
+      if (next && hasHostBindingApi && api.host.client.localCloudAccess) {
+        void bindLocalHostToCloudOnce(api.host.client, next, next.controlPlaneUrl).catch(() => {});
       }
     };
     const onDeviceCode = (ev: Event) => {
@@ -381,7 +403,7 @@ export function RamulusAccountCard({
       window.removeEventListener("ramulus:cloud-auth-updated", onAuthUpdated);
       window.removeEventListener("ramulus:cloud-device-code", onDeviceCode);
     };
-  }, [api.host.client, cloud.controlPlaneUrl, hasHostBindingApi, loadDirectoryHosts]);
+  }, [api.host.client, hasHostBindingApi]);
 
   const activeUser = session?.user ?? hostStatus?.user ?? null;
   const activePlan = activeUser?.plan ?? "free";
@@ -435,6 +457,7 @@ export function RamulusAccountCard({
     setNotice(null);
     setOtpBusy(true);
     try {
+      const priorLogin = cloudLoginKey(loadStoredCloudSession());
       const nextSession = await cloud.verifyEmailOtp({
         challengeId: otpChallengeId,
         email: otpEmail,
@@ -442,16 +465,14 @@ export function RamulusAccountCard({
         deviceName: getDefaultDeviceName(env.os, env.formFactor),
         clientKind: api.platform.kind === "desktop" ? "desktop" : api.platform.kind === "mobile" ? "mobile" : "web",
       });
-      broadcastCloudAuthUpdated({ session: nextSession });
-      setSession(nextSession);
+      if (!(await publishCloudLogin(priorLogin, { ...nextSession, controlPlaneUrl: cloud.controlPlaneUrl }))) return;
       setShowEmailForm(false);
       setOtpChallengeId(null);
       setOtpCode("");
       if (hasHostBindingApi && api.host.client.bindCloudAccount) {
         try {
           const st = await bindLocalHostToCloudOnce(api.host.client, nextSession, cloud.controlPlaneUrl);
-          if (st) setHostStatus(st);
-          void maybePromptPostBindReachability(api);
+          if (st) void maybePromptPostBindReachability(api);
         } catch {
           // User can retry binding explicitly via "Bind this Host"
         }
@@ -473,7 +494,7 @@ export function RamulusAccountCard({
       const fresh = await ensureValidSession();
       if (!fresh) throw new Error("Sign in first to bind this Host");
       const st = await bindLocalHostToCloudOnce(api.host.client, fresh, cloud.controlPlaneUrl);
-      if (st) setHostStatus(st);
+      if (!st) return setError(t("cloudLifecycle.bindingUnavailable"));
       await loadDirectoryHosts();
       void maybePromptPostBindReachability(api);
     } catch (err) {
@@ -489,9 +510,16 @@ export function RamulusAccountCard({
     setNotice(null);
     setBusyAction("unbind");
     try {
-      const st = await api.host.client.unbindCloudAccount({ revokeRemote: true });
-      setHostStatus(st);
+      if (!target.binding || !cloudTargetCurrent(target, cloud)) return setError(t("cloudLifecycle.changed"));
+      const st = await api.host.client.unbindCloudAccount({ expectedBinding: target.binding, revokeRemote: true });
+      if (!cloudTargetCurrent(target, cloud)) return;
       setCloudHostStatusSnapshot(st);
+      setOutcome({
+        local: "skipped",
+        cloud: "skipped",
+        host: st.bound ? "unknown" : "confirmed",
+        directory: st.remoteRevocation ?? "unknown",
+      });
       await loadDirectoryHosts();
     } catch (err) {
       setError(formatUserError(err, t));
@@ -507,7 +535,7 @@ export function RamulusAccountCard({
     try {
       if (hasHostBindingApi && hostStatus?.bound && api.host.client.refreshCloudAccount) {
         const st = await api.host.client.refreshCloudAccount();
-        setHostStatus(st);
+        if (!cloudTargetCurrent(target, cloud)) return;
         setCloudHostStatusSnapshot(st);
       }
       await loadDirectoryHosts();
@@ -528,11 +556,13 @@ export function RamulusAccountCard({
         if (!fresh) return;
         await cloud.setHostMeshOptIn(fresh.accessToken, entry.hostId, next);
       } else if (entry.hostId === localHostId && api.host.client.setCloudMeshOptIn) {
-        await api.host.client.setCloudMeshOptIn(next);
+        if (!target.binding || !cloudTargetCurrent(target, cloud)) return setError(t("cloudLifecycle.changed"));
+        await api.host.client.setCloudMeshOptIn(next, undefined, target.binding);
       } else {
         return;
       }
-      setHosts((prev) => prev.map((h) => (h.hostId === entry.hostId ? { ...h, meshOptIn: next } : h)));
+      if (!cloudTargetCurrent(target, cloud)) return;
+      setCloudDirectoryHostsSnapshot(hosts.map((h) => (h.hostId === entry.hostId ? { ...h, meshOptIn: next } : h)));
       api.overlays.toast(
         t(next ? "cloudAccount.meshEnabledToast" : "cloudAccount.meshDisabledToast", { name: cloudName(entry) }),
         { kind: "ok" },
@@ -549,9 +579,18 @@ export function RamulusAccountCard({
     setError(null);
     setBusyAction("mesh-sync");
     try {
-      const res = await api.host.client.syncCloudMeshPeers();
+      if (!target.binding || !cloudTargetCurrent(target, cloud))
+        return setError(t("cloudLifecycle.bindingUnavailable"));
+      const res = await api.host.client.syncCloudMeshPeers(undefined, target.binding);
+      if (!cloudTargetCurrent(target, cloud)) return;
       if (res.failed.length > 0 && res.added.length === 0) {
-        setError(res.failed.map((f) => `${f.name}: ${f.error}`).join(" · "));
+        setError(
+          t(
+            res.failed.every((item) => item.error === "cloud_claim_ended")
+              ? "cloudLifecycle.meshEnded"
+              : "cloudLifecycle.recover",
+          ),
+        );
       } else {
         api.overlays.toast(
           t("cloudAccount.meshSyncSummary", {
@@ -601,10 +640,15 @@ export function RamulusAccountCard({
         if (result.poll.status === "approved") {
           setDeviceFlow(null);
           setNotice(null);
-          setHostStatus(result.status);
+          if (
+            !(await publishCloudLogin(null, {
+              ...result.poll.session,
+              hostManaged: true,
+              controlPlaneUrl: result.status.controlPlaneUrl ?? cloud.controlPlaneUrl,
+            }))
+          )
+            return;
           setCloudHostStatusSnapshot(result.status);
-          broadcastCloudAuthUpdated({ session: result.poll.session });
-          setSession(result.poll.session);
           void maybePromptPostBindReachability(api);
           return;
         }
@@ -635,7 +679,7 @@ export function RamulusAccountCard({
       clearTimeout(timer);
       clearTimeout(expiry);
     };
-  }, [api, deviceFlow, session, t]);
+  }, [api, cloud.controlPlaneUrl, deviceFlow, session, t]);
 
   // A headless Host may take a device-code poll and a heartbeat to appear.
   // Keep checks bounded even if the session rotates, and never start a pairing.
@@ -700,12 +744,18 @@ export function RamulusAccountCard({
     setConnectingHostId(entry.hostId);
     try {
       if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry, cloud);
-      const fresh = await ensureValidSession();
+      const fresh = await freshDirectorySession(acct, entry, cloud);
       if (!fresh) {
         openCloudSignInDialog(api, { onPaired });
         return;
       }
-      const pairedHostId = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
+      const pairedHostId = await pairCloudHostWithReview(
+        api,
+        pairCloudHost,
+        entry,
+        fresh.accessToken,
+        getDefaultDeviceName(env.os, env.formFactor),
+      );
       onPaired?.(pairedHostId);
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: cloudName(entry) }), { kind: "ok" });
     } catch (err) {
@@ -728,13 +778,14 @@ export function RamulusAccountCard({
     try {
       const fresh = await ensureValidSession();
       if (!fresh) return;
-      await cloud.unbindHost(fresh.accessToken, entry.hostId);
-      setHosts((prev) => prev.filter((h) => h.hostId !== entry.hostId));
-      if (entry.hostId === localHostId && api.host.client.unbindCloudAccount) {
-        const st = await api.host.client.unbindCloudAccount({ revokeRemote: false });
-        setHostStatus(st);
-        setCloudHostStatusSnapshot(st);
+      if (!cloudTargetCurrent(target, cloud)) return;
+      if (entry.hostId === localHostId) {
+        await handleUnbindThisHost();
+        return;
       }
+      await cloud.unbindHost(fresh.accessToken, entry.hostId);
+      if (cloudTargetCurrent(target, cloud))
+        setCloudDirectoryHostsSnapshot(hosts.filter((h) => h.hostId !== entry.hostId));
     } catch (err) {
       setError(formatUserError(err, t));
     } finally {
@@ -745,54 +796,51 @@ export function RamulusAccountCard({
   const handleSignOut = async () => {
     setError(null);
     setNotice(null);
+    setOutcome(null);
     setBusyAction("signout");
     try {
-      await signOutCloudAccount(hasHostBindingApi ? api.host.client : undefined, {
-        revokeRemoteHost: true,
+      const result = await signOutCloudAccount(hasHostBindingApi ? api.host.client : undefined, {
+        target,
         cloudClient: cloud,
-        ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
+        distribution: cloudDistribution(api.platform),
       });
-      setSession(null);
-      setHosts([]);
-      if (hostStatus?.bound) {
-        setHostStatus((prev) => (prev ? { ...prev, bound: false, user: null, entitlements: null } : prev));
-      }
+      const current = loadStoredCloudSession();
+      if (current && target.login !== cloudLoginKey(current)) return;
+      if (result.cloud === "changed") setError(t("cloudLifecycle.changed"));
+      else setOutcome(result);
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleDeleteAccount = async () => {
-    if (deleteConfirmText.trim() !== "DELETE") return;
+    if (!confirmation || busyAction || deleteConfirmText.trim() !== "DELETE") return;
     setError(null);
     setNotice(null);
-    setBusyAction("delete");
+    setOutcome(null);
+    setDeleting(confirmation);
+    closeDeletion();
     try {
-      const fresh = await ensureValidSession();
-      if (!fresh) throw new Error("Sign in again to delete your account");
-      await cloud.deleteAccount(fresh.accessToken);
-      saveStoredSyncKey(
-        fresh.user.id,
-        null,
-        api.platform.distribution === "nightly" ? { distribution: "nightly" } : undefined,
+      const result = await deleteConfirmedCloudAccount(
+        confirmation,
+        cloud,
+        hasHostBindingApi ? api.host.client : undefined,
+        cloudDistribution(api.platform),
       );
-      if (hostStatus?.bound && api.host.client.unbindCloudAccount) {
-        const st = await api.host.client.unbindCloudAccount({ revokeRemote: false }).catch(() => null);
-        if (st) {
-          setHostStatus(st);
-          setCloudHostStatusSnapshot(st);
-        }
+      const current = loadStoredCloudSession();
+      if (confirmation.login !== cloudLoginKey(current) && (current || result.local !== "confirmed")) return;
+      if (result.cloud === "changed") setError(t("cloudLifecycle.changed"));
+      else if (result.cloud === "unknown") {
+        // A durable pending marker keeps the status next to the original action.
+        if (!cloudDeletePending(confirmation)) setError(t("cloudLifecycle.deletePending"));
+      } else {
+        setNotice(t("cloudAccount.deleted"));
+        setOutcome(result);
       }
-      broadcastCloudAuthUpdated({ session: null });
-      setSession(null);
-      setHosts([]);
-      setShowDeleteBox(false);
-      setDeleteConfirmText("");
-      setNotice(t("cloudAccount.deleted"));
-    } catch (err) {
-      setError(formatUserError(err, t));
+    } catch {
+      if (cloudTargetCurrent(confirmation, cloud)) setError(t("cloudLifecycle.verifyFailed"));
     } finally {
-      setBusyAction(null);
+      setDeleting((pending) => (pending === confirmation ? null : pending));
     }
   };
 
@@ -903,6 +951,11 @@ export function RamulusAccountCard({
         </div>
       ) : null}
 
+      {outcome ? (
+        <div className="rm-acct-notice" role="status">
+          {t("cloudLifecycle.outcome", { ...outcome })}
+        </div>
+      ) : null}
       {notice ? (
         <div className="rm-acct-notice" role="status">
           {notice}
@@ -1117,6 +1170,7 @@ export function RamulusAccountCard({
           ) : null}
 
           {hasHostBindingApi &&
+          api.host.client.localCloudAccess &&
           api.host.client.startCloudDeviceAuth &&
           api.host.client.pollCloudDeviceAuth &&
           !deviceApproveOpen ? (
@@ -1197,11 +1251,13 @@ export function RamulusAccountCard({
                 </span>
                 {hostStatus?.bound ? (
                   <span className="rm-acct-host-bind-sub">
-                    {hostStatus.entitlementsSource === "verified"
-                      ? t("cloudAccount.entitlementsVerified")
-                      : hostStatus.entitlementsSource === "grace"
-                        ? t("cloudAccount.entitlementsGrace")
-                        : hostStatus.controlPlaneUrl}
+                    {!matchingCloudBinding(hostStatus, session)
+                      ? t("cloudLifecycle.bindingUnavailable")
+                      : hostStatus.entitlementsSource === "verified"
+                        ? t("cloudAccount.entitlementsVerified")
+                        : hostStatus.entitlementsSource === "grace"
+                          ? t("cloudAccount.entitlementsGrace")
+                          : hostStatus.controlPlaneUrl}
                   </span>
                 ) : null}
               </div>
@@ -1210,11 +1266,13 @@ export function RamulusAccountCard({
                   <button
                     type="button"
                     className="btn sm ghost"
-                    disabled={busyAction !== null}
+                    disabled={busyAction !== null || !matchingCloudBinding(hostStatus, session)}
                     onClick={() => void handleUnbindThisHost()}
                   >
                     {t("cloudAccount.hostUnbind")}
                   </button>
+                ) : !api.host.client.localCloudAccess || !session?.sessionId || !hostStatus?.binding ? (
+                  <span className="rm-acct-host-bind-sub">{t("cloudLifecycle.bindingUnavailable")}</span>
                 ) : (
                   <button
                     type="button"
@@ -1524,6 +1582,7 @@ export function RamulusAccountCard({
 
           {session ? (
             <BillingPlanPanel
+              key={`billing:${loginKey}`}
               cloud={cloud}
               ensureAccessToken={ensureValidAccessToken}
               initialPlan={session.user.plan}
@@ -1532,7 +1591,7 @@ export function RamulusAccountCard({
 
           {session ? (
             mode === "account" ? (
-              <div className="rm-acct-security-inline">
+              <div className="rm-acct-security-inline" key={`security:${loginKey}`}>
                 <CloudLinkedProvidersSection
                   cloud={cloud}
                   ensureAccessToken={ensureValidAccessToken}
@@ -1542,6 +1601,7 @@ export function RamulusAccountCard({
               </div>
             ) : (
               <AccountSecurityPanel
+                key={`security:${loginKey}`}
                 cloud={cloud}
                 ensureAccessToken={ensureValidAccessToken}
                 providers={resolvedProviderFlags}
@@ -1553,11 +1613,18 @@ export function RamulusAccountCard({
           {showDeleteBox ? (
             <div className="rm-acct-delete-box">
               <strong>{t("cloudAccount.deleteTitle")}</strong>
+              <p>
+                {t("cloudLifecycle.deleteTarget", {
+                  service: confirmation.origin,
+                  account: session?.user.email ?? session?.user.displayName ?? confirmation.accountId ?? "",
+                })}
+              </p>
               <p>{t("cloudAccount.deleteBody")}</p>
               <div className="rm-acct-form-row">
                 <input
                   type="text"
                   className="input"
+                  aria-label={t("cloudAccount.deletePlaceholder")}
                   placeholder={t("cloudAccount.deletePlaceholder")}
                   value={deleteConfirmText}
                   onChange={(e) => setDeleteConfirmText(e.target.value)}
@@ -1575,10 +1642,7 @@ export function RamulusAccountCard({
                   type="button"
                   className="btn sm ghost"
                   disabled={busyAction === "delete"}
-                  onClick={() => {
-                    setShowDeleteBox(false);
-                    setDeleteConfirmText("");
-                  }}
+                  onClick={closeDeletion}
                 >
                   {t("common.cancel")}
                 </button>
@@ -1631,12 +1695,22 @@ export function RamulusAccountCard({
             <Icon name="file" cls="xs" />
             <span>{t("cloudAccount.terms")}</span>
           </a>
-          {isSignedIn && session && !showDeleteBox ? (
+          {isSignedIn && session && deletePending && busyAction !== "delete" ? (
+            <span role="status" className="rm-acct-host-bind-sub">
+              {t("cloudLifecycle.deletePending")}
+            </span>
+          ) : isSignedIn && session && !showDeleteBox && !deletePending ? (
             <button
               type="button"
               className="btn xs ghost"
               style={{ color: "var(--status-error)" }}
-              onClick={() => setShowDeleteBox(true)}
+              disabled={busyAction !== null}
+              onClick={() => {
+                if (!cloudTargetCurrent(target, cloud)) return setError(t("cloudLifecycle.changed"));
+                if (cloudDeletePending(target)) return;
+                setDeleteConfirmText("");
+                setConfirmation(target);
+              }}
             >
               {t("cloudAccount.deleteAccount")}
             </button>
@@ -1727,12 +1801,18 @@ export function CloudHostFleetBanner({ onPaired }: { onPaired?: ((hostId: string
     setConnectingId(entry.hostId);
     try {
       if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
-      const fresh = await ensureFreshCloudSession();
+      const fresh = await freshDirectorySession(acct, entry);
       if (!fresh) {
         openCloudSignInDialog(api, { onPaired });
         return;
       }
-      const key = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
+      const key = await pairCloudHostWithReview(
+        api,
+        pairCloudHost,
+        entry,
+        fresh.accessToken,
+        getDefaultDeviceName(env.os, env.formFactor),
+      );
       onPaired?.(key);
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: cloudName(entry) }), { kind: "ok" });
     } catch (err) {
@@ -1748,12 +1828,18 @@ export function CloudHostFleetBanner({ onPaired }: { onPaired?: ((hostId: string
     setError(null);
     setConnectingAll(true);
     try {
-      const fresh = await ensureFreshCloudSession();
-      if (!fresh) return;
       let lastKey: string | null = null;
       for (const entry of onlineConnectable) {
         try {
-          lastKey = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
+          const fresh = await freshDirectorySession(acct, entry);
+          if (!fresh) break;
+          lastKey = await pairCloudHostWithReview(
+            api,
+            pairCloudHost,
+            entry,
+            fresh.accessToken,
+            getDefaultDeviceName(env.os, env.formFactor),
+          );
         } catch (err) {
           setError(formatUserError(err, t));
         }

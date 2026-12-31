@@ -9,10 +9,12 @@ import {
   type StreamDelta,
   type Turn,
   toCompanionSummary,
+  UsageExecutorQuota,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHostClient } from "./host-client.ts";
 import { createClientCacheStorage } from "./local-cache.ts";
+import { recordResourceCursor } from "./resource-cursor.ts";
 import {
   applyDelta,
   applyEvent,
@@ -371,6 +373,92 @@ describe("projection", () => {
 });
 
 describe("store", () => {
+  it("reopens only display readings offline for the original Host, epoch and grant", async () => {
+    const cache = createClientCacheStorage();
+    const stream = eventStream();
+    const key = "account-page";
+    const device = { hostId: "local", dataEpoch: "first", grantId: "tablet" };
+    const boot = (initialScope: typeof device, online = false) => {
+      const client = createHostClient({
+        baseUrl: "http://host",
+        retryDelaysMs: [],
+        fetch: async (url) => {
+          if (!online) throw new TypeError("Offline");
+          if (String(url).includes("/snapshot"))
+            return Response.json({ ...snapshot, host: { ...snapshot.host, dataEpoch: device.dataEpoch } });
+          if (String(url).includes("/events")) return stream.response();
+          return Response.json({});
+        },
+      });
+      const store = createHostStore(client, { cache, treeCacheKey: key, initialScope, grantId: initialScope.grantId });
+      stores.add(store);
+      store.start();
+      return store;
+    };
+    const live = boot(device, true);
+    await waitForState(live, (state) => state.connection === "live");
+    const now = Date.now();
+    const reading = UsageExecutorQuota.parse({
+      id: "opaque-identity",
+      executor: "codex",
+      executorLabel: "Codex",
+      accountLabel: "Private",
+      email: "private@example.invalid",
+      updatedAt: now,
+      windows: [{ id: "hour", label: "5-hour window", scope: "ordinary", usedPercent: 21, resetsAt: now + 10000 }],
+      gateway: { key: "private", origin: "https://private.invalid", recheckId: "private" },
+    });
+    const observe = async (seq: number, quotaObservation: boolean) => {
+      stream.send({
+        seq,
+        type: "profiles.updated",
+        profiles: [],
+        ...(quotaObservation && { quotaObservation: true as const }),
+      });
+      await waitForState(live, (s) => s.seq === seq);
+    };
+    const remember = (seq: number) => {
+      const readings = [reading, { ...reading, readError: "identity_changed" as const }];
+      recordResourceCursor(readings, String(seq));
+      live.rememberAccountReadings?.("local", "read", readings);
+    };
+    remember(4);
+    await observe(4, true);
+    await vi.waitFor(() => expect(cache.peekTreeRecord?.(key)?.tree.accountReadings?.rows[0]?.remaining).toBe(79), {
+      timeout: 4_000,
+    });
+    // A new response can have the same percentage and timestamp, but a later cursor.
+    remember(5);
+    await observe(5, true);
+    expect(cache.peekTreeRecord?.(key)?.tree.accountReadings?.rows[0]?.remaining).toBe(79);
+    await observe(6, true);
+    expect(cache.peekTreeRecord?.(key)?.tree.accountReadings).toBeUndefined();
+    remember(8);
+    await vi.waitFor(() => expect(cache.peekTreeRecord?.(key)?.tree.accountReadings).toBeDefined(), { timeout: 4_000 });
+    await observe(7, false);
+    expect(cache.peekTreeRecord?.(key)?.tree.accountReadings).toBeUndefined();
+    live.rememberAccountReadings?.("local", "read", [reading, { ...reading, readError: "identity_changed" }]);
+    live.stop();
+    const saved = { audience: "read", rows: [{ executor: "codex", observedAt: now, remaining: 79, alias: null }] };
+    expect(cache.peekTreeRecord?.(key)?.tree.accountReadings).toEqual(saved);
+    for (const changed of [{ hostId: "other" }, { grantId: "other" }, { dataEpoch: "other" }]) {
+      const denied = boot({ ...device, ...changed });
+      await waitForState(denied, (state) => state.connection === "reconnecting");
+      expect(denied.getState().offlineAccountReadings).toBeUndefined();
+      denied.stop();
+    }
+    const offline = boot(device);
+    await waitForState(offline, (state) => state.connection === "reconnecting");
+    expect(offline.getState().offlineAccountReadings).toEqual(saved);
+    expect(offline.getState().agentProfiles).toEqual([]);
+    expect(offline.resources.peek("accountQuotas:local")).toBeNull();
+    await cache.purgeScope(device);
+    expect(offline.getState().offlineAccountReadings).toBeUndefined();
+    expect(cache.peekTreeRecord?.(key)).toBeNull();
+    offline.stop();
+    cache.close?.();
+  });
+
   it("routes ephemeral browser cursors only to the subscribed tab without advancing the durable sequence", async () => {
     const stream = eventStream();
     const session = BrowserSession.parse({
@@ -1349,8 +1437,144 @@ describe("store", () => {
     await waitForState(store, (s) => s.seq === 9);
     expect(store.resources.peek(usageKey)?.stale).toBe(true);
 
+    const quotaKey = "accountQuotas:local:scope";
+    const mixed = "usageSummary:local:scope:all";
+    store.resources.prime(quotaKey, ["previous"]);
+    store.resources.prime(mixed, {}, { tags: ["accountQuotas:"] });
+    stream.send({ seq: 10, type: "bindings.updated", bindings: [] });
+    await waitForState(store, (s) => s.seq === 10);
+    expect(store.resources.peek(quotaKey)).toBeNull();
+    expect(store.resources.peek(mixed)).toBeNull();
+
     offTree();
     offConv();
+  });
+
+  async function usageStore(...streams: ReturnType<typeof eventStream>[]) {
+    const pending: ((response: Response) => void)[] = [];
+    const store = makeStore(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/snapshot") return Response.json(snapshot);
+      if (path === "/api/events") return streams.shift()!.response();
+      if (path.startsWith("/api/usage/")) return new Promise<Response>((resolve) => pending.push(resolve));
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (s) => s.connection === "live");
+    return { store, pending };
+  }
+
+  it("coalesces an observation on either side of a quota response, but never a login change", async () => {
+    const stream = eventStream();
+    const { store, pending } = await usageStore(stream);
+    const key = "accountQuotas:local:scope";
+    const read = () => store.resources.read(key, (signal) => store.client.getUsageQuotas!(signal));
+    const updated = async (seq: number, observation = true) => {
+      stream.send({
+        seq,
+        type: "executors.updated",
+        executors: [],
+        ...(observation ? { quotaObservation: true as const } : {}),
+      });
+      await waitForState(store, (s) => s.seq === seq);
+    };
+    const changed = vi.fn();
+    const unsubscribe = store.resources.subscribe(key, changed);
+    const first = read();
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    await updated(4);
+    expect(changed).not.toHaveBeenCalled();
+    pending[0]!(Response.json([], { headers: { "x-ramulus-seq": "5" } }));
+    await expect(first).resolves.toEqual([]);
+    expect(changed).toHaveBeenCalledTimes(1);
+    stream.send({ seq: 5, type: "profiles.updated", profiles: [], quotaObservation: true });
+    await waitForState(store, (s) => s.seq === 5);
+    await expect(read()).resolves.toEqual([]);
+    expect(pending).toHaveLength(1);
+    expect(changed).toHaveBeenCalledTimes(1);
+    await updated(6);
+    expect(store.resources.peek(key)).toBeNull();
+    const late = read().catch((error) => error.name);
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    await updated(7);
+    await updated(8);
+    pending[1]!(Response.json([], { headers: { "x-ramulus-seq": "7" } }));
+    expect(await late).toBe("AbortError");
+    expect(store.resources.peek(key)).toBeNull();
+    const old = read().catch((error) => error.name);
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    await updated(9);
+    await updated(10, false);
+    expect(await old).toBe("AbortError");
+    pending[2]!(Response.json([], { headers: { "x-ramulus-seq": "11" } }));
+    expect(store.resources.peek(key)).toBeNull();
+    unsubscribe();
+  });
+
+  it.each([false, true])("shares quota reads only within a login generation (return to A = %s)", async (back) => {
+    const first = eventStream();
+    const second = eventStream();
+    const { store: one, pending } = await usageStore(first, second);
+    const two = createHostStore(one.client, { treeCacheKey: null });
+    stores.add(two);
+    two.start();
+    await waitForState(two, (s) => s.connection === "live");
+    const key = "accountQuotas:local:scope";
+    const get = one.client.getUsageQuotas!;
+    const read = (store: HostStore) => store.resources.read(key, get);
+    const switchLogin = async (stream: typeof first, store: HostStore) => {
+      stream.send({ seq: 4, type: "executors.updated", executors: [] });
+      if (back) stream.send({ seq: 5, type: "executors.updated", executors: [] });
+      await waitForState(store, (s) => s.seq === (back ? 5 : 4));
+    };
+    const quota = (id: string, usedPercent: number) =>
+      Response.json([
+        { id, executor: "codex", executorLabel: "Codex", windows: [{ id: "day", label: "Day", usedPercent }] },
+      ]);
+
+    const old = get();
+    const stale = read(one).catch((error) => error.name);
+    await switchLogin(first, one);
+    expect(await stale).toBe("AbortError");
+    const current = get();
+    expect(current).not.toBe(old);
+    const a = read(one);
+    await switchLogin(second, two);
+    const b = read(two);
+    expect(get()).toBe(current);
+    expect(pending).toHaveLength(2);
+
+    pending[0]!(quota("A", 21));
+    expect((await old)[0]?.id).toBe("A");
+    expect(get()).toBe(current);
+    const id = back ? "A" : "B";
+    const usedPercent = back ? 22 : 87;
+    pending[1]!(quota(id, usedPercent));
+    const result = await current;
+    expect(result).toMatchObject([{ id, windows: [{ usedPercent }] }]);
+    expect(await a).toBe(result);
+    expect(await b).toBe(result);
+    for (const store of [one, two]) expect(store.resources.peek(key)?.data).toBe(result);
+  });
+
+  it("detaches only quota-bearing summaries on configuration changes", async () => {
+    const stream = eventStream();
+    const { store, pending } = await usageStore(stream);
+    const get = store.client.getUsageSummary!;
+    const totals = get({ range: "30d", includeQuotas: false });
+    const before = get("30d");
+    stream.send({ seq: 4, type: "profiles.updated", profiles: [], quotaObservation: true });
+    await waitForState(store, (s) => s.seq === 4);
+    expect(get("30d")).toBe(before);
+    stream.send({ seq: 5, type: "bindings.updated", bindings: [] });
+    await waitForState(store, (s) => s.seq === 5);
+    const after = get("30d");
+    expect(after).not.toBe(before);
+    expect(get({ range: "30d", includeQuotas: false })).toBe(totals);
+    expect(get("30d")).toBe(after);
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    const settled = [before, after, totals].map((read) => expect(read).rejects.toMatchObject({ status: 403 }));
+    for (const finish of pending) finish(Response.json({}, { status: 403 }));
+    await Promise.all(settled);
   });
 
   it("reports affected item ids for coalesced multi-item stream batches", async () => {
@@ -2147,6 +2371,27 @@ describe("store", () => {
     ];
     const rows = () => store.getState().library;
     const original = rows();
+    const repeat = store.command(
+      "library.assign",
+      { entryId: "a", workspaceId: null, revision: 1, changes: [{ executor: "codex", enabled: true }] },
+      "repeat-assign",
+    );
+    expect(rows()[0]).toBe(original[0]);
+    await reject("repeat-assign", repeat);
+    const latest = store.command(
+      "library.target",
+      { entryId: "a", target: { workspaceId: "w1", executor: "codex", pinnedRevision: 0 }, enabled: true, revision: 1 },
+      "explicit-latest",
+    );
+    expect(rows()[0]?.targets).toEqual([
+      ...original[0]!.targets,
+      { workspaceId: "w1", executor: "codex", pinnedRevision: 0 },
+    ]);
+    await reject("explicit-latest", latest);
+    expect(rows()).toEqual(original);
+    const stale = store.command("library.setDisabled", { entryId: "a", revision: 9, disabled: true }, "stale-pause");
+    expect(rows()[0]).toBe(original[0]);
+    await reject("stale-pause", stale);
     const pendingTargets = store.command(
       "library.targetBatch",
       { entryIds: ["a", "b"], executor: "codex", workspaceId: null, enabled: true, revisions: { a: 1, b: 1 } },
@@ -2188,6 +2433,98 @@ describe("store", () => {
     expect(rows().map((e) => e.group)).toEqual(["authoritative", "pending", undefined]);
     await reject("group", group);
     expect(rows().map((e) => e.group)).toEqual(["authoritative", undefined, undefined]);
+  });
+
+  it("keeps a stale built-in catalog refresh alive through assignments and rechecks shadowed names", async () => {
+    const stream = eventStream();
+    const resource = { kind: "skill", name: "guide", description: "Guide", text: "Read" } as const;
+    const entry = { id: "guide", revision: 1, resource, createdAt: 1, targets: [] };
+    const store = makeStore(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/snapshot") return Response.json({ ...snapshot, library: [entry] });
+      if (path === "/api/events") return stream.response();
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (state) => state.connection === "live");
+    const key = "library:builtinSkills";
+    const pending = deferred<string[]>();
+    const fetchCatalog = vi.fn((_signal: AbortSignal) => pending.promise);
+    store.resources.prime(key, ["old"], { staleTimeMs: 0 });
+    store.resources.prime("library:skills", []);
+    await expect(store.resources.read(key, fetchCatalog, { staleTimeMs: 0 })).resolves.toEqual(["old"]);
+    const target = { workspaceId: "w1", executor: "codex", pinnedRevision: 1 };
+    stream.send({ seq: 4, type: "library.upserted", entry: { ...entry, targets: [target], revision: 2 } });
+    await waitForState(store, (state) => state.seq >= 4);
+    expect(store.resources.peek("library:skills")?.stale).toBe(true);
+    expect(fetchCatalog.mock.calls[0]?.[0].aborted).toBe(false);
+    await store.resources.read(key, fetchCatalog, { staleTimeMs: 0 });
+    expect(fetchCatalog).toHaveBeenCalledOnce();
+    pending.resolve(["new"]);
+    await pending.promise;
+    expect(store.resources.peek(key)?.data).toEqual(["new"]);
+
+    let seq = 4;
+    const renamed = { ...entry, resource: { ...resource, name: "other" } };
+    for (const [next, stale] of [
+      [renamed, true],
+      [{ ...renamed, disabled: true }, true],
+      [{ ...renamed, offHere: true }, false], // Still hidden.
+      [renamed, true],
+      [{ ...renamed, resource: { ...renamed.resource, source: "builtin" } }, true],
+    ] as const) {
+      store.resources.prime(key, []);
+      seq++;
+      stream.send({ seq, type: "library.upserted", entry: { ...next, revision: seq - 2 } });
+      await waitForState(store, (state) => state.seq >= seq);
+      expect(store.resources.peek(key)?.stale).toBe(stale);
+    }
+    store.resources.prime(key, []);
+    seq++;
+    stream.send({ seq, type: "library.removed", entryId: entry.id });
+    await waitForState(store, (state) => state.seq >= seq);
+    expect(store.resources.peek(key)?.stale).toBe(true);
+  });
+
+  it("refreshes the affected catalog and handles removals before the deferred Library arrives", async () => {
+    const stream = eventStream();
+    const store = makeStore(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/snapshot") return Response.json(snapshot);
+      if (path === "/api/events") return stream.response();
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (state) => state.connection === "live");
+    const keys = ["library:profiles", "library:suites", "library:builtinSkills", "library:skills"];
+    const check = async (event: HostEvent, stale: string[]) => {
+      for (const key of keys) store.resources.prime(key, []);
+      stream.send(event);
+      await waitForState(store, (state) => state.seq >= event.seq);
+      expect(keys.filter((key) => store.resources.peek(key)?.stale)).toEqual(stale);
+    };
+    const profile = { kind: "profile", name: "writer", description: "Writer", text: "Write" } as const;
+    const entry = { id: "writer", createdAt: 1, revision: 1, resource: profile, targets: [] };
+    await check({ seq: 4, type: "library.upserted", entry }, ["library:profiles"]);
+    await check({ seq: 5, type: "library.removed", entryId: entry.id }, ["library:profiles"]);
+    const suite = {
+      kind: "suite" as const,
+      name: "writing",
+      description: "Writing",
+      text: "Draft",
+      profiles: [profile],
+      orchestration: {
+        schemaVersion: 1 as const,
+        mode: "single" as const,
+        entryProfile: "writer",
+        worktreePolicy: "optional" as const,
+        delegationRules: [],
+        acceptanceGates: [],
+      },
+    };
+    await check({ seq: 6, type: "library.upserted", entry: { ...entry, id: "team", resource: suite } }, [
+      "library:suites",
+    ]);
+    await check({ seq: 7, type: "library.removed", entryId: "team" }, ["library:suites"]);
+    await check({ seq: 8, type: "library.removed", entryId: "not-yet-loaded" }, keys);
   });
 
   it("invalidates cached native tool declarations when Skills change or disappear", async () => {

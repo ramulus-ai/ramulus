@@ -12,6 +12,8 @@ import {
   planProgress,
   sameEntry,
   shouldShowTurnStatus,
+  summarizeToolCalls,
+  toolDiffCounts,
 } from "./entries.ts";
 
 const turn = (
@@ -76,6 +78,58 @@ const question = (t: string): ItemOf<"question"> => ({
   questions: [{ id: "q", header: null, prompt: "Which?", options: [], multiSelect: false, allowOther: true }],
   status: "pending",
   answers: null,
+});
+
+describe("worker reports", () => {
+  const completed = turn("t", 1, "completed");
+  const reply = (text: string): ItemOf<"agent_message"> => ({
+    ...base("t"),
+    kind: "agent_message",
+    text,
+    streaming: false,
+  });
+  const card: ItemOf<"agent_report"> = {
+    ...base("t", 7000),
+    kind: "agent_report",
+    reportId: "r",
+    assignmentId: "task",
+    status: "done",
+    summary: "**Ready**",
+    findings: [],
+    artifacts: [],
+    nextAction: null,
+  };
+  const fence = '```ramulus-report\n{"summary":"**Ready**","status":"completed"}\n```';
+
+  it("shows a confirmed trailing report once without altering the original message or earlier examples", () => {
+    const prefix = `Example\n\n${fence}\n\nHere is the result.`;
+    const text = `${prefix}\r\n\r\n${fence}\r\n`;
+    const message = reply(text);
+    const rows = buildEntries([completed], [message, card]);
+    expect(rows.map((e) => e.k)).toEqual(["prose", "agentReport"]);
+    expect(rows[0]).toMatchObject({ id: message.id, item: { text: prefix } });
+    expect(message.text).toBe(text);
+    expect(buildEntries([completed], [reply(fence), card]).map((e) => e.k)).toEqual(["agentReport"]);
+    expect(buildEntries([completed], [reply(card.summary), card]).map((e) => e.k)).toEqual(["agentReport"]);
+  });
+
+  it("preserves an unconfirmed, malformed, quoted, or mismatched report and a longer original answer", () => {
+    const cases: [ItemOf<"agent_message">, ItemOf<"agent_report"> | undefined][] = [
+      [reply(fence), undefined],
+      [reply(fence), { ...card, status: "partial" }],
+      [reply(fence), { ...card, findings: [{ title: "Other", detail: "", severity: "warn" }] }],
+      [{ ...reply(fence), streaming: true }, card],
+      [reply(fence.replace("Ready", "Different")), card],
+      [reply(fence.replace("{", "{broken")), card],
+      [reply(`${fence}\nKeep this paragraph`), card],
+      [reply(`\`\`\`\`markdown\n${fence}\n\`\`\`\``), card],
+      [reply(`${card.summary} with more details`), card],
+    ];
+    for (const [message, next] of cases) {
+      const entries = buildEntries([completed], next ? [message, next] : [message]);
+      expect(entries[0]).toMatchObject({ k: "prose", item: message });
+    }
+  });
 });
 
 describe("final work summaries", () => {
@@ -226,10 +280,101 @@ describe("final work summaries", () => {
     expect(collapseCompletedWork(entries).map((e) => e.id)).toEqual(expect.arrayContaining(["work:a", "work:b"]));
   });
 
+  it("folds work across compactions once, keeping their order, details and the split answer", () => {
+    const note: Item = { ...base("a", 4000), kind: "note", text: "Context compacted (96k → 12k tokens): Saved" };
+    const last: Item = { ...base("a", 6000), kind: "note", text: "上下文已压缩" };
+    const early = prose("a", false, 1500);
+    const read = tool("a");
+    const end = prose("a");
+    const items = [prompt, early, read, note, progress, call, last, reply, end];
+    const raw = buildEntries([done], items);
+    const folded = collapseCompletedWork(raw);
+    expect(folded.map((e) => e.id)).toEqual([prompt.id, "work:a", reply.id, end.id]);
+    expect(folded[1]).toMatchObject({
+      seconds: 8,
+      stats: { stepCount: 2 },
+      sourceRows: raw.slice(1, -2),
+      steps: [
+        { id: early.id },
+        { id: read.id },
+        { k: "note", id: note.id, compaction: { before: "96k", after: "12k", summary: "Saved" } },
+        { id: progress.id },
+        { id: call.id },
+        { k: "note", id: last.id },
+      ],
+    });
+    expect(folded[2]).toBe(raw.at(-2));
+    expect(collapseCompletedWork(raw, { busyItems: new Map([[call.id, 1]]) })).toEqual(raw);
+  });
+
+  it("does not treat compaction as execution or hide parts of a reply around it", () => {
+    const note: Item = { ...base("a"), kind: "note", text: "Context compacted" };
+    for (const data of [[note], [progress, note], [think("a"), note]]) {
+      const raw = buildEntries([done], [prompt, ...data, reply]);
+      expect(collapseCompletedWork(raw)).toEqual(raw);
+    }
+    const split = buildEntries([done], [prompt, call, progress, note, reply]);
+    expect(collapseCompletedWork(split).map((e) => e.id)).toEqual([
+      prompt.id,
+      "work:a",
+      progress.id,
+      note.id,
+      reply.id,
+    ]);
+    const direct = buildEntries([done], [prompt, call, note, reply]);
+    expect(collapseCompletedWork(direct).map((e) => e.id)).toEqual([prompt.id, "work:a", reply.id]);
+  });
+
+  it("keeps replies, steers and cards between summaries and scopes Live to its instruction", () => {
+    const live: Item = { ...base("a"), kind: "user_message", text: "Show me", mentions: [], computerLiveInput: true };
+    const first = tool("a");
+    const steer = user("a");
+    const card: Item = { ...question("a"), status: "answered", answers: { q: ["A"] } };
+    const raw = buildEntries([done], [live, first, progress, steer, card, call, reply]);
+    const folded = collapseCompletedWork(raw);
+    expect(folded.map((e) => e.id)).toEqual([
+      live.id,
+      `work:a:${first.id}`,
+      progress.id,
+      steer.id,
+      card.id,
+      "work:a",
+      reply.id,
+    ]);
+    expect(folded[1]).toMatchObject({ computerLive: true, steps: [{ id: first.id }] });
+    expect(folded[5]).not.toHaveProperty("computerLive");
+    const waiting = buildEntries([done], [prompt, progress, first, question("a"), call, reply]);
+    expect(collapseCompletedWork(waiting)).toEqual(waiting);
+  });
+
+  it("settles interrupted work only after its linked recovery answers and is no longer busy", () => {
+    const root = turn("a", 1, "interrupted", null, "host_restart");
+    const resumed: Turn = { ...turn("b", 2, "completed"), origin: "auto_resume", autoResumeOfTurnId: "a" };
+    const items = [prompt, progress, call, user("b"), prose("b")];
+    const raw = buildEntries([root, resumed], items);
+    expect(collapseCompletedWork(raw).map((e) => e.k)).toEqual(["user", "process", "turnEnd", "user", "prose"]);
+    expect(collapseCompletedWork(raw, { busyTurnId: "b" })).toEqual(raw);
+    expect(collapseCompletedWork(raw, { busyItems: new Map([[call.id, 1]]) })).toEqual(raw);
+    for (const next of [
+      { ...resumed, autoResumeOfTurnId: "other" },
+      { ...resumed, agentId: "another-agent" },
+      { ...resumed, origin: "user" as const },
+      { ...resumed, status: "failed" as const },
+      { ...resumed, status: "running" as const, endedAt: null },
+    ]) {
+      const unresolved = buildEntries([root, next], items);
+      expect(collapseCompletedWork(unresolved)).toEqual(unresolved);
+    }
+    const late = buildEntries([root, resumed], [...items, tool("b")]);
+    expect(collapseCompletedWork(late)).toEqual(late);
+    const stopped = buildEntries([{ ...root, interruptionKind: "user_stop" }, resumed], items);
+    expect(collapseCompletedWork(stopped)).toEqual(stopped);
+  });
+
   it("never moves a steer, checkpoint or earlier answer into the summary", () => {
     const first = prose("a");
     const steer = user("a");
-    const notice: Item = { ...base("a"), kind: "note", text: "Context compacted" };
+    const notice: Item = { ...base("a"), kind: "note", text: "Checkpoint saved" };
     const raw = buildEntries([done], [prompt, first, steer, notice, progress, call, reply]);
     expect(collapseCompletedWork(raw).map((e) => e.id)).toEqual([
       prompt.id,
@@ -668,6 +813,74 @@ describe("item → entry mapping", () => {
   it("counts diff lines", () => {
     expect(diffCounts({ path: "a", oldText: "a\nb\nc", newText: "a\nB\nc\nd" })).toEqual({ add: 2, del: 1 });
     expect(diffCounts({ path: "a", oldText: null, newText: "x\ny" })).toEqual({ add: 2, del: 0 });
+  });
+
+  it("counts applied edits once per operation and ignores pending or failed patch previews", () => {
+    const edit = tool("x", "completed", "edit") as ItemOf<"tool_call">;
+    const diffs = [
+      { path: "x", oldText: "a\nb\n", newText: "b\na\n" },
+      { path: "x", oldText: "b\na\n", newText: "a\nb\n" },
+    ];
+    const finished = { ...edit, diffs };
+    const pending = { ...finished, id: "next", callId: "c-next", status: "running" as const };
+    const failed = { ...finished, id: "failed", callId: "c-failed", status: "failed" as const };
+    expect(summarizeToolCalls([finished, pending, failed])).toMatchObject({
+      counts: [{ kind: "edit", n: 1 }],
+      stepCount: 3,
+      diffStats: { add: 2, del: 2 },
+    });
+    expect(summarizeToolCalls([pending, failed])).toEqual({
+      counts: [],
+      stepCount: 2,
+      diffStats: { add: 0, del: 0 },
+    });
+    expect(toolDiffCounts({ ...pending, status: "completed" })).toBe(toolDiffCounts(finished));
+    expect(toolDiffCounts({ ...finished, diffs: [diffs[0]!] })).toEqual({ add: 1, del: 1 });
+    expect(
+      toolDiffCounts({
+        ...failed,
+        nestedCalls: [{ id: "nested", name: "read", toolKind: "read", status: "completed" }],
+      }),
+    ).toEqual({ add: 0, del: 0 });
+    expect(
+      toolDiffCounts({
+        ...failed,
+        nestedCalls: [{ id: "nested", name: "edit", toolKind: "edit", status: "completed" }],
+      }),
+    ).toEqual({ add: 2, del: 2 });
+  });
+
+  it("counts distinct reported files, all applied changes and every attempted step separately", () => {
+    const edit = tool("x", "completed", "edit") as ItemOf<"tool_call">;
+    const a = { path: "a", oldText: "x", newText: "y" };
+    const b = { ...a, path: "b" };
+    const c = { ...a, path: "c" };
+    const batch = { ...edit, diffs: [a, b, c] };
+    expect(summarizeToolCalls([batch, { ...edit, toolKind: "write", diffs: [a] }])).toEqual({
+      counts: [{ kind: "edit", n: 3 }],
+      stepCount: 2,
+      diffStats: { add: 4, del: 4 },
+    });
+    expect(summarizeToolCalls([edit]).counts).toEqual([{ kind: "edit", n: 1 }]);
+  });
+
+  it("keeps compact and expanded tool totals consistent across the live row and grouped steps", () => {
+    const edit = tool("x", "completed", "edit") as ItemOf<"tool_call">;
+    const snapshot = { path: "x", oldText: null, newText: "a\nb\n" };
+    const compact = { ...snapshot, newText: "", addedLines: 2, removedLines: 0 };
+    for (const diff of [compact, snapshot]) {
+      const entries = buildEntries(
+        [turn("x", 1, "running")],
+        [user("x"), { ...edit, diffs: [diff] }, tool("x", "running", "read")],
+      );
+      const stats = entries.flatMap((entry) =>
+        entry.k === "process" || entry.k === "live" ? [entry.stats.diffStats] : [],
+      );
+      expect(stats).toEqual([
+        { add: 2, del: 0 },
+        { add: 2, del: 0 },
+      ]);
+    }
   });
 
   it("suppresses duplicate turnEnd and prose TurnStatus when a failed turn already has an error card", () => {

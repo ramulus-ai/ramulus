@@ -8,9 +8,9 @@ export function useAccountClock({
   quotas,
   pools,
 }: {
-  profiles?: readonly AgentProfile[];
-  executors?: readonly ExecutorInfo[];
-  quotas?: readonly UsageExecutorQuota[] | undefined;
+  profiles?: readonly AgentProfile[] | undefined;
+  executors?: readonly ExecutorInfo[] | undefined;
+  quotas?: readonly UsageExecutorQuota[] | null | undefined;
   pools?: readonly AccountPool[] | undefined;
 }) {
   const hidden = useStreamHidden();
@@ -34,6 +34,7 @@ export function useAccountClock({
     }
     for (const pool of pools ?? []) {
       for (const health of Object.values(pool.health ?? {})) watch(health.cooldownUntil);
+      for (const entry of pool.modelCooldowns ?? []) watch(entry.cooldownUntil);
     }
     return { now, deadline };
   }, [tick, profiles, executors, quotas, pools]);

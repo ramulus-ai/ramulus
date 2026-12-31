@@ -7,7 +7,7 @@ import {
   type StudioCursorGlyph,
   type StudioCursorStyle,
   type StudioTimeline,
-  studioCursorMotion,
+  type studioCursorMotion,
   studioCursorShapes,
   studioPointerLimit,
   studioSystemCursors,
@@ -29,20 +29,17 @@ export async function readPointer(path: string) {
 export function pointerLayers(
   track: ClipPointer,
   clip: StudioClip,
-  fps: StudioTimeline["fps"],
-  frames: number,
-  w: number,
-  h: number,
   timeline: StudioTimeline,
-  samples: Parameters<typeof clipPointer>[0],
-  index: number,
+  sample: ReturnType<typeof studioCursorMotion>,
+  frameOffset: number,
+  frames: number,
   size: number,
 ) {
-  const sample = studioCursorMotion(samples, track, clip, timeline, w, h, index);
+  const { fps } = timeline;
   const effects = timeline.cursorEffects;
   // A cut can leave only arrows in the last clip while the loop
   // still has to land on a hand or caret from the opening clip.
-  const finalShape = effects?.ending === "loop" ? sample(frames - 1)?.shape : undefined;
+  const finalShape = effects?.ending === "loop" ? sample(frameOffset + frames - 1)?.shape : undefined;
   const dynamic =
     timeline.cursorStyle !== "dot" &&
     effects?.followShape !== false &&
@@ -62,7 +59,7 @@ export function pointerLayers(
   const commands: string[] = [];
   let previous = "-4096 -4096";
   for (let frame = 0; frame < frames; frame++) {
-    const pose = sample(frame);
+    const pose = sample(frameOffset + frame);
     const { x, y } = pose ?? { x: -4096, y: -4096 };
     const t = (Math.floor((frame * 1e6) / fps) / 1e6).toFixed(6);
     if (padded && pose) {

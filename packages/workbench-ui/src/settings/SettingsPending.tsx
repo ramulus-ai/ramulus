@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useFormTier, useSettingsClosing, useShell } from "../shell/context.ts";
@@ -13,6 +13,11 @@ export function SettingsPending() {
   const closing = useSettingsClosing();
   const close = useCallback(() => ui.getState().set(() => ({ settings: null, settingsTarget: null })), [ui]);
 
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!closing) closeButton.current?.focus({ preventScroll: true });
+  }, [closing]);
+
   useEffect(() => {
     if (closing) return;
     const onKey = (event: KeyboardEvent) => {
@@ -26,9 +31,15 @@ export function SettingsPending() {
 
   if (closing) return null;
   return (
-    <div className="set-veil is-opening">
+    <div className="set-veil is-opening" role="dialog" aria-label={`${t("set.title")} ${t("common.loading")}`}>
       {!docked ? <span className="set-opening-title">{t("set.title")}</span> : null}
-      <button type="button" className="ibtn set-opening-close" aria-label={t("set.close")} onClick={close}>
+      <button
+        ref={closeButton}
+        type="button"
+        className="ibtn set-opening-close"
+        aria-label={t("set.close")}
+        onClick={close}
+      >
         <Icon name="x" cls="sm" />
       </button>
       <div className="set-nav" aria-hidden={docked}>

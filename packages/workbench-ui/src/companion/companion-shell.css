@@ -283,9 +283,10 @@
   padding-inline: 0;
 }
 
-/* The portrait carries the motion. Keep the status word and badge still. */
+/* The portrait and status text already show the Companion's state. */
 .companion-list .companion-work-dots,
-.companion-list .companion-status[data-tone="working"] .companion-status-dot::after {
+.companion-list :is(.companion-row-status, .companion-pin-status) .companion-status-dot,
+.companion-list .companion-pin-face .companion-wait-badge {
   display: none;
 }
 
@@ -1230,9 +1231,6 @@
   .companion-studio-summary .companion-studio-badges {
     margin: 0;
   }
-  .companion-studio-summary .companion-studio-desc {
-    margin-top: 8px;
-  }
   .companion-studio-hero .companion-motion-row .seg {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1264,13 +1262,41 @@
   .companion-inline-name span {
     flex: none;
   }
-  .companion-studio-layout[data-custom] .companion-studio-identity {
-    display: none;
-  }
   .companion-studio-hero .companion-motion-row .seg {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* Keep the portrait and file picker together even in a short tablet pane. */
+.companion-studio-layout[data-custom] .companion-studio-hero {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 10px;
+}
+
+@container studio (min-width: 540px) and (max-width: 807px) {
+  .companion-studio-layout[data-custom] {
+    grid-template-columns: minmax(176px, 30%) minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+.companion-studio-layout[data-custom] .companion-studio-stage {
+  padding: 12px 6px 6px;
+  gap: 6px;
+}
+
+.companion-studio-layout[data-custom] .companion-studio-stage > .rm-disc {
+  position: relative;
+  text-align: center;
+}
+
+.companion-studio-layout[data-custom] :is(.companion-studio-stage, .companion-custom-bar) > .rm-disc {
+  width: 100%;
+}
+
+.companion-studio-layout[data-custom] .companion-studio-stage > .rm-disc > .rm-disc-sum {
+  margin-inline-start: 0;
 }
 
 /* Look Studio */
@@ -1435,12 +1461,6 @@
   flex: none;
 }
 
-.companion-studio-desc {
-  font-size: var(--text-meta);
-  line-height: 1.55;
-  color: var(--secondary);
-}
-
 .companion-inline-name {
   display: flex;
   flex-direction: column;
@@ -1490,6 +1510,11 @@
   display: inline-grid;
   place-items: center;
   flex: none;
+}
+
+/* The adjacent status text already describes these tasks. */
+:is(.companion-orow-main, .companion-matter-item-head) .companion-work-avatar[data-status]::after {
+  content: none;
 }
 
 .companion-work-avatar .companion-work-dots {
@@ -1813,49 +1838,6 @@
   color: var(--secondary);
 }
 
-.companion-upload-card {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
-  padding: 16px;
-  border-radius: var(--radius-card);
-  border: 1.5px dashed var(--border);
-  background: var(--inset);
-}
-
-.companion-upload-preview {
-  width: 68px;
-  height: 68px;
-  border-radius: var(--radius-control);
-  background: var(--raised);
-  display: grid;
-  place-items: center;
-  flex: none;
-}
-
-.companion-upload-copy {
-  flex: 1 1 200px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.companion-upload-copy b {
-  font-size: var(--text-meta);
-}
-
-.companion-upload-copy span {
-  font-size: var(--text-caption);
-  color: var(--secondary);
-}
-
-.companion-upload-acts {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 /* ── 5b. Look Studio Motion Row, Fine-Tune & Custom Avatar Workshop ─────────── */
 .companion-motion-row {
   display: flex;
@@ -2028,7 +2010,9 @@
   align-self: end;
 }
 .companion-portrait-panel .companion-custom-actions {
-  padding-top: 12px;
+  flex-wrap: wrap;
+  padding-top: 0;
+  border: 0;
 }
 .companion-portrait-panel .companion-dropzone.has-image {
   flex-wrap: nowrap;
@@ -2110,6 +2094,10 @@
   }
   .companion-gaze-pair .companion-gaze-map img {
     max-height: 164px;
+  }
+  .companion-portrait-panel .companion-custom-actions .btn.primary {
+    flex: 1 1 auto;
+    width: auto;
   }
   .companion-custom-actions .btn.primary {
     width: 100%;
@@ -2792,71 +2780,24 @@
 }
 
 .companion-capabilities-page {
+  container-type: inline-size;
   max-width: 860px;
 }
 
-.companion-capabilities-path {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: fit-content;
-  max-width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--text) 3%, var(--surface));
-  color: var(--secondary);
-  font-size: var(--text-caption);
-}
-
-.companion-capabilities-path > .i {
-  color: var(--tertiary);
-  flex: none;
-}
-
-.companion-capabilities-path button,
-.companion-capabilities-path .is-current {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  white-space: nowrap;
-}
-
-.companion-capabilities-path button {
-  border: 0;
+.companion-capabilities-page .companion-cfg-section {
   padding: 0;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-  transition: color var(--motion-feedback) var(--ease-standard);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .companion-capabilities-path button:hover {
-    color: var(--text);
-  }
+.companion-capabilities-page .companion-page-head {
+  align-items: center;
 }
 
-.companion-capabilities-path button:focus-visible {
-  border-radius: var(--radius-pill);
-  outline: none;
-  box-shadow: var(--focus-glow);
-}
-
-.companion-capabilities-path .is-current {
-  color: var(--text);
-  font-weight: var(--weight-semibold);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.companion-capability-section-sub {
-  display: block;
-  margin-top: 3px;
-  color: var(--secondary);
-  font-size: var(--text-caption);
-  font-weight: 400;
+.companion-capabilities-page .companion-page-head h1 {
+  font-size: var(--text-heading);
+  overflow-wrap: anywhere;
 }
 
 .companion-capability-list {
@@ -2866,7 +2807,7 @@
 
 .companion-capability-item {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: 11px;
   min-height: 62px;
@@ -2880,8 +2821,7 @@
 }
 
 .companion-capability-item[data-enabled="true"] {
-  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
+  background: var(--chrome-well);
 }
 
 .companion-capability-item-copy {
@@ -2923,7 +2863,7 @@
   text-align: center;
 }
 
-.companion-capability-empty .i {
+.companion-capability-empty > .i {
   color: var(--brand-accent);
 }
 
@@ -2931,7 +2871,7 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
 }
 
-@media (max-width: 720px) {
+@container (max-width: 600px) {
   .companion-capability-item {
     grid-template-columns: auto minmax(0, 1fr) auto;
   }

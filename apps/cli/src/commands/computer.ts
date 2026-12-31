@@ -13,6 +13,7 @@ import {
   ComputerLiveAnnotationKind,
   ComputerLiveModeTransferRequest,
   ComputerLiveOverlayUpsertRequest,
+  ComputerLivePlanRequest,
   ComputerLiveRunnerProvider,
   ComputerLiveRunnerStartRequest,
   ComputerLiveSubMode,
@@ -3098,6 +3099,101 @@ export function registerComputerCommands(registry: CommandRegistry): void {
         return {
           data: res,
           renderText: () => `barge-in session=${res.sessionId} paused=${res.paused}`,
+        };
+      } finally {
+        target.close();
+      }
+    },
+  });
+
+  registry.register({
+    family: "computer",
+    subcommand: "live plan",
+    summary: cliText(
+      "Run 1–8 ordered steps as the bound Standard Live Act Agent",
+      "由绑定的 Standard Live Agent 在操作模式下按顺序执行 1 至 8 步",
+    ),
+    usage: "ramulus computer live plan <sessionId> --input <json|file|-> [--json]",
+    flags: [
+      {
+        name: "input",
+        type: "string",
+        required: true,
+        description: cliText(
+          "JSON with liveRunId, planId, observedFrameSeq, expectedGeometryEpoch and steps. Use - for stdin.",
+          "JSON 包含 liveRunId、planId、observedFrameSeq、expectedGeometryEpoch 和 steps。使用 - 从标准输入读取。",
+        ),
+      },
+    ],
+    mutating: true,
+    requiredCapabilities: ["computer.act"],
+    handler: async ({ parsed, args, env }) => {
+      const sessionId = needSessionPositional(args, "ramulus computer live plan <sessionId> --input <json|file|->");
+      const language = flagBool(parsed, "json") ? { RAMULUS_LOCALE: "en" } : env;
+      if (!isAgentMode(env))
+        throw new CliError({
+          exitCode: EXIT_AUTH,
+          code: "agent_scope_forbidden",
+          message: cliText(
+            "Only the bound Agent may submit a Live plan.",
+            "只有绑定的 Agent 可以提交 Live 计划。",
+            language,
+          ),
+        });
+      const input = ComputerLivePlanRequest.safeParse(readJsonInput(parsed));
+      if (!input.success || args.length !== 1 || parsed.flags.get("input")?.length !== 1)
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_live_plan",
+          message: cliText(
+            "Provide one session ID and one Live plan with a run ID, plan ID, frame, geometry and 1–8 steps.",
+            "请提供一个会话 ID 和一份包含运行 ID、计划 ID、帧序号、几何版本及 1 至 8 步的 Live 计划。",
+            language,
+          ),
+        });
+      const { liveRunId, planId, steps } = input.data;
+      const unknownResult = (code: string, detail?: Record<string, unknown>) =>
+        new CliError({
+          exitCode: EXIT_UNKNOWN,
+          code,
+          message: cliText("Unable to confirm the Live plan result.", "无法确认 Live 计划的执行结果。", language),
+          hint: cliText(
+            "Keep the original plan. Inspect the shared target before any further input. Never replay uncertain steps.",
+            "请保留原计划，先检查共享目标再继续操作。切勿重复执行结果不确定的步骤。",
+            language,
+          ),
+          detail: { ...detail, sessionId, liveRunId, planId },
+        });
+      const target = await resolveComputerTarget(parsed, env);
+      try {
+        const computer = target.client.computer;
+        if (!computer.executeLivePlan)
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: "unsupported",
+            message: cliText("Live plans are unavailable.", "当前不支持 Live 计划。", language),
+          });
+        const result = await computer.executeLivePlan(sessionId, input.data).catch((error: unknown) => {
+          if (error instanceof HostRequestError && (error.code === "input_unknown" || error.code === "outcome_unknown"))
+            throw unknownResult(error.code, error.detail);
+          return mapComputerError(error);
+        });
+        if (result.stopped === "input_unknown" || result.stopped === "outcome_unknown")
+          throw unknownResult(result.stopped, { result });
+        return {
+          data: result,
+          renderText: () =>
+            [
+              cliText(
+                `Completed ${result.completedSteps}/${steps.length} steps`,
+                `已完成 ${result.completedSteps}/${steps.length} 步`,
+                env,
+              ),
+              result.stopped && cliText(`stopped (${result.stopped})`, `已停止（${result.stopped}）`, env),
+              result.verificationPending && cliText("verify the effect", "请核查操作效果", env),
+            ]
+              .filter(Boolean)
+              .join(" · "),
         };
       } finally {
         target.close();

@@ -357,7 +357,7 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(fitStage(group, 640, 640, new Map()).root).toMatchObject({ kind: "split", dir: "row" });
     expect(shellCss).not.toContain("@container stage (max-width: 600px) and (min-height: 460px)");
     // Right Inspector sheet track must avoid <fieldset> Chromium overflow bug and Settings must hide dest HeaderAction
-    expect(shellTsx).toContain('role="toolbar" className="rtab-track"');
+    expect(shellTsx).toMatch(/<div\b[^>]*\brole="toolbar"\s+className="rtab-track"/);
     expect(shellTsx).toContain("!settingsOpen && dest.HeaderAction");
     // Tab strip actions must stay full-opacity on touch (fixing [data-act="new-tab"] typo -> tab-new)
     expect(shellCss).toContain('[data-act="tab-new"]');
@@ -386,7 +386,10 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(browserCanvasTsx).not.toContain("comp-status-dot");
     expect(browserCss).toContain(".wbb-remote-dot");
 
-    // 6. Computer & Browser Co-Pilot drawers overlay on tablet panes rather than crushing canvases to <300px
+    // 6. A transient side conversation must not reflow either viewport, even on wide panes.
+    expect(computerCss).toMatch(/\.comp-workspace-row > \.comp-copilot-drawer\s*\{\s*position: absolute;/);
+    expect(browserCss).toMatch(/\.wbb-copilot-drawer\s*\{\s*position: absolute;/);
+    expect(browserCss).not.toContain("[data-copilot-open");
     expect(computerCss).toContain("@container comp-pane (max-width: 820px)");
     expect(browserCss).toContain("@container (max-width: 820px)");
     expect(computerStageTsx).toContain("data-touch-input={enableTouchInput");

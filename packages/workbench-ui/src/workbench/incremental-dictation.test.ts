@@ -25,6 +25,111 @@ function begin() {
   return { prepareVoiceDictation, transcribeVoiceAudio, show, session, append };
 }
 
+it.each(["ready", "in flight"])("reuses the selected model's exact full phrase on Done (%s)", async (state) => {
+  const { session, transcribeVoiceAudio, show, append } = begin();
+  let release!: (value: ReturnType<typeof result>) => void;
+  transcribeVoiceAudio.mockReturnValueOnce(
+    new Promise((resolve) => {
+      release = resolve;
+    }),
+  );
+  append(400);
+  await Promise.resolve();
+  expect(transcribeVoiceAudio).not.toHaveBeenCalled();
+  append(80);
+  expect(transcribeVoiceAudio).toHaveBeenCalledOnce();
+  if (state === "ready") {
+    release(result("你好"));
+    await vi.waitFor(() => expect(show).toHaveBeenCalledWith("你好"));
+  }
+  const done = session.finish();
+  if (state === "in flight") release(result("你好"));
+  expect(await done).toEqual(result("你好"));
+  expect(transcribeVoiceAudio).toHaveBeenCalledOnce();
+});
+
+it("includes earlier sealed speech once when the last result covers the entire tail", async () => {
+  const { session, transcribeVoiceAudio, append, show } = begin();
+  transcribeVoiceAudio.mockResolvedValueOnce(result("first")).mockResolvedValueOnce(result("last"));
+  append(300);
+  append(560, 0);
+  append(500);
+  await vi.waitFor(() => expect(show).toHaveBeenLastCalledWith("first last"));
+  expect((await session.finish())?.text).toBe("first last");
+  expect(transcribeVoiceAudio).toHaveBeenCalledTimes(2);
+});
+
+it("never substitutes a cropped preview or stale preview for the full phrase", async () => {
+  const { session, transcribeVoiceAudio, append, show } = begin();
+  transcribeVoiceAudio
+    .mockResolvedValueOnce(result("first"))
+    .mockResolvedValueOnce(result("tail"))
+    .mockResolvedValueOnce(result("whole"));
+  append(480);
+  await vi.waitFor(() => expect(show).toHaveBeenCalledWith("first"));
+  append(7900);
+  await vi.waitFor(() => expect(show).toHaveBeenCalledWith("tail"));
+  expect((await session.finish())?.text).toBe("whole");
+  expect(transcribeVoiceAudio.mock.calls.map(([r]) => (r.audioBlob!.size - 44) / 32)).toEqual([480, 7900, 8380]);
+});
+
+it("corrects a partial first word promptly on fast decoders, then resumes normal cadence", async () => {
+  const { session, transcribeVoiceAudio, append, show } = begin();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(0);
+  try {
+    transcribeVoiceAudio
+      .mockResolvedValueOnce(result("菜饭"))
+      .mockResolvedValueOnce(result("开饭时间"))
+      .mockResolvedValueOnce(result("开饭时间到了"));
+    append(480);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(show).toHaveBeenCalledWith("菜饭");
+    append(320);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(show).toHaveBeenLastCalledWith("开饭时间");
+    append(720);
+    expect(transcribeVoiceAudio).toHaveBeenCalledTimes(2);
+    append(80);
+    expect((await session.finish())?.text).toBe("开饭时间到了");
+    expect(transcribeVoiceAudio.mock.calls.map(([r]) => (r.audioBlob!.size - 44) / 32)).toEqual([480, 800, 1600]);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("saves a speculative decode during a pause but includes every new sample at finalization", async () => {
+  const { session, transcribeVoiceAudio, append, show } = begin();
+  transcribeVoiceAudio.mockResolvedValueOnce(result("first")).mockResolvedValueOnce(result("whole"));
+  append(800);
+  await vi.waitFor(() => expect(show).toHaveBeenCalledWith("first"));
+  append(700);
+  append(100, 0);
+  expect(transcribeVoiceAudio).toHaveBeenCalledOnce();
+  expect((await session.finish())?.text).toBe("whole");
+  expect(transcribeVoiceAudio.mock.calls[1]?.[0].audioBlob?.size).toBe(44 + 1600 * 32);
+});
+
+it("backs off on a slow decoder without delaying Done", async () => {
+  const { session, transcribeVoiceAudio, append, show } = begin();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(0);
+  try {
+    transcribeVoiceAudio
+      .mockImplementationOnce(async () => {
+        clock.mockReturnValue(700);
+        return result("first");
+      })
+      .mockResolvedValueOnce(result("whole"));
+    append(480);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(show).toHaveBeenCalledWith("first");
+    append(800);
+    expect(transcribeVoiceAudio).toHaveBeenCalledOnce();
+    expect((await session.finish())?.text).toBe("whole");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it("replaces interim text and only decodes the remaining speech on completion", async () => {
   const { session, prepareVoiceDictation, transcribeVoiceAudio, show, append } = begin();
   expect(prepareVoiceDictation).toHaveBeenCalledOnce();
@@ -60,8 +165,10 @@ it("keeps a single in-flight decode and does not lose audio crossing a pending p
   append(500);
   expect(transcribeVoiceAudio).toHaveBeenCalledOnce();
   complete(result("Hel"));
-  await vi.waitFor(() => expect(show).toHaveBeenLastCalledWith("Hello"));
+  // The 500 ms tail is already eligible for a preview when the first phrase drains.
+  await vi.waitFor(() => expect(show.mock.calls).toEqual([["Hel"], ["Hello"], ["Hello again"]]));
   expect(await session.finish()).toMatchObject({ text: "Hello again" });
+  expect(transcribeVoiceAudio).toHaveBeenCalledTimes(3);
   expect(transcribeVoiceAudio.mock.calls[2]?.[0].audioBlob?.size).toBe(44 + 500 * 32);
 });
 
@@ -139,7 +246,12 @@ it.each([16_000, 44_100, 48_000])(
     for (let n = 0; n < samples.length; n += 4096) {
       proc.onaudioprocess!({ inputBuffer: { getChannelData: () => samples.subarray(n, n + 4096) } });
     }
-    const actual = await (await recorder.stop()).arrayBuffer();
+    const wav = await recorder.stop();
+    recorder.abort();
+    expect(await recorder.stop()).toBe(wav);
+    const actual = await wav.toBlob().arrayBuffer();
+    expect(wav.size).toBe(actual.byteLength);
+    expect(wav.toBlob()).toBe(wav.toBlob());
     const expected = await encodeWavPcm16(downsampleTo16k(samples, sampleRate)).arrayBuffer();
     expect(actual.byteLength).toBe(32044);
     expect(Buffer.compare(Buffer.from(actual), Buffer.from(expected))).toBe(0);

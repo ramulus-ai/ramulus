@@ -14,13 +14,13 @@ import { segments, splitClip, timecode } from "./timeline.ts";
 // Undoing a split lengthens the left instance, but all of its source
 // frames were already present. Only suppress the informational notice for
 // an exact inverse. The independent cover-reduction check still runs.
-function rejoinsCut(current: StudioTimeline, next: StudioTimeline) {
+function rejoinsCut(current: StudioTimeline, next: StudioTimeline, speech: StudioProject["speech"]) {
   if (current.clips.length !== next.clips.length + 1 || current.fps !== next.fps) return false;
   const index = next.clips.findIndex((c, i) => c.endMs !== current.clips[i]?.endMs);
   const left = current.clips[index],
     right = current.clips[index + 1];
   if (!left || !right || left.endMs !== right.startMs) return false;
-  const split = splitClip(next.clips, index, left.endMs, right.id);
+  const split = splitClip(next.clips, index, left.endMs, right.id, speech);
   return split.length === current.clips.length && split.every((c, i) => sameContent(c, current.clips[i]));
 }
 
@@ -63,7 +63,7 @@ export function useDraftGuard(
     const before = new Map(timeline.clips.map((c, i) => [c.id, { clip: c, index: i }]));
     const added =
       structural &&
-      !(history && rejoinsCut(timeline, next)) &&
+      !(history && rejoinsCut(timeline, next, project.speech)) &&
       next.clips.some((c) => {
         const old = before.get(c.id)?.clip;
         return old && (c.startMs < old.startMs || c.endMs > old.endMs);

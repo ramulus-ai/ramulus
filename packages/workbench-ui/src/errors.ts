@@ -241,6 +241,17 @@ function formatMissingRuntimeError(missing: MissingRuntimeHint, t: T): Formatted
   };
 }
 
+/** Older Hosts expose these two local admission failures through the generic invalid code. */
+export function accountDispatchGuidance(message: string): MessageKey | null {
+  if (message === "The account or carried history changed. Review the destination before sending.") {
+    return "accountChoice.historyChanged";
+  }
+  if (message === "Account changed before dispatch. Review the selection before sending.") {
+    return "accountChoice.drift";
+  }
+  return null;
+}
+
 /**
  * Classifies any thrown error, HostRequestError, Receipt error, or raw error string into
  * a calm, localized, user-facing error description.
@@ -256,10 +267,24 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
   ) {
     return { kind: "domain", message: t("accountChoice.confirmAgain"), retryable: false };
   }
-  if (msg === "Account changed before dispatch. Review the selection before sending.") {
-    return { kind: "domain", message: t("accountChoice.drift"), retryable: false };
+  if (
+    msg === "Account history cannot be verified. Start an empty conversation." ||
+    msg === "The previous account cannot be verified. Start an empty conversation."
+  ) {
+    return { kind: "domain", message: t("accountChoice.noTransfer"), retryable: false };
+  }
+  const dispatchGuidance = accountDispatchGuidance(msg);
+  if (dispatchGuidance) {
+    return { kind: "domain", message: t(dispatchGuidance), retryable: false };
   }
 
+  if (
+    err instanceof CommandOutcomeUnknownError &&
+    err.cause instanceof HostRequestError &&
+    err.cause.code === "receipt_verification_unsupported"
+  ) {
+    return { kind: "protocol_mismatch", message: t("err.protocolMismatch"), retryable: false };
+  }
   if (
     err instanceof CommandOutcomeUnknownError ||
     /^\u65e0\u6cd5\u786e\u8ba4\u547d\u4ee4\s+\S+\s+\u7684\u7ed3\u679c$/.test(msg)
@@ -296,6 +321,10 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
 
   if (err instanceof HostRequestError) {
     switch (err.code) {
+      case "file_changed":
+        return { kind: "conflict", message: t("err.conflict"), retryable: true };
+      case "invalid_preview":
+        return { kind: "domain", message: t("file.error"), retryable: true };
       case "studio_invalid_timeline":
         return { kind: "invalid_input", message: t("studio.invalid"), retryable: false };
       case "studio_busy":
@@ -335,6 +364,23 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
         return { kind: "payload_too_large", message: t("err.payloadTooLarge"), retryable: false };
       case "relay_large_media":
         return { kind: "payload_too_large", message: t("preview.relayLargeMediaBody"), retryable: false };
+      case "cloud_claim_not_issued":
+        return { kind: "domain", message: t("cloudLifecycle.unissued"), retryable: false };
+      case "cloud_claim_ended":
+        return { kind: "domain", message: t("cloudLifecycle.ended"), retryable: false };
+      case "cloud_claim_inactive":
+        return { kind: "domain", message: t("cloudLifecycle.inactive"), retryable: false };
+      case "cloud_storage_unavailable":
+        return { kind: "domain", message: t("cloudLifecycle.storage"), retryable: false };
+      case "cloud_claim_pending":
+      case "cloud_claim_changed":
+        return { kind: "outcome_unknown", message: t("cloudLifecycle.recover"), retryable: false };
+      case "cloud_claim_storage_required":
+      case "cloud_binding_required":
+        return { kind: "domain", message: t("cloudLifecycle.bindingUnavailable"), retryable: false };
+      case "cloud_session_changed":
+      case "cloud_binding_changed":
+        return { kind: "domain", message: t("cloudLifecycle.changed"), retryable: false };
       case "no_routes":
         return { kind: "domain", message: t("cloudAccount.setupOther"), retryable: false };
       case "no_reachable_routes":

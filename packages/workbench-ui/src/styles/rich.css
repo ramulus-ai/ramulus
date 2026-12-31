@@ -186,9 +186,12 @@
   border-radius: var(--radius-pill);
 }
 @media (hover: hover) and (pointer: fine) {
+  .rich-code-body[data-folding] + .rich-code-foot .rich-fold-btn,
   .rich-fold-btn:hover {
     color: var(--text);
     background: var(--hover);
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
 }
 .rich-code .ibtn.is-on {

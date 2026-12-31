@@ -32,6 +32,15 @@ function resolveCanonicalKatex(specifier: string): string | null {
 export function ramulusAssetPerfPlugin(): Plugin[] {
   return [
     {
+      name: "ramulus-xterm-webgl-background",
+      enforce: "pre",
+      config: () => ({ optimizeDeps: { exclude: ["@xterm/addon-webgl"] } }),
+      transform(code, id) {
+        if (!/\/@xterm\/addon-webgl\/lib\/addon-webgl\.mjs(?:\?|$)/.test(id)) return null;
+        return { code: fixWebglTransparency(code), map: null };
+      },
+    },
+    {
       name: "ramulus-katex-dev-fonts",
       apply: "serve",
       configResolved({ server }) {
@@ -47,6 +56,24 @@ export function ramulusAssetPerfPlugin(): Plugin[] {
     },
     buildAssetPerfPlugin(),
   ];
+}
+
+// @xterm/addon-webgl 0.19.0 ships a bundled ESM entry. RectangleRenderer
+// tests the entire background word, so dim/italic flags alone draw opaque
+// rectangles. Check Attributes.CM_MASK at both run boundaries, retaining
+// inverse video and explicit indexed/RGB backgrounds (xterm.js #6116).
+// GlyphRenderer also multiplies source alpha by itself. Use source-over
+// alpha for antialiased edges and dim text on the transparent canvas.
+// Recheck both fixes when upgrading instead of silently patching a new bundle.
+export function fixWebglTransparency(code: string): string {
+  const guard = "(u!==0||d&&c!==0)&&(M=o++*Ee,this._updateRectangle(";
+  const blend = "r.blendFunc(r.SRC_ALPHA,r.ONE_MINUS_SRC_ALPHA)";
+  if (code.split(guard).length !== 3 || code.split(blend).length !== 2) {
+    throw new Error("Recheck @xterm/addon-webgl RectangleRenderer and GlyphRenderer transparency fixes");
+  }
+  return code
+    .replaceAll(guard, guard.replace("u!==0", "(u&0x03000000)!==0"))
+    .replace(blend, "r.blendFuncSeparate(r.SRC_ALPHA,r.ONE_MINUS_SRC_ALPHA,r.ONE,r.ONE_MINUS_SRC_ALPHA)");
 }
 
 function buildAssetPerfPlugin(): Plugin {

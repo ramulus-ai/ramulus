@@ -1,12 +1,29 @@
 // Safe multi-account credential parser, previewer, anti-rollback guard, and importer
 // for Codex (auth.json / RT), Claude Code (OAuth JSON / cswap / Vault-backed sk-ant-oat… setup-token),
 // and Antigravity (agy Google OAuth JSON / local token / explicit macOS Keychain consent).
-import { chmod, mkdir, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  fchmodSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { runCommand } from "@ramulus/agents";
 import type {
   AccountImportWarning,
-  AgentProfile,
   ImportSupportedExecutor,
   ProfileImportFormat,
   ProfileImportPreviewRequest,
@@ -15,8 +32,11 @@ import type {
   ProfileImportResult,
   ProfileProbeResult,
 } from "@ramulus/core";
+import { AgentProfile } from "@ramulus/core";
+import { hostText } from "../i18n.ts";
 import type { SecretVault } from "../security/vault.ts";
 import type { Repo } from "../storage/repo.ts";
+import { newId } from "../util/ids.ts";
 import type { ProfileDiscoveryService } from "./profile-discovery.ts";
 import { PROFILE_OAUTH_VAULT_NAMESPACE, ProfileError, type ProfileService } from "./profiles.ts";
 
@@ -40,6 +60,8 @@ export interface ParsedCredentialPayload {
   credentialHint: string | null;
   errorCode: string | null;
   errorMessage: string | null;
+  expectedAccountId?: string | null;
+  expectedOrganizationId?: string | null;
   /** Host-private normalized artifacts to write inside managed profile dir (never serialized over HTTP). */
   filesToWrite?: Array<{ relPath: string; content: string }>;
   /** Host-private setup-token secret to store encrypted inside Host SecretVault (never in envOverrides). */
@@ -291,6 +313,7 @@ export function parseCodexImportPayload(rawInput: string): ParsedCredentialPaylo
     suggestedName,
     email: meta?.email ?? null,
     displayName: meta?.displayName ?? meta?.email ?? null,
+    expectedAccountId: accountId,
     orgOrWorkspace: meta?.orgOrWorkspace ?? accountId,
     plan: meta?.plan ?? null,
     expiresAt: meta?.expiresAt ?? null,
@@ -446,12 +469,14 @@ export function parseClaudeImportPayload(
   ];
 
   // Store non-secret account display metadata in `<CLAUDE_CONFIG_DIR>/.claude.json` so probe reads email/plan cleanly.
-  if (email || displayName || orgOrWorkspace || subscriptionType) {
+  if (account || email || displayName || orgOrWorkspace || subscriptionType) {
     filesToWrite.push({
       relPath: ".claude.json",
       content: `${JSON.stringify(
         {
           oauthAccount: {
+            ...(asStr(account?.accountUuid) ? { accountUuid: asStr(account?.accountUuid) } : {}),
+            ...(asStr(account?.organizationUuid) ? { organizationUuid: asStr(account?.organizationUuid) } : {}),
             ...(email ? { emailAddress: email } : {}),
             ...(displayName ? { displayName } : {}),
             ...(orgOrWorkspace ? { organizationName: orgOrWorkspace } : {}),
@@ -468,6 +493,8 @@ export function parseClaudeImportPayload(
     ok: true,
     executor: "claude",
     detectedFormat: "claude_oauth_json",
+    expectedAccountId: asStr(account?.accountUuid),
+    expectedOrganizationId: asStr(account?.organizationUuid),
     suggestedName: email ? `Claude (${email.split("@")[0]})`.slice(0, 80) : "Claude (Imported)",
     email,
     displayName,
@@ -527,7 +554,8 @@ export function parseAgyImportPayload(
     const expiresAt = normalizeEpochMs(
       tokenObj.expiry_date ?? tokenObj.expiry ?? tokenObj.expires_at ?? tokenObj.expiresAt,
     );
-    const normalizedJson = `${JSON.stringify(root, null, 2)}\n`;
+    const normalized = Object.fromEntries(Object.entries(tokenObj).filter(([key]) => AGY_FIELDS.includes(key)));
+    const normalizedJson = `${JSON.stringify(normalized, null, 2)}\n`;
     const filesToWrite: Array<{ relPath: string; content: string }> = [
       { relPath: "antigravity-cli/antigravity-oauth-token", content: normalizedJson },
       { relPath: "oauth_creds.json", content: normalizedJson },
@@ -552,7 +580,7 @@ export function parseAgyImportPayload(
     };
   }
 
-  if (options.allowOpaqueTokenBlob && trimmed.length >= 16) {
+  if (options.allowOpaqueTokenBlob && !trimmed.startsWith("{") && trimmed.length >= 16) {
     return {
       ok: true,
       executor: "agy",
@@ -720,48 +748,339 @@ async function defaultReadAgyKeychainSecret(env: NodeJS.ProcessEnv, signal?: Abo
   }
 }
 
-function isWithinDir(parent: string, child: string): boolean {
-  const rel = relative(parent, child);
-  return Boolean(rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+const AGY_FIELDS = [
+  "refresh_token",
+  "refreshToken",
+  "access_token",
+  "accessToken",
+  "id_token",
+  "idToken",
+  "expiry_date",
+  "expiry",
+  "expires_at",
+  "expiresAt",
+  "scope",
+  "scopes",
+  "token_type",
+  "email",
+  "name",
+  "client_id",
+  "client_secret",
+  "type",
+];
+const PROFILE_FILES: Record<ImportSupportedExecutor, string[]> = {
+  codex: ["auth.json"],
+  claude: [".credentials.json", ".claude.json"],
+  agy: ["antigravity-cli/antigravity-oauth-token", "oauth_creds.json"],
+};
+const BACKUP_NAMESPACE = "profile_import_previous";
+const conflict = () =>
+  new ProfileError(409, "import_recovery", "The account files changed. Review them before recovering the import.");
+const digest = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+
+interface ImportFile {
+  name: string;
+  before: string | null;
+  after: string;
+  mode: number;
 }
 
-async function writeManagedCredentialFiles(
-  profileDir: string,
-  files: readonly { relPath: string; content: string }[],
-): Promise<Array<{ path: string; previousContent: string | null }>> {
-  const root = resolve(profileDir);
-  const backups: Array<{ path: string; previousContent: string | null }> = [];
-  for (const file of files) {
-    const target = resolve(root, ...file.relPath.split("/"));
-    if (!isWithinDir(root, target)) {
-      throw new ProfileError(400, "invalid_path", "Refused to write credential outside managed profile directory");
-    }
-    const previousContent = await readFile(target, "utf8").catch(() => null);
-    backups.push({ path: target, previousContent });
-    await mkdir(resolve(target, ".."), { recursive: true, mode: 0o700 });
-    await writeFile(target, file.content, { encoding: "utf8", mode: 0o600 });
-    await chmod(target, 0o600).catch(() => {});
+interface ImportJournal {
+  id: string;
+  profileId: string;
+  previous: AgentProfile | null;
+  expectedAccountId?: string | null;
+  expectedOrganizationId?: string | null;
+  files: ImportFile[];
+}
+
+function syncDir(path: string) {
+  if (process.platform === "win32") return;
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
   }
-  return backups;
 }
 
-async function restoreCredentialFiles(
-  backups: readonly { path: string; previousContent: string | null }[],
-): Promise<void> {
-  for (const item of backups) {
-    try {
-      if (item.previousContent === null) {
-        await unlink(item.path);
-      } else {
-        await writeFile(item.path, item.previousContent, { encoding: "utf8", mode: 0o600 });
+function readPrivateFile(path: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return null;
+  if (!info.isFile() || info.nlink !== 1 || info.size > MAX_LOCAL_CRED_BYTES) throw conflict();
+  const bytes = readFileSync(path);
+  return { bytes, hash: digest(bytes), mode: info.mode & 0o777 };
+}
+
+function privateDirectory(path: string) {
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    mkdirSync(path, { mode: 0o700 });
+    syncDir(dirname(path));
+  }
+  if (!lstatSync(path).isDirectory()) throw conflict();
+}
+
+function profileFile(profile: AgentProfile, name: string) {
+  if (
+    profile.mode !== "managed" ||
+    !PROFILE_FILES[profile.executor as ImportSupportedExecutor]?.includes(name) ||
+    !lstatSync(profile.directory).isDirectory()
+  )
+    throw conflict();
+  const path = join(profile.directory, name);
+  if (dirname(path) !== profile.directory) privateDirectory(dirname(path));
+  return path;
+}
+
+function parseObject(raw: string) {
+  try {
+    const value = asObj(JSON.parse(raw));
+    if (value) return value;
+  } catch {
+    /* Do not relay credential contents in parse errors. */
+  }
+  throw new ProfileError(422, "invalid_configuration", "The existing account configuration cannot be merged safely");
+}
+
+function mergedCredential(name: string, old: Buffer | undefined, incoming: string) {
+  const raw = old?.toString("utf8") ?? "{}";
+  const opaque = name === "antigravity-cli/antigravity-oauth-token";
+  if (opaque && !incoming.trimStart().startsWith("{")) return incoming;
+  const existing = opaque && !raw.trimStart().startsWith("{") ? {} : parseObject(raw);
+  const next = parseObject(incoming);
+  const section =
+    name === ".claude.json"
+      ? "oauthAccount"
+      : name === ".credentials.json"
+        ? "claudeAiOauth"
+        : name === "auth.json"
+          ? "tokens"
+          : null;
+  const keys =
+    section === "oauthAccount"
+      ? [
+          "email",
+          "emailAddress",
+          "displayName",
+          "fullName",
+          "accountUuid",
+          "organizationUuid",
+          "organizationName",
+          "organizationRole",
+          "organizationType",
+          "subscriptionType",
+          "hasExtraUsageEnabled",
+          "billingType",
+        ]
+      : section === "claudeAiOauth"
+        ? [
+            "accessToken",
+            "refreshToken",
+            "expiresAt",
+            "scopes",
+            "subscriptionType",
+            "rateLimitTier",
+            "access_token",
+            "refresh_token",
+            "expires_at",
+          ]
+        : section === "tokens"
+          ? [
+              "account_id",
+              "id_token",
+              "access_token",
+              "refresh_token",
+              "accountId",
+              "idToken",
+              "accessToken",
+              "refreshToken",
+            ]
+          : AGY_FIELDS;
+  const target = section ? (existing[section] == null ? {} : asObj(existing[section])) : existing;
+  if (!target) throw conflict();
+  for (const key of keys) delete target[key];
+  if (section) {
+    next[section] = { ...target, ...asObj(next[section]) };
+    if (section === "tokens") {
+      for (const key of keys) delete existing[key];
+      delete existing.lastRefresh;
+    }
+  }
+  return `${JSON.stringify({ ...existing, ...next }, null, 2)}\n`;
+}
+
+function storePrivate(path: string, data: string | Buffer, mode = 0o600) {
+  const fd = openSync(path, "wx", 0o600);
+  let complete = false;
+  try {
+    writeFileSync(fd, data);
+    if (process.platform !== "win32") fchmodSync(fd, mode);
+    fsyncSync(fd);
+    complete = true;
+  } finally {
+    closeSync(fd);
+    if (!complete) unlinkSync(path);
+  }
+}
+
+function stageIdentity(dir: string) {
+  const stat = lstatSync(dir, { bigint: true });
+  if (!stat.isDirectory()) throw conflict();
+  return digest(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`);
+}
+
+// Only retire private copies whose directory and contents still belong to the
+// recorded operation. Keep the manifest until last so another restart can finish.
+function retireStage(root: string, stage: { id: string; directory: string; manifest: string }) {
+  if (!/^import-[a-z0-9]{12}$/.test(stage.id)) throw conflict();
+  const dir = join(root, `.${stage.id}`);
+  if (!lstatSync(dir, { throwIfNoEntry: false })) return;
+  if (stageIdentity(dir) !== stage.directory) throw conflict();
+  const entries = readdirSync(dir);
+  if (entries.length) {
+    const manifest = join(dir, "manifest.json");
+    const raw = readPrivateFile(manifest);
+    if (!raw || raw.hash !== stage.manifest) throw conflict();
+    const journal = JSON.parse(raw.bytes.toString("utf8")) as ImportJournal;
+    if (journal.id !== stage.id || !Array.isArray(journal.files)) throw conflict();
+    const copies = entries.filter((name) => name !== "manifest.json");
+    for (const name of copies) {
+      const part = /^(old|new)-([01])$/.exec(name);
+      const file = part && journal.files[Number(part[2])];
+      const copy = readPrivateFile(join(dir, name));
+      if (!copy) throw conflict();
+      if (part && file) {
+        if (copy.hash !== (part[1] === "old" ? file.before : file.after)) throw conflict();
+      } else if (!/^undo-[a-z0-9]{12}$/.test(name) || !journal.files.some((f) => f.before === copy.hash)) {
+        throw conflict();
       }
+    }
+    for (const name of copies) unlinkSync(join(dir, name));
+    unlinkSync(manifest);
+  }
+  rmdirSync(dir);
+  syncDir(root);
+}
+
+// The private directory is a sibling of the CLI homes. Register the operation
+// before writing copies, including the interval before the profile is prepared.
+function stageImport(
+  repo: Repo,
+  dir: string,
+  profile: AgentProfile,
+  parsed: ParsedCredentialPayload,
+  journal: ImportJournal,
+) {
+  const changes = [...(parsed.filesToWrite ?? [])];
+  if (
+    profile.executor === "claude" &&
+    !changes.some((entry) => entry.relPath === ".claude.json") &&
+    readPrivateFile(profileFile(profile, ".claude.json"))
+  ) {
+    changes.push({ relPath: ".claude.json", content: '{"oauthAccount":{}}' });
+  }
+  if (parsed.isSetupToken && readPrivateFile(profileFile(profile, ".credentials.json"))) {
+    changes.push({ relPath: ".credentials.json", content: '{"claudeAiOauth":{}}' });
+  }
+  if (
+    profile.executor === "agy" &&
+    !changes.some((entry) => entry.relPath === "oauth_creds.json") &&
+    readPrivateFile(profileFile(profile, "oauth_creds.json"))
+  ) {
+    changes.push({ relPath: "oauth_creds.json", content: "{}" });
+  }
+  const copies = changes.map((file) => {
+    const path = profileFile(profile, file.relPath);
+    const original = readPrivateFile(path);
+    const merged = mergedCredential(file.relPath, original?.bytes, file.content);
+    if (Buffer.byteLength(merged) > MAX_LOCAL_CRED_BYTES) throw conflict();
+    const mode = original?.mode ?? 0o600;
+    journal.files.push({ name: file.relPath, mode, before: original?.hash ?? null, after: digest(merged) });
+    return { original, merged, mode };
+  });
+  const manifest = JSON.stringify(journal);
+  const directory = stageIdentity(dir);
+  repo.write(() => repo.trackProfileImportStage(journal.id, directory, digest(manifest)));
+  storePrivate(join(dir, "manifest.json"), manifest);
+  syncDir(dir);
+  for (const [index, { original, merged, mode }] of copies.entries()) {
+    if (original) storePrivate(join(dir, `old-${index}`), original.bytes);
+    storePrivate(join(dir, `new-${index}`), merged, mode);
+  }
+  syncDir(dir);
+  syncDir(dirname(dir));
+}
+
+// Keep the first unrecognized version for review even if the editor saves again.
+// Publish only a complete private copy. Never link the live file or replace an earlier copy.
+function preserveConflict(dir: string, index: number, bytes: Buffer, mode: number) {
+  const copy = join(dir, `conflict-${index}`);
+  if (lstatSync(copy, { throwIfNoEntry: false })) return;
+  const temporary = join(dir, newId("saving"));
+  storePrivate(temporary, bytes, mode & 0o600);
+  try {
+    linkSync(temporary, copy);
+  } finally {
+    unlinkSync(temporary);
+  }
+  syncDir(dir);
+}
+
+function checkFile(dir: string, profile: AgentProfile, index: number, file: ImportFile, expected: "before" | "after") {
+  const current = readPrivateFile(profileFile(profile, file.name));
+  if (current && current.hash !== file.before && current.hash !== file.after) {
+    preserveConflict(dir, index, current.bytes, current.mode);
+    throw conflict();
+  }
+  if (
+    (current?.hash ?? null) !== file[expected] ||
+    (process.platform !== "win32" && current && current.mode !== file.mode)
+  )
+    throw conflict();
+}
+
+function publishFiles(dir: string, profile: AgentProfile, files: ImportFile[]) {
+  for (const [index, file] of files.entries()) {
+    const path = profileFile(profile, file.name);
+    checkFile(dir, profile, index, file, "before");
+    renameSync(join(dir, `new-${index}`), path);
+    syncDir(dirname(path));
+  }
+  for (const [index, file] of files.entries()) checkFile(dir, profile, index, file, "after");
+}
+
+function restoreFiles(dir: string, profile: AgentProfile, files: ImportFile[]) {
+  let failed = false;
+  for (const [index, file] of [...files.entries()].reverse()) {
+    try {
+      const path = profileFile(profile, file.name);
+      if ((readPrivateFile(path)?.hash ?? null) === file.before) {
+        checkFile(dir, profile, index, file, "before");
+        continue;
+      }
+      checkFile(dir, profile, index, file, "after");
+      if (file.before === null) {
+        unlinkSync(path);
+      } else {
+        const backup = readPrivateFile(join(dir, `old-${index}`));
+        if (backup?.hash !== file.before) throw conflict();
+        const temporary = join(dir, newId("undo"));
+        storePrivate(temporary, backup.bytes, file.mode);
+        checkFile(dir, profile, index, file, "after");
+        renameSync(temporary, path);
+      }
+      syncDir(dirname(path));
     } catch {
-      // best-effort rollback
+      // Leave an external edit untouched, but still undo the other owned renames.
+      failed = true;
     }
   }
+  if (failed) throw conflict();
+  for (const [index, file] of files.entries()) checkFile(dir, profile, index, file, "before");
 }
 
 export class ProfileImportService {
+  readonly #reviewKey = randomBytes(32);
   readonly #repo: Repo;
   readonly #profiles: ProfileService;
   readonly #vault: SecretVault;
@@ -777,6 +1096,221 @@ export class ProfileImportService {
     const envOpt = deps.baseEnv;
     this.#getBaseEnv = typeof envOpt === "function" ? envOpt : () => envOpt ?? process.env;
     this.#readAgyKeychainSecret = deps.readAgyKeychainSecret ?? defaultReadAgyKeychainSecret;
+    this.#profiles.setImportRecovery({
+      check: (profile) => this.#checkPublished(profile),
+      matches: (profile, account) => {
+        const journal = this.#journal(profile);
+        return (
+          (!journal.expectedAccountId || account.id === journal.expectedAccountId) &&
+          (!journal.expectedOrganizationId || account.organizationId === journal.expectedOrganizationId)
+        );
+      },
+      confirm: (profile) => this.#confirm(profile),
+      discard: (profile) => this.#discard(profile),
+    });
+    // Never infer ownership from a directory name. Pending recovery and
+    // legacy backups without a durable staging record must remain available.
+    for (const stage of this.#repo.unusedProfileImportStages()) {
+      try {
+        retireStage(this.#profiles.rootDir(), stage);
+        this.#repo.write(() => this.#repo.forgetProfileImportStage(stage.id));
+      } catch {
+        // A later startup can retry. Do not disturb an unrecognized version.
+      }
+    }
+    // Finish interrupted filesystem work before the Host can resume any turns.
+    // A conflict leaves only this profile fenced. Never guess which bytes to keep.
+    for (const profile of this.#profiles.list()) {
+      const recovery = profile.importRecovery;
+      if (!recovery) continue;
+      try {
+        if (recovery.phase === "published") this.#checkPublished(profile);
+        else this.#restore(profile);
+      } catch {
+        // The durable marker keeps the profile unavailable for recovery.
+      }
+    }
+  }
+
+  #directory(profile: AgentProfile) {
+    const id = profile.importRecovery?.id;
+    const root = this.#profiles.rootDir();
+    if (
+      !id ||
+      !/^import-[a-z0-9]{12}$/.test(id) ||
+      resolve(profile.directory) !== resolve(root, profile.executor, profile.id) ||
+      realpathSync(profile.directory) !== join(realpathSync(root), profile.executor, profile.id)
+    )
+      throw conflict();
+    return join(root, `.${id}`);
+  }
+
+  #journal(profile: AgentProfile): ImportJournal {
+    const dir = this.#directory(profile);
+    if (!lstatSync(dir).isDirectory()) throw conflict();
+    const raw = readPrivateFile(join(dir, "manifest.json"));
+    if (!raw) throw conflict();
+    const journal = parseObject(raw.bytes.toString("utf8"));
+    if (
+      journal.id !== profile.importRecovery?.id ||
+      journal.profileId !== profile.id ||
+      !Array.isArray(journal.files) ||
+      journal.files.length > 2
+    )
+      throw conflict();
+    const previous = journal.previous === null ? null : AgentProfile.parse(journal.previous);
+    if (
+      Boolean(previous) !== profile.importRecovery?.canRollback ||
+      (previous &&
+        (previous.id !== profile.id ||
+          previous.executor !== profile.executor ||
+          previous.directory !== profile.directory ||
+          previous.mode !== "managed" ||
+          previous.importRecovery))
+    )
+      throw conflict();
+    for (const file of journal.files) {
+      if (
+        typeof file?.name !== "string" ||
+        typeof file.after !== "string" ||
+        (file.before !== null && typeof file.before !== "string") ||
+        !Number.isInteger(file.mode) ||
+        file.mode < 0 ||
+        file.mode > 0o777
+      )
+        throw conflict();
+    }
+    return {
+      id: profile.importRecovery.id,
+      profileId: profile.id,
+      previous,
+      files: journal.files,
+      expectedAccountId: asStr(journal.expectedAccountId),
+      expectedOrganizationId: asStr(journal.expectedOrganizationId),
+    };
+  }
+
+  #checkPublished(profile: AgentProfile) {
+    if (profile.importRecovery?.phase !== "published") throw conflict();
+    try {
+      const { files } = this.#journal(profile);
+      const dir = this.#directory(profile);
+      for (const [index, file] of files.entries()) checkFile(dir, profile, index, file, "after");
+    } catch {
+      throw conflict();
+    }
+  }
+
+  #discard(profile: AgentProfile) {
+    const id = profile.importRecovery?.id;
+    if (!id) return;
+    try {
+      rmSync(this.#directory(profile), { recursive: true, force: true });
+      syncDir(this.#profiles.rootDir());
+      this.#repo.write(() => this.#repo.forgetProfileImportStage(id));
+    } catch {
+      // A retired private backup cannot change a committed profile.
+    }
+  }
+
+  #confirm(profile: AgentProfile) {
+    const journal = this.#journal(profile);
+    const confirmed = { ...profile };
+    delete confirmed.importRecovery;
+    if (journal.previous?.vaultSecretBacked) {
+      this.#vault.publishWithSecrets(() => {
+        this.#vault.setInternalSecret(BACKUP_NAMESPACE, journal.id, null);
+        this.#repo.saveAgentProfile(confirmed);
+      });
+    } else this.#repo.write(() => this.#repo.saveAgentProfile(confirmed));
+    this.#discard(profile);
+  }
+
+  rollback(profileId: string, operation: string): AgentProfile {
+    const profile = this.#profiles.get(profileId);
+    if (!profile?.importRecovery?.canRollback || profile.importRecovery.id !== operation) throw conflict();
+    const lease = this.#profiles.acquireLogin(profile.executor, profile);
+    try {
+      const restored = this.#restore(profile);
+      if (!restored) throw conflict();
+      return restored;
+    } catch {
+      throw conflict();
+    } finally {
+      lease.release();
+    }
+  }
+
+  #restore(profile: AgentProfile) {
+    const recovery = profile.importRecovery;
+    if (!recovery || this.#profiles.get(profile.id)?.importRecovery?.id !== recovery.id) throw conflict();
+    const journal = this.#journal(profile);
+    const dir = this.#directory(profile);
+    const prior = journal.previous;
+    if (recovery.phase === "published") {
+      const { bindings, pools, conversations, active } = this.#profiles.references(profile);
+      if (active || (!prior && (bindings.length || pools.length || conversations.length))) throw conflict();
+      this.#repo.write(() =>
+        this.#repo.saveAgentProfile({
+          ...profile,
+          importRecovery: { ...recovery, phase: "restoring" },
+        }),
+      );
+    }
+    restoreFiles(dir, profile, journal.files);
+    const restored = prior && {
+      ...prior,
+      configRevision: newId("cfg"),
+      updatedAt: Math.max(Date.now(), profile.updatedAt + 1),
+    };
+    const commit = () => {
+      if (restored) this.#repo.saveAgentProfile(restored);
+      else this.#repo.deleteAgentProfile(profile.id);
+    };
+    if (recovery.phase !== "prepared" && (prior?.vaultSecretBacked || profile.vaultSecretBacked)) {
+      this.#vault.publishWithSecrets(() => {
+        const original = prior?.vaultSecretBacked ? this.#vault.readInternalSecret(BACKUP_NAMESPACE, journal.id) : null;
+        if (prior?.vaultSecretBacked && !original) throw conflict();
+        this.#vault.setInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id, original);
+        this.#vault.setInternalSecret(BACKUP_NAMESPACE, journal.id, null);
+        commit();
+      });
+    } else this.#repo.write(commit);
+    this.#discard(profile);
+    return restored;
+  }
+
+  #review(profile: AgentProfile, source: string) {
+    const { bindings, pools, conversations, active } = this.#profiles.references(profile);
+    const files = PROFILE_FILES[profile.executor as ImportSupportedExecutor].map((name) => {
+      const path = join(profile.directory, name);
+      if (!lstatSync(profile.directory).isDirectory()) throw conflict();
+      const parent = lstatSync(dirname(path), { throwIfNoEntry: false });
+      if (!parent) return null;
+      if (!parent.isDirectory()) throw conflict();
+      const current = readPrivateFile(path);
+      return current && [current.hash, current.mode];
+    });
+    // Bind the exact reviewed input and existing bytes without exposing a reusable credential fingerprint.
+    const version = createHmac("sha256", this.#reviewKey)
+      .update(
+        JSON.stringify([
+          profile.id,
+          profile.configRevision,
+          profile.updatedAt,
+          source,
+          files,
+          bindings.map((b) => [b.id, b.updatedAt]),
+          pools.map((p) => [p.id, p.configRevision]),
+          active,
+          conversations.map((a) => [a.id, a.state]),
+        ]),
+      )
+      .digest("hex");
+    return {
+      active,
+      review: { version, bindings: bindings.length, pools: pools.length, conversations: conversations.length },
+    };
   }
 
   private findMatchedProfile(
@@ -803,6 +1337,18 @@ export class ProfileImportService {
       return profiles.find((p) => p.lastAccountSummary?.email?.trim().toLowerCase() === emailLower) ?? null;
     }
     return null;
+  }
+
+  #importRestriction(executor: ImportSupportedExecutor) {
+    if (this.#profiles.canVerifyImport(executor)) return null;
+    return new ProfileError(
+      422,
+      "profile_identity_unsupported",
+      hostText(
+        "This Antigravity adapter cannot verify an isolated account. Use the shared native login or undo an earlier pending import.",
+        "当前 Antigravity 适配器无法核实隔离账号。请使用共享原生登录，或撤销之前待核实的导入。",
+      ),
+    );
   }
 
   async preview(input: ProfileImportPreviewRequest, signal?: AbortSignal): Promise<ProfileImportPreviewResponse> {
@@ -850,9 +1396,10 @@ export class ProfileImportService {
           warnings.add("older_than_existing");
         }
       }
+      const restriction = this.#importRestriction(candidate.executor);
       const blockedByMissingRt = !candidate.hasRefreshToken && candidate.sourceKind !== "agy_current_keychain";
       return {
-        ok: !blockedByMissingRt,
+        ok: !restriction && !blockedByMissingRt,
         executor: candidate.executor,
         detectedFormat:
           candidate.executor === "codex"
@@ -871,10 +1418,15 @@ export class ProfileImportService {
         credentialHint: candidate.pathHint.slice(0, 64),
         matchedProfileId: matched?.id ?? null,
         matchedProfileName: matched?.name ?? null,
+        ...(!restriction && matched?.mode === "managed" && input.targetProfileId
+          ? { overwriteReview: this.#review(matched, input.candidateId).review }
+          : {}),
         isOlderThanExisting,
         warnings: [...warnings],
-        errorCode: blockedByMissingRt ? "missing_refresh_token" : null,
-        errorMessage: blockedByMissingRt ? "Discovered credential does not contain a refresh token" : null,
+        errorCode: restriction?.code ?? (blockedByMissingRt ? "missing_refresh_token" : null),
+        errorMessage:
+          restriction?.message ??
+          (blockedByMissingRt ? "Discovered credential does not contain a refresh token" : null),
       };
     }
 
@@ -905,8 +1457,9 @@ export class ProfileImportService {
       }
     }
 
+    const restriction = this.#importRestriction(parsed.executor);
     return {
-      ok: parsed.ok,
+      ok: !restriction && parsed.ok,
       executor: parsed.executor,
       detectedFormat: parsed.detectedFormat,
       suggestedName: parsed.suggestedName,
@@ -920,10 +1473,13 @@ export class ProfileImportService {
       credentialHint: parsed.credentialHint,
       matchedProfileId: matched?.id ?? null,
       matchedProfileName: matched?.name ?? null,
+      ...(!restriction && matched?.mode === "managed" && input.targetProfileId
+        ? { overwriteReview: this.#review(matched, input.rawPayload).review }
+        : {}),
       isOlderThanExisting,
       warnings: [...warnings],
-      errorCode: parsed.errorCode,
-      errorMessage: parsed.errorMessage,
+      errorCode: restriction?.code ?? parsed.errorCode,
+      errorMessage: restriction?.message ?? parsed.errorMessage,
     };
   }
 
@@ -956,6 +1512,8 @@ export class ProfileImportService {
       throw new ProfileError(404, "candidate_not_found", "Discovered account candidate not found; scan again");
     }
     const { candidate, absPath, rawEntryJson } = resolved;
+    const restriction = this.#importRestriction(candidate.executor);
+    if (restriction) throw restriction;
     const mode = input.mode ?? candidate.recommendedMode;
     const warnings = new Set<AccountImportWarning>(candidate.warnings);
 
@@ -975,6 +1533,12 @@ export class ProfileImportService {
         targetProfileId: input.targetProfileId,
         canonicalDir: absPath,
       });
+      if (
+        input.targetProfileId &&
+        (!existing || existing.mode !== "external" || resolve(existing.directory) !== resolve(absPath))
+      ) {
+        throw new ProfileError(409, "profile_changed", "Select the mounted profile for this directory");
+      }
       if (existing) {
         const probe = input.skipProbe
           ? { state: "unknown" as const, account: existing.lastAccountSummary }
@@ -994,7 +1558,7 @@ export class ProfileImportService {
           name: (input.name ?? candidate.suggestedName).slice(0, 80),
           directory: absPath,
         },
-        { emit: false },
+        { emit: false, pending: true },
       );
       const enriched: AgentProfile = {
         ...created,
@@ -1005,6 +1569,7 @@ export class ProfileImportService {
       this.#repo.write(() => this.#repo.saveAgentProfile(enriched, { emit: false }));
 
       if (input.skipProbe) {
+        warnings.add("verify_deferred");
         this.#repo.emitProfilesUpdated();
         return {
           profile: enriched,
@@ -1075,10 +1640,15 @@ export class ProfileImportService {
     }
 
     return this.#commitParsedIntoManagedProfile(parsed, {
-      name: input.name ?? candidate.suggestedName,
+      name:
+        input.name ??
+        (input.targetProfileId && this.#profiles.get(input.targetProfileId)?.name) ??
+        candidate.suggestedName,
       origin: "discovered",
       sourceHint: candidate.pathHint,
       targetProfileId: input.targetProfileId ?? null,
+      source: input.candidateId,
+      overwriteVersion: input.overwriteVersion,
       forceOverwrite: input.forceOverwrite,
       cloneBaseConfig: input.cloneBaseConfig,
       skipProbe: input.skipProbe,
@@ -1110,10 +1680,15 @@ export class ProfileImportService {
           : "google-oauth";
 
     return this.#commitParsedIntoManagedProfile(parsed, {
-      name: input.name ?? parsed.suggestedName,
+      name:
+        input.name ??
+        (input.targetProfileId && this.#profiles.get(input.targetProfileId)?.name) ??
+        parsed.suggestedName,
       origin: "imported",
       sourceHint,
       targetProfileId: input.targetProfileId ?? null,
+      source: input.rawPayload,
+      overwriteVersion: input.overwriteVersion,
       forceOverwrite: input.forceOverwrite,
       cloneBaseConfig: input.cloneBaseConfig,
       skipProbe: input.skipProbe,
@@ -1129,6 +1704,8 @@ export class ProfileImportService {
       origin: "discovered" | "imported";
       sourceHint: string;
       targetProfileId: string | null;
+      source: string;
+      overwriteVersion?: string | undefined;
       forceOverwrite: boolean;
       cloneBaseConfig: boolean;
       skipProbe: boolean;
@@ -1136,6 +1713,8 @@ export class ProfileImportService {
       signal?: AbortSignal | undefined;
     },
   ): Promise<ProfileImportResult> {
+    const restriction = this.#importRestriction(parsed.executor);
+    if (restriction) throw restriction;
     let targetExisting: AgentProfile | null = null;
     if (opts.targetProfileId) {
       targetExisting = this.#repo.agentProfile(opts.targetProfileId);
@@ -1164,110 +1743,135 @@ export class ProfileImportService {
       }
     }
 
-    const updatedExisting = Boolean(targetExisting);
-    let profile: AgentProfile;
-    let fileBackups: Array<{ path: string; previousContent: string | null }> = [];
-    let previousVaultSecret: string | null = null;
-    let previousProfileSnapshot: AgentProfile | null = null;
-
-    if (targetExisting) {
-      previousProfileSnapshot = targetExisting;
-      previousVaultSecret = this.#vault.readInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, targetExisting.id);
-      profile = targetExisting;
-    } else {
-      profile = await this.#profiles.create(
+    const profile =
+      targetExisting ??
+      (await this.#profiles.create(
         {
           mode: "managed",
           executor: parsed.executor,
           name: opts.name.slice(0, 80),
           cloneBaseConfig: opts.cloneBaseConfig,
         },
-        { emit: false },
-      );
-    }
-
+        { stage: true },
+      ));
+    const lease = this.#profiles.acquireLogin(profile.executor, profile);
+    const id = newId("import");
+    const prepared: AgentProfile = {
+      ...profile,
+      configRevision: newId("cfg"),
+      loginUnconfirmed: true,
+      lastAccountSummary: null,
+      importRecovery: { id, phase: "prepared", canRollback: Boolean(targetExisting) },
+      updatedAt: Math.max(Date.now(), profile.updatedAt + 1),
+    };
+    const published: AgentProfile = {
+      ...prepared,
+      name: opts.name.slice(0, 80) || profile.name,
+      origin: opts.origin,
+      sourceHint: opts.sourceHint.slice(0, 256),
+      vaultSecretBacked: Boolean(parsed.vaultSecret),
+      authCredentialHint: parsed.credentialHint,
+      importRecovery: { id, phase: "published", canRollback: Boolean(targetExisting) },
+    };
+    const journal: ImportJournal = {
+      id,
+      profileId: profile.id,
+      previous: targetExisting,
+      files: [],
+      expectedAccountId: parsed.expectedAccountId ?? null,
+      expectedOrganizationId: parsed.expectedOrganizationId ?? null,
+    };
+    let staged = false;
     try {
-      if (parsed.vaultSecret) {
-        this.#vault.setInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id, parsed.vaultSecret);
-      } else if (updatedExisting && previousVaultSecret !== null) {
-        this.#vault.setInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id, null);
-      }
-
-      if (parsed.filesToWrite && parsed.filesToWrite.length > 0) {
-        fileBackups = await writeManagedCredentialFiles(profile.directory, parsed.filesToWrite);
-      }
-
-      const nextProfile: AgentProfile = {
-        ...profile,
-        name: opts.name ? opts.name.slice(0, 80) : profile.name,
-        origin: opts.origin,
-        sourceHint: opts.sourceHint.slice(0, 256),
-        vaultSecretBacked: Boolean(parsed.vaultSecret),
-        authCredentialHint: parsed.credentialHint,
-        updatedAt: Date.now(),
-      };
-      this.#repo.write(() => this.#repo.saveAgentProfile(nextProfile, { emit: false }));
-      profile = nextProfile;
-    } catch (err) {
-      if (updatedExisting && previousProfileSnapshot) {
-        await restoreCredentialFiles(fileBackups);
-        this.#vault.setInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id, previousVaultSecret);
-        this.#repo.write(() => this.#repo.saveAgentProfile(previousProfileSnapshot, { emit: false }));
-      } else {
-        await this.#profiles.remove(profile.id, { emit: false }).catch(() => {});
-        await rm(profile.directory, { recursive: true, force: true }).catch(() => {});
-      }
-      throw err;
-    }
-
-    if (opts.skipProbe) {
-      this.#repo.emitProfilesUpdated();
-      return {
-        profile,
-        probe: { state: "unknown", account: profile.lastAccountSummary },
-        warnings: [...opts.warnings],
-        updatedExisting,
-      };
-    }
-
-    try {
-      const probe = await this.#profiles.probe(profile.id, opts.signal, { emit: false });
-      if (probe.state === "unauthenticated") {
-        // Definite rejection: roll back atomically so dead credentials never pollute profiles.
-        if (updatedExisting && previousProfileSnapshot) {
-          await restoreCredentialFiles(fileBackups);
-          this.#vault.setInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id, previousVaultSecret);
-          this.#repo.write(() => this.#repo.saveAgentProfile(previousProfileSnapshot, { emit: false }));
-        } else {
-          await this.#profiles.remove(profile.id, { emit: false }).catch(() => {});
+      opts.signal?.throwIfAborted();
+      const verifyTarget = () => {
+        lease.check();
+        if (!targetExisting) return;
+        const current = this.#profiles.get(profile.id);
+        if (
+          !current ||
+          current.importRecovery ||
+          current.configRevision !== profile.configRevision ||
+          current.updatedAt !== profile.updatedAt
+        )
+          throw conflict();
+        const { active, review } = this.#review(current, opts.source);
+        if (active || review.version !== opts.overwriteVersion) {
+          throw new ProfileError(
+            409,
+            "profile_changed",
+            "Review the current profile and its references before overwriting",
+          );
         }
+      };
+      verifyTarget();
+      const dir = this.#directory(prepared);
+      mkdirSync(dir, { mode: 0o700 });
+      staged = true;
+      stageImport(this.#repo, dir, profile, parsed, journal);
+      verifyTarget();
+      this.#repo.write(() => this.#repo.saveAgentProfile(prepared));
+      publishFiles(dir, prepared, journal.files);
+      const publish = () => this.#repo.saveAgentProfile(published);
+      if (profile.vaultSecretBacked || parsed.vaultSecret) {
+        this.#vault.publishWithSecrets(() => {
+          if (profile.vaultSecretBacked) {
+            const old = this.#vault.readInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id);
+            if (!old) throw conflict();
+            this.#vault.setInternalSecret(BACKUP_NAMESPACE, id, old);
+          }
+          this.#vault.setInternalSecret(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id, parsed.vaultSecret ?? null);
+          publish();
+        });
+      } else this.#repo.write(publish);
+      let probe: ProfileProbeResult = { state: "unknown", account: null };
+      if (!opts.skipProbe) {
+        try {
+          const deadline = AbortSignal.timeout(20_000);
+          probe = await this.#profiles.probe(
+            profile.id,
+            opts.signal ? AbortSignal.any([deadline, opts.signal]) : deadline,
+            { lease },
+          );
+        } catch (error) {
+          if (error instanceof ProfileError) throw error;
+          // A transport failure leaves the published operation available for review.
+        }
+      }
+      lease.check();
+      const current = this.#profiles.get(profile.id);
+      if (!current || current.configRevision !== published.configRevision) throw conflict();
+      if (probe.state === "unauthenticated") {
+        this.#restore(current);
         throw new ProfileError(
           422,
           "credential_invalid",
-          "Credential failed live verification (unauthenticated or revoked); changes were rolled back",
+          "Credential verification failed. The import was rolled back.",
         );
       }
-      if (probe.state === "unknown") {
-        opts.warnings.add("verify_deferred");
-      }
-      this.#repo.emitProfilesUpdated();
-      return {
-        profile: this.#repo.agentProfile(profile.id) ?? profile,
-        probe,
-        warnings: [...opts.warnings],
-        updatedExisting,
-      };
+      if (current.loginUnconfirmed) opts.warnings.add("verify_deferred");
+      return { profile: current, probe, warnings: [...opts.warnings], updatedExisting: Boolean(targetExisting) };
     } catch (err) {
+      const current = this.#profiles.get(profile.id);
+      if (current?.importRecovery?.id === id && current.importRecovery.phase === "prepared") {
+        try {
+          this.#restore(current);
+        } catch {
+          throw conflict();
+        }
+      } else if (staged && current?.importRecovery?.id !== id) this.#discard(prepared);
+      if (!targetExisting && !this.#profiles.get(profile.id)) {
+        // Do not recursively erase files a CLI or external editor added.
+        try {
+          rmdirSync(profile.directory);
+        } catch {
+          /* Retain any unexpected contents. */
+        }
+      }
       if (err instanceof ProfileError) throw err;
-      // Network/timeout error during probe: keep saved profile and signal deferred verification.
-      opts.warnings.add("verify_deferred");
-      this.#repo.emitProfilesUpdated();
-      return {
-        profile: this.#repo.agentProfile(profile.id) ?? profile,
-        probe: { state: "unknown", account: profile.lastAccountSummary },
-        warnings: [...opts.warnings],
-        updatedExisting,
-      };
+      throw new ProfileError(409, "import_failed", "Could not safely publish the account import");
+    } finally {
+      lease.release();
     }
   }
 

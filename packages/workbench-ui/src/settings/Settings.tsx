@@ -38,7 +38,6 @@ import { useUi } from "../state/ui-store.ts";
 import { ErrorBoundary } from "../ui/errors.tsx";
 import { KeepAlivePanels } from "../ui/KeepAlivePanels.tsx";
 import { SurfacePending } from "../ui/lazy-chunk.tsx";
-import { deviceHostKey } from "../workbench/device-selection.ts";
 import { SetSection } from "./controls.tsx";
 import { openCloudSignInDialog } from "./host/CloudSignInDialog.tsx";
 import {
@@ -51,7 +50,7 @@ import {
   searchSettings,
   visibleSettingPages,
 } from "./registry.ts";
-import { preloadSettingsCss, preloadSettingsPage, SettingsPage } from "./SettingsPages.tsx";
+import { preloadSettingsCss, preloadSettingsPage, SettingsPage, settingsHostKey } from "./SettingsPages.tsx";
 
 import { useNativeCliTools } from "./use-native-cli-tools.ts";
 
@@ -78,6 +77,7 @@ export function Settings() {
   const env = useDeviceEnvironment();
   const isRemoteOnly = isRemoteOnlyPlatform(api.platform);
   const hasSystemPermissions = Boolean(api.platform.systemPermissions);
+  const nightly = api.platform.distribution === "nightly";
   const rawPage = useUi((s) => s.settings);
   const settingsTarget = useUi((s) => s.settingsTarget);
   const dndUntil = useUi((s) => s.prefs.notifications.dndUntil);
@@ -88,7 +88,7 @@ export function Settings() {
   const cloudSyncLocked = cloudAcct.syncState === "locked" || cloudAcct.syncState === "error";
   const parsedPage: PageId = isSettingPageId(rawPage) ? rawPage : "general";
   const page: PageId =
-    isRemoteOnly && parsedPage === "peers"
+    (isRemoteOnly && parsedPage === "peers") || (!nightly && SETTING_PAGE_BY_ID[parsedPage].nightlyOnly)
       ? "host"
       : !hasSystemPermissions && parsedPage === "systemPermissions"
         ? "general"
@@ -99,6 +99,7 @@ export function Settings() {
   const executors = useHostTree((s) => s.executors);
   const veil = useRef<HTMLDivElement>(null);
   const rootScrollRef = useRef<HTMLDivElement>(null);
+  const listTrigger = useRef<HTMLElement | null>(null);
   const mainRef = useRef<HTMLDivElement>(null);
   const [readyPages, setReadyPages] = useState<ReadonlySet<PageId>>(() => new Set());
   const markPageReady = useCallback((p: PageId) => {
@@ -157,17 +158,16 @@ export function Settings() {
     if (prevSeatRef.current === seat) return;
     prevSeatRef.current = seat;
     if (seat === "dock") {
+      if (!rootRef.current) setQ("");
+      listTrigger.current = null;
       setRoot(false);
       setTitled(false);
     }
   }, [seat]);
   const [titled, setTitled] = useState(false);
   const [q, setQ] = useState("");
-  const [selectedHostKey, setSelectedHostKey] = useState(() => {
-    const active = api.activeKey();
-    return active?.startsWith("devices:") ? deviceHostKey(active) : "local";
-  });
-  const nativeCli = useNativeCliTools(selectedHostKey);
+  const [selectedHostKey, setSelectedHostKey] = useState(() => settingsHostKey(api.activeKey()));
+  const nativeCli = useNativeCliTools(selectedHostKey, page === "nativeCli");
   const { attention } = nativeCli;
   const cliBadge =
     attention > 0 ? (
@@ -181,31 +181,35 @@ export function Settings() {
       </span>
     ) : null;
   const [jump, setJump] = useState<{ page: PageId; key: string | undefined } | null>(null);
+  // A new entry can interrupt the exit transition before this instance unmounts.
+  const wasClosing = useRef(closing);
+  useLayoutEffect(() => {
+    const reopening = wasClosing.current && !closing;
+    wasClosing.current = closing;
+    if (!reopening) return;
+    listTrigger.current = null;
+    if (rootScrollRef.current) rootScrollRef.current.scrollTop = 0;
+    setRoot(seat === "push" && page === "general" && !settingsTarget);
+    setTitled(false);
+    setQ("");
+    setJump(null);
+  }, [closing, page, seat, settingsTarget]);
   const shortcuts = useUi((s) => s.prefs.shortcuts);
   const hideKeys = env.formFactor === "phone" && env.input.keyboardMode === "virtual";
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const isTouch = env.touchClient;
   const visiblePages = useMemo(
-    () => visibleSettingPages(hideKeys, { remoteOnly: isRemoteOnly, hasSystemPermissions }),
-    [hasSystemPermissions, hideKeys, isRemoteOnly],
+    () => visibleSettingPages(hideKeys, { remoteOnly: isRemoteOnly, hasSystemPermissions, nightly }),
+    [hasSystemPermissions, hideKeys, isRemoteOnly, nightly],
   );
   const pageOrder = useMemo(() => visiblePages.map((p) => p.id), [visiblePages]);
   const visibleNav = useMemo(
     () =>
       SETTING_GROUPS.map((g) => ({
         g: g.g,
-        items: g.pages
-          .filter((id) => {
-            const def = SETTING_PAGE_BY_ID[id];
-            return (
-              !(hideKeys && def.hideOnVirtualKb) &&
-              !(isRemoteOnly && def.hideOnRemoteOnly) &&
-              (!def.requiresSystemPermissions || hasSystemPermissions)
-            );
-          })
-          .map((id) => SETTING_PAGE_BY_ID[id]),
+        items: visiblePages.filter((p) => p.group === g.g),
       })).filter((g) => g.items.length > 0),
-    [hasSystemPermissions, hideKeys, isRemoteOnly],
+    [visiblePages],
   );
 
   const pageLabel = useCallback(
@@ -219,11 +223,14 @@ export function Settings() {
 
   const close = useCallback(() => api.ui.getState().set(() => ({ settings: null, settingsTarget: null })), [api.ui]);
   const go = useCallback(
-    (id: PageId, key?: string) => {
+    (id: PageId, key?: string, trigger?: HTMLElement) => {
+      // A pushed detail keeps its list, including the query and the exact hit used to open it.
+      if (seatRef.current === "push") {
+        if (rootRef.current) listTrigger.current = trigger ?? null;
+      } else setQ("");
       api.ui.getState().set(() => ({ settings: id, settingsTarget: null }));
       setRoot(false);
       setTitled(false);
-      setQ("");
       setJump({ page: id, key });
     },
     [api.ui],
@@ -248,11 +255,15 @@ export function Settings() {
   );
   useEffect(() => {
     const stage = mainRef.current;
-    if (!readyPages.has(displayPage)) return;
+    if (closing || (seat === "push" && root) || !readyPages.has(displayPage)) return;
     if (!jump || jump.page !== displayPage) return;
     const panel = stage?.querySelector<HTMLElement>(`[data-keep-alive-panel="${CSS.escape(displayPage)}"]`) ?? stage;
     const target = jump.key ? panel?.querySelector<HTMLElement>(`[data-setting="${CSS.escape(jump.key)}"]`) : null;
-    const element = target || panel?.querySelector<HTMLElement>("h1");
+    const element =
+      target ??
+      (tier === "mobile"
+        ? veil.current?.querySelector<HTMLButtonElement>(".set-back")
+        : panel?.querySelector<HTMLElement>("h1"));
     setJump((prev) => (prev === jump ? null : prev));
     if (target) {
       let ancestor: HTMLElement | null = target.parentElement;
@@ -283,32 +294,85 @@ export function Settings() {
       flashTimerRef.current = { timer, el: target };
     }
     element?.focus({ preventScroll: true });
-  }, [displayPage, jump, readyPages]);
+  }, [closing, displayPage, jump, readyPages, root, seat, tier]);
   useLayoutEffect(() => {
-    if (seat !== "push" || root) return;
-    const activeTab = tabsRef.current?.querySelector<HTMLButtonElement>(`[data-page="${page}"]`);
-    activeTab?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
-  }, [page, seat, root]);
+    const tabs = tabsRef.current;
+    if (closing || tier !== "medium-sheet" || root || !tabs) return;
+    const activeTab = tabs.querySelector<HTMLButtonElement>(`[data-page="${page}"]`);
+    if (!activeTab) return;
+    // The available width can change after the first layout, even within one tablet tier.
+    const reveal = () => {
+      const bounds = tabs.getBoundingClientRect();
+      const tab = activeTab.getBoundingClientRect();
+      if (tab.left < bounds.left || tab.right > bounds.right) {
+        activeTab.scrollIntoView?.({ inline: "center", block: "nearest", behavior: "instant" });
+      }
+    };
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(tabs);
+    observer.observe(activeTab);
+    return () => observer.disconnect();
+  }, [closing, page, tier, root]);
+  useLayoutEffect(() => {
+    const el = veil.current;
+    if (!el || closing) return;
+    const list = rootScrollRef.current;
+    // display:none reports zero scroll while the detail is on top. Read after showing the list.
+    if (seat === "push" && root && list) setTitled(list.scrollTop > (tier === "mobile" ? 18 : 36));
+    if (seat === "push" && root && list && listTrigger.current) {
+      const trigger = listTrigger.current;
+      listTrigger.current = null;
+      if (list.contains(trigger)) {
+        trigger.focus({ preventScroll: true });
+        const bounds = list.getBoundingClientRect();
+        const row = trigger.getBoundingClientRect();
+        const top = list.querySelector(".set-root-search")?.getBoundingClientRect().bottom ?? bounds.top;
+        if (row.top < Math.max(bounds.top, top) || row.bottom > bounds.bottom) {
+          trigger.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+        }
+        if (document.activeElement === trigger) return;
+      }
+    }
+    // The phone removes tablet tabs and visually clips the page heading.
+    const active = document.activeElement;
+    const clippedTitle = tier === "mobile" && active?.matches(".set-page h1");
+    if (active && el.contains(active) && !active.closest("[inert]") && !clippedTitle) return;
+    const listTarget = list?.scrollTop ? "[data-act=set-close]" : ".set-root-title";
+    const target = seat === "dock" ? ".set-main h1" : root ? listTarget : ".set-back";
+    (el.querySelector<HTMLElement>(target) ?? el.querySelector<HTMLElement>(".set-nav [aria-current=true]"))?.focus({
+      preventScroll: true,
+    });
+    if (!el.contains(document.activeElement)) {
+      el.querySelector<HTMLButtonElement>("[data-act=set-close]")?.focus({ preventScroll: true });
+    }
+  }, [closing, seat, root, tier]);
+  useLayoutEffect(() => {
+    if (closing || seat !== "dock" || typeof ResizeObserver === "undefined") return;
+    const list = veil.current?.querySelector<HTMLElement>(".set-nav-b");
+    if (!list) return;
+    // A shorter sidebar can leave the focused row behind the fixed footer.
+    const observer = new ResizeObserver(() => {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !list.contains(active)) return;
+      const row = active.getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      if (row.bottom > bounds.bottom || row.top < bounds.top) {
+        active.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+      }
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [closing, seat]);
   useEffect(() => {
     const el = veil.current;
-    if (!el) return;
-    const ret = document.activeElement as HTMLElement | null;
-    const openedDest = api.ui.getState().dest;
-    (
-      (seatRef.current === "push" && rootRef.current
-        ? el.querySelector<HTMLElement>(".set-root-title")
-        : el.querySelector<HTMLElement>(".set-main h1")) ??
-      el.querySelector<HTMLElement>(".set-nav [aria-current=true]")
-    )?.focus?.({ preventScroll: true });
-    const returnToList = () => {
-      setRoot(true);
-      setTitled((rootScrollRef.current?.scrollTop ?? 0) > (veil.current?.closest('[data-tier="mobile"]') ? 18 : 36));
-    };
+    if (!el || closing) return;
     const onSettingsBack = (e: Event) => {
       if (e.defaultPrevented) return;
       if (seatRef.current === "push" && !rootRef.current) {
         e.preventDefault();
-        returnToList();
+        setRoot(true);
       }
     };
     const key = (e: KeyboardEvent) => {
@@ -316,7 +380,7 @@ export function Settings() {
       if (e.key === "Escape") {
         e.preventDefault();
         if (seatRef.current === "push" && !rootRef.current) {
-          returnToList();
+          setRoot(true);
         } else {
           close();
         }
@@ -341,17 +405,8 @@ export function Settings() {
     return () => {
       removeEventListener("keydown", key);
       window.removeEventListener("ramulus:settings-back", onSettingsBack);
-      const active = document.activeElement;
-      if (
-        ret &&
-        document.contains(ret) &&
-        api.ui.getState().dest === openedDest &&
-        (!active || active === document.body || el.contains(active))
-      ) {
-        ret.focus({ preventScroll: true });
-      }
     };
-  }, [api.overlays, api.ui, close]);
+  }, [api.overlays, close, closing]);
   const needle = q.trim().toLowerCase();
   const hits: SettingSearchHit[] = useMemo(
     () =>
@@ -362,12 +417,25 @@ export function Settings() {
             isTouch,
             remoteOnly: isRemoteOnly,
             hasSystemPermissions,
+            nightly,
             platform: api.platform.kind,
             executors,
             shortcuts,
           })
         : [],
-    [api.platform.kind, executors, hasSystemPermissions, hideKeys, isRemoteOnly, needle, q, shortcuts, t, isTouch],
+    [
+      api.platform.kind,
+      executors,
+      hasSystemPermissions,
+      hideKeys,
+      isRemoteOnly,
+      nightly,
+      needle,
+      q,
+      shortcuts,
+      t,
+      isTouch,
+    ],
   );
 
   // Desktop dock pins "account" at the top as a profile card and "about" in a dedicated footer
@@ -443,7 +511,7 @@ export function Settings() {
             setQ("");
           } else if (e.key === "Enter" && hits[0]) {
             e.preventDefault();
-            go(hits[0].page, hits[0].target);
+            go(hits[0].page, hits[0].target, e.currentTarget);
           } else if (e.key === "ArrowDown" && hits.length) {
             const activeStage = seat === "push" ? ".set-root" : ".set-main";
             veil.current?.querySelector<HTMLButtonElement>(`${activeStage} .set-row.hit`)?.focus();
@@ -488,7 +556,7 @@ export function Settings() {
                     key={hit.id}
                     type="button"
                     className="set-row hit"
-                    onClick={() => go(hit.page, hit.target)}
+                    onClick={(e) => go(hit.page, hit.target, e.currentTarget)}
                     onKeyDown={onHitKeyDown}
                   >
                     <span className="rt">
@@ -799,7 +867,7 @@ export function Settings() {
                       className="set-root-row set-root-acct-btn"
                       onPointerEnter={() => preloadSettingsPage("account")}
                       onFocus={() => preloadSettingsPage("account")}
-                      onClick={() => go("account")}
+                      onClick={(e) => go("account", undefined, e.currentTarget)}
                     >
                       <span className={`set-nav-acct-av is-lg${cloudUser ? " is-signed-in" : ""}`} aria-hidden="true">
                         {cloudUser?.avatarUrl ? (
@@ -848,7 +916,7 @@ export function Settings() {
                               className="set-root-row"
                               onPointerEnter={() => preloadSettingsPage(item.id)}
                               onFocus={() => preloadSettingsPage(item.id)}
-                              onClick={() => go(item.id)}
+                              onClick={(e) => go(item.id, undefined, e.currentTarget)}
                             >
                               <span className="set-root-ic" data-group={g.g}>
                                 <Icon name={isNotifyDnd ? "bellOff" : item.icon} />

@@ -1,6 +1,8 @@
 import "./companion-dest-styles.ts";
+import { newCommandId } from "@ramulus/client";
 import { memoryPreferenceSection, normalizeMemoryPath, renderDefaultMemoryMd } from "@ramulus/companion";
 import type {
+  AttachmentRef,
   CompanionMemoryFileContent,
   CompanionMemoryRun,
   CompanionMemoryTopicFile,
@@ -21,6 +23,7 @@ import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { WizardFooter, WizardSection, WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { sameCompanionRef, useCompanionActions, useCompanionMemory, useCompanionsDirectory } from "./use-companion.ts";
+import { type MemoryEntry, useMemoryEntries } from "./use-memory-entries.ts";
 
 type Memory = ReturnType<typeof useCompanionMemory>;
 
@@ -159,6 +162,179 @@ function WriteMemoryDialog({
   );
 }
 
+/** Selection stays local. Once submitted the chat outbox owns the entire
+ * message, including retries and receipt checks after an interrupted connection. */
+function SendFiles({ companion, online }: { companion: CompanionSummary; online: boolean }) {
+  const api = useShell();
+  const t = useT();
+  const { setView } = useCompanionActions();
+  const [pending, setPending] = useState<{ id: string; file: File }[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const locked = useRef(false);
+  const { companionId, name, status } = companion;
+  const available =
+    online &&
+    status === "active" &&
+    Boolean(api.host.client.companion?.uploadAttachment && api.host.sendCompanionOutbox);
+  const tooMany = pending.length > 16;
+  const stage = (selected: FileList | null) => {
+    if (locked.current || !selected?.length) return;
+    const added = Array.from(selected, (file) => ({ id: newId("pending"), file }));
+    setPending((items) => [...items, ...added]);
+    setResult(null);
+  };
+  const send = async () => {
+    const client = api.host.client.companion;
+    if (locked.current || !pending.length || tooMany || !available || !client || !api.host.sendCompanionOutbox) return;
+    locked.current = true;
+    setSending(true);
+    const files = pending.map((item) => item.file);
+    const commandId = newCommandId();
+    const uploaded: AttachmentRef[] = [];
+    try {
+      const item = await api.host.sendCompanionOutbox(
+        companionId,
+        { text: files.map((file) => file.name).join(", "), mode: "queue" },
+        commandId,
+        {
+          files,
+          async prepare() {
+            for (const file of files.slice(uploaded.length)) {
+              const ref = await client.uploadAttachment(companionId, {
+                data: file,
+                name: file.name || "file",
+                mime: file.type || "application/octet-stream",
+                kind: file.type.startsWith("image/") ? "image" : "file",
+              });
+              uploaded.push(ref);
+            }
+            return uploaded;
+          },
+        },
+      );
+      setPending([]);
+      setResult(
+        item.status === "accepted"
+          ? t("companion.memory.sentFiles", { name })
+          : item.errorCode === "attachment_upload"
+            ? t("companion.err.uploadFailed")
+            : t(`companion.outbox.${item.status}`),
+      );
+    } catch (err) {
+      // Preserve the selection if the outbox never took ownership. Otherwise
+      // keep recovery in the chat so a second send cannot duplicate it.
+      const queued = api.host.getState().companionOutbox?.[companionId]?.some((item) => item.commandId === commandId);
+      if (queued) setPending([]);
+      setResult(formatUserError(err, t));
+    } finally {
+      setSending(false);
+      locked.current = false;
+    }
+  };
+  return (
+    <section aria-label={t("companion.memory.sendFiles")} className="companion-memory-list" aria-busy={sending}>
+      <input
+        ref={input}
+        type="file"
+        multiple
+        hidden
+        disabled={sending}
+        onChange={(event) => {
+          stage(event.target.files);
+          event.target.value = "";
+        }}
+      />
+      <button
+        type="button"
+        aria-label={t("comp.attachFiles")}
+        disabled={sending}
+        onClick={() => input.current?.click()}
+        className={`companion-dropzone${dragging ? " is-drag" : ""}`}
+        onDragOver={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!sending) setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setDragging(false);
+          stage(event.dataTransfer.files);
+        }}
+      >
+        <span className="companion-dropzone-copy" style={{ textAlign: "start", overflowWrap: "anywhere" }}>
+          <b>{t("companion.memory.sendFiles")}</b>
+          <span className="muted">{t("companion.memory.recipient", { name })}</span>
+        </span>
+        <span className="btn sm">
+          <Icon name="importData" cls="xs" />
+          {t("comp.attachFiles")}
+        </span>
+      </button>
+      {pending.length ? (
+        <div className="companion-memory-entry">
+          {pending.map(({ id, file }) => (
+            <div key={id} className="companion-memory-entry-top">
+              <span>{file.name}</span>
+              <button
+                type="button"
+                className="ibtn sm"
+                disabled={sending}
+                aria-label={`${t("composer.materialRemove")} · ${file.name}`}
+                onClick={() => setPending((items) => items.filter((item) => item.id !== id))}
+              >
+                <Icon name="x" cls="xs" />
+              </button>
+            </div>
+          ))}
+          {tooMany || !available ? (
+            <span role="alert">
+              {tooMany
+                ? t("companion.memory.fileLimit")
+                : status !== "active"
+                  ? t(`companion.status.${status}`)
+                  : t("companion.actionRequiresHost")}
+            </span>
+          ) : null}
+          <div className="companion-page-head-acts">
+            <button
+              type="button"
+              className="btn sm ghost"
+              disabled={sending}
+              onClick={() => {
+                setPending([]);
+                setResult(null);
+              }}
+            >
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={!available || sending || tooMany}
+              onClick={() => void send()}
+            >
+              {t(sending ? "companion.outbox.sending" : "common.send")}
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {result ? (
+        <div role="status" className="companion-memory-entry-top">
+          <span>{result}</span>
+          <button type="button" className="btn sm" onClick={() => setView("talk", { companionId })}>
+            {t("companion.panel.openInTalk")}
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 export interface CompanionWorkspaceMemoryViewProps {
   companionRef?: CompanionRef | null;
 }
@@ -182,15 +358,13 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
   const locale = useLocale();
   const conn = useConnectionOverview();
   const { companionId } = companion;
-  const { exec, openFile, openPanel } = useCompanionActions();
+  const { openFile, openPanel } = useCompanionActions();
   const memory = useCompanionMemory(companion);
   const { overview, files, snapshots, loading, error, refresh } = memory;
   const [archived, setArchived] = useState(false);
   const [filterText, setFilterText] = useState("");
-  const [draggingInbox, setDraggingInbox] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const inboxInputRef = useRef<HTMLInputElement>(null);
   const hidden = useTabHidden();
   const editorRead = useRef<AbortController | null>(null);
 
@@ -200,11 +374,9 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
   }, [hidden]);
 
   const q = filterText.trim().toLowerCase();
-  const visibleFiles = files.filter(
-    (file) =>
-      (file.tier === "archive") === archived &&
-      (!q || `${file.relPath} ${file.topic} ${file.title} ${file.summary}`.toLowerCase().includes(q)),
-  );
+  const { entries, reading, incomplete } = useMemoryEntries(memory, archived, q);
+  const monthLabel = (file: CompanionMemoryTopicFile) =>
+    formatDate(new Date(`${file.topic}-01T00:00:00`), locale, { year: "numeric", month: "long" }) || file.topic;
   const disabled = !conn.online || busy || !overview || loading || Boolean(error);
 
   const openEditor = async (file?: CompanionMemoryTopicFile, core = file?.tier === "hot") => {
@@ -259,26 +431,55 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
     }
   };
 
-  const forget = async (file: CompanionMemoryTopicFile) => {
-    if (
-      await api.overlays.confirm({
-        title: t("companion.memory.deleteConfirm", { title: file.title }),
-        body: t("companion.memory.deleteBody"),
-        ok: t("companion.memory.forget"),
-        danger: true,
-      })
-    ) {
-      await run(() => memory.deleteMemory(file.relPath));
-    }
+  const forget = async ({ file, target, title, summary, monthCount }: MemoryEntry) => {
+    if (!target || disabled) return;
+    const ok = await api.overlays.confirm({
+      title: t("companion.memory.deleteConfirm", { title }),
+      body: monthCount ? (
+        <div className="companion-memory-list" style={{ overflowWrap: "anywhere" }}>
+          {summary && <span>{summary}</span>}
+          <span>{t("companion.memory.forgetEntry", { month: monthLabel(file), count: monthCount })}</span>
+        </div>
+      ) : (
+        t("companion.memory.deleteBody")
+      ),
+      ok: t("companion.memory.forget"),
+      danger: true,
+      focusCancel: true,
+    });
+    if (!ok) return;
+    await run(async () => {
+      let deletedRunId: string | undefined;
+      const failure = await memory.deleteMemory(target, (id) => {
+        deletedRunId = id;
+      });
+      if (failure) {
+        if (monthCount) void refresh();
+        return failure;
+      }
+      const runId = deletedRunId;
+      const state = api.host.getState();
+      const snapshot =
+        state.companionMemoryRuns?.[companionId]?.find((item) => item.runId === runId) ??
+        state.companionHotMemory?.[companionId]?.overview?.recentRuns.find((item) => item.runId === runId) ??
+        (monthCount && runId ? { runId, changedFiles: [file.relPath] } : null);
+      api.overlays.toast(t("companion.memory.deleted"), {
+        kind: "ok",
+        ...(snapshot
+          ? { action: { label: t("common.undo"), run: () => void restore(snapshot, monthCount ? title : undefined) } }
+          : {}),
+      });
+      return null;
+    });
   };
 
-  const showActions = (anchor: HTMLElement, file: CompanionMemoryTopicFile) => {
+  const showActions = (anchor: HTMLElement, { file, line }: MemoryEntry) => {
     const items: MenuItem[] = [
       {
         label: t("context.drawer.openFile"),
         icon: "file",
         sub: file.relPath,
-        run: () => openFile(file.relPath, { companionId }),
+        run: () => openFile(file.relPath, { companionId, ...(line ? { line } : {}) }),
       },
     ];
     if (file.tier === "warm") {
@@ -300,59 +501,25 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
     api.overlays.menu(anchor, items, { align: "end" });
   };
 
-  const restore = async (snapshot: CompanionMemoryRun) => {
+  const restore = async (
+    snapshot: Pick<CompanionMemoryRun, "runId" | "changedFiles" | "restoreScope">,
+    entryTitle?: string,
+  ) => {
+    const files = formatList(snapshot.changedFiles, locale);
     if (
       await api.overlays.confirm({
         title: t("companion.memory.restoreConfirm"),
-        body: t("companion.memory.restoreBody", { files: formatList(snapshot.changedFiles, locale) }),
+        body: entryTitle
+          ? t("companion.memory.restoreEntry", { title: entryTitle, files })
+          : snapshot.restoreScope === "archive_entry"
+            ? t("companion.memory.restoreSingle", { files })
+            : t("companion.memory.restoreBody", { files }),
         ok: t("companion.memory.compact.rollback"),
-        danger: true,
+        danger: !entryTitle && snapshot.restoreScope !== "archive_entry",
+        focusCancel: true,
       })
     ) {
       await run(() => memory.rollbackMemoryRun(snapshot.runId));
-    }
-  };
-
-  const handleUploadInbox = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0 || !companionId) return;
-    setErrorMsg(null);
-    const companionUploadFn = api.host.client.companion?.uploadAttachment;
-    const targetWs = (api.host.getState().workspaces ?? [])[0]?.id ?? "";
-    const wsUploadFn = api.host.client.uploadAttachment;
-    if (!companionUploadFn && (!wsUploadFn || !targetWs)) {
-      setErrorMsg(t("companion.actionRequiresHost"));
-      return;
-    }
-    try {
-      const uploaded = [];
-      for (const file of Array.from(fileList)) {
-        const isImg = file.type.startsWith("image/");
-        const payload = {
-          data: file,
-          name: file.name || "file",
-          mime: file.type || "application/octet-stream",
-          kind: isImg ? ("image" as const) : ("file" as const),
-        };
-        const ref = companionUploadFn
-          ? await companionUploadFn(companionId, payload)
-          : wsUploadFn
-            ? await wsUploadFn(targetWs, payload)
-            : undefined;
-        if (ref) uploaded.push(ref);
-      }
-      if (uploaded.length > 0) {
-        const res = await exec("companion.send", {
-          companionId,
-          text: uploaded.map((a) => a.name).join(", "),
-          attachments: uploaded,
-          mode: "queue",
-        });
-        if (res.error) setErrorMsg(res.error);
-      }
-    } catch (err) {
-      setErrorMsg(formatUserError(err, t));
-    } finally {
-      if (inboxInputRef.current) inboxInputRef.current.value = "";
     }
   };
 
@@ -407,14 +574,18 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
 
         <section className="companion-card" aria-label={t("companion.memory")} aria-busy={busy || loading}>
           <div className="companion-section-head">
-            <fieldset className="seg" aria-label={t("companion.memory")}>
-              <button type="button" aria-pressed={!archived} onClick={() => setArchived(false)}>
-                {t("companion.memory.current")}
-              </button>
-              <button type="button" aria-pressed={archived} onClick={() => setArchived(true)}>
-                {t("companion.memory.tier.archive")}
-              </button>
-            </fieldset>
+            {q ? (
+              <b>{t("companion.memory.searchAll")}</b>
+            ) : (
+              <fieldset className="seg" aria-label={t("companion.memory")}>
+                <button type="button" aria-pressed={!archived} onClick={() => setArchived(false)}>
+                  {t("companion.memory.current")}
+                </button>
+                <button type="button" aria-pressed={archived} onClick={() => setArchived(true)}>
+                  {t("companion.memory.tier.archive")}
+                </button>
+              </fieldset>
+            )}
             <input
               type="search"
               className="input companion-memory-search"
@@ -424,82 +595,106 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
               onChange={(e) => setFilterText(e.target.value)}
             />
           </div>
-          {loading && !overview ? (
-            <SurfacePending variant="lines" labelKey="file.loading" />
-          ) : visibleFiles.length === 0 ? (
-            overview ? (
+          {incomplete ? (
+            <div className="notice err" role="alert">
+              <span>{t("companion.memory.partial")}</span>
+              <button type="button" className="btn xs ghost" disabled={loading} onClick={() => void refresh()}>
+                {t("common.retry")}
+              </button>
+            </div>
+          ) : null}
+          {reading || (loading && !overview) ? <SurfacePending variant="lines" labelKey="file.loading" /> : null}
+          {!entries.length ? (
+            overview && !reading && !incomplete ? (
               <div className="empty-note">
-                {t(q || archived ? "companion.search.noMatches" : "companion.memory.emptyBody")}
+                {t(
+                  q
+                    ? "companion.memory.noResults"
+                    : archived
+                      ? "companion.memory.noArchive"
+                      : "companion.memory.emptyBody",
+                )}
               </div>
             ) : null
           ) : (
             <div className="companion-memory-list">
-              {visibleFiles.map((file) => (
-                <article
-                  key={file.relPath}
-                  aria-label={file.title}
-                  className={`companion-memory-entry${file.pinned ? " is-pinned" : ""}`}
-                >
-                  <div className="companion-memory-entry-top">
-                    <div className="companion-memory-badges">
-                      {file.secretWarning ? <Icon name="shield" cls="xs" /> : null}
-                      <b>{file.title}</b>
-                      {file.pinned ? <span className="tag">{t("companion.memory.pinned")}</span> : null}
-                      {file.expires ? (
-                        <span className="tag">
-                          {t("companion.memory.expires", {
-                            date: formatDate(new Date(`${file.expires}T00:00:00`), locale),
-                          })}
-                        </span>
-                      ) : null}
+              {entries.map((entry) => {
+                const { file, title, summary, target, line } = entry;
+                return (
+                  <article
+                    key={target ?? file.relPath + (line ?? "")}
+                    aria-label={title}
+                    className={`companion-memory-entry${file.pinned ? " is-pinned" : ""}`}
+                  >
+                    <div className="companion-memory-entry-top">
+                      <div className="companion-memory-badges">
+                        {file.secretWarning ? <Icon name="shield" cls="xs" /> : null}
+                        <b>{title}</b>
+                        {file.tier === "archive" && entry.monthCount ? (
+                          <span className="tag">
+                            {t("companion.memory.archivedMonth", { month: monthLabel(file) })}
+                          </span>
+                        ) : null}
+                        {file.pinned ? <span className="tag">{t("companion.memory.pinned")}</span> : null}
+                        {file.expires ? (
+                          <span className="tag">
+                            {t("companion.memory.expires", {
+                              date: formatDate(new Date(`${file.expires}T00:00:00`), locale),
+                            })}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="companion-page-head-acts">
+                        {file.tier !== "archive" ? (
+                          <button
+                            type="button"
+                            className="btn xs ghost"
+                            disabled={disabled}
+                            onClick={() => void openEditor(file)}
+                          >
+                            {t("common.edit")}
+                          </button>
+                        ) : null}
+                        {target ? (
+                          <button
+                            type="button"
+                            className="btn xs ghost"
+                            disabled={disabled}
+                            onClick={() => void forget(entry)}
+                          >
+                            {t("companion.memory.forget")}
+                          </button>
+                        ) : null}
+                        {file.tier === "warm" ? (
+                          <button
+                            type="button"
+                            className="ibtn sm"
+                            aria-label={t("common.more")}
+                            data-tip={t("common.more")}
+                            onClick={(event) => showActions(event.currentTarget, entry)}
+                          >
+                            <Icon name="more" cls="xs" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ibtn sm"
+                            aria-label={t("context.drawer.openFile")}
+                            data-tip={t("context.drawer.openFile")}
+                            onClick={() => openFile(file.relPath, { companionId, ...(line ? { line } : {}) })}
+                          >
+                            <Icon name="file" cls="xs" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="companion-page-head-acts">
-                      {file.tier !== "archive" ? (
-                        <button
-                          type="button"
-                          className="btn xs ghost"
-                          disabled={disabled}
-                          onClick={() => void openEditor(file)}
-                        >
-                          {t("common.edit")}
-                        </button>
-                      ) : null}
-                      {file.tier !== "hot" ? (
-                        <button
-                          type="button"
-                          className="btn xs ghost"
-                          disabled={disabled}
-                          onClick={() => void forget(file)}
-                        >
-                          {t("companion.memory.forget")}
-                        </button>
-                      ) : null}
-                      {file.tier === "warm" ? (
-                        <button
-                          type="button"
-                          className="ibtn sm"
-                          aria-label={t("common.more")}
-                          data-tip={t("common.more")}
-                          onClick={(event) => showActions(event.currentTarget, file)}
-                        >
-                          <Icon name="more" cls="xs" />
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="ibtn sm"
-                          aria-label={t("context.drawer.openFile")}
-                          data-tip={t("context.drawer.openFile")}
-                          onClick={() => openFile(file.relPath, { companionId })}
-                        >
-                          <Icon name="file" cls="xs" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {file.summary ? <p>{file.summary}</p> : null}
-                </article>
-              ))}
+                    {summary ? <p>{summary}</p> : null}
+                    {file.tier === "archive" && !target && !reading && !file.secretWarning ? (
+                      <span className="muted">{t("companion.memory.archiveReadOnly")}</span>
+                    ) : null}
+                  </article>
+                );
+              })}
             </div>
           )}
         </section>
@@ -510,7 +705,11 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
               <div key={snapshot.runId} className="companion-memory-entry-top">
                 <div className="companion-memory-version">
                   <b>{formatDateTime(snapshot.createdAt, locale)}</b>
-                  <span className="muted">{formatList(snapshot.changedFiles, locale)}</span>
+                  <span className="muted">
+                    {snapshot.restoreScope === "archive_entry"
+                      ? t("companion.memory.singleNote")
+                      : formatList(snapshot.changedFiles, locale)}
+                  </span>
                 </div>
                 <button type="button" className="btn xs" disabled={disabled} onClick={() => void restore(snapshot)}>
                   <Icon name="undo" cls="xs" />
@@ -602,39 +801,7 @@ function MemoryPage({ companion }: { companion: CompanionSummary }) {
             </div>
           </div>
 
-          <label
-            className={`companion-dropzone${draggingInbox ? " is-drag" : ""}`}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDraggingInbox(true);
-            }}
-            onDragLeave={() => setDraggingInbox(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDraggingInbox(false);
-              void handleUploadInbox(e.dataTransfer.files);
-            }}
-          >
-            <div>
-              <b>inbox/</b>
-              <div className="muted" style={{ fontSize: "var(--text-caption)" }}>
-                {t("comp.attachFiles")}
-              </div>
-            </div>
-            <div>
-              <input
-                ref={inboxInputRef}
-                type="file"
-                multiple
-                hidden
-                onChange={(e) => void handleUploadInbox(e.target.files)}
-              />
-              <span className="btn sm">
-                <Icon name="importData" cls="xs" />
-                <span>{t("comp.attachFiles")}</span>
-              </span>
-            </div>
-          </label>
+          <SendFiles companion={companion} online={conn.online} />
         </Disclosure>
       </div>
     </div>

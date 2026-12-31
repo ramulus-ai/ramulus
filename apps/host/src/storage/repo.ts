@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 // Durable state and the event log. Every state change and the event describing it commit in
 // one transaction; subscribers are notified after the commit.
 import {
@@ -73,6 +74,7 @@ import {
   type StreamDelta,
   sanitizeAutoResumeSettings,
   sanitizeHostWorktreeDiscoverySettings,
+  splitHostScope,
   type Turn,
   type TurnUsage,
   toCompanionSummary,
@@ -85,8 +87,11 @@ import {
   type WorktreeDiscoveryStreamEvent,
   type WorktreeOperation,
 } from "@ramulus/core";
+import { projectAccountTurn } from "../application/agents/turn-projection.ts";
+import { COMPANION_DELIVERIES_KEPT, COMPANION_DELIVERY_KEY } from "../application/companion/delivery.ts";
 import type {
   AgentRuntimeStore,
+  ClearedBindingLaunch,
   CommandStore,
   CompanionDelegationDirection,
   CompanionMessagesDelta,
@@ -95,14 +100,28 @@ import type {
   CompanionPublishOpRecord,
   ExecutorEventStore,
   NativeAppliedRecord,
+  SkillRevision,
   WorkspaceDetails,
 } from "../application/ports.ts";
+import { newId } from "../util/ids.ts";
 import type { Db } from "./db.ts";
 import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeParseStoredRows } from "./safe-json.ts";
 
 const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
 const HOST_PERMISSION_SETTINGS_KV_KEY = "host.permission_settings";
 const HOST_WORKTREE_DISCOVERY_KV_KEY = "host.worktree_discovery";
+const PROFILE_IMPORT_STAGE = "profile.import.stage.";
+// Only ordinary commands that share the legacy management ID format need a tag.
+const ORDINARY_RECEIPT_KEY = "receipt.command.";
+const ASSIGNMENT_ORIGIN_KEY = "companion.assignmentOrigin.";
+type AssignmentOrigin = { companionId: string; turnId: string };
+type StoredAssignmentOrigin = { coordinationId: string; origin: AssignmentOrigin | null };
+
+function combineOrigins(previous: AssignmentOrigin | null | undefined, next: AssignmentOrigin) {
+  return previous === undefined || (previous?.companionId === next.companionId && previous.turnId === next.turnId)
+    ? next
+    : null;
+}
 
 // Host-authoritative policy (`autoResume`) and device-local UI/hardware/notification keys must never
 // persist into cross-device portable `user_preferences`, even if submitted by an older client.
@@ -298,7 +317,12 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   private historyHook: HistoryIndexerHook | null = null;
   private vaultEnricher: ((credentials: HostCredential[]) => HostCredential[]) | null = null;
   private corruptRowReporter: CorruptRowReporter | null = null;
-  private pending: { events: NewEvent[]; afterCommit: (() => void)[] } | null = null;
+  private pending: {
+    events: NewEvent[];
+    beforeCommit: (() => void)[];
+    afterCommit: (() => void)[];
+    rollback: (() => void)[];
+  } | null = null;
   private publishQueue: Array<HostEvent | EphemeralEvent> = [];
   private publishHead = 0;
   private drainingPublish = false;
@@ -368,13 +392,19 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
    */
   write<T>(fn: () => T): T {
     if (this.pending) return fn();
-    const pending = { events: [] as NewEvent[], afterCommit: [] as (() => void)[] };
+    const pending = {
+      events: [] as NewEvent[],
+      beforeCommit: [] as (() => void)[],
+      afterCommit: [] as (() => void)[],
+      rollback: [] as (() => void)[],
+    };
     this.pending = pending;
     let committed: HostEvent[] = [];
     let result: T;
     try {
       result = this.db.transaction(() => {
         const r = fn();
+        for (const prepare of pending.beforeCommit) prepare();
         const insert = this.db.stmt<[string]>("INSERT INTO events (data) VALUES (?)");
         const updateAgentSeq = this.db.stmt<[number, string]>("UPDATE agents SET last_seq = ? WHERE id = ?");
         const latestAgentSeq = new Map<string, number>();
@@ -397,6 +427,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       this.cachedLibrary = null;
       this.cachedLibraryById = null;
       this.cachedLibrarySettings = null;
+      for (const undo of pending.rollback.reverse()) undo();
       throw error;
     } finally {
       this.pending = null;
@@ -425,7 +456,18 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return result;
   }
 
+  /** Finish synchronous file preparations once, after every nested write. A failure rolls back the outer write. */
+  beforeCommit(fn: () => void) {
+    if (!this.pending) throw new Error("beforeCommit outside of Repo.write");
+    this.pending.beforeCommit.push(fn);
+  }
+
   /** Installs in-memory state or schedules work once the enclosing write has committed. */
+  afterRollback(fn: () => void) {
+    if (!this.pending) throw new Error("afterRollback outside of Repo.write");
+    this.pending.rollback.push(fn);
+  }
+
   afterCommit(fn: () => void) {
     if (!this.pending) throw new Error("afterCommit outside of Repo.write");
     this.pending.afterCommit.push(fn);
@@ -503,7 +545,22 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<LibraryEntry>(row, "library_entries");
   }
 
+  skillHistory?: {
+    capture: (entry: LibraryEntry) => SkillRevision | null;
+    available: (revision: SkillRevision) => boolean;
+  };
+
   saveLibraryEntry(entry: LibraryEntry) {
+    // A target or label edit cannot adopt unrelated changes in the on-disk copy.
+    // Reuse the last immutable snapshot only if both resource and provenance agree.
+    const previous = entry.resource.kind === "skill" ? this.libraryEntry(entry.id) : null;
+    const prior =
+      previous &&
+      isDeepStrictEqual(previous.resource, entry.resource) &&
+      isDeepStrictEqual(previous.origin, entry.origin)
+        ? this.skillRevision(entry.id, previous.revision)
+        : null;
+    const history = entry.resource.kind === "skill" ? (prior ?? this.skillHistory?.capture(entry)) : null;
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entries (id, created_at, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -511,7 +568,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       .run(entry.id, entry.createdAt, JSON.stringify(entry));
     this.cachedLibrary = null;
     this.cachedLibraryById = null;
-    this.saveLibraryEntryRevision(entry.id, entry.revision, entry.resource);
+    this.saveLibraryEntryRevision(entry.id, entry.revision, entry.resource, history);
     this.emit({ type: "library.upserted", entry });
   }
 
@@ -523,11 +580,32 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     this.emit({ type: "library.removed", entryId: id });
   }
 
-  libraryEntryRevision(entryId: string, revision: number): LibraryResource | null {
+  private archivedRevision(entryId: string, revision: number) {
     const row = this.db
       .stmt<[string, number], DataRow>("SELECT data FROM library_entry_revisions WHERE entry_id = ? AND revision = ?")
       .get(entryId, revision);
-    return this.parseRow<LibraryResource>(row, "library_entry_revisions");
+    return this.parseRow<LibraryResource & { __skillRevision?: SkillRevision }>(row, "library_entry_revisions");
+  }
+
+  skillRevision(entryId: string, revision: number) {
+    return this.archivedRevision(entryId, revision)?.__skillRevision ?? null;
+  }
+
+  /** Count all retained revisions, including pins and older resources, without loading file trees. */
+  skillHistoryReferences() {
+    return this.db
+      .stmt<[], { digest: string; refs: number }>(
+        `SELECT json_extract(data, '$.__skillRevision.digest') AS digest, count(*) AS refs
+         FROM library_entry_revisions WHERE digest IS NOT NULL GROUP BY digest`,
+      )
+      .all();
+  }
+
+  libraryEntryRevision(entryId: string, revision: number): LibraryResource | null {
+    const archived = this.archivedRevision(entryId, revision);
+    if (!archived) return null;
+    const { __skillRevision: _private, ...resource } = archived;
+    return resource;
   }
 
   listLibraryEntryRevisions(entryId: string): LibraryRevisionItem[] {
@@ -537,19 +615,40 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       )
       .all(entryId);
     const out: LibraryRevisionItem[] = [];
+    const checked = new Map<string, boolean>();
+    const available = (ref: SkillRevision) => {
+      const known = checked.get(ref.digest);
+      if (known !== undefined) return known;
+      const result = !!this.skillHistory?.available(ref);
+      checked.set(ref.digest, result);
+      return result;
+    };
     for (const row of rows) {
-      const resource = this.parseJson<LibraryResource>(row.data, "library_entry_revisions");
-      if (resource) out.push({ revision: row.revision, resource });
+      const archived = this.parseJson<LibraryResource & { __skillRevision?: SkillRevision }>(
+        row.data,
+        "library_entry_revisions",
+      );
+      if (!archived) continue;
+      const { __skillRevision: files, ...resource } = archived;
+      const skillFiles =
+        resource.kind === "skill"
+          ? {
+              available: !!files && available(files),
+              count: files?.count ?? 0,
+              digest: files?.digest ?? "",
+            }
+          : undefined;
+      out.push({ revision: row.revision, resource, ...(skillFiles ? { skillFiles } : {}) });
     }
     return out;
   }
 
-  saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource) {
+  saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource, files?: SkillRevision | null) {
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entry_revisions (entry_id, revision, data) VALUES (?, ?, ?) ON CONFLICT(entry_id, revision) DO UPDATE SET data = excluded.data",
       )
-      .run(entryId, revision, JSON.stringify(resource));
+      .run(entryId, revision, JSON.stringify(files ? { ...resource, __skillRevision: files } : resource));
   }
 
   userPreferences(): UserPreferencesDocument | null {
@@ -911,6 +1010,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return out;
   }
 
+  // Rows written by earlier Hosts may predate projection at saveTurn.
+  // Leave the stored log and sequence numbers intact during catch-up.
+  private projectReplayRow(row: { seq: number; data: string }) {
+    if (!row.data.includes('"triedIdentities"') || !row.data.includes('"turn.upserted"')) return row;
+    const event = this.parseJson<HostEvent>(row.data, "events");
+    if (event?.type !== "turn.upserted" || !event.turn) return row;
+    const turn = projectAccountTurn(event.turn);
+    return turn === event.turn ? row : { ...row, data: JSON.stringify({ ...event, turn }) };
+  }
+
   // Drain the SQLite iterator synchronously before yielding to the network. Always
   // return the first event even if it alone exceeds the target, so cursors advance.
   replayBatch(since: number, through: number, limit: number, maxBytes: number) {
@@ -921,7 +1030,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         "SELECT seq, data FROM events WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
       )
       .iterate(since, through, limit)) {
-      rows.push(row);
+      rows.push(this.projectReplayRow(row));
       bytes += Buffer.byteLength(row.data);
       if (bytes >= maxBytes) break;
     }
@@ -934,11 +1043,13 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number, number], { seq: number; data: string }>(
           "SELECT seq, data FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
         )
-        .all(seq, Math.trunc(limit));
+        .all(seq, Math.trunc(limit))
+        .map((row) => this.projectReplayRow(row));
     }
     return this.db
       .stmt<[number], { seq: number; data: string }>("SELECT seq, data FROM events WHERE seq > ? ORDER BY seq")
-      .all(seq);
+      .all(seq)
+      .map((row) => this.projectReplayRow(row));
   }
 
   pruneEvents(keep: number, maxBytes = 32 * 1024 * 1024, minKeep = 500) {
@@ -1162,6 +1273,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const r = this.db.stmt<[string], WorkspaceRow>("SELECT * FROM workspaces WHERE id = ?").get(id);
     return r ? this.toWorkspace(r) : null;
   }
+  // File and attachment routes need the current registration, not synchronous
+  // checkout discovery (including .git, HEAD, refs and config on external disks).
+  workspaceLocation(id: string): Pick<Workspace, "id" | "hostId" | "path" | "archived"> | null {
+    const row = this.db
+      .stmt<[string], Pick<WorkspaceRow, "host_id" | "path" | "archived">>(
+        "SELECT host_id, path, archived FROM workspaces WHERE id = ?",
+      )
+      .get(id);
+    return row ? { id, hostId: row.host_id, path: row.path, archived: !!row.archived } : null;
+  }
   workspaceByPath(hostId: string, path: string): Workspace | null {
     const r = this.db
       .stmt<[string, string], WorkspaceRow>("SELECT * FROM workspaces WHERE host_id = ? AND path = ?")
@@ -1330,11 +1451,32 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── companion v2.0 ──
+  // Older clients saved HostDirectory IDs from the Companion picker. Recover only
+  // references to this database. The next ordinary save persists the local ID.
+  private localCompanionExecutor(executor: unknown): string | null {
+    if (typeof executor !== "string") return null;
+    if (!executor.startsWith("%5B")) return executor;
+    const { sourceKey, rawId } = splitHostScope(executor);
+    if (!sourceKey || !rawId || rawId.includes("~")) return executor;
+    let source: unknown;
+    try {
+      source = JSON.parse(decodeURIComponent(sourceKey));
+    } catch {
+      return executor;
+    }
+    if (!Array.isArray(source) || source.length !== 3 || !(source[2] === null || typeof source[2] === "string"))
+      return executor;
+    const owner = this.db
+      .stmt<[], { id: string; data_epoch: string }>("SELECT id, data_epoch FROM host_identity WHERE slot = 1")
+      .get();
+    return owner && source[0] === owner.id && source[1] === owner.data_epoch ? rawId : executor;
+  }
+
   private normalizeCompanionDefaults(raw: HostCompanionDefaults): HostCompanionDefaults {
-    const mainExecutor = raw.mainExecutor ?? null;
+    const mainExecutor = this.localCompanionExecutor(raw.mainExecutor);
     const mainModel = raw.mainModel ?? null;
     const mainEffort = raw.mainEffort ?? null;
-    const workerExecutor = raw.workerExecutor ?? null;
+    const workerExecutor = this.localCompanionExecutor(raw.workerExecutor);
     const workerModel = raw.workerModel ?? null;
     const workerEffort = raw.workerEffort ?? null;
     const permissionMode = raw.permissionMode ?? "full";
@@ -1439,11 +1581,12 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   private normalizeCompanionExecSpec(spec: CompanionExecutorSpec | undefined | null): CompanionExecutorSpec {
+    const executor = this.localCompanionExecutor(spec?.executor);
     if (
       spec &&
       typeof spec === "object" &&
       (spec.mode === "inherit" || spec.mode === "override") &&
-      (spec.executor === null || typeof spec.executor === "string") &&
+      spec.executor === executor &&
       (spec.model === null || typeof spec.model === "string") &&
       (spec.effort === null || typeof spec.effort === "string")
     ) {
@@ -1451,7 +1594,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     }
     return {
       mode: spec?.mode === "override" ? "override" : "inherit",
-      executor: typeof spec?.executor === "string" ? spec.executor : null,
+      executor,
       model: typeof spec?.model === "string" ? spec.model : null,
       effort: typeof spec?.effort === "string" ? spec.effort : null,
       ...(typeof spec?.fast === "boolean" ? { fast: spec.fast } : {}),
@@ -1623,12 +1766,14 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   private buildCompanionSummary(config: CompanionInstanceConfig): CompanionSummary {
-    const activeWorkerCount =
-      this.db
-        .stmt<[string], { n: number }>(
-          "SELECT count(*) AS n FROM companion_workers WHERE companion_id = ? AND status IN ('queued', 'running')",
-        )
-        .get(config.companionId)?.n ?? 0;
+    const counts = this.db
+      .stmt<[string, string], { workers: number; blocked: number }>(
+        `SELECT
+          (SELECT count(*) FROM companion_workers WHERE companion_id = ? AND status IN ('queued', 'running')) AS workers,
+          (SELECT count(*) FROM companion_matters WHERE companion_id = ? AND status = 'blocked') AS blocked`,
+      )
+      .get(config.companionId, config.companionId);
+    const activeWorkerCount = counts?.workers ?? 0;
     const delegationCounts = this.db
       .stmt<[string, string], { active: number | null; needs: number | null }>(
         `SELECT
@@ -1676,7 +1821,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       activeWorkerCount,
       activeDelegationCount,
       unreadCount,
-      blockingCount: needsInputDelegations + pendingQuestions,
+      blockingCount: needsInputDelegations + pendingQuestions + (counts?.blocked ?? 0),
       latestActivityAt,
       latestMessage,
     });
@@ -2353,6 +2498,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   saveCompanionMatter(matter: CompanionMatter) {
+    const wasBlocked =
+      this.db
+        .stmt<[string], { status: string }>("SELECT status FROM companion_matters WHERE matter_id = ?")
+        .get(matter.matterId)?.status === "blocked";
     this.db
       .stmt<[string, string, string, string, number, string]>(
         `INSERT INTO companion_matters (matter_id, companion_id, slug, status, updated_at, data)
@@ -2365,6 +2514,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       )
       .run(matter.matterId, matter.companionId, matter.slug, matter.status, matter.updatedAt, JSON.stringify(matter));
     this.emit({ type: "companion.matter.upserted", matter });
+    if (wasBlocked !== (matter.status === "blocked")) {
+      const companion = this.companionSummary(matter.companionId);
+      if (companion) this.emit({ type: "companion.upserted", companion });
+    }
   }
 
   recordCompanionMemoryAccess(companionId: string, relPath: string, accessedAt: number) {
@@ -3194,7 +3347,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number, string, number]>("UPDATE agents SET turn_count = ? WHERE id = ? AND turn_count < ?")
         .run(t.index, t.agentId, t.index);
     }
-    this.emit({ type: "turn.upserted", turn: t });
+    this.emit({ type: "turn.upserted", turn: projectAccountTurn(t) });
   }
   item(id: string): Item | null {
     const r = this.db.stmt<[string], DataRow>("SELECT data FROM items WHERE id = ?").get(id);
@@ -3230,6 +3383,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         )
         .get(agentId, turnId)?.n ?? 0
     );
+  }
+  /** Consume synchronously inside a read transaction. A budgeted read can stop mid-turn. */
+  *iterateTurnItems(agentId: string, turnId: string): Generator<Item> {
+    const statement = this.db.stmt<[string, string], DataRow>(
+      "SELECT data FROM items WHERE agent_id = ? AND turn_id = ? ORDER BY json_extract(data, '$.order')",
+    );
+    for (const row of statement.iterate(agentId, turnId)) {
+      const item = this.parseRow<Item>(row, "items");
+      if (item) yield item;
+    }
   }
   itemsForTurns(agentId: string, turnIds: readonly string[], includePendingFollowUps = true): Item[] {
     if (turnIds.length === 0) {
@@ -3447,18 +3610,21 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── receipts ──
-  receiptBinding(commandId: string): { authorityId: string; digest: string } | null {
+  receiptBinding(commandId: string): { authorityId: string; digest: string; ordinaryCommand?: true } | null {
     const row = this.db
       .stmt<[string], { authority_id: string; digest: string }>(
         "SELECT authority_id, digest FROM receipt_bindings WHERE command_id = ?",
       )
       .get(commandId);
-    return row ? { authorityId: row.authority_id, digest: row.digest } : null;
+    if (!row) return null;
+    const ordinary = /^account-c-/i.test(commandId) && this.getKv(ORDINARY_RECEIPT_KEY + commandId) === row.digest;
+    return { authorityId: row.authority_id, digest: row.digest, ...(ordinary ? { ordinaryCommand: true } : {}) };
   }
-  bindReceipt(commandId: string, authorityId: string, digest: string): void {
+  bindReceipt(commandId: string, authorityId: string, digest: string, family?: "command"): void {
     this.db
       .stmt<[string, string, string]>("INSERT INTO receipt_bindings VALUES (?, ?, ?)")
       .run(commandId, authorityId, digest);
+    if (family === "command" && /^account-c-/i.test(commandId)) this.setKv(ORDINARY_RECEIPT_KEY + commandId, digest);
   }
 
   receipt(commandId: string): Receipt | null {
@@ -3477,6 +3643,22 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       .run(JSON.stringify(r), r.commandId);
   }
 
+  // Pool creation allocates a fresh resource, so its ID cannot become reusable when
+  // the receipt window advances or the pool is deleted. Retain only the command ID
+  // and a digest of the original authority and request, outside the receipt count.
+  claimPoolCreation(commandId: string, proof: string): "new" | "expired" | "conflict" {
+    const key = `receipt.poolCreate.${commandId}`;
+    const inserted = this.db
+      .stmt<[string, string, number]>(
+        "INSERT INTO host_kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING",
+      )
+      .run(key, JSON.stringify(proof), Date.now()).changes;
+    const stored = this.getKv(key);
+    if (!inserted && stored !== null) return stored === proof ? "expired" : "conflict";
+    if (stored !== proof) throw new Error("Pool creation guard was not saved");
+    return "new";
+  }
+
   pruneReceipts(keepCount: number): number {
     const keep = Math.max(0, Math.trunc(keepCount));
     return this.db.transaction(() => {
@@ -3484,12 +3666,42 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number], { rowid: number }>("SELECT rowid FROM receipts ORDER BY rowid DESC LIMIT 1 OFFSET ?")
         .get(keep);
       if (!cutoff) return 0;
+      this.retainAssignmentOrigins(cutoff.rowid);
+      // Adopt pre-upgrade sends only while their original bindings and results
+      // still exist. A visible clientCommandId alone cannot prove ownership.
       this.db
-        .stmt<[number]>(
-          "DELETE FROM receipt_bindings WHERE command_id IN (SELECT command_id FROM receipts WHERE rowid <= ?)",
+        .stmt<[string, number, string]>(
+          `INSERT OR IGNORE INTO host_kv (key, value, updated_at)
+           SELECT ? || r.command_id, 'true', m.created_at
+           FROM receipts r JOIN receipt_bindings b ON b.command_id = r.command_id
+           JOIN companion_messages m ON m.message_id = json_extract(iif(json_valid(r.data), r.data, NULL), '$.result.messageId')
+           WHERE r.rowid <= ? AND NOT EXISTS (SELECT 1 FROM host_kv WHERE key = ? || r.command_id)
+             AND m.role = 'user' AND json_extract(iif(json_valid(m.data), m.data, NULL), '$.clientCommandId') = r.command_id`,
         )
-        .run(cutoff.rowid);
-      return this.db.stmt<[number]>("DELETE FROM receipts WHERE rowid <= ?").run(cutoff.rowid).changes;
+        .run(COMPANION_DELIVERY_KEY, cutoff.rowid, COMPANION_DELIVERY_KEY);
+      // Keep one additional bounded window of Companion outbox deliveries.
+      // Use receipt order so identical timestamps and clock changes are harmless.
+      this.db
+        .stmt<[string, number, number]>(
+          `DELETE FROM host_kv WHERE key IN (
+            SELECT k.key FROM receipts r JOIN host_kv k ON k.key = ? || r.command_id
+            WHERE r.rowid <= ? ORDER BY r.rowid DESC LIMIT -1 OFFSET ?
+          )`,
+        )
+        .run(COMPANION_DELIVERY_KEY, cutoff.rowid, COMPANION_DELIVERIES_KEPT);
+      const expired = `SELECT r.command_id FROM receipts r WHERE r.rowid <= ?
+        AND NOT EXISTS (SELECT 1 FROM host_kv WHERE key = ? || r.command_id)`;
+      this.db
+        .stmt<[string, number, string]>(`DELETE FROM host_kv WHERE key IN (
+          SELECT ? || command_id FROM (${expired}) WHERE command_id LIKE 'account-c-%'
+        )`)
+        .run(ORDINARY_RECEIPT_KEY, cutoff.rowid, COMPANION_DELIVERY_KEY);
+      this.db
+        .stmt<[number, string]>(`DELETE FROM receipt_bindings WHERE command_id IN (${expired})`)
+        .run(cutoff.rowid, COMPANION_DELIVERY_KEY);
+      return this.db
+        .stmt<[number, string]>(`DELETE FROM receipts WHERE command_id IN (${expired})`)
+        .run(cutoff.rowid, COMPANION_DELIVERY_KEY).changes;
     })();
   }
 
@@ -3557,19 +3769,18 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.assignmentOrigins(new Map([[assignment.id, assignment]])).get(assignment.id) ?? null;
   }
 
-  private assignmentOrigins(assignments: Map<string, Assignment>) {
+  private *assignmentReceiptOrigins(through: number) {
     const rows = this.db
-      .stmt<[], { authority_id: string; data: string }>(
+      .stmt<[number], { authority_id: string; data: string }>(
         "SELECT b.authority_id, r.data FROM receipt_bindings b JOIN receipts r ON b.command_id=r.command_id " +
-          "WHERE b.authority_id GLOB 'companion:*:*' AND json_valid(r.data) AND json_extract(r.data,'$.status')='accepted' " +
+          "WHERE r.rowid <= ? AND b.authority_id GLOB 'companion:*:*' AND json_valid(r.data) AND json_extract(r.data,'$.status')='accepted' " +
           "AND json_extract(r.data,'$.result.coordinationId') IS NOT NULL",
       )
-      .all();
-    const sources = new Map<string, { companionId: string; turnId: string } | null>();
+      .all(through);
     for (const row of rows) {
       const [, id, turnId] = /^companion:([^:]+):([^:]+)$/.exec(row.authority_id) ?? [];
       const result = (JSON.parse(row.data) as Receipt).result;
-      if (!id || !turnId || !result) continue;
+      if (!id || !turnId || !result?.coordinationId) continue;
       const ids =
         result.assignmentId && result.status
           ? [result.assignmentId]
@@ -3577,15 +3788,45 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
             ? result.assignmentIds.split(",")
             : [];
       for (const key of ids) {
-        const assignment = assignments.get(key);
-        if (!assignment || assignment.coordinationId !== result.coordinationId) continue;
-        const prev = sources.get(key);
-        sources.set(
-          key,
-          prev === undefined || (prev?.companionId === id && prev.turnId === turnId)
-            ? { companionId: id, turnId }
-            : null,
-        );
+        yield { key, coordinationId: result.coordinationId, origin: { companionId: id, turnId } };
+      }
+    }
+  }
+
+  // A live assignment and its reports can outlast the general receipt window.
+  // Retain only the bound creation identity, never a replayable command or grant.
+  private retainAssignmentOrigins(through: number): void {
+    for (const { key, coordinationId, origin } of this.assignmentReceiptOrigins(through)) {
+      if (this.assignment(key)?.coordinationId !== coordinationId) continue;
+      const name = ASSIGNMENT_ORIGIN_KEY + key;
+      const prior = this.getKv<StoredAssignmentOrigin>(name);
+      this.setKv(name, {
+        coordinationId,
+        origin: combineOrigins(prior?.coordinationId === coordinationId ? prior.origin : undefined, origin),
+      });
+    }
+    this.db
+      .stmt<[string, number]>(
+        "DELETE FROM host_kv WHERE key GLOB ? AND NOT EXISTS (SELECT 1 FROM assignments WHERE id = substr(host_kv.key, ?))",
+      )
+      .run(`${ASSIGNMENT_ORIGIN_KEY}*`, ASSIGNMENT_ORIGIN_KEY.length + 1);
+  }
+
+  assignmentOrigins(assignments: ReadonlyMap<string, Assignment>) {
+    const sources = new Map<string, AssignmentOrigin | null>();
+    if (!assignments.size) return sources;
+    const stored = this.db
+      .stmt<[string, string], { id: string; value: string }>(
+        "SELECT ids.value AS id, k.value FROM json_each(?) ids JOIN host_kv k ON k.key = ? || ids.value WHERE json_valid(k.value)",
+      )
+      .all(JSON.stringify([...assignments.keys()]), ASSIGNMENT_ORIGIN_KEY);
+    for (const row of stored) {
+      const record = JSON.parse(row.value) as StoredAssignmentOrigin;
+      if (record?.coordinationId === assignments.get(row.id)?.coordinationId) sources.set(row.id, record.origin);
+    }
+    for (const { key, coordinationId, origin } of this.assignmentReceiptOrigins(Number.MAX_SAFE_INTEGER)) {
+      if (assignments.get(key)?.coordinationId === coordinationId) {
+        sources.set(key, combineOrigins(sources.get(key), origin));
       }
     }
     return sources;
@@ -4033,6 +4274,59 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── vault credentials metadata (secrets live encrypted in vault.enc) ──
+  /** A corrupt initialization record must never look like the absence of a vault. */
+  vaultGeneration(): string | null {
+    const row = this.db.stmt<[], { value: string }>("SELECT value FROM host_kv WHERE key = 'vault.generation'").get();
+    if (!row) return null;
+    const id: unknown = JSON.parse(row.value);
+    if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid vault generation");
+    return id;
+  }
+
+  hasVaultDependencies(): boolean {
+    return !!this.db
+      .stmt<[], { present: number }>(`SELECT 1 AS present WHERE
+      EXISTS (SELECT 1 FROM vault_credentials) OR EXISTS (SELECT 1 FROM cloud_binding)
+      OR EXISTS (SELECT 1 FROM peer_hosts WHERE json_extract(data, '$.paired') = 1)
+      OR EXISTS (SELECT 1 FROM agent_profiles WHERE json_extract(data, '$.vaultSecretBacked') = 1)`)
+      .get();
+  }
+
+  /** Include resumable leases and active attempts without loading conversation bodies or scanning historical turns. */
+  vaultSessionReferences(): { id: string; credential: string; running: number }[] {
+    return this.db
+      .stmt<[], { id: string; credential: string; running: number }>(`
+      WITH owned(id, credential) AS (
+        SELECT id, json_extract(data,'$.authBindingOverride.credentialId') FROM agents
+          WHERE json_extract(data,'$.authBindingOverride.kind') = 'host_credential'
+        UNION SELECT id, substr(json_extract(data,'$.poolLease.targetKey'),6) FROM agents
+          WHERE json_extract(data,'$.poolLease.targetKey') LIKE 'cred:%'
+        UNION SELECT id, substr(json_extract(data,'$.accountHistory.lease.targetKey'),6) FROM agents
+          WHERE json_extract(data,'$.accountHistory.lease.targetKey') LIKE 'cred:%'
+        UNION SELECT id, json_extract(data,'$.accountHistory.reference') FROM agents
+          WHERE json_extract(data,'$.accountHistory.reference') IS NOT NULL AND (
+            json_extract(data,'$.state') IN ('running','pending','waiting','unknown')
+            OR json_extract(data,'$.nativeRef.executor') = json_extract(data,'$.accountHistory.executor')
+            OR json_extract(data,'$.accountTransfer.commandId') IS NOT NULL
+          )
+        UNION SELECT a.id, COALESCE(substr(json_extract(s.value,'$.authTargetKey'),6), json_extract(a.data,'$.accountHistory.reference'))
+          FROM agents a, json_each(a.data,'$.nativeSessions') s
+          WHERE COALESCE(json_extract(s.value,'$.resumable'),1) AND (
+            json_extract(s.value,'$.authTargetKey') LIKE 'cred:%' OR (
+              json_extract(s.value,'$.authTargetKey') IS NULL AND json_extract(a.data,'$.accountHistory.reference') IS NOT NULL
+              AND json_extract(s.value,'$.executor') = json_extract(a.data,'$.accountHistory.executor')
+            )
+          )
+      )
+      SELECT id,credential,0 AS running FROM owned
+      UNION SELECT t.agent_id, json_extract(attempt.value,'$.reference'),1
+        FROM turns t, json_each(t.data,'$.accountAttempts') attempt
+        WHERE t.status = 'running' AND json_extract(attempt.value,'$.route') IN ('host_credential','gateway')
+          AND json_extract(attempt.value,'$.reference') IS NOT NULL
+    `)
+      .all();
+  }
+
   vaultCredentials(): HostCredential[] {
     return this.parseRows<HostCredential>(
       this.db.stmt<[], DataRow>("SELECT data FROM vault_credentials ORDER BY created_at, id").all(),
@@ -4062,6 +4356,34 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── isolated agent profiles ──
+  trackProfileImportStage(id: string, directory: string, manifest: string) {
+    this.setKv(PROFILE_IMPORT_STAGE + id, { directory, manifest });
+  }
+
+  forgetProfileImportStage(id: string) {
+    this.deleteKv(PROFILE_IMPORT_STAGE + id);
+  }
+
+  unusedProfileImportStages() {
+    // A malformed profile cannot prove that a backup is unreferenced. Do not
+    // use agentProfiles(), which skips unreadable rows for display.
+    const rows = this.db
+      .stmt<[string, string], { key: string }>(
+        `SELECT key FROM host_kv WHERE key GLOB ? AND NOT EXISTS (
+           SELECT 1 FROM agent_profiles WHERE CASE WHEN json_valid(data)
+             THEN ? || json_extract(data, '$.importRecovery.id') = host_kv.key
+             ELSE 1 END
+         )`,
+      )
+      .all(`${PROFILE_IMPORT_STAGE}import-*`, PROFILE_IMPORT_STAGE);
+    return rows.flatMap(({ key }) => {
+      const stamp = this.getKv<{ directory: string; manifest: string }>(key);
+      return stamp
+        ? [{ id: key.slice(PROFILE_IMPORT_STAGE.length), directory: stamp.directory, manifest: stamp.manifest }]
+        : [];
+    });
+  }
+
   agentProfiles(executor?: string): AgentProfile[] {
     const rows = executor
       ? this.db
@@ -4076,7 +4398,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<AgentProfile>(row, "agent_profiles");
   }
 
-  saveAgentProfile(profile: AgentProfile, opts: { emit?: boolean } = {}) {
+  saveAgentProfile(profile: AgentProfile, opts: { emit?: boolean | "login_changes" } = {}) {
+    const previous = this.agentProfile(profile.id);
     this.db
       .stmt<[string, string, string, number, number]>(
         `INSERT INTO agent_profiles (id, executor, data, created_at, updated_at)
@@ -4084,7 +4407,27 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
          ON CONFLICT(id) DO UPDATE SET executor = excluded.executor, data = excluded.data, updated_at = excluded.updated_at`,
       )
       .run(profile.id, profile.executor, JSON.stringify(profile), profile.createdAt, profile.updatedAt);
-    if (opts.emit !== false) this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
+    // A reviewed pool choice also describes the member logins. Revoke old
+    // previews in the same transaction, including previews made while a new
+    // login was pending. Quota and display-only edits keep the revision.
+    const loginChanged =
+      previous &&
+      (previous.configRevision !== profile.configRevision ||
+        Boolean(previous.loginUnconfirmed) !== Boolean(profile.loginUnconfirmed));
+    if (loginChanged) {
+      const affected = this.accountPools(profile.executor).filter((pool) =>
+        pool.members.some(({ target }) => target.kind === "isolated_profile" && target.profileId === profile.id),
+      );
+      for (const pool of affected) {
+        this.saveAccountPool(
+          { ...pool, configRevision: newId("cfg"), updatedAt: Math.max(profile.updatedAt, pool.updatedAt + 1) },
+          { emit: false },
+        );
+      }
+      if (affected.length) this.emitAccountPoolsUpdated();
+    }
+    if (opts.emit === "login_changes" ? loginChanged : opts.emit !== false)
+      this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
   }
 
   deleteAgentProfile(id: string, opts: { emit?: boolean } = {}) {
@@ -4092,15 +4435,38 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     if (r.changes && opts.emit !== false) this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
   }
 
-  emitProfilesUpdated() {
-    if (this.pending) {
-      this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
-    } else {
-      this.write(() => this.emit({ type: "profiles.updated", profiles: this.agentProfiles() }));
-    }
+  emitProfilesUpdated(origin?: { quotaObservation: true }) {
+    const publish = () => this.emit({ type: "profiles.updated", profiles: this.agentProfiles(), ...origin });
+    if (this.pending) publish();
+    else this.write(publish);
   }
 
   // ── executor bindings ──
+  private bindingHistoryKey(kind: "removed" | "clearedLaunch", executor: string, scope: ExecutorBinding["scope"]) {
+    const id = scope.kind === "workspace" ? scope.workspaceId : scope.kind === "project" ? scope.projectId : null;
+    return `binding.${kind}:${JSON.stringify([executor, scope.kind, id])}`;
+  }
+
+  removedBindingRevision(executor: string, scope: ExecutorBinding["scope"]) {
+    return this.getKv<number>(this.bindingHistoryKey("removed", executor, scope));
+  }
+
+  clearedBindingLaunch(binding: ExecutorBinding) {
+    return this.getKv<ClearedBindingLaunch>(this.bindingHistoryKey("clearedLaunch", binding.executor, binding.scope));
+  }
+
+  // Remember field names only. Old windows can outlive a restart or a binding's deletion and recreation.
+  private rememberClearedLaunch(previous: ExecutorBinding, next?: ExecutorBinding) {
+    const customBinary = previous.customBinary != null && next?.customBinary == null;
+    const removed = Object.keys(previous.envOverrides).filter((key) => !next || !Object.hasOwn(next.envOverrides, key));
+    if (!customBinary && !removed.length) return;
+    const cleared = this.clearedBindingLaunch(previous);
+    this.setKv(this.bindingHistoryKey("clearedLaunch", previous.executor, previous.scope), {
+      customBinary: customBinary || !!cleared?.customBinary,
+      envKeys: [...new Set([...(cleared?.envKeys ?? []), ...removed])],
+    });
+  }
+
   executorBindings(executor?: string): ExecutorBinding[] {
     const rows = executor
       ? this.db
@@ -4128,9 +4494,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         "SELECT id, data FROM executor_bindings WHERE executor = ? AND scope_kind = ? AND scope_id = ?",
       )
       .get(binding.executor, binding.scope.kind, scopeId);
-    const prevTargetKind = existing
-      ? (this.parseJson<ExecutorBinding>(existing.data, "executor_bindings")?.target?.kind ?? null)
-      : null;
+    const previous = existing ? this.parseJson<ExecutorBinding>(existing.data, "executor_bindings") : null;
     const effective = existing && existing.id !== binding.id ? { ...binding, id: existing.id } : binding;
     this.db
       .stmt<[string, string, string, string, string, number]>(
@@ -4146,8 +4510,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         JSON.stringify(effective),
         effective.updatedAt,
       );
+    if (previous) this.rememberClearedLaunch(previous, effective);
+    if (!existing) this.deleteKv(this.bindingHistoryKey("removed", binding.executor, binding.scope));
     this.emit({ type: "bindings.updated", bindings: this.executorBindings() });
-    if (effective.target.kind === "host_credential" || prevTargetKind === "host_credential") {
+    if (effective.target.kind === "host_credential" || previous?.target?.kind === "host_credential") {
       this.emit({ type: "vault.updated", credentials: this.enrichedVaultCredentials() });
     }
   }
@@ -4156,6 +4522,11 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const existing = this.executorBinding(id);
     const r = this.db.stmt<[string]>("DELETE FROM executor_bindings WHERE id = ?").run(id);
     if (r.changes) {
+      // A legacy editor can still echo the removed target after restore and restart.
+      if (existing) {
+        this.rememberClearedLaunch(existing);
+        this.setKv(this.bindingHistoryKey("removed", existing.executor, existing.scope), existing.updatedAt);
+      }
       this.emit({ type: "bindings.updated", bindings: this.executorBindings() });
       if (existing?.target.kind === "host_credential") {
         this.emit({ type: "vault.updated", credentials: this.enrichedVaultCredentials() });
@@ -4272,7 +4643,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return { ...pool, health: this.accountPoolHealth(pool.id) };
   }
 
-  saveAccountPool(pool: AccountPool) {
+  saveAccountPool(pool: AccountPool, opts: { emit?: boolean } = {}) {
     const { health: _health, ...stored } = pool;
     this.db
       .stmt<[string, string, string, number, number]>(
@@ -4290,7 +4661,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
           .run(pool.id, existingId);
       }
     }
-    this.emit({ type: "pools.updated", pools: this.accountPools() });
+    if (opts.emit !== false) this.emit({ type: "pools.updated", pools: this.accountPools() });
   }
 
   deleteAccountPool(id: string) {

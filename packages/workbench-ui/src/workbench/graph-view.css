@@ -489,6 +489,7 @@
   overflow: visible;
   animation: graph-node-in 300ms var(--ease-expo) backwards;
   animation-delay: calc(var(--wave-i, 0) * 42ms);
+  /* Position changes commit with SVG paths. Camera motion moves the entire canvas together. */
   transition:
     left var(--graph-reflow, 340ms) var(--ease-expo),
     top var(--graph-reflow, 340ms) var(--ease-expo),
@@ -501,11 +502,6 @@
 @keyframes graph-node-in {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.975);
-  }
-  to {
-    opacity: 1;
-    transform: none;
   }
 }
 
@@ -877,8 +873,14 @@
   color: var(--status-attention);
   font-weight: 500;
 }
-.graph-node-foot.is-report .i {
+.graph-node-foot.is-report[data-report-status="done"] .i {
   color: var(--status-accepted);
+}
+.graph-node-foot.is-report[data-report-status="failed"] .i {
+  color: var(--status-error);
+}
+.graph-node-foot.is-report:is([data-report-status="partial"], [data-report-status="blocked"]) .i {
+  color: var(--status-attention);
 }
 
 /* ── Floating Tier-4 Frosted Glass Canvas HUD ──────────────────────────────── */
@@ -1263,8 +1265,7 @@
 /* Use shrinkable tracks throughout. A long constraint or file path must not
    determine the width of other sections in a narrow inspector. */
 .graph-ins-sections,
-.graph-ins-sections
-  :is(.graph-ins-sec, .graph-ins-sub, .graph-ins-question, .graph-ins-finding-copy, .graph-ins-rel-row) {
+.graph-ins-sections :is(.graph-ins-sec, .graph-ins-sub, .graph-ins-question, .graph-ins-rel-row) {
   grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
 }
@@ -1353,6 +1354,11 @@
 .graph-ins-sec {
   display: grid;
   gap: 7px;
+}
+.graph-ins-report {
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
+  gap: 10px;
 }
 .graph-ins-sec-head {
   display: flex;
@@ -1472,7 +1478,7 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.graph-ins-sections :is(.orch-chip, .orch-artifact-pill, .orch-loc) {
+.graph-ins-sections :is(.orch-chip, .orch-loc) {
   text-align: start;
   border-radius: var(--radius-nav);
 }
@@ -1546,36 +1552,6 @@
 }
 .graph-rel-dot.is-err {
   background: var(--status-error);
-}
-
-.graph-ins-findings {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 6px;
-}
-.graph-ins-finding {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  padding: 7px 9px;
-  border-radius: var(--radius-nav);
-  background: color-mix(in oklab, var(--text) 3%, var(--surface));
-  border: 1px solid var(--hairline);
-}
-.graph-ins-finding-copy {
-  display: grid;
-  gap: 2px;
-  font-size: var(--text-caption);
-  min-width: 0;
-}
-.graph-ins-finding-copy b {
-  color: var(--text);
-  font-weight: 600;
-}
-.graph-ins-finding-copy span {
-  color: var(--secondary);
 }
 
 .graph-ins-facts {

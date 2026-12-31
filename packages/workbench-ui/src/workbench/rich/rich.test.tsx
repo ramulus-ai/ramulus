@@ -20,7 +20,7 @@ import { CodeBlock } from "./CodeBlock.tsx";
 import { ImageLightboxProvider, type LightboxImageItem, useImageLightbox } from "./ImageLightbox.tsx";
 import { ImageStage } from "./ImageStage.tsx";
 import {
-  applyStaticHtmlCsp,
+  applyPreviewHtmlCsp,
   InlineHtmlCard,
   sanitizeUntrustedSvg,
   shouldDefaultHtmlPreview,
@@ -413,7 +413,7 @@ describe("Step 6 rich rendering primitives", () => {
 
     // Comment-based <head> trick cannot neutralize byte-0 CSP injection
     const trickyHtml = `<!-- <head> --><img src="https://evil.example/track.gif">`;
-    const wrapped = applyStaticHtmlCsp(trickyHtml);
+    const wrapped = applyPreviewHtmlCsp(trickyHtml);
     expect(wrapped.indexOf("Content-Security-Policy")).toBeLessThan(wrapped.indexOf("<!-- <head> -->"));
 
     // Markdown sanitizer strips raw data-file-path and external <img> src
@@ -918,6 +918,40 @@ describe("Step 6 rich rendering primitives", () => {
     expect(body.textContent).toBe(code);
     fireEvent.click(toggle);
     expect(body.textContent).toBe("one\n\nthree");
+  });
+
+  it("reverses a code fold from its visible height and releases the full text after closing", () => {
+    const code = "one\ntwo\nthree\nfour";
+    const { container } = render(wrap(<CodeBlock code={code} foldThreshold={3} foldVisible={2} />));
+    const body = container.querySelector<HTMLElement>(".rich-code-body")!;
+    const toggle = container.querySelector(".rich-fold-btn")!;
+    let height = 0;
+    Object.defineProperty(body, "offsetHeight", {
+      get: () => height || (body.textContent === code ? 100 : 60),
+    });
+    const animate = vi.fn(() => ({
+      cancel: vi.fn(() => {
+        height = 0;
+      }),
+      onfinish: null as (() => void) | null,
+    }));
+    Object.defineProperty(body, "animate", { value: animate });
+    fireEvent.click(toggle);
+    expect(body.textContent).toBe(code);
+    expect(animate).toHaveBeenCalledTimes(1);
+    expect(body.hasAttribute("data-folding")).toBe(true);
+    height = 70;
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(body.textContent).toBe(code);
+    expect(animate.mock.results[0]?.value.cancel).toHaveBeenCalled();
+    expect(animate).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ height: "70px" }), expect.objectContaining({ height: "60px" })],
+      expect.objectContaining({ duration: 170 }),
+    );
+    act(() => animate.mock.results[1]?.value.onfinish?.());
+    expect(body.textContent).toBe("one\ntwo");
+    expect(body.hasAttribute("data-folding")).toBe(false);
   });
 
   it("releases hidden incremental parsers and resumes with the latest text", async () => {

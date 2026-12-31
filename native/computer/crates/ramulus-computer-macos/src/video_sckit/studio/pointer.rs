@@ -988,7 +988,7 @@ mod tests {
                     .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
                     .collect::<Vec<_>>();
                 assert_eq!(events.len(), 8);
-                for (i, group) in events.chunks_exact(4).enumerate() {
+                for (i, group) in events.as_chunks::<4>().0.iter().enumerate() {
                     let ms = i * 1000;
                     let (x, y) = corners[take as usize * 2 + i];
                     for (j, (event, delta)) in [("move", 200), ("down", 300), ("up", 366)].into_iter().enumerate() {

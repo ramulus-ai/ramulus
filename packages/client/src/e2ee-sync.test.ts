@@ -14,6 +14,7 @@ import { describe, expect, it } from "vitest";
 import { createCloudClient } from "./cloud-client.ts";
 import {
   buildEmergencyKitHtml,
+  cloudSyncStorageKey,
   createEmptyLocalSyncState,
   createHandoffKeyPair,
   decryptShareSnapshot,
@@ -994,6 +995,13 @@ describe("Layer 2 Zero-Knowledge E2EE Sync Engine", () => {
       saveLocalSyncState("u_nightly_state", nightly, { distribution: "nightly" });
 
       expect(loadLocalSyncState("u_nightly_state").syncEnabled).toBe(false);
+      expect(loadLocalSyncState("u_nightly_state", { distribution: "beta" }).syncEnabled).toBe(true);
+      expect(loadLocalSyncState("u_nightly_state", { controlPlaneUrl: "https://other.invalid" }).syncEnabled).toBe(
+        true,
+      );
+      expect(
+        loadLocalSyncState("u_nightly_state", { controlPlaneUrl: "https://API.ramulus.app:443/" }).syncEnabled,
+      ).toBe(false);
       expect(loadLocalSyncState("u_nightly_state", { distribution: "nightly" })).toMatchObject({
         enabledNamespaces: { preferences: true, library: false },
         syncEnabled: true,
@@ -1089,7 +1097,7 @@ describe("Layer 2 Zero-Knowledge E2EE Sync Engine", () => {
     });
     try {
       mem.set(
-        "ramulus.cloud.sync.state.v1:u_corrupt",
+        cloudSyncStorageKey("state", "u_corrupt"),
         JSON.stringify({
           cursor: 3,
           vaultVersion: 1,
@@ -1115,7 +1123,7 @@ describe("Layer 2 Zero-Knowledge E2EE Sync Engine", () => {
       expect(loaded.tombstones).toEqual({});
       expect(loaded.enabledNamespaces.library).toBe(false);
       expect(loaded.enabledNamespaces).not.toHaveProperty("drafts");
-      expect(mem.get("ramulus.cloud.sync.state.v1:u_corrupt")).not.toContain("drafts");
+      expect(mem.get(cloudSyncStorageKey("state", "u_corrupt"))).not.toContain("drafts");
     } finally {
       Object.defineProperty(globalThis, "localStorage", { configurable: true, value: prevStorage });
     }

@@ -1,7 +1,7 @@
 import { createHostStore } from "@ramulus/client";
 import type { ExecutorBinding } from "@ramulus/core";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { primaryModifier, selectWorktrees } from "../shell/navigation.test-support.ts";
@@ -26,8 +26,8 @@ async function openAccountMenu(name: RegExp) {
   return screen.findByRole("menuitemradio", { checked: true });
 }
 
-async function openNewAgentTab() {
-  fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
+async function openNewAgentTab(label = "开始新对话") {
+  fireEvent.click(await screen.findByRole("button", { name: `${label} ${formatChordText("⌘T")}` }));
   await waitFor(() => expect(activeNewWrap()).not.toBeNull());
 }
 
@@ -46,13 +46,25 @@ async function pickExecutorInActiveNew(name: string) {
   await waitFor(() => expect(activeNewWrap()?.querySelector(".chip.prof")?.textContent).toContain(name));
 }
 
-function createStudyDraft(target: ExecutorBinding["target"], storageKey: string | null = null) {
+function createStudyDraft(
+  target: ExecutorBinding["target"],
+  storageKey: string | null = null,
+  options: { pooledReadiness?: boolean; unverifiedProfileId?: string } = {},
+) {
   const client = createFixtureClient({ script: false, latencyMs: 0, accountList: "study" });
   const store = createHostStore({
     ...client,
-    snapshot: async (signal) => ({
-      ...(await client.snapshot(signal)),
-      executorBindings: [
+    snapshot: async (signal) => {
+      const snapshot = await client.snapshot(signal);
+      if (options.pooledReadiness) {
+        const codex = snapshot.executors.find((executor) => executor.id === "codex")!;
+        codex.accountLifecycle = { ...codex.accountLifecycle, pooledReadiness: true };
+      }
+      if (options.unverifiedProfileId) {
+        const profile = snapshot.agentProfiles!.find((item) => item.id === options.unverifiedProfileId)!;
+        profile.lastAccountSummary = null;
+      }
+      snapshot.executorBindings = [
         {
           id: "default-codex",
           executor: "codex",
@@ -62,8 +74,9 @@ function createStudyDraft(target: ExecutorBinding["target"], storageKey: string 
           customBinary: null,
           updatedAt: 1,
         },
-      ],
-    }),
+      ];
+      return snapshot;
+    },
   });
   const view = render(<Workbench store={store} platform={webPlatform()} storageKey={storageKey} synthetic />);
   return { client, store, view };
@@ -222,6 +235,108 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       view.unmount();
       store.stop();
       client.dispose();
+    }
+  });
+
+  it("leaves an unverified default unchecked and preserves the draft through explicit reselection", async () => {
+    const session = createStudyDraft({ kind: "isolated_profile", profileId: "example-01" }, null, {
+      pooledReadiness: true,
+      unverifiedProfileId: "example-01",
+    });
+    const command = vi.spyOn(session.store, "command");
+    try {
+      await waitFor(() => expect(session.store.getState().connection).toBe("live"));
+      await openNewAgentTab();
+      if (!activeNewWrap()?.querySelector(".chip.prof")?.textContent?.includes("Codex")) {
+        await pickExecutorInActiveNew("Codex");
+      }
+      const draft = activeNewWrap()!;
+      const editor = draft.querySelector<HTMLElement>(".ProseMirror")!;
+      const send = () => draft.querySelector<HTMLButtonElement>("button.send")!;
+      const text = "核实后再发送";
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: text }));
+      const recover = await within(draft).findByRole("button", { name: "重新选择账号" });
+      expect(draft.querySelector(".new-account-notice")?.textContent).toContain("还没确认登录");
+      expect(send().disabled).toBe(true);
+      expect(editor.getAttribute("contenteditable")).toBe("true");
+      fireEvent.keyDown(editor, { key: "Enter", code: "Enter", keyCode: 13 });
+      fireEvent.click(recover);
+      const fixed = await screen.findByRole("menuitemradio", { name: /^档案 · 01 · Acme Engineering/ });
+      expect(fixed.getAttribute("aria-disabled")).toBe("true");
+      expect(fixed.textContent).toContain("还没确认登录");
+      expect(screen.getByRole("menuitemradio", { name: /^默认/ }).getAttribute("aria-disabled")).toBe("true");
+      expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
+      expect(screen.getByRole("menuitem", { name: /管理账号与凭据/ }).getAttribute("aria-disabled")).toBeNull();
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /^档案 · 02 · Acme Engineering/ }));
+      await waitFor(() => expect(send().disabled).toBe(false));
+      expect(editor.textContent).toBe(text);
+      expect(command.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
+      expect((await openAccountMenu(/02 · Acme Engineering/)).textContent).toContain("档案 · 02");
+    } finally {
+      closeDraftSession(session);
+    }
+  });
+
+  it("keeps a draft blocked when a second profile takes the deleted selection's name", async () => {
+    const session = createStudyDraft({ kind: "isolated_profile", profileId: "example-03" }, null, {
+      pooledReadiness: true,
+    });
+    const { client, store } = session;
+    const command = vi.spyOn(store, "command");
+    const creates = () => command.mock.calls.filter(([type]) => type === "agent.create");
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await openNewAgentTab();
+      if (!activeNewWrap()?.querySelector(".chip.prof")?.textContent?.includes("Codex")) {
+        await pickExecutorInActiveNew("Codex");
+      }
+      await openAccountMenu(/03 · Acme Engineering/);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /^档案 · 01 · Acme Engineering/ }));
+      await accountButton(/01 · Acme Engineering/);
+      const draft = activeNewWrap()!;
+      const editor = draft.querySelector<HTMLElement>(".ProseMirror")!;
+      const send = () => draft.querySelector<HTMLButtonElement>("button.send")!;
+      const text = "同名档案，先核对再发送";
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: text }));
+      await waitFor(() => expect(send().disabled).toBe(false));
+
+      // The first study profile is outside the pool. Remove it through the same client as account settings.
+      await act(async () => {
+        await client.profiles!.remove("example-01");
+      });
+      await within(draft).findByRole("button", { name: "重新选择账号" });
+      expect(send().disabled).toBe(true);
+      expect(draft.querySelector(".new-account-notice")?.textContent).toContain("请核对后重新选择");
+      await act(async () => {
+        await client.profiles!.update("example-02", { name: "01 · Acme Engineering" });
+      });
+      expect(draft.querySelector(".new-account-notice")?.textContent).toContain("请核对后重新选择");
+      expect(draft.querySelector(".blocked-note")?.textContent).toContain("尚未发送，内容已保留");
+      expect(editor.getAttribute("contenteditable")).toBe("true");
+      expect(editor.textContent).toBe(text);
+      const edited = `${text}，已补充`;
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: edited }));
+      expect(send().disabled).toBe(true);
+      fireEvent.keyDown(editor, { key: "Enter", code: "Enter", keyCode: 13 });
+      expect(creates()).toHaveLength(0);
+
+      fireEvent.click(within(draft).getByRole("button", { name: "重新选择账号" }));
+      const other = await screen.findByRole("menuitemradio", { name: /^档案 · 01 · Acme Engineering/ });
+      expect(screen.queryByRole("menuitemradio", { checked: true })).toBeNull();
+      expect(other.textContent).toContain("team-02@example.invalid");
+      fireEvent.click(other);
+      await waitFor(() => expect(send().disabled).toBe(false));
+      expect(editor.textContent).toBe(edited);
+      expect(creates()).toHaveLength(0);
+      fireEvent.click(send());
+      await waitFor(() => expect(creates()).toHaveLength(1));
+      expect(creates()[0]?.[1]).toMatchObject({
+        text: edited,
+        authBindingOverride: { kind: "isolated_profile", profileId: "example-02", expectedRevision: "example-02" },
+      });
+    } finally {
+      command.mockRestore();
+      closeDraftSession(session);
     }
   });
 
@@ -483,7 +598,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Open New Agent alongside the existing conversation tab, type a draft, then close the New Agent tab
-    await openNewAgentTab();
+    await openNewAgentTab("新建 Agent");
     const editor = await waitFor(() => {
       const el = activeNewWrap()?.querySelector<HTMLElement>(".ProseMirror");
       expect(el).not.toBeNull();
@@ -500,7 +615,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     await waitFor(() => expect(activeNewWrap()).toBeNull());
 
     // Clicking "新建 Agent" next time automatically restores the stashed draft!
-    await openNewAgentTab();
+    await openNewAgentTab("新建 Agent");
     await waitFor(() => {
       expect(activeNewWrap()?.querySelector(".ProseMirror")?.textContent).toContain("关闭标签后也要找回的草稿");
     });
@@ -551,7 +666,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Close all existing tabs until a single New Agent tab remains
-    await openNewAgentTab();
+    await openNewAgentTab("新建 Agent");
     for (let guard = 0; guard < 10; guard++) {
       const inactiveClose = document.querySelector<HTMLButtonElement>('.tab[aria-selected="false"] .x');
       if (!inactiveClose) break;

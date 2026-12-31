@@ -2,6 +2,24 @@
 
 import { classifyCompanionFailure } from "@ramulus/companion";
 import type { CompanionFailureCode, CompanionPublicDelivery, CompanionTurn } from "@ramulus/core";
+import type { CommandOutcome } from "../host.tsx";
+import type { T } from "../i18n.tsx";
+
+export function companionActionError(outcome: CommandOutcome, t: T): string {
+  if (outcome.transportUnknown) return t("err.outcomeUnknown");
+  switch (outcome.receipt?.error?.code) {
+    case "outcome_unknown":
+      return t("err.outcomeUnknown");
+    case "forbidden":
+      return t("err.forbidden");
+    case "not_found":
+      return t("err.notFound");
+    case "invalid_state":
+      return t("err.conflict");
+    default:
+      return outcome.error || t("err.outcomeUnknown");
+  }
+}
 
 export interface CompanionFailureView {
   code: CompanionFailureCode;
@@ -41,7 +59,7 @@ export function buildCompanionFailureView(input: {
       tone: "attention",
       titleKey: "companion.failure.unknownTitle",
       bodyKey: "companion.failure.unknownBody",
-      canRetry: true,
+      canRetry: false,
       canCheck: true,
       canOpenProviders: false,
       canOpenSettings: false,

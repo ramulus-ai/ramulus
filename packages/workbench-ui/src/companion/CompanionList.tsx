@@ -21,7 +21,7 @@ import { openCompanionCreateWizard } from "./CompanionCreateWizard.tsx";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { useCompanionPhase } from "./companion-ref.ts";
 import { type CompanionDisplayStatus, resolveCompanionDisplayStatus } from "./display-status.ts";
-import { openCompanionViewTab } from "./keys.ts";
+import { companionTalkKey, openCompanionViewTab } from "./keys.ts";
 import {
   type HostCompanionGroup,
   sameCompanionRef,
@@ -211,7 +211,8 @@ function rowMenu(
     resumeCompanion: (companionId: string) => void;
     resetSession: (companionId: string) => void;
     markRead: (companionId: string, seq: number) => void;
-    deleteCompanion: (companion: CompanionSummary) => void;
+    deleteCompanion: (companionId: string) => void;
+    restoreCompanion: (companionId: string) => void;
   },
 ): MenuItem[] {
   const { t } = api;
@@ -268,7 +269,13 @@ function rowMenu(
       icon: "play",
       run: () => actions.resumeCompanion(companion.companionId),
     });
-  } else if (companion.status !== "archived") {
+  } else if (companion.status === "archived") {
+    items.push({
+      label: t("companion.cfg.unarchiveAction"),
+      icon: "play",
+      run: () => actions.restoreCompanion(companion.companionId),
+    });
+  } else {
     items.push({
       label: t("companion.cfg.pauseAction"),
       icon: "pause",
@@ -288,7 +295,7 @@ function rowMenu(
       label: t("common.delete"),
       icon: "trash",
       danger: true,
-      run: () => actions.deleteCompanion(companion),
+      run: () => actions.deleteCompanion(companion.companionId),
     },
   );
   return items;
@@ -302,6 +309,7 @@ function useCompanionOpener(inbox: boolean, { selectCompanion, openPanel }: Retu
     panel?: "overview" | "workspaces" | "work" | "memory" | "files",
   ) => {
     triggerHaptic(api.platform, api.ui, "selection");
+    const fromSheet = api.ui.getState().sheet;
     selectCompanion(toCompanionRef(companion));
     if (inbox) closeAllSwipeableRows();
     if (view || inbox) {
@@ -314,7 +322,24 @@ function useCompanionOpener(inbox: boolean, { selectCompanion, openPanel }: Retu
     }
     if (panel) {
       openPanel(panel);
-      api.setRight(true);
+    } else if (fromSheet && !view) {
+      // The shell restores tab focus on the first frame after removing inert.
+      // Keep each Companion's existing tab group and focus only a visible Talk.
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const state = api.ui.getState();
+          if (
+            state.dest === "companion" &&
+            !state.sheet &&
+            !state.rightSheet &&
+            !state.settings &&
+            !state.palette &&
+            api.activeKey() === companionTalkKey(companion.companionId) &&
+            !api.overlays.hasOverlay()
+          )
+            api.focusComposer();
+        });
+      });
     }
   };
 }
@@ -361,7 +386,8 @@ const CompanionPinTile = memo(function CompanionPinTile({
   const pose = useLiveCompanionPose(companion.companionId, status.pose, turns ?? []);
   const companionActions = useCompanionActions();
   const open = useCompanionOpener(inbox, companionActions);
-  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, deleteCompanion } = companionActions;
+  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, archiveCompanion, deleteCompanion } =
+    companionActions;
   const palette = resolveCompanionPalette(companion.appearance);
   const statusText = status.announce ? t(status.labelKey, status.labelValues) : "";
   const timeLabel = formatCompactActivityTime(
@@ -371,22 +397,6 @@ const CompanionPinTile = memo(function CompanionPinTile({
   );
   const subText =
     showHost && hostName ? hostName : timeLabel || (companion.isPrimary ? t("companion.primary.badge") : hostName);
-
-  const confirmDelete = (target: CompanionSummary) => {
-    void api.overlays
-      .confirm({
-        title: t("companion.dir.deleteTitle", { name: target.name }),
-        body: t(target.isPrimary ? "companion.dir.deletePrimaryBody" : "companion.dir.deleteBody"),
-        ok: t("common.delete"),
-        danger: true,
-      })
-      .then((ok) => {
-        if (ok)
-          void deleteCompanion(target.companionId, false, {
-            successToast: t("companion.dir.deleted", { name: target.name }),
-          });
-      });
-  };
 
   const openTileMenu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
     api.overlays.menu(
@@ -398,7 +408,8 @@ const CompanionPinTile = memo(function CompanionPinTile({
         resumeCompanion: (id) => void resumeCompanion(id),
         resetSession: (id) => void resetSession(id),
         markRead: (id, seq) => void markRead(id, seq),
-        deleteCompanion: confirmDelete,
+        deleteCompanion: (id) => void deleteCompanion(id),
+        restoreCompanion: (id) => void archiveCompanion(id, false),
       }),
       point ? { point } : { align: "end" },
     );
@@ -533,23 +544,9 @@ const CompanionRow = memo(function CompanionRow({
   const preview = usePreview(companion, hostName, inbox);
   const companionActions = useCompanionActions();
   const open = useCompanionOpener(inbox, companionActions);
-  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, deleteCompanion } = companionActions;
+  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, archiveCompanion, deleteCompanion } =
+    companionActions;
   const palette = resolveCompanionPalette(companion.appearance);
-  const confirmDelete = (target: CompanionSummary) => {
-    void api.overlays
-      .confirm({
-        title: t("companion.dir.deleteTitle", { name: target.name }),
-        body: t(target.isPrimary ? "companion.dir.deletePrimaryBody" : "companion.dir.deleteBody"),
-        ok: t("common.delete"),
-        danger: true,
-      })
-      .then((ok) => {
-        if (ok)
-          void deleteCompanion(target.companionId, false, {
-            successToast: t("companion.dir.deleted", { name: target.name }),
-          });
-      });
-  };
   const menu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
     api.overlays.menu(
       anchor,
@@ -560,7 +557,8 @@ const CompanionRow = memo(function CompanionRow({
         resumeCompanion: (id) => void resumeCompanion(id),
         resetSession: (id) => void resetSession(id),
         markRead: (id, seq) => void markRead(id, seq),
-        deleteCompanion: confirmDelete,
+        deleteCompanion: (id) => void deleteCompanion(id),
+        restoreCompanion: (id) => void archiveCompanion(id, false),
       }),
       point ? { point } : { align: "end" },
     );

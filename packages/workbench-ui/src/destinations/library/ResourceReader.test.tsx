@@ -44,7 +44,7 @@ it("opens rendered Skill content, guards dismissal during edits and saves the sa
     render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
     await waitFor(() => expect(store.getState().connection).toBe("live"), { timeout: 10000 });
     chooseDestinationMenuItem(/^Library|^资料库/);
-    const row = await screen.findByRole("button", { name: /^release-checklist Verify/ }, { timeout: 20000 });
+    const row = await screen.findByRole("button", { name: /^release-checklist .*修订 2.*Verify/ }, { timeout: 20000 });
     fireEvent.click(row);
     const dialog = await screen.findByRole("dialog", { name: /release-checklist/ });
     const reader = within(dialog);
@@ -75,7 +75,7 @@ it("opens rendered Skill content, guards dismissal during edits and saves the sa
   }
 }, 45000);
 
-it("reads only the resolved revision from preview and returns to the same skill list", async () => {
+it("retries an unavailable pinned revision and reuses its history when reopening the same preview", async () => {
   const client = createFixtureClient({ script: false, latencyMs: 0 });
   const store = createHostStore(client, { reconnectDelayMs: 50 });
   const read = vi.spyOn(client, "librarySkillFileRead");
@@ -91,12 +91,15 @@ it("reads only the resolved revision from preview and returns to the same skill 
     subagents: [],
     deduplicatedByNativeSync: [],
   }));
-  const revisions = vi.spyOn(client, "libraryRevisions").mockResolvedValue([
-    {
-      revision: 1,
-      resource: { kind: "skill", name: "earlier-name", text: "# Earlier revision", description: "Old description" },
-    },
-  ]);
+  const revisions = vi
+    .spyOn(client, "libraryRevisions")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue([
+      {
+        revision: 1,
+        resource: { kind: "skill", name: "earlier-name", text: "# Earlier revision", description: "Old description" },
+      },
+    ]);
   try {
     render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
     await waitFor(() => expect(store.getState().connection).toBe("live"), { timeout: 10000 });
@@ -105,12 +108,15 @@ it("reads only the resolved revision from preview and returns to the same skill 
     const dialog = await screen.findByRole("dialog", { name: "生效预览" });
     const preview = within(dialog);
     fireEvent.click(await preview.findByRole("button", { name: /earlier-name/ }));
+    fireEvent.click(await preview.findByRole("button", { name: "重试" }));
     await preview.findByText("Earlier revision", { selector: "[data-heading]" }, { timeout: 5000 });
     expect(revisions).toHaveBeenCalledWith("lib-skill-1", expect.anything());
     expect(read).not.toHaveBeenCalled();
     expect(preview.queryByRole("textbox")).toBeNull();
-    fireEvent.click(preview.getByRole("button", { name: "生效预览" }));
-    expect(await preview.findByRole("button", { name: /earlier-name/ })).toBeTruthy();
+    fireEvent.click(preview.getByRole("button", { name: "返回" }));
+    fireEvent.click(await preview.findByRole("button", { name: /earlier-name/ }));
+    await preview.findByText("Earlier revision", { selector: "[data-heading]" });
+    expect(revisions).toHaveBeenCalledTimes(2);
   } finally {
     cleanup();
     store.stop();

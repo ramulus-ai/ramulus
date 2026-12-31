@@ -11,7 +11,7 @@ import type {
   UsageSummaryReport,
 } from "@ramulus/core";
 import { formatNumber, formatTime } from "@ramulus/i18n/runtime";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
@@ -22,10 +22,13 @@ import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { usePanelVisible } from "../ui/KeepAlivePanels.tsx";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
+import { ReloadButton, useReloadFeedback } from "../ui/ReloadButton.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { AccountQuotaList, relativeTimeLabel } from "./accounts/AccountQuotaList.tsx";
-import { accountQuotaResource } from "./accounts/account-quotas.ts";
+import { accountQuotaResource, accountQuotasFromReport } from "./accounts/account-quotas.ts";
+import { useGatewayQuotaRecheck } from "./accounts/use-gateway-quota-recheck.ts";
 import { HostPicker, PageHead, Row, SetSection } from "./controls.tsx";
 import type { SettingPageId } from "./registry.ts";
 
@@ -47,13 +50,6 @@ function computeBudgetAlert(
   if (currentMonthCostUsd >= budget.monthlyLimitUsd) return "exceeded";
   if (currentMonthCostUsd >= budget.monthlyLimitUsd * (budget.warnAtPercent / 100)) return "warning";
   return "none";
-}
-
-function formatUsd(amount: number): string {
-  if (!Number.isFinite(amount) || amount <= 0) return "$0.00";
-  if (amount < 0.005) return "<$0.01";
-  if (amount >= 100) return `$${amount.toFixed(1)}`;
-  return `$${amount.toFixed(2)}`;
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -214,6 +210,7 @@ export function UsagePage({
   const locale = useLocale();
   const hostSources = useHostTree((s) => s.hostSources);
   const defaultHostKind = useHostTree((s) => s.host?.kind);
+  const defaultConnected = useHostTree((s) => s.connection === "live");
   const activeHost = hostSources?.find((s) => s.key === hostKey) ?? (!hostKey ? hostSources?.[0] : undefined);
   const effectiveHostKey = activeHost?.key ?? (hostKey || "local");
   const isLocalHost = activeHost ? activeHost.local : true;
@@ -234,12 +231,25 @@ export function UsagePage({
   const scope = activeHost?.reference ?? effectiveHostKey;
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
   const prefix = `usageSummary:${scope}:`;
-  const quotaResource = accountQuotaResource(activeHost);
+  const quotaResource = accountQuotaResource(activeHost, api.host);
   const key = `${prefix}${quotaResource.key}:${range}:${source}:${tzOffsetMinutes}:${localDayKeyFromMs(Date.now())}`;
-  const summaryPolicy = { staleTimeMs: 30_000, gcTimeMs: 30 * 60_000, tags: [scope] };
-  const clearOtherReports = () =>
-    api.host.resources.invalidateWhere((other) => other !== key && other.startsWith(prefix), { hard: true });
   const separateQuotas = source === "ramulus" && !!targetClient.getUsageQuotas;
+  // Combined reports carry account data and expire with it. Totals-only reports can stay warm.
+  const quotaTag = api.host.directory ? `accountQuotas:${scope}` : "accountQuotas:";
+  const summaryPolicy = {
+    staleTimeMs: 30_000,
+    retryOnReconnect: true,
+    gcTimeMs: 30 * 60_000,
+    tags: separateQuotas ? [scope] : [scope, quotaTag],
+  };
+  const clearOtherReports = () =>
+    api.host.resources.invalidateWhere(
+      (other) =>
+        other !== key &&
+        other.startsWith(prefix) &&
+        (!other.startsWith(`${prefix}accountQuotas:`) || other.startsWith(`${prefix}${quotaResource.key}:`)),
+      { hard: true },
+    );
   const manualKey = useRef<string | null>(null);
   const summary = useHostResource(
     api.host,
@@ -249,8 +259,16 @@ export function UsagePage({
       const refresh = manualKey.current === key;
       manualKey.current = null;
       const split = separateQuotas && !refresh;
+      // A legacy Host can include quotas even on a totals-only request. Never
+      // let that late response replace a newer read or undo a login change.
+      let canPrime = split;
+      const stop = split
+        ? api.host.resources.subscribe(quotaResource.key, () => {
+            canPrime = false;
+          })
+        : undefined;
       try {
-        const next = await targetClient.getUsageSummary(
+        const pending = targetClient.getUsageSummary(
           {
             range,
             source,
@@ -260,9 +278,31 @@ export function UsagePage({
           },
           signal,
         );
+        if (separateQuotas && refresh) {
+          // The combined report owns both reads. Register before waiting so
+          // its quota events cannot start a second GET in the other panel.
+          void api.host.resources
+            .read(
+              quotaResource.key,
+              async (quotaSignal) => {
+                const report = await pending;
+                quotaSignal.throwIfAborted();
+                if (report.quotaReadFailed) throw new Error("quota_read_failed");
+                return accountQuotasFromReport(source, report.quotas);
+              },
+              { ...quotaResource, signal, force: true },
+            )
+            .catch(() => {
+              // The summary below reports transport and partial-read errors.
+              // A superseding account change owns its own revalidation.
+            });
+        }
+        const next = await pending;
         signal.throwIfAborted();
-        // Older Hosts return the combined report even when asked for totals only.
-        if (!split || next.quotas.length) api.host.resources.prime(quotaResource.key, next.quotas, quotaResource);
+        if (((canPrime && next.quotas.length > 0) || !separateQuotas) && !next.quotaReadFailed) {
+          const accountQuotas = accountQuotasFromReport(source, next.quotas);
+          if (accountQuotas) api.host.resources.prime(quotaResource.key, accountQuotas, quotaResource);
+        }
         // Keep the account cache authoritative if access changes after a combined read.
         return separateQuotas && next.quotas.length ? { ...next, quotas: [] } : next;
       } catch (err) {
@@ -271,11 +311,20 @@ export function UsagePage({
         clearOtherReports();
         api.host.resources.invalidate(quotaResource.key, { hard: true, exact: true });
         return "forbidden" as const;
+      } finally {
+        stop?.();
       }
     },
     { ...summaryPolicy, enabled: visible },
   );
   const readOnly = !canRead || summary.data === "forbidden";
+  const connected = activeHost ? activeHost.connection === "live" : defaultConnected;
+  const upstream = useGatewayQuotaRecheck(
+    targetClient,
+    activeHost,
+    effectiveHostKey,
+    visible && connected && available && !readOnly,
+  );
   const quotas = useHostResource(
     api.host,
     available && !readOnly && separateQuotas ? quotaResource.key : null,
@@ -283,7 +332,11 @@ export function UsagePage({
       try {
         return (await targetClient.getUsageQuotas?.(signal)) ?? null;
       } catch (err) {
-        if (isForbidden(err)) return null;
+        signal.throwIfAborted();
+        if (isForbidden(err)) {
+          clearOtherReports();
+          return null;
+        }
         throw err;
       }
     },
@@ -291,9 +344,11 @@ export function UsagePage({
   );
   const report = summary.data === "forbidden" ? null : summary.data;
   const { loading, refreshing, error } = summary;
+  const reload = useReloadFeedback(key);
+  const showRefreshing = useDelayedPending(refreshing);
   const refreshUsage = () => {
     manualKey.current = key;
-    void summary.refresh();
+    void reload.run(() => summary.refresh());
   };
 
   const [draftLimit, setLimitDraft] = useState<string | null>(null);
@@ -464,6 +519,18 @@ export function UsagePage({
     return row.label;
   };
 
+  const formatUsd = useMemo(() => {
+    const dollars = (digits: number) =>
+      new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    const small = dollars(2);
+    const large = dollars(1);
+    return (amount: number) => {
+      if (!Number.isFinite(amount) || amount <= 0) return `$${small.format(0)}`;
+      if (amount < 0.005) return `<$${small.format(0.01)}`;
+      return `$${(amount >= 100 ? large : small).format(amount)}`;
+    };
+  }, [locale]);
+  const formatCount = (n: number) => (n < 1_000_000 ? formatNumber(n, locale) : formatCompactTokens(n));
   const formatMetricTick = (val: number): string => {
     if (effectiveMetric === "cost") return formatUsd(val);
     if (effectiveMetric === "tokens") return formatCompactTokens(val);
@@ -484,6 +551,9 @@ export function UsagePage({
   const canClearBudget = budgetLimit != null || limitDraft.trim().length > 0;
 
   const nowTs = Date.now();
+  const updatedAt = report
+    ? t("usage.updatedAt", { time: formatTime(report.generatedAt, locale, { timeStyle: "short" }) })
+    : null;
   const totalTokens = report ? report.totals.inputTokens + report.totals.outputTokens : 0;
   const mix = report && tokenMix(report.totals);
   const deduplicated = report?.sources.reduce((n, s) => n + s.deduplicatedSessions, 0) ?? 0;
@@ -494,9 +564,15 @@ export function UsagePage({
   const tickIndices = new Set(
     Array.from({ length: intervals + 1 }, (_, i) => Math.round((i * (timeline.length - 1)) / intervals)),
   );
+  const compactTicks = new Set([0, Math.round((timeline.length - 1) / 2), timeline.length - 1]);
 
   const liveQuotas = ((separateQuotas ? quotas.data : report?.quotas) ?? []).filter(
     (q) =>
+      q.readDeferred ||
+      q.source === "gateway_live" ||
+      q.readError ||
+      q.creditsPool ||
+      q.sharedBalance ||
       q.windows.length > 0 ||
       Boolean(q.balanceDisplay) ||
       q.resetCreditsAvailable != null ||
@@ -504,6 +580,33 @@ export function UsagePage({
       q.status === "error" ||
       q.status === "expired" ||
       q.status === "rate_limited",
+  );
+
+  const metricControl = (
+    <fieldset className="seg" aria-label={t("usage.dailySection")}>
+      {(["cost", "tokens", "turns"] as const).map((m) => (
+        <button
+          key={m}
+          type="button"
+          aria-pressed={effectiveMetric === m}
+          onClick={() => {
+            triggerHaptic(api.platform, api.ui, "selection");
+            setChartMetric(m);
+          }}
+        >
+          {t(`usage.metric.${m}`)}
+        </button>
+      ))}
+    </fieldset>
+  );
+  const breakdownControl = (
+    <UsageBreakdownSeg
+      tab={tab}
+      onChange={(nextTab) => {
+        triggerHaptic(api.platform, api.ui, "selection");
+        setTab(nextTab);
+      }}
+    />
   );
 
   return (
@@ -553,26 +656,24 @@ export function UsagePage({
             </fieldset>
           </div>
           <div className="usage-toolbar-actions">
-            {report ? (
-              <small className="dim num">
-                {t("usage.updatedAt", { time: formatTime(report.generatedAt, locale, { timeStyle: "short" }) })}
-              </small>
-            ) : null}
+            <small className="usage-updated dim" role="status" data-tip={showRefreshing ? updatedAt : undefined}>
+              {showRefreshing ? t("right.refreshing") : updatedAt}
+            </small>
             <button type="button" className="btn sm ghost" disabled={!report?.totals.turns} onClick={handleExportCsv}>
               <Icon name="download" cls="xs" />
               <span>{t("usage.exportCsv")}</span>
             </button>
-            <button
-              type="button"
-              className="btn sm ghost"
+            <ReloadButton
+              label={t("usage.refresh")}
+              busyLabel={t("right.refreshing")}
+              doneLabel={t("right.refreshed")}
+              phase={report?.nativeScanFailed || report?.quotaReadFailed ? "idle" : reload.phase}
+              busy={refreshing}
               disabled={loading || refreshing}
-              aria-busy={refreshing || undefined}
               onClick={refreshUsage}
-            >
-              {refreshing ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
-              <span>{t("usage.refresh")}</span>
-            </button>
+            />
           </div>
+          {refreshing && report ? <span className="swr-bar" aria-hidden="true" /> : null}
         </div>
       ) : null}
 
@@ -590,9 +691,24 @@ export function UsagePage({
       ) : readOnly ? (
         <div className="set-note usage-state-notice">{t("usage.readOnly")}</div>
       ) : loading && !report ? (
-        <DelayedUsageSkeleton label={t("usage.loading")} />
+        <DelayedUsageSkeleton metricControl={metricControl} breakdownControl={breakdownControl} />
       ) : report ? (
         <>
+          {(report.nativeScanFailed || report.quotaReadFailed) && (
+            <div role="status" className="set-note err voice-error-row usage-state-notice">
+              <span>
+                {[
+                  report.nativeScanFailed && t("quotaObservation.partialLogs"),
+                  report.quotaReadFailed && t("quotaObservation.partialQuotas"),
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              </span>
+              <button type="button" className="btn sm" disabled={refreshing} onClick={refreshUsage}>
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
           {/* Monthly Soft Budget Alert Banner (calendar-month scope) */}
           {report.budgetAlert === "exceeded" && budgetLimit != null ? (
             <div className="notice err usage-alert-banner" role="alert">
@@ -626,14 +742,11 @@ export function UsagePage({
                   {t(`usage.costSource.${report.totals.costSource}`)}
                 </span>
               </div>
-              <strong className="usage-kpi-val num">{formatUsd(report.totals.estimatedCostUsd)}</strong>
+              <strong className="usage-kpi-val">{formatUsd(report.totals.estimatedCostUsd)}</strong>
               <small className="usage-kpi-sub dim">
                 <span>{t("usage.kpiCostSub", { month: formatUsd(report.currentMonthCostUsd) })}</span>
                 {report.avgDailyCostUsd > 0 ? (
-                  <>
-                    <i aria-hidden="true">·</i>
-                    <span>{t("usage.kpiCostAvg", { avg: formatUsd(report.avgDailyCostUsd) })}</span>
-                  </>
+                  <span>{t("usage.kpiCostAvg", { avg: formatUsd(report.avgDailyCostUsd) })}</span>
                 ) : null}
               </small>
             </article>
@@ -641,27 +754,26 @@ export function UsagePage({
             <article className="usage-kpi-card" data-kpi="tokens">
               <div className="usage-kpi-head">
                 <span className="usage-kpi-label">{t("usage.kpiTokens")}</span>
+                {totalTokens >= 1_000_000 ? <UsageTokenDetails totals={report.totals} /> : null}
+              </div>
+              <strong className="usage-kpi-val">{formatCount(totalTokens)}</strong>
+              <small className="usage-kpi-sub dim">
+                <span>
+                  {t("usage.kpiTokensSub", {
+                    input: formatCount(report.totals.inputTokens),
+                    output: formatCount(report.totals.outputTokens),
+                  })}
+                </span>
                 {report.totals.reasoningTokens > 0 ? (
-                  <span className="usage-pill num">
-                    {t("usage.kpiReasoning", { tokens: formatCompactTokens(report.totals.reasoningTokens) })}
+                  <span>{t("usage.kpiReasoning", { tokens: formatCount(report.totals.reasoningTokens) })}</span>
+                ) : null}
+                {mix && totalTokens > 0 ? (
+                  <span className="usage-mix-bar" aria-hidden="true">
+                    {mix.fresh > 0 ? <span className="is-fresh" style={{ width: `${mix.fresh}%` }} /> : null}
+                    {mix.cache > 0 ? <span className="is-cache" style={{ width: `${mix.cache}%` }} /> : null}
+                    {mix.output > 0 ? <span className="is-output" style={{ width: `${mix.output}%` }} /> : null}
                   </span>
                 ) : null}
-              </div>
-              <strong className="usage-kpi-val num">
-                {totalTokens < 1_000_000 ? formatNumber(totalTokens, locale) : formatCompactTokens(totalTokens)}
-              </strong>
-              {mix && totalTokens > 0 ? (
-                <div className="usage-mix-bar" aria-hidden="true">
-                  {mix.fresh > 0 ? <span className="is-fresh" style={{ width: `${mix.fresh}%` }} /> : null}
-                  {mix.cache > 0 ? <span className="is-cache" style={{ width: `${mix.cache}%` }} /> : null}
-                  {mix.output > 0 ? <span className="is-output" style={{ width: `${mix.output}%` }} /> : null}
-                </div>
-              ) : null}
-              <small className="usage-kpi-sub dim">
-                {t("usage.kpiTokensSub", {
-                  input: formatNumber(report.totals.inputTokens, locale),
-                  output: formatNumber(report.totals.outputTokens, locale),
-                })}
               </small>
             </article>
 
@@ -669,14 +781,14 @@ export function UsagePage({
               <div className="usage-kpi-head">
                 <span className="usage-kpi-label">{t("usage.kpiCache")}</span>
                 {report.cacheHitRate > 0 ? (
-                  <span className="usage-pill is-ok num">
+                  <span className="usage-pill is-ok">
                     {t("usage.kpiCacheHit", { pct: Math.round(report.cacheHitRate * 100) })}
                   </span>
                 ) : null}
               </div>
-              <strong className="usage-kpi-val num">{formatUsd(report.totals.estimatedCacheSavingsUsd)}</strong>
+              <strong className="usage-kpi-val">{formatUsd(report.totals.estimatedCacheSavingsUsd)}</strong>
               <small className="usage-kpi-sub dim">
-                {t("usage.kpiCacheSub", { tokens: formatNumber(report.totals.cacheReadTokens, locale) })}
+                {t("usage.kpiCacheSub", { tokens: formatCount(report.totals.cacheReadTokens) })}
               </small>
             </article>
 
@@ -684,7 +796,7 @@ export function UsagePage({
               <div className="usage-kpi-head">
                 <span className="usage-kpi-label">{t("usage.kpiTurns")}</span>
               </div>
-              <strong className="usage-kpi-val num">{report.totals.turns.toLocaleString(locale)}</strong>
+              <strong className="usage-kpi-val">{formatNumber(report.totals.turns, locale)}</strong>
               <small className="usage-kpi-sub dim">
                 {t("usage.kpiTurnsSub", {
                   sessions: report.totals.sessions,
@@ -707,23 +819,7 @@ export function UsagePage({
             setting="usage.dailySection"
             title={t("usage.dailySection")}
             tip={t("usage.dailyTip")}
-            actions={
-              <fieldset className="seg" aria-label={t("usage.dailySection")}>
-                {(["cost", "tokens", "turns"] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    aria-pressed={effectiveMetric === m}
-                    onClick={() => {
-                      triggerHaptic(api.platform, api.ui, "selection");
-                      setChartMetric(m);
-                    }}
-                  >
-                    {t(`usage.metric.${m}`)}
-                  </button>
-                ))}
-              </fieldset>
-            }
+            actions={metricControl}
           >
             {timeline.length === 0 ? (
               <div className="usage-empty-box">
@@ -733,7 +829,7 @@ export function UsagePage({
             ) : (
               <div className="usage-chart-panel">
                 <div className="usage-chart-meta">
-                  <div className="usage-chart-inspector num">
+                  <div className="usage-chart-inspector">
                     {inspectedBucket
                       ? inspectedBucket.turns > 0
                         ? t("usage.dayInspector", {
@@ -752,7 +848,7 @@ export function UsagePage({
                       : t("usage.daySummaryDefault", {
                           days: report.activeDays,
                           cost: formatUsd(report.avgDailyCostUsd),
-                          tokens: formatNumber(report.avgDailyTokens, locale),
+                          tokens: formatCount(report.avgDailyTokens),
                           peak: chartScale.peakDay ? chartScale.peakDay.day.slice(5) : "—",
                         })}
                   </div>
@@ -808,7 +904,11 @@ export function UsagePage({
                         const { fresh: segFresh, cache: segCache, output: segOut } = tokenMix(bucket);
 
                         return (
-                          <li key={bucket.day} className={`usage-bar-col${isActive ? " is-active" : ""}`}>
+                          <li
+                            key={bucket.day}
+                            className={`usage-bar-col${isActive ? " is-active" : ""}`}
+                            data-peak={bucket === chartScale.peakDay || undefined}
+                          >
                             <button
                               type="button"
                               className="usage-bar-btn"
@@ -838,7 +938,12 @@ export function UsagePage({
                                   <span className="usage-bar-zero" />
                                 )}
                               </span>
-                              <span className={`usage-bar-lbl num${showLabel ? "" : " is-hidden"}`}>{shortDay}</span>
+                              <span
+                                className={`usage-bar-lbl num${showLabel ? "" : " is-hidden"}`}
+                                data-compact={compactTicks.has(idx) || undefined}
+                              >
+                                {shortDay}
+                              </span>
                             </button>
                           </li>
                         );
@@ -851,19 +956,7 @@ export function UsagePage({
           </SetSection>
 
           {/* Multi-Dimension Breakdown & Top Sessions */}
-          <SetSection
-            setting="usage.breakdownSection"
-            title={t("usage.breakdownSection")}
-            actions={
-              <UsageBreakdownSeg
-                tab={tab}
-                onChange={(nextTab) => {
-                  triggerHaptic(api.platform, api.ui, "selection");
-                  setTab(nextTab);
-                }}
-              />
-            }
-          >
+          <SetSection setting="usage.breakdownSection" title={t("usage.breakdownSection")} actions={breakdownControl}>
             {tab === "sessions" ? (
               report.topSessions.length === 0 ? (
                 <div className="usage-empty-box">
@@ -1007,7 +1100,7 @@ export function UsagePage({
           </SetSection>
 
           {/* Quota probes can finish later without moving the chart or filters. */}
-          {quotas.error && !liveQuotas.length ? (
+          {quotas.error ? (
             <div role="status" className="set-note usage-state-notice">
               {t("usage.quotasSection")} · {quotas.error}
               <button type="button" className="btn sm ghost" onClick={() => void quotas.refresh()}>
@@ -1037,7 +1130,8 @@ export function UsagePage({
                   local:
                     available && (activeHost?.local ?? (effectiveHostKey === "local" && defaultHostKind === "local")),
                   recheck: refreshUsage,
-                  refreshing,
+                  upstream,
+                  refreshing: refreshing || quotas.refreshing,
                 }}
               />
             </SetSection>
@@ -1206,18 +1300,92 @@ export function UsagePage({
   );
 }
 
-function DelayedUsageSkeleton({ label }: { label: string }) {
-  const show = useDelayedPending(true, 150);
+function UsageTokenDetails({ totals }: { totals: UsageSummaryReport["totals"] }) {
+  const t = useT();
+  const locale = useLocale();
+  const { overlays } = useShell();
+  const lines = [
+    `${t("usage.kpiTokens")} · ${formatNumber(totals.inputTokens + totals.outputTokens, locale)}`,
+    t("usage.kpiTokensSub", {
+      input: formatNumber(totals.inputTokens, locale),
+      output: formatNumber(totals.outputTokens, locale),
+    }),
+    t("usage.kpiCacheSub", { tokens: formatNumber(totals.cacheReadTokens, locale) }),
+  ];
+  if (totals.reasoningTokens > 0) {
+    lines.push(t("usage.kpiReasoning", { tokens: formatNumber(totals.reasoningTokens, locale) }));
+  }
+  const details = lines.join("\n");
+  return (
+    <button
+      type="button"
+      className="ibtn usage-token-info"
+      aria-label={details}
+      aria-haspopup="dialog"
+      data-tip={details}
+      onClick={(event) =>
+        overlays.popover(event.currentTarget, () => <div className="usage-token-details">{details}</div>, {
+          role: "dialog",
+          toggle: true,
+        })
+      }
+    >
+      <Icon name="info" cls="xs" />
+    </button>
+  );
+}
+
+function DelayedUsageSkeleton({
+  metricControl,
+  breakdownControl,
+}: {
+  metricControl: ReactNode;
+  breakdownControl: ReactNode;
+}) {
+  const t = useT();
+  const show = useDelayedPending(true);
   if (!show) return null;
   return (
-    <div className="usage-skeleton" aria-busy="true">
-      <div className="usage-kpi-grid">
-        <div className="usage-kpi-card is-skel" />
-        <div className="usage-kpi-card is-skel" />
-        <div className="usage-kpi-card is-skel" />
-        <div className="usage-kpi-card is-skel" />
+    <div className="usage-skeleton">
+      <div className="usage-kpi-grid" aria-hidden="true">
+        {(["usage.kpiCost", "usage.kpiTokens", "usage.kpiCache", "usage.kpiTurns"] as const).map((key) => (
+          <div key={key} className="usage-kpi-card">
+            <div className="usage-kpi-head">
+              <span className="usage-kpi-label">{t(key)}</span>
+            </div>
+            <div className="usage-kpi-val">
+              <span className="pending-value" />
+            </div>
+            <div className="pending-lines" />
+          </div>
+        ))}
       </div>
-      <p className="voice-loading dim">{label}</p>
+      <SetSection title={t("usage.dailySection")} tip={t("usage.dailyTip")} actions={metricControl}>
+        <div className="usage-chart-panel">
+          <div className="usage-chart-meta">
+            <span className="usage-chart-inspector">{t("usage.loading")}</span>
+          </div>
+          <div className="usage-chart-frame">
+            <div className="usage-chart-gridlines" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </div>
+            <SurfacePending labelKey="usage.loading" />
+          </div>
+        </div>
+      </SetSection>
+      <SetSection title={t("usage.breakdownSection")} actions={breakdownControl}>
+        <div className="usage-list" aria-hidden="true">
+          {[0, 1].map((row) => (
+            <div key={row} className="usage-item">
+              <span className="usage-icon-tile" />
+              <span className="pending-lines" />
+              <span className="pending-value" />
+            </div>
+          ))}
+        </div>
+      </SetSection>
     </div>
   );
 }

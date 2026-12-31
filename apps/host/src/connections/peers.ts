@@ -14,6 +14,8 @@ import {
 import { arch, cpus, platform } from "node:os";
 import { join } from "node:path";
 import {
+  CloudClaimNotIssuedError,
+  type CloudClaimStorage,
   claimCloudHost,
   createRemoteHostConnection,
   type HostClient,
@@ -38,6 +40,7 @@ import type {
   HostCompanionDefaults,
   HostConnections,
   PeerHostSummary,
+  PendingCloudClaim,
   Receipt,
   SchedulingCandidate,
   SchedulingRecommendation,
@@ -51,6 +54,7 @@ import {
   pingRelayHost,
   probeRelayFetch,
   relayPublicKey,
+  relaySessionLifetime,
   suspendRelayFetch,
   waitForRelayFetchIdle,
 } from "@ramulus/relay-transport";
@@ -151,6 +155,8 @@ function grantAllowsDispatchWorkspace(
 }
 
 export interface PeerHostManagerOptions {
+  relayStandby?: boolean;
+  responsiveDuplex?: boolean;
   repo: CommandStore;
   executors: Executors;
   hostId: string;
@@ -169,6 +175,7 @@ export interface PeerHostManagerOptions {
   onRemoteReportEvent?: (peerHostId: string, report: AgentReport) => void;
   onRemoteCompanionDelegationEvent?: (peerHostId: string, delegation: CompanionDelegation) => void;
   onRemoteCompanionCatalogChanged?: (peerHostId: string) => void;
+  onPeerOnline?: (peerHostId: string) => void;
   now?: () => number;
   capacityRefreshMs?: number;
   routeFetch?: RouteFetch;
@@ -206,6 +213,7 @@ async function loadOrCreatePeerRelayKey(peersDir: string): Promise<string> {
 export function createMemoizedPeerRouteFetch(
   peersDir: string,
   traversal?: PeerHostManagerOptions["traversal"],
+  responsiveDuplex: boolean | AbortSignal = false,
 ): RouteFetch {
   let keyPromise: Promise<string> | null = null;
   const getPrivateKey = () => {
@@ -236,6 +244,7 @@ export function createMemoizedPeerRouteFetch(
       resolved ??= getPrivateKey()
         .then((privateKey) =>
           createRelayFetch({
+            responsiveDuplex,
             relayUrl: route.origin,
             hostId,
             hostPublicKey: route.hostPublicKey,
@@ -270,6 +279,7 @@ export function createMemoizedPeerRouteFetch(
     if (!send) return;
     return {
       connected: () => getRelayFetchTelemetry(send)?.connected === true,
+      lifetime: () => relaySessionLifetime(send),
       pacingLegacyDownloads: () => getRelayFetchTelemetry(send)?.pacingLegacyDownloads === true,
       probe: (ms) => probeRelayFetch(send, ms),
       ping: (ms) => pingRelayHost(send, ms),
@@ -309,6 +319,17 @@ export function createMemoizedPeerRouteFetch(
 }
 
 export class PeerHostManager {
+  private relayStandby: boolean;
+  private readonly uploadPolicy = new AbortController();
+
+  withdrawUploadPacing() {
+    this.uploadPolicy.abort();
+  }
+
+  withdrawRelayStandby() {
+    this.relayStandby = false;
+    for (const peer of this.peers.values()) peer.connection.setRelayStandby(false);
+  }
   private readonly repo: CommandStore;
   private readonly executors: Executors;
   private readonly hostId: string;
@@ -331,6 +352,7 @@ export class PeerHostManager {
   private readonly onRemoteReportEvent?: (peerHostId: string, report: AgentReport) => void;
   private readonly onRemoteCompanionDelegationEvent?: (peerHostId: string, delegation: CompanionDelegation) => void;
   private readonly onRemoteCompanionCatalogChanged?: (peerHostId: string) => void;
+  private readonly onPeerOnline?: (peerHostId: string) => void;
   private readonly now: () => number;
   private readonly capacityRefreshMs: number;
   private readonly peers = new Map<string, ActivePeerRuntime>();
@@ -338,6 +360,7 @@ export class PeerHostManager {
   private readonly routeFetch: RouteFetch;
 
   constructor(options: PeerHostManagerOptions) {
+    this.relayStandby = options.relayStandby === true;
     this.repo = options.repo;
     this.executors = options.executors;
     this.hostId = options.hostId;
@@ -351,11 +374,18 @@ export class PeerHostManager {
     if (options.onRemoteReportEvent) this.onRemoteReportEvent = options.onRemoteReportEvent;
     if (options.onRemoteCompanionDelegationEvent)
       this.onRemoteCompanionDelegationEvent = options.onRemoteCompanionDelegationEvent;
+    if (options.onPeerOnline) this.onPeerOnline = options.onPeerOnline;
     if (options.onRemoteCompanionCatalogChanged)
       this.onRemoteCompanionCatalogChanged = options.onRemoteCompanionCatalogChanged;
     this.now = options.now ?? Date.now;
     this.capacityRefreshMs = Math.max(50, options.capacityRefreshMs ?? DEFAULT_CAPACITY_REFRESH_MS);
-    this.routeFetch = options.routeFetch ?? createMemoizedPeerRouteFetch(this.peersDir, options.traversal);
+    this.routeFetch =
+      options.routeFetch ??
+      createMemoizedPeerRouteFetch(
+        this.peersDir,
+        options.traversal,
+        options.responsiveDuplex ? this.uploadPolicy.signal : false,
+      );
   }
 
   /** Restores saved Peer bindings from `<dataDir>/peers/` (0o600 credentials stay outside SQLite snapshots). */
@@ -425,8 +455,8 @@ export class PeerHostManager {
       dataEpoch: p.binding.dataEpoch,
       name: p.binding.name,
       enabled: p.enabled,
-      ...(this.paired.has(p.binding.hostId) && {
-        paired: true,
+      ...(this.paired.has(p.binding.hostId) && { paired: true }),
+      ...((this.paired.has(p.binding.hostId) || p.grant.agentDispatchWorkspaceIds?.length) && {
         delegationWorkspaceIds: p.grant.agentDispatchWorkspaceIds ?? [],
       }),
       connection: p.enabled ? p.status : "disabled",
@@ -450,6 +480,7 @@ export class PeerHostManager {
   private mountPeer(stored: StoredPeerBinding, persist = true): PeerHostSummary {
     this.unmountPeer(stored.binding.hostId);
     const connection = createRemoteHostConnection(stored.binding, this.routeFetch);
+    if (this.relayStandby) connection.setRelayStandby(true);
     const runtime: ActivePeerRuntime = {
       alias: stored.alias,
       enabled: stored.enabled,
@@ -502,9 +533,22 @@ export class PeerHostManager {
       while (!signal.aborted && peer.enabled && this.peers.get(peer.binding.hostId) === peer) {
         let capacityTimer: ReturnType<typeof setInterval> | null = null;
         try {
-          if (this.paired.has(peer.binding.hostId)) {
-            const grant = await this.readPairedGrant(peer, signal);
-            if (!grantAllowsDispatch(grant)) {
+          const managed = this.paired.has(peer.binding.hostId);
+          // The remote Host closes the event stream on grant changes. Manually
+          // invited dispatch peers must not retain their original workspace scope.
+          if (
+            managed ||
+            grantAllowsDispatch(peer.binding.grant) ||
+            peer.binding.grant.capabilities.includes("operate")
+          ) {
+            const grant = await this.readPairedGrant(peer, signal).catch((error) => {
+              // Older manually invited Hosts can still serve their snapshot.
+              // Never authorize Companion assignments with an unverified dispatch scope.
+              if (managed || !(error instanceof HostRequestError) || error.status !== 404) throw error;
+              peer.grant = { ...peer.grant, capabilities: peer.grant.capabilities.filter((cap) => cap !== "dispatch") };
+              return peer.grant;
+            });
+            if (managed && !grantAllowsDispatch(grant)) {
               if (peer.status !== "live" || peer.capacity) {
                 peer.capacity = null;
                 peer.status = "live";
@@ -525,6 +569,8 @@ export class PeerHostManager {
           peer.error = null;
           attempt = 0;
           this.persistSummary(peer);
+          // A fresh snapshot advances the cursor past delegation events missed while offline.
+          this.onPeerOnline?.(peer.binding.hostId);
           for (const agent of snap.agents) {
             if (agent.assignmentId) {
               this.onRemoteAssignmentEvent?.(peer.binding.hostId, agent.id, agent.state, agent.attention);
@@ -666,7 +712,11 @@ export class PeerHostManager {
    * Zero-QR Cloud Peer Mesh auto-peering: verifies a same-account mesh-opted-in Host via Ed25519
    * `POST /api/host/cloud-claim` using the owner's Cloud access token and mounts it as a trusted Peer.
    */
-  async addCloudMeshPeer(input: { entry: CloudHostDirectoryEntry; accessToken: string }): Promise<PeerHostSummary> {
+  async addCloudMeshPeer(input: {
+    entry: CloudHostDirectoryEntry;
+    accessToken: string;
+    storage: Pick<CloudClaimStorage, "owner" | "update"> & { read(): PendingCloudClaim[] };
+  }): Promise<PeerHostSummary> {
     const { entry, accessToken } = input;
     if (entry.hostId === this.hostId) {
       throw new CommandError("invalid", "Cannot add the local Host as its own Peer");
@@ -684,10 +734,29 @@ export class PeerHostManager {
       `mesh:${this.hostName}`,
       this.routeFetch,
       AbortSignal.timeout(12_000),
-    );
-    const alias = (entry.name.trim() || binding.hostId).slice(0, 64);
-    const stored: StoredPeerBinding = { alias, enabled: true, binding };
-    this.writeBindingFile(stored);
+      {
+        ...input.storage,
+        read: async () => {
+          const saved = this.readBindingFile(entry.hostId);
+          return { pendingCloudClaims: input.storage.read(), hosts: saved ? [saved] : [] };
+        },
+        commit: async (binding) => {
+          input.storage.owner?.assertCurrent();
+          const alias = (entry.name.trim() || binding.hostId).slice(0, 64);
+          this.writeBindingFile({ alias, enabled: true, binding });
+        },
+      },
+    ).catch(async (error: unknown) => {
+      if (!(error instanceof CloudClaimNotIssuedError)) throw error;
+      // Mesh sync is an explicit action. End only a proven unissued attempt
+      // and report failure. A subsequent sync requires a new user action.
+      await error.end();
+      throw new HostRequestError(409, "cloud_claim_ended", "Review the account before syncing again");
+    });
+    input.storage.owner?.assertCurrent();
+    const stored = this.readBindingFile(binding.hostId);
+    if (!stored || stored.binding.token !== binding.token)
+      throw new CommandError("invalid", "Check the saved mesh connection");
     return this.mountPeer(stored, true);
   }
 
@@ -1047,11 +1116,15 @@ export class PeerHostManager {
     return (await peer.connection.client.agentById?.(agentId, AbortSignal.timeout(5_000))) ?? null;
   }
 
-  hasCompanionCapability(hostId: string): boolean {
+  hasCompanionCapability(hostId: string, dataEpoch?: string): boolean {
     const peer = this.peers.get(hostId);
     return Boolean(
       peer &&
         peer.enabled &&
+        (!dataEpoch || (peer.binding.dataEpoch === dataEpoch && peer.status === "live")) &&
+        !peer.grant.revokedAt &&
+        peer.grant.expiresAt > this.now() &&
+        peer.grant.capabilities.includes("read") &&
         peer.grant.capabilities.includes("operate") &&
         (!this.paired.has(hostId) || grantAllowsDispatch(peer.grant)),
     );
@@ -1166,7 +1239,17 @@ export class PeerHostManager {
     return (await res.json()) as CompanionDelegation;
   }
 
-  async cancelPeerDelegation(hostId: string, delegationId: string): Promise<CompanionDelegation> {
+  async cancelPeerDelegation(
+    hostId: string,
+    delegationId: string,
+  ): Promise<
+    | CompanionDelegation
+    | {
+        delegationId: string;
+        status: "cancelled";
+        cancelRequested: true;
+      }
+  > {
     const res = await this.peerFetch(
       hostId,
       `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/cancel`,
@@ -1182,7 +1265,7 @@ export class PeerHostManager {
         errBody?.error?.message ?? `Peer delegation cancel failed (${res.status})`,
       );
     }
-    return (await res.json()) as CompanionDelegation;
+    return await res.json();
   }
 
   async replyPeerDelegation(hostId: string, delegationId: string, text: string): Promise<CompanionDelegation> {

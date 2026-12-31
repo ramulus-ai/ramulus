@@ -116,6 +116,14 @@ export function companionMemorySnapshotDir(dataDir: string, companionId: string,
   return resolve(companionStateDir(dataDir, companionId), "memory-snapshots", snapshotId);
 }
 
+/** Keep a replaced directory distinct even if its path and Markdown are identical. */
+export function companionDirectoryId(path: string, binding = ""): string {
+  const st = statSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!st?.isDirectory())
+    throw new CommandError("workspace_unavailable", "Companion directory is missing or unmounted");
+  return createHash("sha256").update(`${st.dev}:${st.ino}:${st.birthtimeNs}:${binding}`).digest("hex").slice(0, 32);
+}
+
 export function isPathInside(realRoot: string, realTarget: string): boolean {
   const rel = relative(realRoot, realTarget);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));

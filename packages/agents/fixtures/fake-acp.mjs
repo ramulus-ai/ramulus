@@ -1365,7 +1365,12 @@ onFrames((frame) => {
               }
             : {}),
         },
-        authMethods: [{ id: "login", name: "Login" }],
+        authMethods: process.env.FAKE_ACP_AGY_AUTH
+          ? [
+              { id: "oauth-personal", name: "Continue with Google" },
+              { id: "terminal-login", name: "Log in from the terminal", type: "terminal", args: ["--login"] },
+            ]
+          : [{ id: "login", name: "Login" }],
         agentInfo: {
           name: process.env.FAKE_ACP_NAME ?? (process.env.FAKE_ACP_AGY_STYLE ? "Antigravity ACP Server" : "fake-acp"),
           version: process.env.FAKE_VERSION ?? "1.5.22",

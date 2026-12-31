@@ -1,6 +1,6 @@
 import { type HostClient, HostRequestError, isTransientHostReadError } from "@ramulus/client";
 import type { ITheme } from "@xterm/xterm";
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { formatUserError } from "../../errors.ts";
 import type { T } from "../../i18n.tsx";
 import { defaultTypographyPrefs, resolveTerminalFontStack } from "../../state/typography.ts";
@@ -61,7 +61,7 @@ const DEFAULT_RUNTIME: TerminalRuntime = Object.freeze<TerminalRuntime>({
   controller: null,
 });
 
-const runtimes = new Map<string, TerminalRuntime>();
+const runtimes = new Map<string, Map<string, TerminalRuntime>>();
 const listeners = new Map<string, Set<() => void>>();
 
 function notify(localId: string) {
@@ -70,33 +70,34 @@ function notify(localId: string) {
   for (const fn of subs) fn();
 }
 
-export function getTerminalRuntime(localId: string): TerminalRuntime {
-  return runtimes.get(localId) ?? DEFAULT_RUNTIME;
+export function getTerminalRuntime(localId: string, paneId?: string): TerminalRuntime {
+  const panes = runtimes.get(localId);
+  if (!panes) return DEFAULT_RUNTIME;
+  if (paneId !== undefined) return panes.get(paneId) ?? DEFAULT_RUNTIME;
+  // A pane-less lookup may use a single viewer. Never guess between split copies.
+  return panes.size === 1 ? (panes.values().next().value ?? DEFAULT_RUNTIME) : DEFAULT_RUNTIME;
 }
 
-export function updateTerminalRuntime(localId: string, patch: Partial<TerminalRuntime>) {
-  const prev = runtimes.get(localId) ?? DEFAULT_RUNTIME;
-  const next: TerminalRuntime = { ...prev, ...patch };
-  if (
-    prev.status === next.status &&
-    prev.hasOutput === next.hasOutput &&
-    prev.hasSelection === next.hasSelection &&
-    prev.controller === next.controller
-  ) {
-    return;
+export function registerTerminalRuntime(localId: string, paneId: string, runtime: TerminalRuntime) {
+  let panes = runtimes.get(localId);
+  if (!panes) {
+    panes = new Map();
+    runtimes.set(localId, panes);
   }
-  runtimes.set(localId, next);
+  panes.set(paneId, runtime);
   notify(localId);
-}
-
-export function clearTerminalRuntime(localId: string) {
-  if (!runtimes.delete(localId)) return;
-  notify(localId);
+  return () => {
+    // A drag or restart may have already installed another viewer in this pane.
+    if (panes.get(paneId) !== runtime) return;
+    panes.delete(paneId);
+    if (!panes.size) runtimes.delete(localId);
+    notify(localId);
+  };
 }
 
 const NOOP_UNSUB = () => {};
 
-export function useTerminalRuntime(localId: string | null): TerminalRuntime {
+export function useTerminalRuntime(localId: string | null, paneId?: string): TerminalRuntime {
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!localId) return NOOP_UNSUB;
@@ -113,8 +114,44 @@ export function useTerminalRuntime(localId: string | null): TerminalRuntime {
     },
     [localId],
   );
-  const getSnapshot = useCallback(() => (localId ? getTerminalRuntime(localId) : DEFAULT_RUNTIME), [localId]);
+  const getSnapshot = useCallback(
+    () => (localId ? getTerminalRuntime(localId, paneId) : DEFAULT_RUNTIME),
+    [localId, paneId],
+  );
   return useSyncExternalStore(subscribe, getSnapshot, () => DEFAULT_RUNTIME);
+}
+
+// An HTTP restart result can precede the tree event or come from a legacy Host without generations.
+// Notify only mounted readers of that terminal. Host-list tabs need no persisted local tab record.
+type RestartListener = (id: string, generation?: number) => void;
+const restartListeners = new WeakMap<UiStore, Set<RestartListener>>();
+
+export function notifyTerminalRestart(ui: UiStore, id: string, generation?: number) {
+  for (const listener of restartListeners.get(ui) ?? []) listener(id, generation);
+}
+
+export function useTerminalGeneration(ui: UiStore, id: string | null, hostGeneration?: number) {
+  const [confirmed, setConfirmed] = useState<{ id: string; generation: number } | null>(null);
+  useEffect(() => {
+    if (!id) return;
+    let listeners = restartListeners.get(ui);
+    if (!listeners) {
+      listeners = new Set();
+      restartListeners.set(ui, listeners);
+    }
+    const listener: RestartListener = (restartedId, generation) => {
+      if (restartedId !== id) return;
+      setConfirmed((prev) => {
+        const current = prev?.id === id ? prev.generation : 0;
+        return { id, generation: Math.max(current, generation ?? current + 1) };
+      });
+    };
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }, [ui, id]);
+  return Math.max(confirmed?.id === id ? confirmed.generation : 0, hostGeneration ?? 0);
 }
 
 // A pane can unmount or split while the Host is still creating its terminal.
@@ -278,22 +315,30 @@ export function resolveXtermColor(raw: string, fallback: string): string {
   return resolved;
 }
 
+// Let the pane draw the entire surface, including partial rows. Keep the RGB
+// channels even at alpha zero: xterm uses them for contrast and inverse text.
+function gridBackground(color: string): string {
+  if (color.startsWith("#")) return color.length <= 5 ? `${color.slice(0, 4)}0` : `${color.slice(0, 7)}00`;
+  const rgb = /^rgba?\(([^,]+,[^,]+,[^,)]+)/i.exec(color);
+  return rgb ? `rgba(${rgb[1]}, 0)` : color;
+}
+
 export function buildTerminalTheme(
   appearance: "light" | "dark",
   readVar: (name: string, fallback: string) => string,
-  backgroundToken = "--terminal-fill",
+  options?: { transparentGrid: boolean },
 ): ITheme {
   const dark = appearance === "dark";
   const bgFallback = dark ? "#121316" : "#f4f4f6";
   const fgFallback = dark ? "#f1f2f5" : "#1d1e21";
-  const background = resolveXtermColor(readVar(backgroundToken, bgFallback), bgFallback);
+  const background = resolveXtermColor(readVar("--terminal-fill", bgFallback), bgFallback);
   const foreground = resolveXtermColor(readVar("--text", fgFallback), fgFallback);
   const cursor = resolveXtermColor(readVar("--brand-accent", foreground), foreground);
   const selectionBackground = dark ? "#3b425299" : "#2d5ea82e";
   const selectionInactiveBackground = dark ? "#3b425259" : "#2d5ea81a";
   return {
     ...(dark ? DARK_ANSI : LIGHT_ANSI),
-    background,
+    background: options?.transparentGrid ? gridBackground(background) : background,
     foreground,
     cursor,
     cursorAccent: background,

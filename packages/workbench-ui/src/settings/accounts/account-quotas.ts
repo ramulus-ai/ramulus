@@ -1,11 +1,16 @@
-import type { HostSourceSummary } from "@ramulus/client";
+import type { HostSourceSummary, HostStore } from "@ramulus/client";
 import {
   type AccountExclusion,
   type AccountSummary,
   type AgentProfile,
+  type ExecutorInfo,
   type QuotaObservation,
   quotaHeadroom,
+  quotaSubjectMatches,
+  quotaWindowsForModel,
   type UsageExecutorQuota,
+  type UsageQuotaRecheckRequest,
+  type UsageSourceScope,
 } from "@ramulus/core";
 import type { T } from "../../i18n.tsx";
 
@@ -22,7 +27,7 @@ export function exclusionLabel(reason: AccountExclusion, t: T) {
     case "shared_login":
       return t("accounts.poolMemberNativeDefault");
     case "unknown_billing":
-      return t("accountChoice.billing");
+      return t("accountChoice.noBillingProof");
     case "unknown_quota":
       return t("accountChoice.quotaMissing");
     case "paid_consent":
@@ -61,9 +66,41 @@ export function accountStatus(account?: AccountSummary | null, profile?: AgentPr
   return account?.status;
 }
 
-export function accountLimits(account: AccountSummary | null | undefined, quota?: UsageExecutorQuota) {
-  const limits = account?.rateLimits;
-  if (quota?.profileId && !matchesProfileAccount(quota, account)) return limits;
+// The shortcut only describes saved logins. An installed tool can need setup
+// without having an account, and a pending import needs verification first.
+export function countExpiredLogins(
+  executors: readonly ExecutorInfo[] | undefined,
+  profiles: readonly AgentProfile[] | undefined,
+  now: number,
+) {
+  const needsLogin = (account?: AccountSummary | null) => {
+    if (!account?.id || account.authKind !== "subscription_oauth") return false;
+    const status = accountStatus(account, undefined, now);
+    return status === "invalid" || status === "expired";
+  };
+  let count = 0;
+  for (const executor of executors ?? []) {
+    if (executor.kind !== "external") continue;
+    for (const account of executor.auth?.accounts ?? []) {
+      if (account.source === "native_store" && needsLogin(account)) count++;
+    }
+  }
+  for (const profile of profiles ?? []) {
+    if (!profile.loginUnconfirmed && !profile.importRecovery && needsLogin(profile.lastAccountSummary)) count++;
+  }
+  return count;
+}
+
+export function accountLimits(
+  account: AccountSummary | null | undefined,
+  quota?: UsageExecutorQuota | null,
+  profile?: AgentProfile,
+) {
+  // A refused observation also invalidates any percentage in a profile or native summary.
+  if (quota === null || quota?.readError === "access_denied" || quota?.readError === "identity_changed") return null;
+  const limits = account?.rateLimits && !quotaSubjectMatches(account.rateLimits, account) ? null : account?.rateLimits;
+  if (profile?.loginUnconfirmed) return null;
+  if (quota?.profileId && !matchesProfileAccount(quota, account, profile)) return limits;
   if (!quota || (limits && limits.updatedAt > (quota.updatedAt ?? 0))) return limits;
   return quota;
 }
@@ -82,29 +119,64 @@ export function quotaSummary(
   now = Date.now(),
 ) {
   if (limits && "status" in limits && (limits.status === "expired" || limits.status === "error")) {
-    return { text: t("accountChoice.unknownQuota"), remaining: null, reset: null, expired: false, exhausted: false };
+    return {
+      missing: true,
+      text: t("accountChoice.unknownQuota"),
+      remaining: null,
+      reset: null,
+      expired: false,
+      exhausted: false,
+    };
   }
-  const { remaining, tightest, expired, exhausted } = quotaHeadroom(limits ?? null, now, model);
+  const { remaining, tightest, expired, exhausted, resetAt } = quotaHeadroom(limits ?? null, now, model);
   if (expired) {
     const text = [t("usage.quotasStatusStale"), exhausted && t("usage.quotasStatusLimited")]
       .filter(Boolean)
       .join(" · ");
-    return { text, remaining, reset: null, expired, exhausted };
+    return { text, remaining, reset: resetAt ? quotaResetTime(locale, resetAt) : null, expired, exhausted };
   }
-  const text = tightest
+  let text = tightest
     ? `${quotaWindowLabel(t, tightest.label)} · ${remainingQuota(t, locale, remaining)}`
-    : limits?.balanceDisplay ||
-      limits?.windows.find(
-        (window) => window.textOnly && (!model || !window.modelIds?.length || window.modelIds.includes(model)),
-      )?.displayValue ||
-      t("accountChoice.unknownQuota");
-  const resetsAt = tightest?.resetsAt;
+    : limits?.balanceDisplay;
+  let resetsAt = tightest?.resetsAt;
+  let stale = false;
+  if (!text) {
+    let unread = false;
+    for (const window of quotaWindowsForModel(limits?.windows ?? [], model)) {
+      const value = quotaWindowValue(t, locale, window);
+      if (!value) continue;
+      if (window.notReadSince != null || (window.resetsAt != null && window.resetsAt <= now)) {
+        unread ||= window.notReadSince != null;
+        stale = true;
+        continue;
+      }
+      text = [quotaWindowLabel(t, window.label), quotaWindowScope(t, window), value].filter(Boolean).join(" · ");
+      resetsAt = window.resetsAt;
+      stale = false;
+      break;
+    }
+    if (!text && !stale && !exhausted)
+      return {
+        missing: true,
+        text: t("accountChoice.unknownQuota"),
+        remaining,
+        reset: null,
+        expired: false,
+        exhausted,
+      };
+    text ||= unread
+      ? t("quotaObservation.unread")
+      : stale
+        ? t("usage.quotasStatusStale")
+        : t("accountChoice.unknownQuota");
+  }
+  if (exhausted) resetsAt = resetAt;
   const reset = resetsAt ? quotaResetTime(locale, resetsAt) : null;
   return {
     text: exhausted && remaining !== 0 ? `${t("usage.quotasStatusLimited")} · ${text}` : text,
     remaining,
     reset,
-    expired,
+    expired: stale,
     exhausted,
   };
 }
@@ -112,7 +184,62 @@ export function quotaSummary(
 export function quotaPercent(value: number, locale: string) {
   const clamped = Math.max(0, Math.min(100, value));
   const formatter = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 });
+  if (clamped >= 99.95 && clamped < 100) return `>${formatter.format(0.999)}`;
   return clamped > 0 && clamped < 1 ? `<${formatter.format(0.01)}` : formatter.format(clamped / 100);
+}
+
+type Window = QuotaObservation["windows"][number];
+
+// Older readers may omit textOnly and still supply a placeholder usedPercent.
+export function isPercentageWindow(window: Window) {
+  return (
+    !window.textOnly &&
+    window.notReadSince == null &&
+    !window.unlimited &&
+    window.amount == null &&
+    window.limit == null &&
+    window.balance == null &&
+    !window.unit &&
+    !window.pool
+  );
+}
+
+export function quotaWindowValue(t: T, locale: string, window: Window) {
+  if (window.notReadSince != null) return t("quotaObservation.unread");
+  if (window.unlimited) return t("quotaObservation.unlimited");
+  if (window.displayValue && window.textOnly) return window.displayValue;
+  const value = window.balance ?? window.amount;
+  if (value == null && window.limit == null) return null;
+  const number = new Intl.NumberFormat(locale, { maximumSignificantDigits: 15 });
+  const amount = value == null ? "—" : number.format(value);
+  const count = window.limit != null && window.balance == null ? `${amount} / ${number.format(window.limit)}` : amount;
+  return [count, window.unit].filter(Boolean).join(" ");
+}
+
+export function quotaWindowScope(t: T, window: Window) {
+  return [
+    window.modelIds?.join(", "),
+    (window.scope === "unknown" || window.modelIds?.length === 0) && t("quotaObservation.unknownScope"),
+    window.aside && t("quotaObservation.extra"),
+    window.credits && t("quotaObservation.credits"),
+    window.pool,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export function quotaReadNote(t: T, quota?: UsageExecutorQuota) {
+  if (quota?.readError === "access_denied") return t("quotaObservation.denied");
+  if (quota?.readError === "identity_changed") return t("quotaObservation.changed");
+  if (quota?.readError === "throttled") return t("quotaObservation.throttled");
+  if (quota?.readError) return t("quotaObservation.failed");
+  if (quota?.readDeferred) return t("quotaObservation.deferred");
+  return null;
+}
+
+export function sharedBalanceLabel(t: T, quota?: UsageExecutorQuota) {
+  if (quota?.sharedBalance || quota?.creditsPool) return t("quotaObservation.shared");
+  return quota?.maybeShared ? t("quotaObservation.possiblyShared") : null;
 }
 
 export function remainingQuota(t: T, locale: string, remaining: number | null) {
@@ -121,24 +248,73 @@ export function remainingQuota(t: T, locale: string, remaining: number | null) {
     : t("accountChoice.remaining", { value: quotaPercent(remaining, locale) });
 }
 
-export function accountQuotaResource(source?: HostSourceSummary) {
+export function accountQuotasFromReport(source: UsageSourceScope, quotas: readonly UsageExecutorQuota[]) {
+  if (source !== "ramulus") return null;
+  // Retain the Host cursor attached to an unmodified quota projection.
+  return quotas.some((row) => row.source === "native_log")
+    ? quotas.filter((row) => row.source !== "native_log")
+    : quotas;
+}
+
+export function accountReadScope(source?: HostSourceSummary, host?: Pick<HostStore, "scopeForResource">) {
+  // Directory references already encode the grant. Standalone clients expose it via the store scope.
+  const standalone = source ? null : host?.scopeForResource?.();
   const scope = JSON.stringify([
-    source?.host?.id,
-    source?.host?.dataEpoch,
+    source?.host?.id ?? standalone?.hostId,
+    source?.host?.dataEpoch ?? standalone?.dataEpoch,
+    standalone?.grantId,
     source?.authorization?.device,
     source?.authorization?.scope,
     source?.authorization?.expiresAt,
     source?.authorization?.workspaces,
     source?.capabilities,
   ]);
-  return { key: `accountQuotas:${source?.reference ?? source?.key ?? "local"}:${scope}`, staleTimeMs: 30_000 };
+  return `${source?.reference ?? source?.key ?? "local"}:${scope}`;
+}
+
+export function accountQuotaResource(source?: HostSourceSummary, host?: Pick<HostStore, "scopeForResource">) {
+  return { key: `accountQuotas:${accountReadScope(source, host)}`, staleTimeMs: 30_000, retryOnReconnect: true };
+}
+
+export function accountVaultResource(source?: HostSourceSummary, host?: Pick<HostStore, "scopeForResource">) {
+  return {
+    key: `vault:status:${accountReadScope(source, host)}`,
+    staleTimeMs: 30_000,
+    retryOnReconnect: true,
+    tags: ["vault:status"],
+  };
+}
+
+export function gatewayRecheckRequest(quota?: UsageExecutorQuota): UsageQuotaRecheckRequest | null {
+  if (quota?.source !== "gateway_live" || !quota.gateway?.recheckId) return null;
+  return {
+    gatewayKey: quota.gateway.key,
+    quotaId: quota.id,
+    recheckId: quota.gateway.recheckId,
+    ...(quota.configRevision ? { configRevision: quota.configRevision } : {}),
+  };
 }
 
 type ProfileQuota = Pick<UsageExecutorQuota, "profileId" | "profileName" | "executor" | "source"> &
-  Partial<Pick<UsageExecutorQuota, "provider" | "email" | "organizationId" | "workspaceAccountId">>;
+  Partial<
+    Pick<
+      UsageExecutorQuota,
+      "provider" | "email" | "organizationId" | "workspaceAccountId" | "profileAccountId" | "configRevision"
+    >
+  >;
 
-export function matchesProfileAccount(quota: ProfileQuota, account?: AccountSummary | null) {
-  if (!account) return true;
+export function matchesProfileAccount(quota: ProfileQuota, account?: AccountSummary | null, profile?: AgentProfile) {
+  if (quota.source === "native_log" || quota.source === "gateway_live") return false;
+  if (quota.configRevision && profile && quota.configRevision !== profile.configRevision) return false;
+  if (!account) return !quota.profileAccountId;
+  if (quota.profileAccountId) {
+    return (
+      quota.profileAccountId === account.id &&
+      quota.provider === account.provider &&
+      quota.organizationId === account.organizationId &&
+      quota.workspaceAccountId === account.workspaceAccountId
+    );
+  }
   return (
     (!quota.provider || quota.provider === account.provider) &&
     (!quota.email || !account.email || quota.email.toLowerCase() === account.email.toLowerCase()) &&
@@ -153,9 +329,7 @@ export function matchesProfileAccount(quota: ProfileQuota, account?: AccountSumm
 export function quotaProfile(q: ProfileQuota, profiles: readonly AgentProfile[]): AgentProfile | null | undefined {
   if (q.profileId) {
     const profile = profiles.find((item) => item.id === q.profileId && item.executor === q.executor);
-    return profile && q.source !== "gateway_live" && matchesProfileAccount(q, profile.lastAccountSummary)
-      ? profile
-      : null;
+    return profile && matchesProfileAccount(q, profile.lastAccountSummary, profile) ? profile : null;
   }
   return q.profileName || q.source === "isolated_profile" ? null : undefined;
 }
@@ -163,7 +337,9 @@ export function quotaProfile(q: ProfileQuota, profiles: readonly AgentProfile[])
 export function nativeQuotaKey(entry: AccountSummary | UsageExecutorQuota) {
   const native =
     "executor" in entry
-      ? !entry.profileId && entry.source !== "gateway_live" && entry.nativeAccountId
+      ? !entry.profileId &&
+        (entry.source === "native_account" || entry.source === "live_probe") &&
+        entry.nativeAccountId
       : entry.source === "native_store" && entry.id;
   return native ? JSON.stringify([entry.provider, native, entry.workspaceAccountId, entry.organizationId]) : null;
 }

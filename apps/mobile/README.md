@@ -4,7 +4,11 @@
 
 Capacitor 9 iOS, iPadOS, and Android shell for Ramulus.
 
+A connection edit merges only the selected Host into the latest device record. An outdated page cannot restore a removed grant or undo a rotation. Reopen the current Host list after a conflict. Ending a pending QR registration leaves pending Cloud pairings intact.
+
 Mounts `@ramulus/workbench-ui` in remote-Host-first mode over `createHostDirectoryStore`, bridging native Capacitor plugins through `WorkbenchPlatform` and modular lifecycle bridges.
+
+For the account lifecycle upgrade, update the app in place and keep its device credentials, including pending pairings, through rollback. Mobile renews its own Cloud login. If the previous renewal is uncertain, sign in again. After an interruption, choose **Connect** on the original device to check the grant. If the request never left the device or the Host confirms it refused the request before issuance, choose **End pairing** and then **Connect**. For expired or revoked access, request a new invitation.
 
 The app suspends idle Host streams after 25 seconds in the background. While the system allows background execution, each update to an observed running conversation extends its stream for another two minutes. Returning to the foreground resumes observation from the applied cursor and refreshes active conversations. The SDK owns route discovery. The app only schedules periodic checks for quiet live Hosts after their heartbeat window.
 
@@ -112,9 +116,9 @@ The native app checks for updates after launch, on resume or reconnect with a fi
 
 If a store takes more than ten seconds to respond, you can retry. Only an explicit failure triggers another destination automatically. When a previous Android download has already finished, retrying checks that APK again before opening it in the foreground.
 
-Android tries a published Google Play link first. For a direct APK, the `RamulusApkUpdate` bridge sends the matching official asset to Android Download Manager on request. Android 10 and later save it in the public Downloads folder. Android 8 and 9 use the system-managed destination. The notice shows progress and lets you cancel a stalled transfer and retry. On return, Ramulus checks the saved download ID, file size and SHA-256 before opening the file. A fresh check can recover the same download without launching another app.
+Google Play builds only open the Ramulus listing on Google Play, including after a failed update check or store handoff. Their app bundles exclude the APK downloader. Direct Android builds try a published Google Play link first. For a direct APK, the `RamulusApkUpdate` bridge sends the matching official asset to Android Download Manager on request. Android 10 and later save it in the public Downloads folder. Android 8 and 9 use the system-managed destination. The notice shows progress and lets you cancel a stalled transfer and retry. On return, Ramulus checks the saved download ID, file size and SHA-256 before opening the file. A fresh check can recover the same download without launching another app.
 
-Nightly opens the Android installer in the foreground after a successful download. Android may ask you to allow installs from this source. You confirm the installation. Only Nightly declares the installation permission. If the installer cannot open, Ramulus opens Downloads and displays the file name in the notice. Other Android builds open Downloads for direct APKs. iOS prefers the App Store for Stable and TestFlight for Beta. The [official downloads page](https://ramulus.dev/download/#mobile) for the installed channel remains available if a check or download fails.
+Nightly opens the Android installer in the foreground after a successful download. Android may ask you to allow installs from this source. You confirm the installation. Only Nightly declares the installation permission. If the installer cannot open, Ramulus opens Downloads and displays the file name in the notice. Other direct Android builds open Downloads for direct APKs. iOS prefers the App Store for Stable and TestFlight for Beta. The [official downloads page](https://ramulus.dev/download/#mobile) for the installed channel remains available on iOS and direct Android builds if a check or download fails.
 
 ## AI sharing and store review
 

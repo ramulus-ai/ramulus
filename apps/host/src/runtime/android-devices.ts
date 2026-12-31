@@ -11,10 +11,11 @@ import {
   type NativeInventory,
   type NativeRead,
   type NativeResult,
+  unidentifiedEmulator,
 } from "@ramulus/core";
 import { androidApps, apkInspector, installPackage, manageApp } from "./device-apps.ts";
 import { appIcon, snapshotImage } from "./device-artwork.ts";
-import { avdTools } from "./device-avds.ts";
+import { avdTools, inspectAvdProfile } from "./device-avds.ts";
 import type { DeviceContacts } from "./device-contacts.ts";
 import { type DeviceFileCommand, downloadFile, downloadsPrefix, listFiles } from "./device-files.ts";
 import type { DevicePreviews } from "./device-preview.ts";
@@ -130,9 +131,13 @@ async function avds(env: Env, emulator: string, signal?: AbortSignal): Promise<N
         !(await stat(join(path, "config.ini"))
           .then((s) => s.isFile())
           .catch(() => false));
+      const profile = broken
+        ? null
+        : await inspectAvdProfile(root, name, ini).catch(() => ({ issue: "unavailable" as const }));
       return {
         id: `avd:${name}`,
         kind: "avd",
+        ...(profile && "issue" in profile ? { avdProfileIssue: profile.issue } : {}),
         name,
         detail:
           ini
@@ -486,11 +491,7 @@ export async function controlAndroidDevice(
   if (!adb || snapshot?.issues.includes("adb")) return "unavailable";
   if (input.kind === "start" || input.kind === "coldBoot" || input.kind === "erase") {
     if (device.kind !== "avd" || device.state !== "stopped") return "unavailable";
-    if (
-      input.kind === "erase" &&
-      (device.name !== input.confirmName ||
-        snapshot?.running.some((d) => d.kind === "android" && emulatorSerial.test(d.detail) && !d.avd))
-    )
+    if (input.kind === "erase" && (device.name !== input.confirmName || unidentifiedEmulator(snapshot?.running ?? [])))
       return "unavailable";
     return launch(env, device, adb.file, input.kind);
   }

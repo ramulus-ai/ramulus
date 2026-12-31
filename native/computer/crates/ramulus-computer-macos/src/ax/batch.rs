@@ -264,7 +264,7 @@ impl NodeAttributes {
                     CFRelease(value);
                     return Ok(None);
                 }
-                Ok(Some(CFString::wrap_under_create_rule(value as _).to_string()))
+                Ok(Some(lossy_string(&CFString::wrap_under_create_rule(value as _))))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => string_value(self.raw(attr)?),
@@ -343,7 +343,9 @@ impl NodeAttributes {
                     CFRelease(value);
                     return Ok(None);
                 }
-                Ok(CFNumber::wrap_under_create_rule(value as _).to_f64())
+                Ok(CFNumber::wrap_under_create_rule(value as _)
+                    .to_f64()
+                    .filter(|n| n.is_finite()))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -351,7 +353,9 @@ impl NodeAttributes {
                 if CFGetTypeID(value) != CFNumber::type_id() {
                     return None;
                 }
-                CFNumber::wrap_under_get_rule(value as _).to_f64()
+                CFNumber::wrap_under_get_rule(value as _)
+                    .to_f64()
+                    .filter(|n| n.is_finite())
             }
         }
     }
@@ -372,7 +376,7 @@ impl NodeAttributes {
                     return Ok(None);
                 }
                 let url = CFURL::wrap_under_create_rule(value as _);
-                Ok(Some(url.absolute().get_string().to_string()))
+                Ok(Some(lossy_string(&url.absolute().get_string())))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => url_value(self.raw(attr)?),
@@ -380,7 +384,7 @@ impl NodeAttributes {
     }
 
     /// [`element_screen_rect`]: `[x, y, width, height]`, or `None` when either
-    /// value is missing or the element is smaller than one point.
+    /// value is missing, non-finite, or the element is smaller than one point.
     pub(crate) unsafe fn screen_rect(&self) -> Option<[f64; 4]> {
         match self {
             NodeAttributes::Single {
@@ -404,10 +408,10 @@ impl NodeAttributes {
                 let mut size = [0.0_f64; 2];
                 let size_ok = AXValueGetValue(sz as AXValueRef, kAXValueCGSizeType, size.as_mut_ptr().cast());
                 CFRelease(sz);
-                if !size_ok || size[0] < 1.0 || size[1] < 1.0 {
+                if !size_ok {
                     return Ok(None);
                 }
-                Ok(Some([point[0], point[1], size[0], size[1]]))
+                Ok(finite_screen_rect(point[0], point[1], size[0], size[1]))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -415,12 +419,10 @@ impl NodeAttributes {
                 let mut size = [0.0_f64; 2];
                 if !self.ax_value(NodeAttr::Position, kAXValueCGPointType, &mut point)
                     || !self.ax_value(NodeAttr::Size, kAXValueCGSizeType, &mut size)
-                    || size[0] < 1.0
-                    || size[1] < 1.0
                 {
                     return None;
                 }
-                Some([point[0], point[1], size[0], size[1]])
+                finite_screen_rect(point[0], point[1], size[0], size[1])
             }
         }
     }
@@ -577,18 +579,14 @@ unsafe fn copy_multiple(element: AXUIElementRef, names: &CFArray<CFString>) -> R
 /// [`copy_string_attr`] of one batched slot: a CFString, empty included;
 /// anything else (an AXError value, kCFNull, a number) is `None`.
 unsafe fn string_value(value: CFTypeRef) -> Option<String> {
-    (CFGetTypeID(value) == CFString::type_id()).then(|| CFString::wrap_under_get_rule(value as _).to_string())
+    (CFGetTypeID(value) == CFString::type_id()).then(|| lossy_string(&CFString::wrap_under_get_rule(value as _)))
 }
 
 /// [`copy_url_attr`] of one batched slot: a CFURL as its absolute string;
 /// anything else (an AXError value, kCFNull, a CFString) is `None`.
 unsafe fn url_value(value: CFTypeRef) -> Option<String> {
-    (CFGetTypeID(value) == CFURL::type_id()).then(|| {
-        CFURL::wrap_under_get_rule(value as _)
-            .absolute()
-            .get_string()
-            .to_string()
-    })
+    (CFGetTypeID(value) == CFURL::type_id())
+        .then(|| lossy_string(&CFURL::wrap_under_get_rule(value as _).absolute().get_string()))
 }
 
 unsafe fn string_values<const N: usize>(values: CFArrayRef) -> [Option<String>; N] {
@@ -649,6 +647,68 @@ mod tests {
         ] {
             assert!(super::is_failed_read(error), "{error}");
         }
+    }
+
+    /// A batched reply as an application sends it for a Calculator-style digit
+    /// button: AXTitle unsupported, AXDescription "2", AXIdentifier present but
+    /// empty, AXHelp set, a numeric AXValue and a boolean AXEnabled. Every slot
+    /// the reply leaves unanswered is an AXError placeholder.
+    #[test]
+    fn batched_labels_keep_absent_empty_and_typed_values_apart() {
+        use super::super::bindings::*;
+        use super::NodeAttributes;
+        use core_foundation::{
+            array::CFArray,
+            base::{CFRetain, CFType, CFTypeRef, TCFType},
+            boolean::CFBoolean,
+            number::CFNumber,
+            string::CFString,
+        };
+
+        const AX_VALUE_AX_ERROR_TYPE: AXValueType = 5;
+        let unsupported = kAXErrorAttributeUnsupported;
+        let placeholder = unsafe { AXValueCreate(AX_VALUE_AX_ERROR_TYPE, (&unsupported as *const AXError).cast()) };
+        assert!(!placeholder.is_null());
+        let placeholder = unsafe { CFType::wrap_under_create_rule(placeholder as CFTypeRef) };
+
+        let slots: Vec<CFType> = NodeAttr::ALL
+            .iter()
+            .map(|attr| match attr {
+                NodeAttr::Role => CFString::new("AXButton").as_CFType(),
+                NodeAttr::Description => CFString::new("2").as_CFType(),
+                NodeAttr::Identifier => CFString::new("").as_CFType(),
+                NodeAttr::Help => CFString::new("Digit two").as_CFType(),
+                NodeAttr::Value => CFNumber::from(1_i32).as_CFType(),
+                NodeAttr::Enabled => CFBoolean::true_value().as_CFType(),
+                _ => placeholder.clone(),
+            })
+            .collect();
+        let reply = CFArray::from_CFTypes(&slots);
+        // NodeAttributes owns its reply under the create rule and releases it
+        // on drop, so hand it a reference of its own.
+        unsafe { CFRetain(reply.as_CFTypeRef()) };
+        let attrs = NodeAttributes::Batch(reply.as_concrete_TypeRef());
+
+        unsafe {
+            assert_eq!(attrs.string(NodeAttr::Role).as_deref(), Some("AXButton"));
+            assert_eq!(attrs.string(NodeAttr::Title), None);
+            assert_eq!(attrs.string(NodeAttr::Description).as_deref(), Some("2"));
+            assert_eq!(attrs.string(NodeAttr::Identifier).as_deref(), Some(""));
+            assert_eq!(attrs.string(NodeAttr::Help).as_deref(), Some("Digit two"));
+            assert_eq!(attrs.string(NodeAttr::PlaceholderValue), None);
+            // A typed value is not a string label, but its state survives.
+            assert_eq!(attrs.string(NodeAttr::Value), None);
+            let value = attrs.stringish(NodeAttr::Value).expect("numeric AXValue");
+            assert_eq!(value.string_value, None);
+            assert_eq!(value.state_value, "1");
+            assert_eq!(attrs.bool(NodeAttr::Enabled), Some(true));
+            assert_eq!(attrs.bool(NodeAttr::Selected), None);
+            // An unsupported attribute is absent, not a failed read.
+            assert!(!attrs.read_failed(NodeAttr::Title));
+        }
+        drop(attrs);
+        // The reply outlives the drop with exactly the reference we kept.
+        assert_eq!(reply.retain_count(), 1);
     }
 
     #[test]
@@ -723,5 +783,61 @@ mod tests {
             "NodeAttr::Children must be last so deferred-children reads \
              keep every other attribute's slot index stable"
         );
+    }
+
+    #[test]
+    fn batched_screen_rect_and_number_reject_non_finite_values() {
+        use super::super::bindings::{kAXValueCGPointType, kAXValueCGSizeType, AXValueCreate};
+        use core_foundation::{
+            array::CFArray,
+            base::{CFType, CFTypeRef, TCFType},
+            number::CFNumber,
+            string::CFString,
+        };
+
+        let make_batch = |point: [f64; 2], size: [f64; 2], min_val: f64, max_val: f64| {
+            let placeholder = CFString::new("").as_CFType();
+            let pos = unsafe { AXValueCreate(kAXValueCGPointType, point.as_ptr().cast()) };
+            let sz = unsafe { AXValueCreate(kAXValueCGSizeType, size.as_ptr().cast()) };
+            assert!(!pos.is_null() && !sz.is_null());
+            let pos = unsafe { CFType::wrap_under_create_rule(pos as CFTypeRef) };
+            let sz = unsafe { CFType::wrap_under_create_rule(sz as CFTypeRef) };
+
+            let mut slots = vec![placeholder; NodeAttr::ALL.len()];
+            slots[NodeAttr::Position.index() as usize] = pos;
+            slots[NodeAttr::Size.index() as usize] = sz;
+            slots[NodeAttr::MinValue.index() as usize] = CFNumber::from(min_val).as_CFType();
+            slots[NodeAttr::MaxValue.index() as usize] = CFNumber::from(max_val).as_CFType();
+
+            let array = CFArray::from_CFTypes(&slots);
+            let raw = array.as_concrete_TypeRef();
+            std::mem::forget(array);
+            super::NodeAttributes::Batch(raw)
+        };
+
+        for (point, size) in [
+            ([f64::NAN, 10.0], [80.0, 24.0]),
+            ([10.0, f64::INFINITY], [80.0, 24.0]),
+            ([f64::NEG_INFINITY, 10.0], [80.0, 24.0]),
+            ([10.0, 20.0], [f64::NAN, 24.0]),
+            ([10.0, 20.0], [f64::INFINITY, 24.0]),
+            ([10.0, 20.0], [80.0, f64::NEG_INFINITY]),
+            ([10.0, 20.0], [0.5, 24.0]),
+        ] {
+            let batch = make_batch(point, size, f64::NAN, f64::INFINITY);
+            assert_eq!(
+                unsafe { batch.screen_rect() },
+                None,
+                "batched screen_rect must reject point={point:?} size={size:?}"
+            );
+            assert_eq!(unsafe { batch.number(NodeAttr::MinValue) }, None);
+            assert_eq!(unsafe { batch.number(NodeAttr::MaxValue) }, None);
+        }
+
+        // Valid negative multi-monitor origin and finite range bounds survive intact.
+        let valid = make_batch([-1440.0, -200.0], [120.0, 32.0], 0.0, 100.0);
+        assert_eq!(unsafe { valid.screen_rect() }, Some([-1440.0, -200.0, 120.0, 32.0]));
+        assert_eq!(unsafe { valid.number(NodeAttr::MinValue) }, Some(0.0));
+        assert_eq!(unsafe { valid.number(NodeAttr::MaxValue) }, Some(100.0));
     }
 }

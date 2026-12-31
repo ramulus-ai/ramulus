@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -43,7 +43,8 @@ use crate::noise::{
     decode_relay_private_key, frame_noise_message, relay_public_key_b64url, sign_relay_host_challenge,
     sign_relay_host_fast_auth, NoiseFrameDecoder, NoiseTransport, NoiseXxHandshake,
 };
-use crate::scheduler::{PriorityTier, RelayPriorityScheduler, DEFAULT_BULK_CHUNK_BYTES};
+use crate::registration::{Output, Registration, RegistrationStats};
+use crate::scheduler::{PriorityTier, DEFAULT_BULK_CHUNK_BYTES};
 
 pub const RELAY_PROTOCOL: &str = "ramulus-relay-v2";
 pub const RELAY_TOKEN_PROTOCOL_PREFIX: &str = "ramulus-token.";
@@ -59,8 +60,21 @@ pub const RELAY_PONG_TIMEOUT: Duration = Duration::from_secs(8);
 pub const RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RELAY_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(15);
 pub const RELAY_MAX_SESSIONS: usize = 32;
-/// Bounded WS data queue so `RelayPriorityScheduler` preempts bulk before Noise encryption.
-const WS_DATA_CHANNEL_CAP: usize = 8;
+// Only pre-authentication replies use this channel. The sole socket writer
+// selects authenticated records directly from the plaintext queues.
+const HANDSHAKE_FRAMES: usize = 8;
+type LiveRegistration = Arc<Mutex<std::sync::Weak<Registration<SessionWriter>>>>;
+// Every input is already bounded by RELAY_FRAME_BYTES. One slow device
+// must not stall the registration reader or retain unlimited ciphertext.
+const SESSION_INPUT_FRAMES: usize = 32;
+const CONTROL_FRAMES: usize = 128;
+const MAX_SESSION_STREAMS: usize = 128;
+
+#[derive(Clone)]
+struct LocalBridge {
+    origin: String,
+    token: Option<String>,
+}
 
 pub type RelayMediaSubscribeFn = Arc<
     dyn Fn(
@@ -91,6 +105,8 @@ pub struct RelayHostConfig {
     /// Loopback HTTP origin of the local Node.js Host server (e.g. `http://127.0.0.1:4800`).
     pub local_http_origin: String,
     #[serde(default)]
+    pub bridge_token: Option<String>,
+    #[serde(default)]
     pub entitlements_jwt: Option<String>,
     #[serde(default)]
     pub public_hooks: Vec<RelayPublicHook>,
@@ -104,6 +120,7 @@ impl RelayHostConfig {
             && self.registration_token == other.registration_token
             && self.private_key == other.private_key
             && self.local_http_origin == other.local_http_origin
+            && self.bridge_token == other.bridge_token
             && self.entitlements_jwt == other.entitlements_jwt
     }
 }
@@ -127,6 +144,15 @@ pub struct RelayHostStatus {
     pub direct_media_frames_forwarded: u64,
 }
 
+/// On-demand counters never enter the status notification channel.
+#[derive(Serialize)]
+pub struct RelayHostDiagnostics {
+    #[serde(flatten)]
+    pub status: RelayHostStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub egress: Option<RegistrationStats>,
+}
+
 #[derive(Debug, Clone)]
 pub enum RelayHostEvent {
     StatusChanged(RelayHostStatus),
@@ -135,13 +161,20 @@ pub enum RelayHostEvent {
 
 enum RuntimeCommand {
     SyncHooks(Vec<RelayPublicHook>),
-    ProbeNow,
+    ProbeNow(Option<Probe>),
+}
+
+struct Probe {
+    registration: std::sync::Weak<Registration<SessionWriter>>,
+    deadline: tokio::time::Instant,
+    acknowledged: oneshot::Sender<()>,
 }
 
 /// Host-side Rust RelayMux runtime manager (controlled via `media.relay.configure` / `media.relay.status`).
 pub struct RelayHostRuntime {
     subscribe_media: RelayMediaSubscribeFn,
     status: Arc<Mutex<RelayHostStatus>>,
+    registration: LiveRegistration,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -161,6 +194,7 @@ impl RelayHostRuntime {
                     state: "idle".to_owned(),
                     ..RelayHostStatus::default()
                 })),
+                registration: Arc::default(),
                 stop_flag: Arc::new(AtomicBool::new(false)),
                 stop_notify: Arc::new(Notify::new()),
                 task: Mutex::new(None),
@@ -174,16 +208,56 @@ impl RelayHostRuntime {
     }
 
     pub fn status(&self) -> RelayHostStatus {
-        let mut s = self.status.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        s.direct_media_frames_forwarded = self.direct_media_frames.load(Ordering::Relaxed);
-        s
+        self.diagnostics().status
+    }
+
+    pub fn diagnostics(&self) -> RelayHostDiagnostics {
+        let current = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        let mut status = current.clone();
+        let egress = if status.connected {
+            self.registration
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .upgrade()
+                .map(|w| w.snapshot())
+        } else {
+            None
+        };
+        status.active_streams = egress.as_ref().map_or(0, |stats| stats.active_streams);
+        status.direct_media_frames_forwarded = self.direct_media_frames.load(Ordering::Relaxed);
+        RelayHostDiagnostics { status, egress }
     }
 
     /// Trigger an immediate keepalive ping or wake reconnect backoff (e.g. after system resume).
     pub fn probe_now(&self) {
         if let Some(tx) = self.cmd_tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-            let _ = tx.send(RuntimeCommand::ProbeNow);
+            let _ = tx.send(RuntimeCommand::ProbeNow(None));
         }
+    }
+
+    /// Confirm a pong on the current socket. A status snapshot can outlive
+    /// the network path across a laptop sleep or network change.
+    pub async fn probe(&self, timeout: Duration) -> bool {
+        if !self.status.lock().unwrap_or_else(|p| p.into_inner()).connected {
+            self.probe_now();
+            return false;
+        }
+        let timeout = timeout.min(RELAY_PONG_TIMEOUT);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let registration = self.registration.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (acknowledged, reply) = oneshot::channel();
+        let probe = Probe {
+            registration,
+            deadline,
+            acknowledged,
+        };
+        let sent = self
+            .cmd_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|tx| tx.send(RuntimeCommand::ProbeNow(Some(probe))).is_ok());
+        sent && matches!(tokio::time::timeout_at(deadline, reply).await, Ok(Ok(())))
     }
 
     pub async fn configure(&self, cfg: RelayHostConfig) -> Result<RelayHostStatus> {
@@ -246,6 +320,7 @@ impl RelayHostRuntime {
 
         self.stop_flag.store(false, Ordering::Release);
         let status_arc = Arc::clone(&self.status);
+        let registration = Arc::clone(&self.registration);
         let stop_flag = Arc::clone(&self.stop_flag);
         let stop_notify = Arc::clone(&self.stop_notify);
         let events_tx = self.events_tx.clone();
@@ -257,6 +332,7 @@ impl RelayHostRuntime {
                 cfg,
                 signing,
                 status_arc,
+                registration,
                 stop_flag,
                 stop_notify,
                 cmd_rx,
@@ -276,9 +352,18 @@ impl RelayHostRuntime {
         *self.cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.active_config.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(h) = handle {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        if let Some(mut h) = handle {
+            if tokio::time::timeout(Duration::from_secs(2), &mut h).await.is_err() {
+                h.abort();
+                let _ = h.await;
+                let mut status = self.status.lock().unwrap_or_else(|p| p.into_inner());
+                status.connected = false;
+                status.state = "closed".to_owned();
+                status.active_sessions = 0;
+                status.active_streams = 0;
+            }
         }
+        *self.registration.lock().unwrap_or_else(|p| p.into_inner()) = std::sync::Weak::new();
     }
 }
 
@@ -440,6 +525,7 @@ async fn run_relay_loop(
     mut cfg: RelayHostConfig,
     signing: SigningKey,
     status: Arc<Mutex<RelayHostStatus>>,
+    registration: LiveRegistration,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
     mut cmd_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
@@ -457,6 +543,7 @@ async fn run_relay_loop(
             &mut cfg,
             &signing,
             &status,
+            &registration,
             &stop_flag,
             &stop_notify,
             &mut cmd_rx,
@@ -507,6 +594,12 @@ async fn run_relay_loop(
             s.state = "reconnecting".to_owned();
             s.active_sessions = 0;
             s.active_streams = 0;
+            s.edge_region = None;
+            s.edge_rtt_ms = None;
+            s.tier = None;
+            s.quota_state = None;
+            s.quota_reset_at = None;
+            s.web_app_url = None;
             if let Some(ref e) = outcome.error {
                 s.error = Some(e.clone());
             }
@@ -524,7 +617,7 @@ async fn run_relay_loop(
                         Some(RuntimeCommand::SyncHooks(hooks)) => {
                             cfg.public_hooks = hooks;
                         }
-                        Some(RuntimeCommand::ProbeNow) => {
+                        Some(RuntimeCommand::ProbeNow(_)) => {
                             backoff_ms = 500;
                             break;
                         }
@@ -548,6 +641,7 @@ async fn run_single_relay_connection(
     cfg: &mut RelayHostConfig,
     signing: &SigningKey,
     status: &Arc<Mutex<RelayHostStatus>>,
+    live: &LiveRegistration,
     stop_flag: &Arc<AtomicBool>,
     stop_notify: &Arc<Notify>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RuntimeCommand>,
@@ -561,6 +655,7 @@ async fn run_single_relay_connection(
         cfg,
         signing,
         status,
+        live,
         stop_flag,
         stop_notify,
         cmd_rx,
@@ -584,6 +679,7 @@ async fn run_single_relay_connection_inner(
     cfg: &mut RelayHostConfig,
     signing: &SigningKey,
     status: &Arc<Mutex<RelayHostStatus>>,
+    live: &LiveRegistration,
     stop_flag: &Arc<AtomicBool>,
     stop_notify: &Arc<Notify>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RuntimeCommand>,
@@ -650,11 +746,14 @@ async fn run_single_relay_connection_inner(
     *connected_at = Some(Instant::now());
 
     // Dedicated WS writer task with strict priority for control/keepalive messages over bounded data frames.
-    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Message>();
-    let (data_tx, mut data_rx) = mpsc::channel::<Message>(WS_DATA_CHANNEL_CAP);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CONTROL_FRAMES);
+    let (data_tx, mut data_rx) = mpsc::channel::<SessionFrame>(HANDSHAKE_FRAMES);
+    let registration = Registration::<SessionWriter>::new();
+    *live.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&registration);
+    let writer = Arc::clone(&registration);
     let (writer_err_tx, mut writer_err_rx) = mpsc::unbounded_channel::<String>();
 
-    let writer_handle = tokio::spawn(async move {
+    let mut writer_handle = tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
                 biased;
@@ -663,8 +762,20 @@ async fn run_single_relay_connection_inner(
                     None => break,
                 },
                 m = data_rx.recv() => match m {
-                    Some(msg) => msg,
+                    Some(frame) => {
+                        let Some(msg) = frame.current() else { continue; };
+                        msg
+                    },
                     None => break,
+                },
+                (session, frame) = writer.next() => {
+                    if session.active.strong_count() == 0 { continue; }
+                    let Ok(message) = session.encrypt(&frame.wire) else {
+                        session.failed.notify_one();
+                        continue;
+                    };
+                    let Some(msg) = message.current() else { continue; };
+                    msg
                 },
             };
             let is_close = matches!(msg, Message::Close(_));
@@ -678,13 +789,16 @@ async fn run_single_relay_connection_inner(
         }
     });
 
+    // A stop during a blocked network write must also retire the split sink.
+    let _writer_guard = AbortWriter(writer_handle.abort_handle());
+
     // Sync public hooks immediately if configured
     if !cfg.public_hooks.is_empty() {
         let sync_msg = format!(
             "{RELAY_CTRL_PREFIX}{}",
             json!({ "type": "hook.sync", "hooks": cfg.public_hooks })
         );
-        let _ = ctrl_tx.send(Message::Text(sync_msg));
+        let _ = ctrl_tx.try_send(Message::Text(sync_msg));
     }
 
     {
@@ -695,17 +809,19 @@ async fn run_single_relay_connection_inner(
         let _ = events_tx.send(RelayHostEvent::StatusChanged(s.clone()));
     }
 
-    let mut sessions: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
-    let (session_done_tx, mut session_done_rx) = mpsc::unbounded_channel::<u32>();
+    let mut sessions: HashMap<u32, RegisteredSession> = HashMap::new();
+    let mut generation = 0_u64;
+    let (session_done_tx, mut session_done_rx) = mpsc::channel::<(u32, u64)>(RELAY_MAX_SESSIONS);
 
     let mut ping_interval = tokio::time::interval(RELAY_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_interval.tick().await; // consume immediate tick
 
     // Send immediate initial ping right after ready so `edge_rtt_ms` populates in 1 RTT!
+    let mut probes = Vec::new();
     let mut ping_sent_at: Option<Instant> = Some(Instant::now());
     let mut pong_deadline: Option<tokio::time::Instant> = Some(tokio::time::Instant::now() + RELAY_PONG_TIMEOUT);
-    let _ = ctrl_tx.send(Message::Text(RELAY_PING.to_owned()));
+    let _ = ctrl_tx.try_send(Message::Text(RELAY_PING.to_owned()));
 
     let loop_result: Result<()> = loop {
         let pong_sleep = async {
@@ -719,15 +835,20 @@ async fn run_single_relay_connection_inner(
         tokio::select! {
             _ = stop_notify.notified() => {
                 if stop_flag.load(Ordering::Acquire) {
-                    let _ = ctrl_tx.send(Message::Close(None));
+                    let _ = ctrl_tx.try_send(Message::Close(None));
                     break Ok(());
                 }
             }
             Some(err) = writer_err_rx.recv() => {
                 break Err(anyhow!("Relay WebSocket write failed: {err}"));
             }
-            Some(done_sid) = session_done_rx.recv() => {
-                if sessions.remove(&done_sid).is_some() {
+            Some((done_sid, owner)) = session_done_rx.recv() => {
+                if sessions.get(&done_sid).is_some_and(|session| session.generation == owner) {
+                    sessions.remove(&done_sid);
+                    let close_ctrl = format!("{RELAY_CTRL_PREFIX}{}", json!({"type":"session.close", "sid":done_sid}));
+                    if ctrl_tx.try_send(Message::Text(close_ctrl)).is_err() {
+                        break Err(anyhow!("Relay control writer stalled"));
+                    }
                     status.lock().unwrap_or_else(|p| p.into_inner()).active_sessions = sessions.len();
                 }
             }
@@ -739,14 +860,30 @@ async fn run_single_relay_connection_inner(
                             "{RELAY_CTRL_PREFIX}{}",
                             json!({ "type": "hook.sync", "hooks": cfg.public_hooks })
                         );
-                        let _ = ctrl_tx.send(Message::Text(sync_msg));
+                        let _ = ctrl_tx.try_send(Message::Text(sync_msg));
                     }
-                    Some(RuntimeCommand::ProbeNow) if ping_sent_at.is_none() => {
-                        ping_sent_at = Some(Instant::now());
-                        pong_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
-                        let _ = ctrl_tx.send(Message::Text(RELAY_PING.to_owned()));
+                    Some(RuntimeCommand::ProbeNow(probe)) => {
+                        let now = tokio::time::Instant::now();
+                        let deadline = if let Some(request) = probe {
+                            if request.deadline <= now || request.acknowledged.is_closed()
+                                || !request.registration.ptr_eq(&Arc::downgrade(&registration))
+                                || probes.len() == CONTROL_FRAMES {
+                                continue;
+                            }
+                            probes.push(request.acknowledged);
+                            request.deadline
+                        } else {
+                            now + Duration::from_secs(3)
+                        };
+                        pong_deadline = Some(pong_deadline.map_or(deadline, |d| d.min(deadline)));
+                        if ping_sent_at.is_none() {
+                            ping_sent_at = Some(Instant::now());
+                            if ctrl_tx.try_send(Message::Text(RELAY_PING.to_owned())).is_err() {
+                                break Err(anyhow!("Relay control writer stalled"));
+                            }
+                        }
                     }
-                    Some(RuntimeCommand::ProbeNow) | None => {}
+                    None => break Ok(()),
                 }
             }
             _ = pong_sleep => {
@@ -756,7 +893,7 @@ async fn run_single_relay_connection_inner(
                 if ping_sent_at.is_none() {
                     ping_sent_at = Some(Instant::now());
                     pong_deadline = Some(tokio::time::Instant::now() + RELAY_PONG_TIMEOUT);
-                    let _ = ctrl_tx.send(Message::Text(RELAY_PING.to_owned()));
+                    let _ = ctrl_tx.try_send(Message::Text(RELAY_PING.to_owned()));
                 }
             }
             incoming = ws_rx.next() => {
@@ -768,26 +905,38 @@ async fn run_single_relay_connection_inner(
                         let Some((sid, payload)) = decode_session_frame(&bin) else {
                             break Err(anyhow!("invalid Relay binary session frame"));
                         };
-                        if let Some(tx) = sessions.get(&sid) {
-                            let _ = tx.send(payload.to_vec());
+                        if let Some(session) = sessions.get(&sid) {
+                            if session.input.try_send(payload.to_vec()).is_err() {
+                                sessions.remove(&sid);
+                                status.lock().unwrap_or_else(|p| p.into_inner()).active_sessions = sessions.len();
+                                let msg = format!("{RELAY_CTRL_PREFIX}{}",json!({"type":"session.close","sid":sid,"reason":"session_overflow"}));
+                                if ctrl_tx.try_send(Message::Text(msg)).is_err() {
+                                    break Err(anyhow!("Relay control writer stalled"));
+                                }
+                            }
                         } else {
                             let close_ctrl = format!(
                                 "{RELAY_CTRL_PREFIX}{}",
                                 json!({ "type": "session.close", "sid": sid, "reason": "session_unknown" })
                             );
-                            let _ = ctrl_tx.send(Message::Text(close_ctrl));
+                            let _ = ctrl_tx.try_send(Message::Text(close_ctrl));
                         }
                     }
                     Ok(Message::Text(text)) => {
                         if text == RELAY_PONG {
+                            if pong_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                                break Err(anyhow!("Relay keepalive pong timed out"));
+                            }
                             pong_deadline = None;
                             if let Some(sent) = ping_sent_at.take() {
+                                for reply in probes.drain(..) { let _ = reply.send(()); }
                                 let rtt = sent.elapsed().as_millis() as u64;
                                 let mut s = status.lock().unwrap_or_else(|p| p.into_inner());
                                 s.edge_rtt_ms = Some(rtt);
+                                registration.reference(rtt);
                             }
                         } else if text == RELAY_PING {
-                            let _ = ctrl_tx.send(Message::Text(RELAY_PONG.to_owned()));
+                            let _ = ctrl_tx.try_send(Message::Text(RELAY_PONG.to_owned()));
                         } else if let Some(ctrl_json) = text.strip_prefix(RELAY_CTRL_PREFIX) {
                             if let Ok(ctrl) = serde_json::from_str::<Value>(ctrl_json) {
                                 match ctrl.get("type").and_then(Value::as_str) {
@@ -798,40 +947,42 @@ async fn run_single_relay_connection_inner(
                                                     "{RELAY_CTRL_PREFIX}{}",
                                                     json!({ "type": "session.close", "sid": sid, "reason": "host_session_limit" })
                                                 );
-                                                let _ = ctrl_tx.send(Message::Text(close_ctrl));
+                                                let _ = ctrl_tx.try_send(Message::Text(close_ctrl));
                                             } else if let std::collections::hash_map::Entry::Vacant(entry) =
                                                 sessions.entry(sid)
                                             {
-                                                let (s_tx, s_rx) = mpsc::unbounded_channel();
-                                                entry.insert(s_tx);
-                                                status.lock().unwrap_or_else(|p| p.into_inner()).active_sessions = sessions.len();
+                                                let (s_tx, s_rx) = mpsc::channel(SESSION_INPUT_FRAMES);
+                                                generation += 1;
+                                                let owner = generation;
+                                                let lease = Arc::new(());
+                                                let active = Arc::downgrade(&lease);
                                                 let signing_clone = signing.clone();
                                                 let host_id = cfg.host_id.clone();
-                                                let local_origin = cfg.local_http_origin.clone();
+                                                let bridge = LocalBridge {origin:cfg.local_http_origin.clone(),token:cfg.bridge_token.clone()};
                                                 let ws_data = data_tx.clone();
-                                                let ws_ctrl = ctrl_tx.clone();
+                                                let output = Arc::clone(&registration);
                                                 let done_tx = session_done_tx.clone();
                                                 let sub_media = Arc::clone(subscribe_media);
                                                 let dm_frames = Arc::clone(direct_media_frames);
-                                                tokio::spawn(async move {
+                                                let task = tokio::spawn(async move {
                                                     let _ = run_device_session(
                                                         sid,
                                                         signing_clone,
                                                         host_id,
-                                                        local_origin,
+                                                        bridge,
                                                         s_rx,
                                                         ws_data,
+                                                        output,
+                                                        owner,
+                                                        active,
                                                         sub_media,
                                                         dm_frames,
                                                     )
                                                     .await;
-                                                    let _ = done_tx.send(sid);
-                                                    let close_ctrl = format!(
-                                                        "{RELAY_CTRL_PREFIX}{}",
-                                                        json!({ "type": "session.close", "sid": sid })
-                                                    );
-                                                    let _ = ws_ctrl.send(Message::Text(close_ctrl));
+                                                    let _ = done_tx.send((sid,owner)).await;
                                                 });
+                                                entry.insert(RegisteredSession { generation: owner, input: s_tx, _lease: lease, task });
+                                                status.lock().unwrap_or_else(|p| p.into_inner()).active_sessions = sessions.len();
                                             }
                                         }
                                     }
@@ -886,7 +1037,13 @@ async fn run_single_relay_connection_inner(
     drop(sessions);
     drop(ctrl_tx);
     drop(data_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(250), writer_handle).await;
+    if tokio::time::timeout(Duration::from_millis(250), &mut writer_handle)
+        .await
+        .is_err()
+    {
+        writer_handle.abort();
+        let _ = writer_handle.await;
+    }
     loop_result
 }
 
@@ -910,15 +1067,34 @@ impl OutboundCredit {
         }
     }
 
+    async fn wait_for_capacity(&self, bytes: usize) -> bool {
+        loop {
+            let notified = self.notify.notified();
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.window.lock().unwrap_or_else(|p| p.into_inner()).can_send(bytes) {
+                return true;
+            }
+            notified.await;
+        }
+    }
+
     async fn acquire(&self, bytes: usize) -> bool {
+        if bytes == 0 || bytes > crate::mux::BODY_WINDOW_BYTES {
+            return false;
+        }
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return false;
             }
             let notified = self.notify.notified();
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
             {
                 let mut w = self.window.lock().unwrap_or_else(|p| p.into_inner());
-                if w.can_send(bytes) || (w.available() == crate::mux::BODY_WINDOW_BYTES && bytes > 0) {
+                if w.can_send(bytes) {
                     w.record_sent(bytes);
                     return true;
                 }
@@ -927,11 +1103,14 @@ impl OutboundCredit {
         }
     }
 
-    fn grant(&self, bytes: usize) {
+    fn grant(&self, bytes: usize) -> bool {
         let mut w = self.window.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = w.grant_credit(bytes);
+        if w.grant_credit(bytes).is_err() {
+            return false;
+        }
         drop(w);
         self.notify.notify_waiters();
+        true
     }
 
     fn close(&self) {
@@ -945,14 +1124,83 @@ struct ActiveStreamHandle {
     credit: Arc<OutboundCredit>,
 }
 
+// Only the registration table owns the lease. A queued frame from a
+// closed session must never follow a newly assigned copy of the same sid.
+struct SessionFrame {
+    active: std::sync::Weak<()>,
+    message: Message,
+}
+
+impl SessionFrame {
+    fn current(self) -> Option<Message> {
+        (self.active.strong_count() != 0).then_some(self.message)
+    }
+}
+
+struct AbortWriter(AbortHandle);
+impl Drop for AbortWriter {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct SessionWriter {
+    sid: u32,
+    active: std::sync::Weak<()>,
+    transport: Mutex<NoiseTransport>,
+    failed: Notify,
+}
+
+impl SessionWriter {
+    fn encrypt(&self, wire: &[u8]) -> Result<SessionFrame> {
+        let encrypted = self
+            .transport
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .encrypt_framed(wire)?;
+        Ok(SessionFrame {
+            active: self.active.clone(),
+            message: Message::Binary(encode_session_frame(self.sid, &encrypted)?),
+        })
+    }
+}
+
+struct RegisteredSession {
+    generation: u64,
+    input: mpsc::Sender<Vec<u8>>,
+    _lease: Arc<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RegisteredSession {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct SessionStreams(Arc<Mutex<HashMap<u32, ActiveStreamHandle>>>);
+
+impl Drop for SessionStreams {
+    fn drop(&mut self) {
+        let handles = std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
+        for (_, handle) in handles {
+            handle.credit.close();
+            handle.abort.abort();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_device_session(
     sid: u32,
     signing: SigningKey,
     host_id: String,
-    local_http_origin: String,
-    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    ws_data: mpsc::Sender<Message>,
+    bridge: LocalBridge,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    ws_data: mpsc::Sender<SessionFrame>,
+    registration: Arc<Registration<SessionWriter>>,
+    generation: u64,
+    active: std::sync::Weak<()>,
     subscribe_media: RelayMediaSubscribeFn,
     direct_media_frames: Arc<AtomicU64>,
 ) -> Result<()> {
@@ -960,14 +1208,17 @@ async fn run_device_session(
     let mut framer = NoiseFrameDecoder::new();
 
     // Bounded 10s Noise XX handshake so stalled/malicious peers never leak session slots.
-    let mut transport: NoiseTransport = tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, async {
+    let transport: NoiseTransport = tokio::time::timeout(RELAY_HANDSHAKE_TIMEOUT, async {
         let msg_a = read_next_noise_record(&mut rx, &mut framer).await?;
         handshake.read_message_a(&msg_a)?;
 
         let msg_b = handshake.write_message_b(None)?;
         let framed_b = frame_noise_message(&msg_b)?;
         ws_data
-            .send(Message::Binary(encode_session_frame(sid, &framed_b)?))
+            .send(SessionFrame {
+                active: active.clone(),
+                message: Message::Binary(encode_session_frame(sid, &framed_b)?),
+            })
             .await
             .map_err(|_| anyhow!("Relay WS writer closed during Noise handshake"))?;
 
@@ -980,8 +1231,14 @@ async fn run_device_session(
     let peer_pub_b64 = transport.remote_public_key_b64url();
 
     let mut mux_dec = MuxFrameDecoder::new();
-    let scheduler = Arc::new(Mutex::new(RelayPriorityScheduler::new(DEFAULT_BULK_CHUNK_BYTES, 8)));
-    let sched_notify = Arc::new(Notify::new());
+    let session = Arc::new(SessionWriter {
+        sid,
+        active,
+        transport: Mutex::new(transport),
+        failed: Notify::new(),
+    });
+    let attached = registration.attach(peer_pub_b64.clone(), generation, Arc::clone(&session));
+    let output = &attached.output;
 
     struct PendingReq {
         method: String,
@@ -993,67 +1250,43 @@ async fn run_device_session(
     let mut pending_reqs: HashMap<u32, PendingReq> = HashMap::new();
     let active_streams: Arc<Mutex<HashMap<u32, ActiveStreamHandle>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    let result: Result<()> = loop {
-        let has_pending_out = !scheduler.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
-
-        // Only reserve a bounded WS slot when scheduler actually has frames ready —
-        // this ensures P0/P1 frames preempt queued P3Bulk BEFORE Noise encryption!
-        let reserve_fut = async {
-            if has_pending_out {
-                ws_data.reserve().await.ok()
-            } else {
-                std::future::pending().await
-            }
-        };
-
+    // Includes early decoder errors and task cancellation.
+    let _cleanup = SessionStreams(Arc::clone(&active_streams));
+    loop {
         tokio::select! {
-            biased;
-            permit_opt = reserve_fut => {
-                let Some(permit) = permit_opt else {
-                    break Err(anyhow!("Relay WS writer channel closed"));
-                };
-                if let Err(err) = encrypt_and_send_one(sid, &scheduler, &mut transport, permit) {
-                    break Err(err);
-                }
-            }
-            _ = sched_notify.notified(), if !has_pending_out => {
-                // Loop iterates and enters `reserve_fut` immediately on next tick.
-            }
+            _ = session.failed.notified() => bail!("Relay session output failed"),
+            _ = output.failed.notified() => bail!("Relay session output queue full"),
             incoming = rx.recv() => {
                 let Some(chunk) = incoming else {
                     break Ok(());
                 };
                 framer.push(&chunk);
                 while let Some(rec) = framer.next_record() {
-                    let pt = match transport.decrypt_record(&rec) {
-                        Ok(pt) => pt,
-                        Err(err) => return Err(err),
-                    };
+                    let pt = session.transport.lock().unwrap_or_else(|p| p.into_inner()).decrypt_record(&rec)?;
                     mux_dec.push(&pt);
                     while let Some(frame) = mux_dec.next_frame()? {
+                        if matches!(frame.frame_type, MuxFrameType::Head | MuxFrameType::Inline)
+                            && !output.open_stream(frame.stream_id, MAX_SESSION_STREAMS) {
+                            bail!("Relay stream limit or duplicate stream");
+                        }
                         match frame.frame_type {
                             MuxFrameType::Ping => {
                                 // On-demand end-to-end Host liveness ping (stream_id = 0).
                                 if let Ok(pong_wire) = encode_mux_frame(0, MuxFrameType::Pong, &frame.payload) {
-                                    scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                                        0,
-                                        PriorityTier::P0Control,
-                                        pong_wire,
-                                    );
-                                    sched_notify.notify_one();
+                                    output.enqueue(|q| q.enqueue_wire(0, PriorityTier::P0Control, pong_wire));
                                 }
                             }
                             MuxFrameType::Pong => {}
                             MuxFrameType::Inline => {
-                                if let Ok((head, body)) = decode_inline_payload(&frame.payload) {
+                                {
+                                    let (head, body) = decode_inline_payload(&frame.payload)?;
                                     spawn_loopback_http_handler(
                                         frame.stream_id,
                                         head,
                                         body.to_vec(),
-                                        local_http_origin.clone(),
+                                        bridge.clone(),
                                         peer_pub_b64.clone(),
-                                        Arc::clone(&scheduler),
-                                        Arc::clone(&sched_notify),
+                                        Arc::clone(output),
                                         Arc::clone(&active_streams),
                                         Arc::clone(&subscribe_media),
                                         Arc::clone(&direct_media_frames),
@@ -1061,17 +1294,17 @@ async fn run_device_session(
                                 }
                             }
                             MuxFrameType::Head => {
-                                if let Ok(head) = serde_json::from_slice::<Value>(&frame.payload) {
+                                {
+                                    let head = serde_json::from_slice::<Value>(&frame.payload)?;
                                     let fin = head.get("fin").and_then(Value::as_bool).unwrap_or(false);
                                     if fin {
                                         spawn_loopback_http_handler(
                                             frame.stream_id,
                                             head,
                                             Vec::new(),
-                                            local_http_origin.clone(),
+                                            bridge.clone(),
                                             peer_pub_b64.clone(),
-                                            Arc::clone(&scheduler),
-                                            Arc::clone(&sched_notify),
+                                            Arc::clone(output),
                                             Arc::clone(&active_streams),
                                             Arc::clone(&subscribe_media),
                                             Arc::clone(&direct_media_frames),
@@ -1094,20 +1327,16 @@ async fn run_device_session(
                                 }
                             }
                             MuxFrameType::Data => {
+                                let held: usize = pending_reqs.values().map(|req|req.body.len()).sum();
                                 if let Some(req) = pending_reqs.get_mut(&frame.stream_id) {
-                                    if req.body.len().saturating_add(frame.payload.len()) > MAX_REQUEST_BYTES {
+                                    if held.saturating_add(frame.payload.len()) > MAX_REQUEST_BYTES {
                                         pending_reqs.remove(&frame.stream_id);
                                         if let Ok(reset_wire) = encode_mux_frame(
                                             frame.stream_id,
                                             MuxFrameType::Reset,
                                             b"Request body too large",
                                         ) {
-                                            scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                                                frame.stream_id,
-                                                PriorityTier::P0Control,
-                                                reset_wire,
-                                            );
-                                            sched_notify.notify_one();
+                                            output.reset(frame.stream_id, Some(reset_wire));
                                         }
                                     } else {
                                         req.body.extend_from_slice(&frame.payload);
@@ -1120,12 +1349,7 @@ async fn run_device_session(
                                                 MuxFrameType::Credit,
                                                 &grant.to_be_bytes(),
                                             ) {
-                                                scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                                                    frame.stream_id,
-                                                    PriorityTier::P0Control,
-                                                    credit_wire,
-                                                );
-                                                sched_notify.notify_one();
+                                                output.enqueue(|q| q.enqueue_wire(frame.stream_id, PriorityTier::P0Control, credit_wire));
                                             }
                                         }
                                     }
@@ -1142,10 +1366,9 @@ async fn run_device_session(
                                         frame.stream_id,
                                         head,
                                         req.body,
-                                        local_http_origin.clone(),
+                                        bridge.clone(),
                                         peer_pub_b64.clone(),
-                                        Arc::clone(&scheduler),
-                                        Arc::clone(&sched_notify),
+                                        Arc::clone(output),
                                         Arc::clone(&active_streams),
                                         Arc::clone(&subscribe_media),
                                         Arc::clone(&direct_media_frames),
@@ -1162,23 +1385,22 @@ async fn run_device_session(
                                     handle.credit.close();
                                     handle.abort.abort();
                                 }
-                                scheduler.lock().unwrap_or_else(|p| p.into_inner()).cancel_stream(frame.stream_id);
+                                output.reset(frame.stream_id, None);
                             }
                             MuxFrameType::Credit => {
-                                if frame.payload.len() == 4 {
-                                    let bytes = u32::from_be_bytes([
-                                        frame.payload[0],
-                                        frame.payload[1],
-                                        frame.payload[2],
-                                        frame.payload[3],
-                                    ]) as usize;
-                                    if let Some(handle) = active_streams
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .get(&frame.stream_id)
-                                    {
-                                        handle.credit.grant(bytes);
+                                let bytes = <[u8;4]>::try_from(frame.payload.as_ref()).ok().map(u32::from_be_bytes);
+                                let mut active = active_streams.lock().unwrap_or_else(|p| p.into_inner());
+                                if let Some(h)=active.get(&frame.stream_id) {
+                                    if let Some(n)=bytes.filter(|&n|h.credit.grant(n as usize)) {
+                                        output.credit(frame.stream_id,n as usize);
+                                        continue;
                                     }
+                                    if let Some(h) = active.remove(&frame.stream_id) {
+                                        h.credit.close();
+                                        h.abort.abort();
+                                    }
+                                    let wire = encode_mux_frame(frame.stream_id, MuxFrameType::Reset, b"Invalid Relay credit")?;
+                                    output.reset(frame.stream_id, Some(wire));
                                 }
                             }
                         }
@@ -1186,49 +1408,10 @@ async fn run_device_session(
                 }
             }
         }
-    };
-
-    // Abort all live loopback/SSE tasks owned by this session so Host frees SSE slots immediately.
-    let drained: Vec<ActiveStreamHandle> = active_streams
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .drain()
-        .map(|(_, h)| h)
-        .collect();
-    for h in drained {
-        h.credit.close();
-        h.abort.abort();
     }
-
-    result
 }
 
-fn encrypt_and_send_one(
-    sid: u32,
-    scheduler: &Arc<Mutex<RelayPriorityScheduler>>,
-    transport: &mut NoiseTransport,
-    permit: mpsc::Permit<'_, Message>,
-) -> Result<()> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let next = scheduler
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .next_frame_at(now_ms);
-    let Some(frame) = next else { return Ok(()) };
-    let encrypted = transport.encrypt_framed(&frame.wire)?;
-    if !encrypted.is_empty() {
-        permit.send(Message::Binary(encode_session_frame(sid, &encrypted)?));
-    }
-    Ok(())
-}
-
-async fn read_next_noise_record(
-    rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
-    framer: &mut NoiseFrameDecoder,
-) -> Result<Vec<u8>> {
+async fn read_next_noise_record(rx: &mut mpsc::Receiver<Vec<u8>>, framer: &mut NoiseFrameDecoder) -> Result<Vec<u8>> {
     loop {
         if let Some(rec) = framer.next_record() {
             return Ok(rec);
@@ -1262,10 +1445,9 @@ fn spawn_loopback_http_handler(
     stream_id: u32,
     head: Value,
     body: Vec<u8>,
-    local_http_origin: String,
+    bridge: LocalBridge,
     peer_pub_b64: String,
-    scheduler: Arc<Mutex<RelayPriorityScheduler>>,
-    sched_notify: Arc<Notify>,
+    output: Arc<Output<SessionWriter>>,
     active_streams: Arc<Mutex<HashMap<u32, ActiveStreamHandle>>>,
     subscribe_media: RelayMediaSubscribeFn,
     direct_media_frames: Arc<AtomicU64>,
@@ -1273,6 +1455,8 @@ fn spawn_loopback_http_handler(
     let credit = Arc::new(OutboundCredit::new());
     let credit_task = Arc::clone(&credit);
     let streams_cleanup = Arc::clone(&active_streams);
+    // Install the handle before a fast response can retire it.
+    let mut registry = active_streams.lock().unwrap_or_else(|p| p.into_inner());
 
     let join = tokio::spawn(async move {
         let method = head.get("method").and_then(Value::as_str).unwrap_or("GET").to_owned();
@@ -1283,202 +1467,165 @@ fn spawn_loopback_http_handler(
             .to_owned();
         let headers = parse_header_pairs(head.get("headers"));
 
-        match open_loopback_http(&local_http_origin, &method, &path, &headers, &body, &peer_pub_b64).await {
-            Ok((status, status_text, resp_headers, mut body_reader)) => {
-                let rust_media_stream = resp_headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("x-ramulus-rust-media-stream"))
-                    .map(|(_, v)| v.clone());
-                let content_type = resp_headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                    .map(|(_, v)| v.as_str());
-                let content_length = resp_headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.parse::<usize>().ok());
-                let is_sse = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-                let tier = PriorityTier::classify_http_path(&path, content_type, rust_media_stream.is_some());
-
-                let resp_head = json!({
-                    "status": status,
-                    "statusText": status_text,
-                    "headers": resp_headers.iter().map(|(k, v)| [k, v]).collect::<Vec<_>>(),
-                });
-
-                // Zero-UDS-copy media fast-path
-                if let Some(media_stream_id) = rust_media_stream {
-                    drop(body_reader);
-                    if let Ok(head_wire) = encode_mux_frame(
-                        stream_id,
-                        MuxFrameType::Head,
-                        &serde_json::to_vec(&resp_head).unwrap_or_default(),
-                    ) {
-                        scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                            stream_id,
-                            PriorityTier::P1Interactive,
-                            head_wire,
-                        );
-                        sched_notify.notify_one();
-                    }
-                    let caps = SubscriberCapabilities {
-                        transport: TransportKind::RelayHttp,
-                        max_fps: 30,
-                        max_bitrate_bps: 4_000_000,
-                        ..SubscriberCapabilities::default()
-                    };
-                    if let Ok(mut sub) = (subscribe_media)(media_stream_id, caps, None, RenditionId::Primary).await {
-                        loop {
-                            let next_frame = tokio::select! {
-                                f = sub.video_rx.recv() => f,
-                                f = sub.detail_rx.recv() => f,
-                            };
-                            let Some(frame) = next_frame else { break };
-                            let is_keyframe = frame.meta.is_keyframe() || !frame.meta.codec.is_video();
-                            let Ok(encoded) = frame.to_wire_v2() else { continue };
-                            if !credit_task.acquire(encoded.len()).await {
-                                break;
-                            }
-                            let now_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            if scheduler
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .enqueue_media_data(stream_id, &encoded, now_ms, is_keyframe)
-                                .is_ok()
-                            {
-                                direct_media_frames.fetch_add(1, Ordering::Relaxed);
-                                sched_notify.notify_one();
-                            }
-                        }
-                    }
-                    // Enqueue End in P2Media (NOT P1Interactive) so End never overtakes queued media frames!
-                    if let Ok(end_wire) = encode_mux_frame(stream_id, MuxFrameType::End, &[]) {
-                        scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                            stream_id,
-                            PriorityTier::P2Media,
-                            end_wire,
-                        );
-                        sched_notify.notify_one();
-                    }
-                    streams_cleanup
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&stream_id);
+        let send = |tier, wire, reservation| {
+            output.enqueue(|q| {
+                if credit_task.closed.load(Ordering::Acquire) {
                     return;
                 }
-
-                // Inline single-frame fast-path ONLY when known non-streaming small body (never block SSE!).
-                let can_try_inline = !is_sse
-                    && (content_length.is_some_and(|len| len <= INLINE_MAX_BODY_BYTES)
-                        || status == 204
-                        || status == 304);
-                if can_try_inline {
-                    let mut small_body = Vec::with_capacity(content_length.unwrap_or(0));
-                    let mut read_ok = true;
-                    while let Ok(Some(chunk)) = body_reader.next_chunk(INLINE_MAX_BODY_BYTES + 1).await {
-                        small_body.extend_from_slice(&chunk);
-                        if small_body.len() > INLINE_MAX_BODY_BYTES {
-                            read_ok = false;
-                            break;
-                        }
-                    }
-                    if read_ok && small_body.len() <= INLINE_MAX_BODY_BYTES {
-                        if let Some(inline) = encode_inline_payload(&resp_head, &small_body) {
-                            if let Ok(wire) = encode_mux_frame(stream_id, MuxFrameType::Inline, &inline) {
-                                scheduler
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .enqueue_wire(stream_id, tier, wire);
-                                sched_notify.notify_one();
-                                streams_cleanup
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .remove(&stream_id);
-                                return;
-                            }
-                        }
-                    }
-                }
-
-                // Streaming multi-frame response (SSE, chunked, or large files) with incremental chunks + credit flow control!
-                if let Ok(head_wire) = encode_mux_frame(
-                    stream_id,
-                    MuxFrameType::Head,
-                    &serde_json::to_vec(&resp_head).unwrap_or_default(),
-                ) {
-                    scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                        stream_id,
-                        PriorityTier::P1Interactive,
-                        head_wire,
-                    );
-                    sched_notify.notify_one();
-                }
-
-                let chunk_limit = if tier == PriorityTier::P3Bulk {
-                    DEFAULT_BULK_CHUNK_BYTES
+                if let Some(permit) = reservation {
+                    q.enqueue_bulk(stream_id, wire, permit);
                 } else {
-                    MAX_MUX_PAYLOAD_BYTES
+                    q.enqueue_wire(stream_id, tier, wire);
+                }
+            })
+        };
+        let outcome: Result<()> = async {
+            let (status, status_text, resp_headers, mut body_reader) =
+                open_loopback_http(&bridge, &method, &path, &headers, &body, &peer_pub_b64).await?;
+            let header = |name: &str| {
+                resp_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str())
+            };
+            let media = header("x-ramulus-rust-media-stream");
+            let content_type = header("content-type");
+            let tier = if media.is_some() {
+                PriorityTier::P2Media
+            } else {
+                PriorityTier::classify_http_path(&path, content_type, false)
+            };
+            let resp_head = json!({
+                "status": status,
+                "statusText": status_text,
+                "headers": resp_headers.iter().map(|(k, v)| [k, v]).collect::<Vec<_>>(),
+            });
+            let head_bytes = serde_json::to_vec(&resp_head)?;
+            let bulk = tier == PriorityTier::P3Bulk;
+            let slot = Arc::new(tokio::sync::Semaphore::new(1));
+            let chunk_limit = if bulk {
+                DEFAULT_BULK_CHUNK_BYTES
+            } else {
+                MAX_MUX_PAYLOAD_BYTES
+            };
+            let sse = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+            // Prove the complete frame fits before consuming any bytes. A long
+            // header must fall through to streaming with the body still intact.
+            if media.is_none() && !sse {
+                if let Some(size) = body_reader
+                    .inline_size(head_bytes.len(), chunk_limit)
+                    .filter(|&len| !bulk || len <= body_reader.reader.buffer().len())
+                {
+                    let permits = if bulk && size > 0 {
+                        Some(output.reserve_bulk(&slot, size).await)
+                    } else {
+                        None
+                    };
+                    let mut small_body = vec![0; size];
+                    body_reader.reader.read_exact(&mut small_body).await?;
+                    let inline = encode_inline_payload(&resp_head, &small_body)
+                        .ok_or_else(|| anyhow!("Relay inline response too large"))?;
+                    let wire = encode_mux_frame(stream_id, MuxFrameType::Inline, &inline)?;
+                    send(tier, wire, permits.map(|(_, bytes)| bytes));
+                    return Ok(());
+                }
+            }
+            // HEAD, DATA and END share one FIFO even when the global burst
+            // budget forces a bulk grant in the middle of an interactive burst.
+            if !send(
+                tier,
+                encode_mux_frame(stream_id, MuxFrameType::Head, &head_bytes)?,
+                None,
+            ) {
+                return Ok(());
+            }
+            if let Some(media_stream_id) = media {
+                drop(body_reader);
+                let caps = SubscriberCapabilities {
+                    transport: TransportKind::RelayHttp,
+                    max_fps: 30,
+                    max_bitrate_bps: 4_000_000,
+                    ..SubscriberCapabilities::default()
                 };
+                let mut sub = (subscribe_media)(media_stream_id.to_owned(), caps, None, RenditionId::Primary).await?;
                 loop {
-                    match body_reader.next_chunk(chunk_limit).await {
-                        Ok(Some(chunk)) if !chunk.is_empty() => {
-                            if !credit_task.acquire(chunk.len()).await {
-                                break;
-                            }
-                            let _ = scheduler
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .enqueue_data(stream_id, tier, &chunk);
-                            sched_notify.notify_one();
+                    let next = tokio::select! {
+                        f = sub.video_rx.recv() => f,
+                        f = sub.detail_rx.recv() => f,
+                    };
+                    let Some(frame) = next else { break };
+                    let is_keyframe = frame.meta.is_keyframe() || !frame.meta.codec.is_video();
+                    let Ok(encoded) = frame.to_wire_v2() else { continue };
+                    if !credit_task.acquire(encoded.len()).await {
+                        return Ok(());
+                    }
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let mut enqueued = false;
+                    if !output.enqueue(|q| {
+                        if !credit_task.closed.load(Ordering::Acquire) {
+                            enqueued = q.enqueue_media_data(stream_id, &encoded, now, is_keyframe).is_ok();
                         }
-                        Ok(Some(_)) => continue,
-                        Ok(None) => {
-                            if let Ok(end_wire) = encode_mux_frame(stream_id, MuxFrameType::End, &[]) {
-                                scheduler
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .enqueue_wire(stream_id, tier, end_wire);
-                                sched_notify.notify_one();
-                            }
-                            break;
+                    }) || !enqueued
+                    {
+                        return Ok(());
+                    }
+                    direct_media_frames.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                while let Some(limit) = body_reader.prepare_chunk(chunk_limit).await? {
+                    let permits = if bulk {
+                        // Wait for credit and actual data before holding a scarce reader.
+                        // Readiness alone can still be set from the preceding socket read.
+                        if !credit_task.wait_for_capacity(limit).await {
+                            return Ok(());
                         }
-                        Err(err) => {
-                            if let Ok(wire) =
-                                encode_mux_frame(stream_id, MuxFrameType::Reset, err.to_string().as_bytes())
-                            {
-                                scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                                    stream_id,
-                                    PriorityTier::P0Control,
-                                    wire,
-                                );
-                                sched_notify.notify_one();
-                            }
-                            break;
+                        if body_reader.reader.buffer().is_empty() {
+                            body_reader.reader.get_ref().peek(&mut [0; 1]).await?;
                         }
+                        Some(output.reserve_bulk(&slot, limit).await)
+                    } else {
+                        None
+                    };
+                    let Some(chunk) = body_reader.next_chunk(limit).await? else {
+                        break;
+                    };
+                    let bytes = permits.map(|(_, bytes)| bytes);
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if !credit_task.acquire(chunk.len()).await {
+                        return Ok(());
+                    }
+                    let wire = encode_mux_frame(stream_id, MuxFrameType::Data, &chunk)?;
+                    if !send(tier, wire, bytes) {
+                        return Ok(());
                     }
                 }
             }
-            Err(err) => {
-                if let Ok(wire) = encode_mux_frame(stream_id, MuxFrameType::Reset, err.to_string().as_bytes()) {
-                    scheduler.lock().unwrap_or_else(|p| p.into_inner()).enqueue_wire(
-                        stream_id,
-                        PriorityTier::P0Control,
-                        wire,
-                    );
-                    sched_notify.notify_one();
-                }
+            send(tier, encode_mux_frame(stream_id, MuxFrameType::End, &[])?, None);
+            Ok(())
+        }
+        .await;
+        if outcome.is_err() {
+            if let Ok(wire) = encode_mux_frame(stream_id, MuxFrameType::Reset, b"Relay upstream response failed") {
+                output.enqueue(|q| {
+                    if !credit_task.closed.load(Ordering::Acquire) {
+                        q.cancel_stream(stream_id);
+                        q.enqueue_wire(stream_id, PriorityTier::P0Control, wire);
+                    }
+                });
             }
         }
-        streams_cleanup
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&stream_id);
+        retire_stream(&streams_cleanup, stream_id, &credit_task, || {
+            output.finish_stream(stream_id)
+        });
     });
 
-    active_streams.lock().unwrap_or_else(|p| p.into_inner()).insert(
+    registry.insert(
         stream_id,
         ActiveStreamHandle {
             abort: join.abort_handle(),
@@ -1487,10 +1634,23 @@ fn spawn_loopback_http_handler(
     );
 }
 
+fn retire_stream(
+    registry: &Mutex<HashMap<u32, ActiveStreamHandle>>,
+    id: u32,
+    owner: &Arc<OutboundCredit>,
+    finish: impl FnOnce(),
+) {
+    let mut active = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if active.get(&id).is_some_and(|h| Arc::ptr_eq(&h.credit, owner)) {
+        active.remove(&id);
+        finish();
+    }
+}
+
 enum LoopbackBodyMode {
     Empty,
     FixedRemaining(usize),
-    Chunked { remaining_in_chunk: usize, eof: bool },
+    Chunked { remaining_in_chunk: usize, need_crlf: bool },
     UntilEof,
 }
 
@@ -1500,99 +1660,125 @@ struct LoopbackBodyReader {
 }
 
 impl LoopbackBodyReader {
-    async fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Bytes>> {
-        let cap = max_bytes.max(1);
-        match &mut self.mode {
-            LoopbackBodyMode::Empty => Ok(None),
-            LoopbackBodyMode::FixedRemaining(rem) => {
-                if *rem == 0 {
-                    return Ok(None);
-                }
-                let to_read = (*rem).min(cap);
-                let mut buf = vec![0u8; to_read];
-                let n = self.reader.read(&mut buf).await?;
-                if n == 0 {
-                    *rem = 0;
-                    return Ok(None);
-                }
-                *rem = rem.saturating_sub(n);
-                buf.truncate(n);
-                Ok(Some(Bytes::from(buf)))
-            }
-            LoopbackBodyMode::UntilEof => {
-                let mut buf = vec![0u8; cap];
-                let n = self.reader.read(&mut buf).await?;
-                if n == 0 {
-                    return Ok(None);
-                }
-                buf.truncate(n);
-                Ok(Some(Bytes::from(buf)))
-            }
+    fn inline_size(&self, head_len: usize, limit: usize) -> Option<usize> {
+        let len = match self.mode {
+            LoopbackBodyMode::Empty => 0,
+            LoopbackBodyMode::FixedRemaining(n) => n,
+            _ => return None,
+        };
+        (len <= INLINE_MAX_BODY_BYTES && len <= limit && 2 + head_len + len <= MAX_MUX_PAYLOAD_BYTES).then_some(len)
+    }
+
+    // Consume framing before admitting bulk work. A producer that stalls
+    // between two HTTP chunks never occupies a registration read slot.
+    async fn prepare_chunk(&mut self, max_bytes: usize) -> Result<Option<usize>> {
+        let available = match &mut self.mode {
+            LoopbackBodyMode::Empty | LoopbackBodyMode::FixedRemaining(0) => return Ok(None),
+            LoopbackBodyMode::FixedRemaining(rem) => *rem,
+            LoopbackBodyMode::UntilEof => max_bytes,
             LoopbackBodyMode::Chunked {
                 remaining_in_chunk,
-                eof,
+                need_crlf,
             } => {
-                if *eof {
-                    return Ok(None);
-                }
                 if *remaining_in_chunk == 0 {
-                    let mut size_line = String::new();
-                    if self.reader.read_line(&mut size_line).await? == 0 {
-                        *eof = true;
+                    if *need_crlf {
+                        let mut crlf = [0; 2];
+                        self.reader.read_exact(&mut crlf).await?;
+                        anyhow::ensure!(crlf == *b"\r\n", "Invalid HTTP chunk terminator");
+                    }
+                    let mut line = String::new();
+                    anyhow::ensure!(self.reader.read_line(&mut line).await? > 0, "Missing final HTTP chunk");
+                    let hex = line.trim().split(';').next().unwrap_or_default();
+                    *remaining_in_chunk = usize::from_str_radix(hex, 16)?;
+                    if *remaining_in_chunk == 0 {
+                        self.mode = LoopbackBodyMode::Empty;
                         return Ok(None);
                     }
-                    let hex = size_line.trim().split(';').next().unwrap_or("0");
-                    let chunk_len = usize::from_str_radix(hex, 16)
-                        .map_err(|_| anyhow!("invalid HTTP chunk size line: {size_line:?}"))?;
-                    if chunk_len == 0 {
-                        *eof = true;
-                        // Consume trailing CRLF/trailers best-effort
-                        let mut trailer = String::new();
-                        let _ = self.reader.read_line(&mut trailer).await;
-                        return Ok(None);
-                    }
-                    *remaining_in_chunk = chunk_len;
+                    *need_crlf = true;
                 }
-                let to_read = (*remaining_in_chunk).min(cap);
-                let mut buf = vec![0u8; to_read];
-                let n = self.reader.read(&mut buf).await?;
-                if n == 0 {
-                    *eof = true;
-                    return Ok(None);
-                }
-                *remaining_in_chunk -= n;
-                if *remaining_in_chunk == 0 {
-                    let mut crlf = [0u8; 2];
-                    let _ = self.reader.read_exact(&mut crlf).await;
-                }
-                buf.truncate(n);
-                Ok(Some(Bytes::from(buf)))
+                *remaining_in_chunk
             }
+        };
+        Ok(Some(available.min(max_bytes.max(1))))
+    }
+
+    async fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Bytes>> {
+        let Some(len) = self.prepare_chunk(max_bytes).await? else {
+            return Ok(None);
+        };
+        let mut buf = vec![0; len];
+        let n = self.reader.read(&mut buf).await?;
+        match &mut self.mode {
+            LoopbackBodyMode::FixedRemaining(remaining)
+            | LoopbackBodyMode::Chunked {
+                remaining_in_chunk: remaining,
+                ..
+            } => {
+                anyhow::ensure!(n > 0, "Truncated Relay response");
+                *remaining -= n;
+            }
+            _ if n == 0 => return Ok(None),
+            _ => {}
         }
+        buf.truncate(n);
+        Ok(Some(Bytes::from(buf)))
     }
 }
 
 /// Streaming HTTP/1.1 loopback proxy to the local Node.js Hono Host relay bridge (`127.0.0.1`).
 /// Returns response headers immediately and streams chunks incrementally (required for SSE & large bodies).
 async fn open_loopback_http(
-    local_http_origin: &str,
+    bridge: &LocalBridge,
     method: &str,
     path: &str,
     headers: &[(String, String)],
     body: &[u8],
     peer_pub_b64: &str,
 ) -> Result<(u16, String, Vec<(String, String)>, LoopbackBodyReader)> {
-    let host_port = local_http_origin
+    let host_port = bridge
+        .origin
         .strip_prefix("http://")
-        .or_else(|| local_http_origin.strip_prefix("https://"))
-        .unwrap_or(local_http_origin)
-        .trim_end_matches('/');
-    let mut stream = TcpStream::connect(host_port).await?;
+        .ok_or_else(|| anyhow!("Invalid local Relay bridge"))?;
+    let addr: std::net::SocketAddr = host_port.parse()?;
+    if !addr.ip().is_loopback()
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.bytes().any(|c| c.is_ascii_control() || c == b' ')
+        || method.is_empty()
+        || !method.bytes().all(|c| c.is_ascii_uppercase())
+    {
+        bail!("Invalid Relay bridge request");
+    }
+    let mut stream = TcpStream::connect(addr).await?;
     let _ = stream.set_nodelay(true);
     let mut req_buf = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
     req_buf.push_str(&format!("X-Ramulus-Relay-Peer-Key: {peer_pub_b64}\r\n"));
+    if let Some(token) = &bridge.token {
+        if token.len() != 43
+            || !token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            bail!("Invalid Relay bridge credential");
+        }
+        req_buf.push_str(&format!("X-Ramulus-Relay-Bridge: {token}\r\n"));
+    }
     for (k, v) in headers {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_|~`".contains(&c))
+            || v.bytes().any(|c| c.is_ascii_control() && c != b'\t')
+        {
+            bail!("Invalid Relay request headers");
+        }
         if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("x-ramulus-relay-bridge")
+            || k.eq_ignore_ascii_case("x-ramulus-relay-peer-key")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("expect")
+            || k.eq_ignore_ascii_case("upgrade")
+            || k.eq_ignore_ascii_case("trailer")
             || k.eq_ignore_ascii_case("connection")
             || k.eq_ignore_ascii_case("content-length")
         {
@@ -1649,7 +1835,7 @@ async fn open_loopback_http(
     } else if is_chunked {
         LoopbackBodyMode::Chunked {
             remaining_in_chunk: 0,
-            eof: false,
+            need_crlf: false,
         }
     } else if let Some(len) = content_length {
         LoopbackBodyMode::FixedRemaining(len)
@@ -1685,6 +1871,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_retirement_cancels_the_reader_and_invalidates_only_its_queued_frames() {
+        let (input, _rx) = mpsc::channel(1);
+        let lease = Arc::new(());
+        let sibling = Arc::new(());
+        let frame = |owner: &Arc<()>| SessionFrame {
+            active: Arc::downgrade(owner),
+            message: Message::Binary(vec![1]),
+        };
+        let stale = frame(&lease);
+        let task = tokio::spawn(std::future::pending::<()>());
+        let stopped = task.abort_handle();
+        let session = RegisteredSession {
+            generation: 1,
+            input,
+            _lease: lease,
+            task,
+        };
+        drop(session);
+        tokio::task::yield_now().await;
+        assert!(stopped.is_finished());
+        assert!(stale.current().is_none());
+        assert!(frame(&sibling).current().is_some());
+    }
+
+    #[tokio::test]
+    async fn outbound_credit_refuses_excess_and_unblocks_on_cancel() {
+        let gate = Arc::new(OutboundCredit::new());
+        assert!(!gate.acquire(crate::mux::BODY_WINDOW_BYTES + 1).await);
+        assert!(gate.acquire(crate::mux::BODY_WINDOW_BYTES).await);
+        assert!(!gate.grant(0));
+        assert!(!gate.grant(crate::mux::BODY_WINDOW_BYTES + 1));
+        assert!(gate.grant(32 * 1024));
+        assert!(gate.acquire(32 * 1024).await);
+        let pending = Arc::clone(&gate);
+        let waiter = tokio::spawn(async move { pending.acquire(1).await });
+        tokio::task::yield_now().await;
+        gate.close();
+        assert!(!tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn session_retirement_is_generation_safe_and_aborts_remaining_streams() {
+        let registry = Arc::new(Mutex::new(HashMap::new()));
+        let cleanup = SessionStreams(Arc::clone(&registry));
+        let task = tokio::spawn(std::future::pending::<()>());
+        let credit = Arc::new(OutboundCredit::new());
+        registry.lock().unwrap().insert(
+            1,
+            ActiveStreamHandle {
+                abort: task.abort_handle(),
+                credit: Arc::clone(&credit),
+            },
+        );
+        retire_stream(&registry, 1, &Arc::new(OutboundCredit::new()), || {
+            panic!("replaced stream")
+        });
+        assert_eq!(registry.lock().unwrap().len(), 1);
+        drop(cleanup);
+        assert!(registry.lock().unwrap().is_empty());
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!credit.acquire(1).await);
+    }
+
+    #[tokio::test]
+    async fn long_headers_do_not_consume_the_body_and_short_reads_cannot_signal_success() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(server.local_addr().unwrap()).await.unwrap();
+        let (mut upstream, _) = server.accept().await.unwrap();
+        upstream.write_all(b"abcd").await.unwrap();
+        upstream.shutdown().await.unwrap();
+        let mut body = LoopbackBodyReader {
+            reader: BufReader::new(client),
+            mode: LoopbackBodyMode::FixedRemaining(5),
+        };
+        assert_eq!(body.inline_size(MAX_MUX_PAYLOAD_BYTES - 6, 1024), None);
+        assert_eq!(body.inline_size(MAX_MUX_PAYLOAD_BYTES - 7, 1024), Some(5));
+        assert_eq!(body.next_chunk(5).await.unwrap().unwrap(), &b"abcd"[..]);
+        assert!(body.next_chunk(5).await.is_err());
+        body.mode = LoopbackBodyMode::Chunked {
+            remaining_in_chunk: 0,
+            need_crlf: false,
+        };
+        assert!(body.next_chunk(5).await.is_err());
+    }
+
+    #[tokio::test]
     async fn open_loopback_http_streams_sse_chunks_before_eof() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1693,7 +1968,13 @@ mod tests {
         let srv = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req = [0u8; 1024];
-            let _ = sock.read(&mut req).await;
+            let n = sock.read(&mut req).await.unwrap();
+            let headers = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+            assert_eq!(headers.matches("x-ramulus-relay-bridge:").count(), 1);
+            assert_eq!(headers.matches("x-ramulus-relay-peer-key:").count(), 1);
+            assert!(headers.contains(&format!("x-ramulus-relay-bridge: {}", "b".repeat(43))));
+            assert!(headers.contains("x-ramulus-relay-peer-key: peer-pub"));
+            assert!(!headers.contains("ignore"));
             let first_chunk = b"event: connected\ndata: {\"ok\":true}\n\n";
             let hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
@@ -1709,10 +1990,17 @@ mod tests {
         });
 
         let (status, _, headers, mut reader) = open_loopback_http(
-            &format!("http://{addr}"),
+            &LocalBridge {
+                origin: format!("http://{addr}"),
+                token: Some("b".repeat(43)),
+            },
             "GET",
             "/api/events",
-            &[("accept".into(), "text/event-stream".into())],
+            &[
+                ("accept".into(), "text/event-stream".into()),
+                ("x-ramulus-relay-bridge".into(), "ignore".into()),
+                ("x-ramulus-relay-peer-key".into(), "ignore".into()),
+            ],
             &[],
             "peer-pub",
         )
@@ -1748,6 +2036,10 @@ mod tests {
         let ent_c = Arc::clone(&captured_entitlements);
         let fa_c = Arc::clone(&captured_fast_auth);
         let hooks_c = Arc::clone(&captured_hooks);
+        let pings = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&pings);
+        let respond = Arc::new(AtomicBool::new(true));
+        let echo = Arc::clone(&respond);
 
         let srv = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -1779,7 +2071,11 @@ mod tests {
             while let Some(Ok(msg)) = rx.next().await {
                 match msg {
                     Message::Text(t) if t == RELAY_PING => {
-                        let _ = tx.send(Message::Text(RELAY_PONG.to_owned())).await;
+                        count.fetch_add(1, Ordering::SeqCst);
+                        if echo.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            let _ = tx.send(Message::Text(RELAY_PONG.to_owned())).await;
+                        }
                     }
                     Message::Text(t) if t.starts_with(RELAY_CTRL_PREFIX) => {
                         hooks_c.lock().unwrap().push(t);
@@ -1807,6 +2103,7 @@ mod tests {
             registration_token: "reg-tok-123".into(),
             private_key: priv_b64,
             local_http_origin: "http://127.0.0.1:1".into(),
+            bridge_token: None,
             entitlements_jwt: Some("jwt-ent-1".into()),
             public_hooks: vec![],
         };
@@ -1829,6 +2126,19 @@ mod tests {
         assert_eq!(*captured_entitlements.lock().unwrap(), Some("jwt-ent-1".to_owned()));
         assert!(captured_fast_auth.lock().unwrap().is_some());
 
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runtime.status().edge_rtt_ms.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (first, second) = tokio::join!(
+            runtime.probe(Duration::from_secs(1)),
+            runtime.probe(Duration::from_secs(2))
+        );
+        assert!(first && second);
+        assert_eq!(pings.load(Ordering::SeqCst), 2);
         // Hot-update public_hooks without tearing down WebSocket!
         cfg.public_hooks = vec![RelayPublicHook {
             public_hook_id: "hk_1".into(),
@@ -1847,7 +2157,22 @@ mod tests {
         .await
         .expect("hook.sync sent over existing WS");
 
+        // A cached connected status must never pass a blackholed probe.
+        // The longer second deadline cannot extend the first.
+        respond.store(false, Ordering::SeqCst);
+        assert!(runtime.status().connected);
+        let replies = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                runtime.probe(Duration::from_millis(100)),
+                runtime.probe(Duration::from_secs(4))
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(replies, (false, false));
+        assert_eq!(pings.load(Ordering::SeqCst), 3);
         runtime.stop().await;
+        assert!(runtime.diagnostics().egress.is_none());
         let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
     }
 }

@@ -23,7 +23,7 @@ import {
   parseCodemodeOutput,
   summarizeNestedCallsForHeader,
 } from "./model/codemode.ts";
-import { diffCounts, type ToolCallItem } from "./model/entries.ts";
+import { type ToolCallItem, toolDiffCounts } from "./model/entries.ts";
 import { resolveToolPathTarget } from "./model/file-navigation.ts";
 import { hasAnsiCodes, parseAnsiSegments } from "./rich/ansi.ts";
 import { formatImageBytes } from "./rich/image-format.ts";
@@ -39,7 +39,7 @@ const LIVE_PEEK_LIMIT = 3;
 function LiveClock({ since }: { since: number }) {
   const now = useNow(true, 1000);
   const secs = Math.max(0, Math.floor((now - since) / 1000));
-  return <span className="tm run">{formatCompactDuration(secs)}</span>;
+  return <span className="tool-status run">{formatCompactDuration(secs)}</span>;
 }
 
 function MiniCopyButton({ text, label, onCopy }: { text: string; label: string; onCopy: (t: string) => void }) {
@@ -213,17 +213,7 @@ export const CodemodeRow = memo(function CodemodeRow({
     [callsSummary, parsedInput.code],
   );
 
-  const diffTotals = useMemo(() => {
-    if (!item.diffs.length) return null;
-    let add = 0;
-    let del = 0;
-    for (const d of item.diffs) {
-      const c = diffCounts(d);
-      add += c.add;
-      del += c.del;
-    }
-    return add > 0 || del > 0 ? { add, del } : null;
-  }, [item.diffs]);
+  const diffTotals = toolDiffCounts(item);
 
   const livePeekCalls = useMemo(() => {
     if (!running || !live || open || nestedCalls.length === 0) return [];
@@ -331,8 +321,8 @@ export const CodemodeRow = memo(function CodemodeRow({
               : t("tool.codemode.calls", { n: callsSummary.totalCount })}
           </span>
         ) : null}
-        {diffTotals && !running ? (
-          <span className="diffn cm-head-diff">
+        {!running && (diffTotals.add > 0 || diffTotals.del > 0) ? (
+          <span className="diffn cm-head-diff" title={t("tool.diffTotals")}>
             {diffTotals.add > 0 ? <span className="p">+{diffTotals.add}</span> : null}
             {diffTotals.del > 0 ? <span className="m">−{diffTotals.del}</span> : null}
           </span>
@@ -341,7 +331,7 @@ export const CodemodeRow = memo(function CodemodeRow({
         {running ? (
           <LiveClock since={item.createdAt} />
         ) : timingLabel ? (
-          <span className={`tm num${failed ? " bad" : ""}`}>{timingLabel}</span>
+          <span className={`tool-status num${failed ? " bad" : ""}`}>{timingLabel}</span>
         ) : null}
         {hasDetailContent ? <Icon name="chev" cls="chv xs" /> : null}
       </button>

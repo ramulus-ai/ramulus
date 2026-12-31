@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LEGACY_8X11_SPRITESHEET_SPEC } from "@ramulus/companion";
 import { createDefaultCompanionInstanceConfig } from "@ramulus/core";
 import { zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
@@ -32,6 +33,83 @@ afterEach(() => {
 });
 
 describe("CompanionAvatarAssetStore", () => {
+  function makeCompanion() {
+    return createDefaultCompanionInstanceConfig({
+      companionId: "c1",
+      hostId: "h1",
+      dataEpoch: "e1",
+      slug: "fox",
+      workspacePath: makeTempDir(),
+    });
+  }
+
+  it.each([
+    ["still", "still", "idle"],
+    [null, "still", "idle"],
+    ["atlas", "spritesheet", "sheet"],
+  ] as const)("round-trips legacy %s image bytes and framing through a new store", (legacyKind, kind, slot) => {
+    const store = new CompanionAvatarAssetStore(makeTempDir());
+    const companion = makeCompanion();
+    companion.appearance.customImage = `data:image/png;base64,${TINY_PNG.toString("base64")}`;
+    companion.appearance.customImageKind = legacyKind;
+    companion.appearance.frameStyle = "square";
+    companion.appearance.motionStyle = "floaty";
+    const exported = store.exportPack(companion);
+    expect(exported.filename).toBe("fox-avatar.rmcompanion");
+    const destination = new CompanionAvatarAssetStore(makeTempDir());
+    const imported = destination.ingestZip(Buffer.from(exported.bytes));
+    expect(imported.kind).toBe("custom");
+    if (imported.kind !== "custom") return;
+    expect(imported.customAvatar).toMatchObject({ kind, slots: [slot], frameMode: "squircle", motionStyle: "floaty" });
+    if (kind === "spritesheet") expect(imported.customAvatar.spriteSheet).toEqual(LEGACY_8X11_SPRITESHEET_SPEC);
+    expect(readFileSync(destination.readSlot(imported.customAvatar.assetId, slot).filePath)).toEqual(TINY_PNG);
+  });
+
+  it("rejects missing, unsupported and corrupt inline images instead of exporting a built-in look", () => {
+    const store = new CompanionAvatarAssetStore(makeTempDir());
+    const companion = makeCompanion();
+    companion.appearance.customImageKind = "still";
+    for (const input of [
+      null,
+      "",
+      "https://example.invalid/image.png",
+      "data:image/png;base64,%%%",
+      "data:image/png;base64,bm8=",
+    ]) {
+      companion.appearance.customImage = input;
+      expect(() => store.exportPack(companion)).toThrow(/inline avatar/i);
+    }
+  });
+
+  it("rejects incomplete stored assets even when an inline fallback is available", () => {
+    const home = makeTempDir();
+    const store = new CompanionAvatarAssetStore(home);
+    const companion = makeCompanion();
+    const { customAvatar } = store.ingestUpload({
+      kind: "stickers",
+      files: { idle: { bytes: TINY_PNG }, wave: { bytes: TINY_PNG }, thumb: { bytes: TINY_PNG } },
+    });
+    companion.appearance.customImage = `data:image/png;base64,${TINY_PNG.toString("base64")}`;
+    companion.appearance.customAvatar = customAvatar;
+    const folder = join(home, "state", "companion-avatars", customAvatar.assetId);
+    const manifest = join(folder, "manifest.json");
+    const original = readFileSync(manifest, "utf8");
+    const stored = JSON.parse(original);
+    delete stored.files.wave;
+    writeFileSync(manifest, JSON.stringify(stored));
+    expect(() => store.exportPack(companion)).toThrow(/wave/);
+    writeFileSync(manifest, original);
+    writeFileSync(join(folder, "wave.png"), Buffer.alloc(TINY_PNG.length));
+    expect(() => store.exportPack(companion)).toThrow(/corrupt.*wave/i);
+    writeFileSync(join(folder, "wave.png"), TINY_PNG);
+    rmSync(join(folder, "thumb.png"));
+    expect(() => store.exportPack(companion)).toThrow(/thumb/);
+    writeFileSync(manifest, "{");
+    expect(() => store.exportPack(companion)).toThrow(/corrupt.*manifest/i);
+    rmSync(manifest);
+    expect(() => store.exportPack(companion)).toThrow(/not found/i);
+  });
+
   it("ingests multi-state stickers with magic-byte verification, serves immutable slots, and round-trips .rmcompanion export/import", () => {
     const store = new CompanionAvatarAssetStore(makeTempDir());
     const { customAvatar } = store.ingestUpload({

@@ -2,6 +2,16 @@ import { z } from "zod";
 
 export type BinaryPreviewKind = "image" | "audio" | "video" | "pdf" | "docx" | "xlsx" | "pptx";
 
+/** Formats whose structured viewers need an intact document, including text-backed SVG images. */
+export function textFilePreviewKind(path: string): "html" | "markdown" | "svg" | "json" | "delimited" | null {
+  if (/\.html?$/i.test(path)) return "html";
+  if (/\.(md|mdx|markdown)$/i.test(path)) return "markdown";
+  if (/\.svg$/i.test(path)) return "svg";
+  if (/\.json$/i.test(path)) return "json";
+  if (/\.(csv|tsv)$/i.test(path)) return "delimited";
+  return null;
+}
+
 const formats: Record<string, readonly [BinaryPreviewKind, string]> = {
   png: ["image", "image/png"],
   jpg: ["image", "image/jpeg"],
@@ -32,6 +42,8 @@ const formats: Record<string, readonly [BinaryPreviewKind, string]> = {
   pptx: ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
 };
 
+/** Bound both a versioned text snapshot on the Host and its decoded document in the Workbench. */
+export const MAX_TEXT_PREVIEW_BYTES = 8 * 1024 * 1024;
 /** Maximum original workspace file size for explicit downloads, independent of preview limits. */
 export const MAX_WORKSPACE_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024;
 /** Full in-memory downloads must also fit the Desktop IPC boundary. */

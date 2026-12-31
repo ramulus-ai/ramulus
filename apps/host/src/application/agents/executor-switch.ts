@@ -23,8 +23,9 @@ import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { LibraryCatalogService } from "../library/catalog.ts";
 import type { CommandStore } from "../ports.ts";
+import { conversationLease } from "./account-target.ts";
 import type { AuthResolver } from "./auth-resolver.ts";
-import { buildCarriedContextBundle, estimateTokens } from "./context-bundle.ts";
+import { buildCarriedContextBundle, estimateTokens, hasSubmittedContext } from "./context-bundle.ts";
 import { collectWorkspaceEnvContext } from "./env-context.ts";
 import {
   canonicalizeModelForExecutor,
@@ -299,6 +300,7 @@ function resolveAndSaveAdoption(deps: SwitchExecutorDeps, next: Agent, nowTs: nu
     ...(next.graphLaunchMode ? { graphLaunchMode: next.graphLaunchMode } : {}),
     ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
     activeInstructionSetId: settings.activeInstructionSetId,
+    instructionSets: settings.instructionSets,
     resolveRevision: (entryId, rev) => repo.libraryEntryRevision(entryId, rev),
     ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
     ...(next.builtinSkills ? { builtinSkillsPolicy: next.builtinSkills } : {}),
@@ -432,7 +434,9 @@ export function executeAgentSwitchExecutor(
           if (req.contextPreset !== undefined && req.contextPreset !== stagedItem.bundle.preset) {
             const ws = repo.workspace(latest.workspaceId);
             const allTurns = repo.turns(a.id);
-            const realTurns = allTurns.filter((t) => t.index > 0).sort((x, y) => x.index - y.index);
+            const realTurns = allTurns
+              .filter((t) => t.index > 0 && hasSubmittedContext(t))
+              .sort((x, y) => x.index - y.index);
             const lastReal = realTurns.at(-1) ?? null;
             nextBundle = buildCarriedContextBundle({
               agent: latest,
@@ -527,7 +531,7 @@ export function executeAgentSwitchExecutor(
   }
 
   const allTurns = repo.turns(a.id);
-  const realTurns = allTurns.filter((t) => t.index > 0).sort((x, y) => x.index - y.index);
+  const realTurns = allTurns.filter((t) => t.index > 0 && hasSubmittedContext(t)).sort((x, y) => x.index - y.index);
   const lastRealTurn = realTurns.at(-1) ?? null;
 
   // Branch 2: Unstarted pre-send Agent (e.g. context-carried fork before Turn 1) — clean direct switch.
@@ -849,9 +853,10 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   if (!targetMember) throw new CommandError("not_found", "Target account pool member not found");
   if (!targetMember.enabled) throw new CommandError("invalid_state", "Target account pool member is disabled");
 
+  const lease = conversationLease(a, pool.id);
   const consent = req.transferConsent;
   const source = a.accountHistory?.lease;
-  if ((latestTurn || a.nativeRef || a.accountHistory) && (!a.poolLease || source?.poolId !== pool.id)) {
+  if ((latestTurn || a.nativeRef || a.accountHistory) && (!lease || source?.poolId !== pool.id)) {
     throw new CommandError("invalid_state", "The previous account cannot be verified. Start an empty conversation.");
   }
   if (
@@ -864,7 +869,7 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
     throw new CommandError("invalid_state", "The account handoff changed. Review the selection again.");
   }
   const selection = accountPools.selectMember(pool.id, {
-    currentLease: source ?? a.poolLease,
+    currentLease: source ?? lease,
     manualMemberId: targetMember.id,
     workspaceId: a.workspaceId,
     model: a.model,
@@ -878,12 +883,7 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   }
   const targetKey = selection.targetKey;
   const targetLabel = accountPools.describeMember(targetMember);
-  if (
-    a.poolLease?.poolId === pool.id &&
-    a.poolLease.memberId === targetMember.id &&
-    a.poolLease.targetKey === targetKey &&
-    !consent
-  ) {
+  if (lease?.poolId === pool.id && lease.memberId === targetMember.id && lease.targetKey === targetKey && !consent) {
     return { agentId: a.id, poolId: pool.id, memberId: targetMember.id, mode: "noop" };
   }
 
@@ -891,16 +891,16 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   runtime.flushLiveState();
 
   const allTurns = repo.turns(a.id);
-  const realTurns = allTurns.filter((t) => t.index > 0).sort((x, y) => x.index - y.index);
+  const realTurns = allTurns.filter((t) => t.index > 0 && hasSubmittedContext(t)).sort((x, y) => x.index - y.index);
   const lastRealTurn = realTurns.at(-1) ?? null;
 
   let nextNativeSessions = a.nativeSessions ? a.nativeSessions.slice() : [];
-  if (a.nativeRef && source?.memberId === a.poolLease?.memberId) {
+  if (a.nativeRef && source?.memberId === lease?.memberId) {
     nextNativeSessions = upsertAgentNativeSession(nextNativeSessions, {
       executor: a.nativeRef.executor,
       nativeId: a.nativeRef.nativeId,
-      authTargetKey: a.poolLease?.targetKey ?? null,
-      authRevision: a.poolLease?.revision ?? null,
+      authTargetKey: lease?.targetKey ?? null,
+      authRevision: lease?.revision ?? null,
       lastSyncedTurnIndex: lastRealTurn?.index ?? 0,
       lastSyncedTurnId: lastRealTurn?.id ?? null,
       lastContextUsage: a.lastContextUsage ?? null,
@@ -910,9 +910,10 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
   }
 
   const canResume = Boolean(executors.info(a.executor)?.capabilities.resume);
-  const savedTarget = canResume
-    ? findResumableNativeSessionByTarget(nextNativeSessions, a.executor, targetKey, selection.revision)
-    : null;
+  const savedTarget =
+    canResume && !req.skipContext
+      ? findResumableNativeSessionByTarget(nextNativeSessions, a.executor, targetKey, selection.revision)
+      : null;
   const resumeTargetRef: NativeRef | null = savedTarget
     ? { executor: a.executor, nativeId: savedTarget.nativeId }
     : null;
@@ -936,8 +937,8 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
     const latest = repo.agent(a.id);
     if (!latest) throw new CommandError("not_found", "Agent not found");
 
-    const replacingPending = source && source.memberId !== a.poolLease?.memberId;
-    if (replacingPending) supersedePendingCarriedItems(repo, a.id);
+    const replacingPending = source && source.memberId !== lease?.memberId;
+    if (replacingPending || skipContext) supersedePendingCarriedItems(repo, a.id);
     if (lastRealTurn && !skipContext && switchMode !== "resume_exact") {
       const ws = repo.workspace(latest.workspaceId);
       const bundle = buildCarriedContextBundle({
@@ -977,7 +978,7 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
         targetKey,
         label: targetLabel,
         pinnedAt: nowTs,
-        switchCount: (latest.poolLease?.switchCount ?? 0) + 1,
+        switchCount: (lease?.switchCount ?? 0) + 1,
       },
       nativeRef: resumeTargetRef,
       nativeSessions: nextNativeSessions,
@@ -995,6 +996,8 @@ export function executeAgentSwitchAccount(deps: SwitchAccountDeps, req: SwitchAc
         commandId: req.commandId,
         from: latest.accountHistory.subject,
         to: launch.accountRoute.subject,
+        toRevision: launch.accountRoute.revision,
+        skipContext,
         poolRevision: pool.configRevision ?? null,
       };
     }

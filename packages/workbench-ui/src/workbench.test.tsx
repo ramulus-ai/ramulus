@@ -1,4 +1,4 @@
-import { CommandOutcomeUnknownError, createHostStore, type HostClient } from "@ramulus/client";
+import { CommandOutcomeUnknownError, createHostStore, type HostClient, HostRequestError } from "@ramulus/client";
 import type { Receipt } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -42,6 +42,25 @@ it("exchanges a one-time pairing code once under StrictMode", async () => {
   );
   await waitFor(() => expect(onDone).toHaveBeenCalledOnce());
   expect(pair).toHaveBeenCalledExactlyOnceWith("one-time-code");
+  fixture.dispose();
+});
+
+it("localizes a rejected pairing link without exchanging the one-time code again", async () => {
+  const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+  const pair = vi.fn().mockRejectedValue(new HostRequestError(401, "invalid_pair_code", "expired"));
+  const client = { ...fixture, pair };
+  const onDone = vi.fn();
+  const route = (locale: "en" | "zh-CN") => (
+    <I18nProvider i18n={createI18n(locale)}>
+      <PairRoute client={client} code="expired-code" onDone={onDone} />
+    </I18nProvider>
+  );
+  const view = render(route("en"));
+  expect((await screen.findByRole("alert")).textContent).toContain("Pairing code is invalid or expired");
+  view.rerender(route("zh-CN"));
+  expect(screen.getByRole("alert").textContent).toContain("配对码无效或已过期");
+  expect(pair).toHaveBeenCalledOnce();
+  expect(onDone).not.toHaveBeenCalled();
   fixture.dispose();
 });
 
@@ -221,7 +240,7 @@ describe("<Workbench> with the fixture client", () => {
     await selectWorktrees();
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
-      fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
+      fireEvent.click(await screen.findByRole("button", { name: `新建 Agent ${formatChordText("⌘T")}` }));
       fireEvent.click(await screen.findByRole("button", { name: "历史对话" }));
 
       // Opens fast Ramulus Workspace History dialog without spawning external CLI native-session discovery!
@@ -321,14 +340,15 @@ describe("<Workbench> with the fixture client", () => {
     const submissions: { id: string; input: object }[] = [];
     let accepted: Receipt | null = null;
     const release = deferred();
-    const lookup = vi.fn(async (id: string) => {
-      if (!accepted || accepted.commandId !== id) return null;
+    const lookup = vi.fn<NonNullable<HostClient["recoverSubmission"]>>(async ({ commandId }) => {
+      if (!accepted || accepted.commandId !== commandId) return null;
       await release.promise;
       return accepted;
     });
     const client: HostClient = {
       ...fixture,
-      getReceipt: lookup,
+      getReceipt: vi.fn(async () => null),
+      recoverSubmission: lookup,
       async command(type, input, id) {
         const receipt = await fixture.command(type, input, id);
         if (type === "agent.create" && id) {
@@ -367,7 +387,9 @@ describe("<Workbench> with the fixture client", () => {
       await act(async () => release.resolve());
       await waitFor(() => expect(screen.queryByText("正在确认是否已发送")).toBeNull());
       expect(submissions).toHaveLength(1);
-      expect(lookup.mock.calls.map(([id]) => id)).toEqual([submissions[0]?.id, submissions[0]?.id]);
+      const original = { ...submissions[0]?.input, type: "agent.create", commandId: submissions[0]?.id };
+      expect(lookup.mock.calls.map(([command]) => command)).toEqual([original, original]);
+      expect(client.getReceipt).not.toHaveBeenCalled();
       expect(screen.getByRole("textbox", { name: "消息输入" }).textContent).toBe("Next local draft");
     } finally {
       cleanup();

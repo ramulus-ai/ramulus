@@ -2,11 +2,19 @@
 
 [English](README.md)
 
+[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 云配对和团队连接共用自动选路。`activeOrigin` 返回实际连接地址。团队会话只使用本机确认的线路和成员自己的设备密钥。`createTeamServiceClient` 支持服务密钥或异步凭据提供函数。每次请求只取一次凭据，用于账号认证与设备证明。调用方需将凭据提供函数绑定到可信签发方。`generateTeamDevice` 与 `createTeamConnection` 负责 Host 直连会话、受限读取与收据恢复。
+
+工作台通过 `observeAssetCreation` 在创建资料库条目、工作区或伙伴前记录本地账号范围。与请求匹配的成功回执提供新编号。主机不会接收云登录信息。记录归属失败时保留原回执。可选的 `HostState.libraryIndex` 索引随资料库投影及其顺序更新，便于先筛选编号与修订再读取条目。处理范围包含工作区登记、批量新增、原生导入、技能安装及已核对的资料库编辑。中断时客户端在内存中保留至多 64 条原命令引用以供回执恢复。注销观察器后不再恢复这些归属记录。
+
 `ComputerStatus.startupBlocker` 为可选字段。Computer 不可用时，Linux 主机可以返回 `no-display`（无桌面会话）或 `disabled`（关闭自动启动）。旧版主机会省略该字段，保留原有的重连行为。客户端可根据可选的 `ComputerStatus.starting` 标记复查启动进度，无需再次请求启动。
+
+Web 与移动端在持有本地存储写锁时调用 `mergeHostBinding`，传入当前文档、主机编号、本页面上次读取的记录和拟写入记录。省略拟写入记录只移除已核对的那台主机。遇到 `host_connections_changed` 时，先重新加载设备列表，再核对变更。其他写入必须保留 `pendingCloudClaims`。
 
 实时画面显示首帧后，客户端通过 `overlay.viewer` 订阅引导标记。使用 HTTP 流时，SDK 通过 Host 响应头 `x-ramulus-viewer-id` 将订阅绑定到该画面流，按顺序发送显示和隐藏事件。流关闭后订阅失效。旧版 Host 未返回该响应头时，SDK 会跳过订阅。
 
 可选的 `HostClient.nativeDevices` 接口提供设备列表、二进制画面、限量日志和类型化操作。提交中断时使用原实例与命令标识调用 `result` 查询结果，不自动重试输入。传入同一台设备的上一帧 Blob 后，若画面无变化，Host 可返回 204。客户端以弱引用跟踪摘要并复用传入的 Blob。仅当 `simulatorInput` 为 `axe` 时开启模拟器输入。点击和滑动携带当前画面的原始像素尺寸，由 Host 换算坐标。
+
+`nativeDevices.list()` 通过 `?apple=1` 请求扩展设备清单，旧版客户端仍只收到原有设备类型。旧版 Host 可以省略 `apple`。提供 `simCreate` 操作前先检查 `apple.runtimes`。对于 Apple 真机，仅当用户主动截图且 `device.apple.capture` 为真时才发起单次 `screen` 请求。通过 `apps` 获取开发应用列表，通过 `perform` 提交 `launch` 或 `uninstall`。
 
 当 Host 声明 `androidVideo` 且已核实 AVD 名称时，`nativeDevices.video(id, avd, signal)` 返回带采集时间和方向的编码画面。每张画面使用可单独转移的缓冲区。若一次读取的缓冲区只包含一个完整包，SDK 会直接交给解码器，省去额外的画面缓冲区分配。已接通的视频响应在发出任何字节之前就结束时，SDK 会报告 `DeviceVideoEmptyStream`。数据包截断和头部格式错误仍按协议错误处理。若已接通的视频流在启动后 6.5 秒内仍未收到完整的首个关键帧，SDK 会报告 `DeviceVideoKeyframeTimeout`。调用方主动取消时保留原始原因。SDK 在 60 秒租约到期前发起新的授权读取。原视频流持续播放，直到新流收到完整关键帧。续期被拒绝时立即停止播放。静止画面重复发送的关键帧不计入网络延迟。暂停时取消迭代。解码器不可用或连接出现积压时回退到图像预览。访问被拒绝时立即清空画面。
 
@@ -24,7 +32,7 @@ Host 声明 `androidSnapshots` 能力时，调用 `nativeDevices.snapshots(id, a
 
 SDK 通过 `GET /api/system/doctor?catalog=2` 获取含 jq 的运行时诊断，通过 `GET /api/system/cli/native?catalog=2` 获取外部工具列表。旧版 Host 可以返回原有清单。仅在响应声明 `batchInstall` 时提供批量安装。旧版 Host 仍可使用已有单项计划和官方指南。响应丢失时通过原有标识查询 `nativeDevices.result`，结果不明时先重新检测再决定是否重试。
 
-[AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)按主机和授权隔离缓存观测。绑定、账号池或共享登录变更的响应丢失时，SDK 核对原始命令回执并回读资源。
+[AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)按主机和授权隔离缓存观测。经复核的绑定和账号池变更将结果保存在原始命令回执中。其他账号写入还可能需要回读资源。
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 配对设备通过目标主机的 `deviceGrant` 和 `deviceManagement` 操作，结果不明时按回执编号与索引核对。本机机主通过 `deviceAccess.reviewManagement` 处理登记请求。
 
@@ -64,6 +72,10 @@ ICE 短暂断开时，备用路径接管新请求，事件流从上次应用的�
 
 `NativeSyncStatus.supportsAssignment` 表明 Host 支持原子命令 `library.assign`，旧版 Host 则逐个调用 `library.target`。两种方式都更新本地投影，并通过命令回执核对结果。安装包探测声明支持时，可用 `initialTargets` 为已检查的新技能和角色指定目标。更新保留原有目标。
 
+单项与批量资源库分配使用同一套乐观投影规则。已匹配的目标保留固定修订并复用原对象。收到更新的 Host 修订后，旧修订上的待处理变更不会覆盖新状态。可选方法 `librarySkillStorage()` 从当前 Host 读取仅本机操作者可见的快照统计。旧版 Host 可能不支持此接口。
+
+客户端根据资源库事件刷新相应类型的目录。托管技能可能遮盖或重新露出同名内置技能时，以及内置技能变更时，会刷新内置列表。调整现有托管技能的分配会保留进行中的内置列表读取。若删除事件先于延迟加载的资源库快照到达，条目类型尚未确定，客户端会刷新技能、角色和套件三个目录。
+
 手动写入项目文件时，先用工作区、文件和执行器调用 `libraryAgentFilesPreviewBlock`，再把返回的版本交给 `libraryAgentFilesWriteBlock`。遇到 HTTP 409 时重新加载预览并请用户再次确认。缺少预览接口的 Host 需要升级后才能使用此流程。
 
 Host 目录在工作区和工作树列表中为 `linkedAgentId` 加上来源前缀。发送 `worktree.linkAgent` 时，目录将工作区与 Agent 标识转换为目标 Host 的本地标识。旧版 Host 可省略该字段。
@@ -77,6 +89,31 @@ Android 原生客户端通过 `withLocalNetworkAccess` 在私网短码领取和�
 使用 `defaultRouteFetch` 的已配对前台会话在自动模式下可将应用请求与 SSE 从 Relay 切换到已验证的 WebRTC 数据通道。双方默认允许打洞。`directory.setNatTraversal(key, false)` 可为单个 Host 关闭打洞，并保留 LAN 和 Tailscale 自动选路。手动选择 Relay 也会跳过打洞。授权路径仍是 `relay`，`HostSourceSummary.directState` 标记验证中、重试中、不可用或已直连。SDK 在切换前验证双方 Noise 身份、Host 签名、数据代次、运行实例和授权。普通读取在收到响应头前失败可重试一次，命令仍以原 ID 恢复回执。参见[Relay 路由](../../docs/zh-CN/architecture/relay-modernization.md)。
 
 本机回环操作端通过 `localCloudAccess` 获取同一次桌面登录的访问凭据。本地持久化的 `hostManaged` 标记防止将原始登录凭据再次用于直接向云端续期。独立登录的浏览器和移动端仍分别续期。
+
+**尚未发布的账号生命周期更新所需的云端 SDK 迁移**
+
+一键配对至少需要六参数版 `claimCloudHost` 接口。原来传入三至五个参数的调用（包括 `claimCloudHost(entry, accessToken, deviceName)`）可按下例迁移。使用默认传输或不传取消信号时，在相应位置传入 `undefined`。JavaScript 调用方缺少 `CloudClaimStorage` 时会在探测前收到 `cloud_claim_storage_required`。
+
+```ts
+const storage: CloudClaimStorage = {
+  read: () => registry.read(),
+  update: async (change) => {
+    await registry.update((current) => ({
+      ...current,
+      pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+    }));
+  },
+  commit: (binding) => directory.add(binding, true),
+};
+
+const binding = await claimCloudHost(entry, accessToken, deviceName, undefined, undefined, storage);
+```
+
+三个方法须使用同一份持久化设备登记表。`registry.update` 须在各窗口间串行执行，并读取最新文档。`directory.add` 应在绑定落盘后才返回。待处理配对与设备凭据一起保存，不进入目录树、日志或导出。浏览器客户端在配对或续期前须用 `saveStoredCloudSession` 保存当前登录。Host 对等组网适配器自行核验并传入所属账号。若旧登录的续期归属不明，请重新登录后再续期。
+
+遇到 `CloudClaimNotIssuedError` 时可经用户确认调用 `end()`。用户再次选择「一键连接」才能重新开始。遇到 `cloud_claim_pending` 时保留原文档，等用户再次选择「一键连接」后调用同一接口核对原设备。旧版 Host 缺少拒绝凭证时，结果仍待核对。授权过期、撤销或不匹配时，请申请新邀请。恢复前升级两端，回退期间完整保留凭据登记表。
+
+绑定和解绑时，将核对过的 Host 状态中的 `(await client.getCloudAccount()).binding` 作为 `expectedBinding` 传入。两个组网方法均用最后一个参数传入该值。按账号读取目录时用 `listCloudAccountHosts(signal, binding)`。旧式无校验参数的读取会列出 Host 当前账号的目录。若状态缺少绑定校验信息，请升级 Host 后再修改。绑定变化或 Host 重启后，刷新状态并重新核对。
 
 连接和已认证的复查会按当前设备授权校验 Host 签名的 Tailscale HTTPS 地址。目录先保存变更再探测，保留手动选路偏好，地址不可达时仍可使用 Relay。`RemoteHostBinding.syncedTailscaleOrigin` 区分自动同步和邀请中手动指定的地址，防止延迟的云端目录覆盖同步结果。
 
@@ -120,7 +157,13 @@ E2EE 同步引擎支持按安装隔离的 Nightly 授权、按分类筛选并使
 
 Nightly 读取偏好和条件写入时会固定所选 Host。带 `baseRevision` 的 PATCH 不会降级为无条件 PUT。版本过期时返回 `409 preferences_changed`。加密同步的调用方可在每次拉取、上传和冲突重试前重新检查授权。
 
-`getUsageQuotas` 用于读取单个 Host 的账号与订阅用量详情。Workbench 按 Host 与授权上下文将该列表缓存 30 秒，并在执行器、Profile 或 Vault 事件到达时使其失效。Host 目录透传可选的刷新标志，用户主动复查时可以请求新观测，日常读取不强制探测。
+工作台按 Host、数据代次与授权缓存 `getUsageQuotas` 的结果 30 秒。普通额度和用量汇总读取按客户端、授权和完整查询参数共享在途请求。每个调用方可独立取消等待，最后一方取消时才会停止底层请求。解析绑定、预览变更、发现账号或预览导入保留该请求。主动刷新、写入或清除缓存会结束共享，失败后可立即重试。
+
+账号页可随授权范围内的离线树保留最多 256 条展示记录。SDK 保存执行器、符合条件的短档案别名、可比较时的剩余百分比和原观测时间。记录不含账号标识、路由、凭据、管理操作或原始报错，沿用树的过期和清理规则。重连时以主机返回的状态替换离线展示，账号变化时使其失效。`readBindingConflict` 只接受支持的比较字段，遇到无法识别的错误明细时不返回比较结果。
+
+额度读取本身可能产生标记为 `quotaObservation` 的事件。SDK 仅保留响应头 `x-ramulus-seq` 已覆盖该事件的结果。登录、绑定、凭据或无标记的变更仍使相关额度失效。事件游标断档后，重新同步时丢弃该来源的额度、凭据库状态和用量汇总，防止迟到的旧读取写回。
+
+客户端收到登录或配置变化后，新的额度读取与含额度的汇总请求不再复用变更前的请求。原调用方仍可完成读取。多个状态仓库共享同一客户端时，同一个变更事件只重置一次请求合并。指定 `includeQuotas: false` 的汇总仍可复用在途请求。
 
 `getUsageSummary({ includeQuotas: false })` 请求汇总时无需等待账号探测。旧版 Host 仍可能返回额度。收到带用量的轮次结束事件时，客户端会将该 Host 各时间范围和来源的缓存汇总标记为过期。
 
@@ -163,13 +206,25 @@ Relay 延迟从向已认证的 Mux 提交请求开始，计至收到 Host 响应
 
 本地连接校验配置源回显的挑战，在上线、回到前台及约每 30 秒测量，取最近三个有效样本的中位数。配对路由校验 Host 签名和设备授权，最多保留五个热态样本，分别在 3.5 秒和 1.5 秒后复核明显的上升和下降。暂停、隐藏或离线时跳过自动探测。流配置档会依据实际请求的响应时间调整，回环 Host 忽略广域网 `navigator.connection` 提示。免费 Relay 和未上报中继预算的 Host 保持较低的媒体并发，并跳过会话预取。
 
-同源 Web/H5 使用页面源建立经过票据认证的 Browser WebSocket。创建套接字后 1.5 秒内没有收到首张图片或视频关键帧时，可见的查看器会开始轮询截图，同时继续等待直连。10 秒仍无首帧时，客户端关闭该套接字，5 秒后重试一次。在直连收到图片或关键帧前，截图轮询和 HTTP 输入保持可用。收到首帧后，静态页面可以保持空闲。路由变更通过 `onReconnecting` 通知查看器丢弃待发送的输入和旧的解码任务。
+同源 Web/H5 使用页面源建立经过票据认证的 Browser WebSocket。从申请票据起，1.5 秒内未收到图片或关键帧时，可见的查看器会开始轮询截图。申请票据和新套接字等待首帧的时限各为 10 秒。客户端丢弃迟到的票据，并在 5 秒后重试一次。截图和 HTTP 输入一直可用，直到直连送来图片或关键帧。直连降级期间，短按在松手后立即刷新，长按和拖动也能看到反馈。已出过画面的连接每 3 秒探测一次控制通道。确认支持回显后，若常规心跳失败，客户端改用 HTTP，并在 600 毫秒后尝试恢复套接字。上行失效后，新套接字必须成功回显才会重新接管输入。再次失败时保留 HTTP，等待后续操作触发重试。
 
-提供 `onVideoTrack` 的查看器可在私网直连时通过 WebRTC 接收动态画面。每次绘制成功后调用 `presented()`，播放失败时调用 `failed()`，`signal` 取消时停止绘制。首帧绘出前持续接收 JPEG，画面静止或播放失败后恢复 JPEG。旧版查看器和 Host 继续使用原有套接字协议。
+触屏查看器可以在手指按下时调用 `prepareInput()` 探测套接字。探测不会发送操作或申请控制租约。收到匹配的回显前，输入只通过 HTTP 发送一次。画面持续更新时，即使未收到回显，也能通过 HTTP 完成手势。若 900 毫秒内既没有新画面也没有回显，查看器会重连。静止页面可能在收到首次输入后才更新，因此查看器通过 `hasPendingInput()` 报告仍在等待控制权或输入回执时，本次探测总时限可延长至三秒。套接字关闭或路由切换时，手势仍会立即中止。直连 HTTP 操作成功后，如果画面停滞，SDK 可以在 180 毫秒后请求一次预览。收到新帧就取消预览，包括正在进行的读取。
 
-在非计量 Relay 上，[浏览器客户端](src/browser-client.ts) 向 Host 请求二进制 JPEG 串流。推流不可用或停滞时，每 750 毫秒轮询一次截图。计量 Relay 或预算未知时，初始截图间隔为 2.5 秒。同一时刻只发起一个截图请求。用户输入可触发提前刷新。文档隐藏时取消 Relay 传输，再次可见时恢复。详见[远程浏览器画面](../../docs/zh-CN/architecture/browser.md)。
+Host 声明支持 `controlReceipts` 时，连接上的可选方法 `takeControl()` 和单次 HTTP 输入可接受对应请求的套接字确认。发生暂时性传输错误时，SDK 再等待 180 毫秒。明确拒绝或取消会立即结束等待。确认不会触发重复写入，也不会让未经验证的上行链路恢复接管输入。
 
-在 HTTPS 页面上，Browser 和 Computer 在申请串流票据前检查每条直连路由。HTTPS Host 使用 WSS。只有回环地址可以使用明文 WS。连接其他 HTTP Host 时，Browser 轮询截图，Computer 在当前路由上使用 WebRTC 或 HTTP 串流。HTTP 流量仍需经过可信网络。
+若 `ready` 携带 `wheelStream` 标识，SDK 会连续发送累计滚动位置，无需等待回执。确认序号停止推进时，SDK 探测套接字并通过经过认证的 HTTP 发送最新位置。等待时间初始为 180 毫秒，再根据实测回显时间在 80–400 毫秒之间调整。重复发送的探测不参与耗时估算。连续滑动时，若多笔操作尚在传输且回执间隔较短，SDK 会在 100 毫秒内检查进度。估算回执节奏时，SDK 将间隔小于 5 毫秒的回执视作同一组。若连续四次间隔均在 5–40 毫秒之间，且至少还有四个更新的位置尚未确认，等待时间缩短至 67 毫秒。若套接字仍在确认 HTTP 提交的位置，SDK 可在原有 900 毫秒期限内每隔 300 毫秒再次探测。每次 HTTP 提交在收到对应序号的套接字确认或 HTTP 响应后完成。画面静止时，持续收到新的滚动确认也能保持连接，只有匹配的探测回显才能恢复套接字输入。新触摸会等上一笔未确认的位移在原位置处理完毕，再发送下一项操作。旧版 Host 继续使用相对滚动量。临时改用 HTTP 发送输入时，以及原套接字恢复后仍有 HTTP 请求待完成时，`canPipelineWheel` 标志表示可并行提交滚动位置。如果 HTTP 回包丢失，SDK 会多等一个确认周期，只接受原套接字中同一序号的回执，不重发请求。明确拒绝和取消仍然立即生效。`sendInput` 可通过可选的取消信号终止待处理的 HTTP 输入。正在播放的 WebRTC 视频连续 600 毫秒未绘制新帧时，查看器回退到 JPEG。滚动时，若套接字持续收到间隔不超过 100 毫秒的新滚动回执，查看器可在连续 180 毫秒未绘制新帧时提前回退，保持输入连接。
+
+Host 支持 `wheelSamples` 且探测或单笔写入实测至少 75 毫秒时，`canBatchWheel` 允许一次 HTTP 请求携带最多三个连续位置。首笔移动、纠偏和零散移动立即发送，后续移动可在 40 毫秒内合并，等待同一笔最终确认。持续滑动时，若连续十二次确认间隔较短且至少六个位置待确认，进度检查等待时间缩短至 50 毫秒。HTTP 写入成功或收到新的套接字回执时，可在原有期限内每隔 100 毫秒再次探测。只有匹配的回显才能恢复直接输入。HTTP 成功不会延长静默套接字的存活时间。
+
+轮询截图包含可选的 `BrowserStreamFrame.inputExpiresAt`，以客户端本地时钟的 Unix 毫秒时间戳表示，期限为请求发起后 6 秒。连续两次轮询失败会触发 `onReconnecting`，每次中断只通知一次。到期或收到中断通知时，查看器应暂停输入、丢弃待发送的操作，等新画面绘制成功后再恢复。仅收到截图不会延长期限。按画面变化推送的串流可以保持空闲，不设此期限。
+
+路由变更时，客户端也会通过 `onReconnecting` 通知查看器丢弃待发送的输入和旧的解码任务。已经出画的直连套接字断开后，前台查看器在没有套接字可用时将截图失败后的等待上限缩短到 750 毫秒。首次截图成功或 10 秒恢复窗口结束后，恢复常规退避。中继和首次连接的请求节奏保持不变。直连重试失败后，截图首次恢复时可在后台再试一次。用户继续操作时，客户端最多每 30 秒再尝试一次。空闲页面不会定时重连。套接字收到输入拒绝时，通过 `onInputError` 单独报告，保持画面连接且不重放操作。
+
+提供 `onVideoTrack` 的查看器可在私网直连时通过 WebRTC 接收动态画面。接收端在支持时将抖动缓冲的目标下限设为零，由浏览器根据网络情况调整。每次绘制成功后调用 `presented()`，播放失败时调用 `failed()`，`signal` 取消时停止绘制。首帧绘出前持续接收 JPEG，画面静止或播放失败后恢复 JPEG。旧版查看器和 Host 继续使用原有套接字协议。
+
+在非计量 Relay 上，[浏览器客户端](src/browser-client.ts) 向 Host 请求二进制 JPEG 串流。推流不可用或停滞时，每 750 毫秒轮询一次截图。计量 Relay 或预算未知时，初始截图间隔为 2.5 秒。同一时刻只发起一个截图请求。用户输入可触发提前刷新。文档隐藏时取消 Relay 传输，再次可见时恢复。详见[远程浏览器画面](../../docs/zh-CN/architecture/browser.md)。 推流意外结束后，成功的截图可触发后台重连，间隔从 750 毫秒逐步延长至 15 秒。新流送达完整图片后才停止截图。明确不支持推流的响应会保留截图模式。
+
+在 HTTPS 页面上，Browser 和 Computer 在申请串流票据前检查直连路由。HTTPS Host 使用 WSS。明文 WS 限于回环地址或平台明确允许的已验证私网地址。无法使用套接字时，配对设备上的 Browser 从首张截图确认 Host 支持后升级为二进制 HTTP 推流。页面静止时，直连 Host 发送空包保活。连续 10 秒未收到数据，查看器暂停输入并请求预览图。为兼容旧版，Relay 仍保留 35 秒的读取超时。旧版 Host 继续提供截图。Computer 使用 WebRTC 或 HTTP 串流，并跳过远程 Host 广告的回环地址。HTTP 流量仍需经过可信网络。
 
 同源 Web/H5 调用 `deviceAccess` 时携带 Host 会话 Cookie。签发邀请或管理设备授权前，Host 会检查操作者权限或浏览器提权状态。
 
@@ -227,6 +282,8 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 
 视图可通过 `ensureDeferredSnapshot(signal, groups)` 选择 `activity`、`accounts` 或 `library`，并发请求共用正在读取的分组。旧版 Host 可以返回完整数据。精简快照的首次空闲加载只取活动和账号。即使在 localhost 上，资料库正文也等到相关视图或同步请求时再取。弱网下的首次空闲加载会等待 12 秒，若页面隐藏、尚未连上或前台请求仍在进行，就继续推迟。精简刷新会保留已加载的分组并在后台重新校验。`ensureExecutorSetup(hostKey)` 仅为指定 Host 上标识和版本均匹配的执行器补齐登录表单与环境信息。
 
+打开会话时，调用 `HostDirectory.ensureHostAccounts(key)` 加载所属 Host 的账号数据，通过 `hostState(key)?.accountsHydrated` 判断是否就绪。单 Host 存储使用 `ensureDeferredSnapshot(undefined, ["accounts"])`。省流模式下也会执行这些显式读取，并发请求共享同一次读取，已加载的分组可直接复用。即使活动或资料库数据仍在加载，已确认的空账号分组也算就绪。目录只向所选 Host 发起请求并返回其错误。读取失败后可重试。清除作用域缓存或在事件游标断档后收到精简快照时，账号分组会重新标记为未就绪。
+
 在已知 Host、数据代次和授权的情况下，客户端可在该范围的文档缓存中为每种分组组合各保留一份不超过 2 MiB 的延迟加载响应（7 天，共享 64 个条目）。读取缓存最多等待 60 毫秒，数据结构通过校验且 Host 返回 `304` 确认 ETag 后才能复用内容。新响应会替换旧记录，清理授权范围时会删除对应缓存。
 
 快照读取会复用同源 HTML 首屏早期预取（`window.__ramulusEarlySnapshot`）、从 IDB 持久化的快照 ETag 发起 `If-None-Match`（命中 `304` 时通过 `X-Ramulus-Seq` 推进游标，并为同源 H5 持久化精简 ETag 提示 `ramulus.snap.etag.v1`），并通过单飞 `ensureExecutorModels()`（`GET /api/executors/models`）补全模型目录。定向读取会先按 Host、数据代次、授权、执行器、CLI 版本和完整目录摘要查找 IndexedDB 文档缓存（7 天，共享 64 个条目），校验模型结构和数量后复用。缺少摘要时回退到 HTTP 请求。精简刷新会保留匹配的列表，原生自动检查与目录加载可以并行。远程 Happy Eyeballs（`remote-host.ts`）按 `(hostId, networkType)` 在 `localStorage` 中记忆最近验证通过的胜出路由（24 小时 TTL），在 `auto` 模式下零延迟优先探测并直接收敛，免去等待不可达 LAN 阶梯与宽限窗。会话读取通过 `inferDirectRouteKind()` 识别非回环同源与显式地址（将 Tailscale `*.ts.net`/`100.64.0.0/10`、LAN 与自定义公网 HTTPS 源归类为 `"lan"` 而非 `"local"`），对不带 `sinceSeq` 的读取（如历史 `beforeTurn` 分页与空闲重开）启用 ETag `304` 条件缓存，无缓存时同源 Web 和局域网先取最近 10 回合、最多 128 KiB，弱网先取最近 6 回合、最多 64 KiB，锚点回合可超出预算。原生本地首次读取、居中跳转、增量刷新和相邻分页沿用原配置档预算（`local` 首屏 30 回合/`3 MiB`、相邻页 40 回合/`4 MiB`；`lan` 首屏 15 回合/`1 MiB`、相邻页 `1.5 MiB`；`constrained` 首屏 10 回合/`512 KiB`、相邻页 20 回合/`512 KiB`），并默认携带 `compact=1` 及尾部已就绪时的 `sinceSeq` + `incremental=1`（Companion 消息同样通过 `?sinceSeq=&incremental=1` 与缓存 `hostSeq` 增量同步）。`loadConversationItem(agentId, itemId)` 对并发单条详情水合去重并就地回填 `detailOmitted` `tool_call` 条目，且在后续精简刷新与 SSE 回放中保留已水合内容。在非本地流上，SSE `observe()` 与 `updateEventFocus()` 按 `client.observedRttMs()` 自适应调整 `deltaWindowMs`（`16ms`/`50ms`/`90ms`），页面切回前台（`visibilitychange`）会更快唤醒僵死 SSE 连接、对活跃观察中的 Agent 与 Companion 会话执行静默 1-RTT 增量追赶（切入后台 ≥3 秒），并在后台 ≥5 秒时顺带发起静默 ETag 条件快照校对（未变更即 `304 · 0 B`），使后台产生的审批红点秒级显现。仅当处于脱离尾部的历史窗口（`hasNewer === true`）时，游标过期后的重同步才会传入 `aroundTurn`，确保普通向上滚动的尾部视图停留在实时尾部而不会丢弃新回合或绕过 `sinceSeq`。回到最新位置或向下加载新回合到达尾部时，会清除历史锚点并恢复缓存尾部，同时校验其序列号。视口预取（`intent: "viewport"`）只将本地保存的尾部读入内存。页面隐藏、开启省流模式、弱网或按流量计费的 Relay 会话都会跳过推测性网络读取。上一页预取会与显式或滚动触发的翻页操作共享同一请求；若预取结果已就绪，则会以单次同步更新直接拼入对话而不闪烁 `loadingOlder`。所属存储为每个会话保留一份预取结果最多 30 秒，并在会话写入、替换读取、作用域变更或淘汰时使其失效。IndexedDB 树与会话落盘通过 `requestIdleCallback` 调度至浏览器空闲切片（流式突发期主动退让，切后台/`pagehide` 立即同步刷盘防丢），交互优先带宽门控在用户命令或前台会话加载在途时暂停低优先级后台预取与延迟切片拉取，`HostState.pendingPreviews` 同步由快照与实时 `permission_request`/`question` SSE 事件维护，Companion、连续性草稿/最近页签、通知、斜杠命令与历史读接口均统一通过 `jsonConditional` 接入 ETag `304` 缓存。
@@ -235,13 +292,19 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 
 普通文本与工具输出增量不会改变会话的结构化快照引用。消费者可将单个活跃行直接订阅到当前条目；只有持久化条目、回合或窗口变更才会发布新的结构化快照。
 
+Host 目录仅在快照与编辑来源一致时复用行级更新。窗口替换与批量更新会重新核对所有变动行。伙伴消息仅在事项、方向、游标与页大小相同时复用分页请求。
+
 文件侧边栏搜索、文件面板与输入框共享由存储维护的有界 Workspace 文件索引（`workspaceFiles` 与同步的 `peekWorkspaceFiles`）。读取优先使用单次请求 `client.workspaceTree()`（1 次带 ETag 缓存的 HTTP 调用），仅当 `/tree` 不可用（`404`）时回退至有界 BFS `listFiles`。进行中的读取会去重共享，`refresh: true` 会取代陈旧的在途扫描，成功扫描在完成后 30 秒过期。热缓存投影按 Host 最多保留 16 个近期 Workspace 与 20,000 条文件记录。已确认的内容编辑会复用纯路径索引；`304` 响应复用已有映射行。停止、销毁或失去授权会清空缓存。
 
 文件读取器为文本与二进制预览均接受中止信号。预览传输层会核验附件类型与声明大小，再按共享格式白名单为 Workbench 本地 Blob 赋予媒体类型。调用方可传入当前预览 Blob 进行条件重校验；匹配 `304` 时 SDK 会复用该 Blob，并将校验器限定在同一客户端与文件作用域内。端点 URL 中不包含任何授权凭据。
 
+调用 `readFile(workspaceId, path, signal, { textPreview: true })` 可请求完整的 HTML、Markdown、MDX、SVG、JSON、CSV 或 TSV 预览。SDK 将其条件请求与普通文本读取分开缓存。如果当前或旧版 Host 只返回了截断的开头，可在预览大小和中继限制内调用 `readFilePreview`，传入 `download: true` 获取原文件。通过 `expectedSize` 传入文件元数据中的大小，可在缓冲响应前拒绝大小已变化的文件。对截断的文件，同时传入 `expectedVersion`。如果 Host 返回 `file_changed`，先刷新文件元数据再重试。旧版 Host 可能忽略版本参数。
+
 待发送跟进消息通过 HTTP 与 SSE 从会话条目投影而来。条目修订号防止重放事件覆盖会话读取中已获得的更新编辑、排序位置或准入状态。
 
 交互式终端会话在直连回环、局域网与 Tailscale 路由上优先使用单次票据鉴权的全双工二进制 WebSocket（`POST /api/terminals/:id/stream-ticket` → `/api/terminals/:id/ws`，子协议 `ramulus-terminal-v1`），在单条连接上传输原生 UTF-8 PTY 输出、输入、窗口尺寸、心跳与信用 ACK 流控帧，不占用 HTTP/1.1 连接池；经由 Relay 或旧版 Host 时平滑回退至 SSE 与串行合批 HTTP 输入队列（`terminalInput`，致命写入失败时会拒绝队列中的后续输入）。
+
+直连 WebSocket 票据中的 `rawReplayCursors: true` 表示每个回放帧的游标都对应原始 PTY 输出中的位置。旧版 Host 省略该字段时，客户端通过 SSE 读取完整回放，并通过 HTTP 发送输入。这样，即使连接在过滤转义序列的过程中中断，恢复后也不会跳过正文。
 
 Changes 以 `HostState.changesByWorkspace` 投影。Host 存储按 Workspace 去重请求，并在被观察或在途投影之外为每个 Host 最多保留 16 个空闲投影。Host 目录会将键限定到各自所属来源。资源缓存将热结果缓存在 `changes:<workspaceId>`，默认流配置档下复用 15 秒内的新鲜结果。失去授权或 Host 数据纪元变化会清空对应作用域。重连时保留上次有效结果并对仍有读取者的 Workspace 重新校验。
 
@@ -257,7 +320,7 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 
 同一 Host 和授权范围内，针对同一伙伴记忆概览的并发读取会共用一个请求。若读取期间收到更新，SDK 会核对版本与近期记录后再写入缓存。归档变化即使没有改变当前记忆的版本，也会触发视图更新。
 
-同一伙伴的轮次、Worker 和权限读取会复用并发请求。迟到的 HTTP 响应不会覆盖较新的事件。排队追问和后台事件不会替换正在运行的聊天状态。发送成功后立即清除持久化重试记录。正在查看的会话可在内存中保留一份只读的已发气泡，最多等待匹配消息 1.5 秒。未收到对应事件时，会按会话恢复流程重新读取。
+同一伙伴的轮次、Worker、事项、委派和权限读取会复用并发请求。迟到的 HTTP 响应不会覆盖较新的事件。排队追问和后台事件不会替换正在运行的聊天状态。发送成功后立即清除持久化重试记录。正在查看的会话可在内存中保留一份只读的已发气泡，最多等待匹配消息 1.5 秒。未收到对应事件时，会按会话恢复流程重新读取。
 
 当 SDK 无法取得匹配回执时，`CommandOutcomeUnknownError` 会附带原始 `commandId`。确定性的执行前拒绝（`400`、`401`、`403`、`404`、`409`、`413`、`422`、`429`）直接以 `HostRequestError` 抛出，其中 `401` / `host_identity_*` 失败会使存储失效并清空对应作用域缓存。请将命令 ID 与原始输入一并保留：使用 `getReceipt()` 或目录层按来源隔离的恢复 API 查询该回执而不重新执行命令；若要显式重发，必须使用原始权限、命令 ID 与负载。若匹配回执的 `error.code` 为 `outcome_unknown`，则说明原生 Agent 副作用仍未确定。
 
@@ -269,6 +332,8 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 
 `client.computer` 暴露 Computer Control V2 REST API 以及三路径自适应流媒体（`local_ws`、`webrtc`、`relay_abr`），具备确定性的 `RTCPeerConnection` 与 `WebSocket` 错误/中止销毁机制、带读超时的有界压缩 32 MiB HTTP Relay 缓冲区，以及在 `relay_abr` 上约 20 Hz 的最新值优先光标位姿节流。
 
+注册连接失去非计量资格时，已建立的 `relay_abr` 流可在传输中收到 Relay Lite 通知。SDK 停止该流的往返时延探测，保留查看端连接和输入控制租约。
+
 通过 Host 目录打开电脑控制或实时协同会话时，所选 Host 必须与工作区和 Agent 标识中的 Host 一致。只有未指定任何归属时才默认使用主 Host。重新配对后，请重新获取 `computerForHost(key)` 客户端并再次选择目标。
 
 支持分段计时的组合会在 `getAiVisionFrame` 结果中提供 `captureMetrics`，实时协同状态以 `lastCaptureMetrics` 给出最近一次取图的测量值。缺失的指标表示未知。查看者已连接并不能证明缓存命中。
@@ -278,6 +343,8 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 在实时操作模式下临时输入时，调用 `takeControl(sessionId, signal, { liveGesture: true })`，输入结束后释放返回的租约。SDK 将该选项转交归属 Host。旧版 Host 可能忽略查询参数，发起操作的查看器仍会主动释放租约。显式接管沿用原来的双参数调用。
 
 实时协同客户端保留归属 Host 范围内的 `sessionId`，并使用 `startLiveLoop` 返回的 `liveRunId`。标准模式通过带有 `computerSessionId` 和 `computerLiveRunId` 的 `agent.create` 或 `agent.send` 提交指令。实时模式通过 `sendLiveInstruction` 提交指令，重试时沿用原命令标识。文字和音频不会降级到其他 Host。旧 Host 缺少运行标识时，实时任务提交不可用。切换目标后需要新的串流票据。音频使用经过鉴权的电脑控制通道，连接中断时关闭。
+
+可选的 `computer.executeLivePlan(sessionId, request, signal?)` 使用绑定 Agent 的凭据，将一份标准模式实时操作计划发给会话所属的 Host。请保留原运行标识和计划标识。旧版 Host 可能拒绝此接口。SDK 不会退回逐步调用，也不会自动重试写入。结果不确定时，请先检查共享目标再继续操作。
 
 报告 `vad_speech_onset` 时，`triggerBargeIn` 可通过第四个参数传入 `{ liveRunId, pendingCommandId? }`。标准模式指令仍在等待回执时，传入原命令标识。两种 Host 目录调用方式都会将这两个标识原样转交会话所属的 Host。旧版 Host 忽略新增字段，无法区分晚到的旧命令和新指令。
 
@@ -293,7 +360,7 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 
 Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。标记为 `transferable` 的帧独占套接字缓冲区，接收端可将其转移给工作线程。其他视图需要先复制再转移。浏览器 WebSocket 播放默认按 60 Hz 启动，`getDisplayHz` 发生变化时发送 `display` 消息。浏览器 WebRTC 通过定期播放反馈报告刷新率。
 
-查看器通过在活跃控制传输上发送轻量回显包测量 RTT，并在探测过期或流重连时清空读数。回显请求绕过原生输入与辅助功能路径。连续两个探测周期没有响应时，查看器会发起重连。WebSocket 即使丢失回显，只要仍收到有效画面或主机状态报告，就会保持连接。WebRTC 单独监测可靠控制通道，不受视频和遥测通道影响。收到明确的主机或守护进程退出通知后，查看器会尝试重连。会话关闭或授权撤销后，查看器会结束传输。已确认输入严格保持顺序。同一租约与几何纪元下，新的绝对指针动作可覆盖排队中的悬停事件。针对同一点且方向、滚轴、模式一致的滚轮事件，若能合并进单次原生滚轮动作，则会合批发送。
+查看器通过在活跃控制传输上发送轻量回显包测量 RTT，并在探测过期或流重连时清空读数。回显请求绕过原生输入与辅助功能路径。连续两个探测周期没有响应时，查看器会发起重连。WebSocket 即使丢失回显，只要仍收到有效画面或主机状态报告，就会保持连接。WebRTC 单独监测可靠控制通道，不受视频和遥测通道影响。收到明确的主机或守护进程退出通知后，查看器会尝试重连。会话关闭或授权撤销后，查看器会结束传输。已确认输入严格保持顺序。同一租约与几何纪元下，新的绝对指针动作可覆盖排队中的悬停事件。针对同一点且方向、滚轴、模式一致的滚轮事件，若能合并进单次原生滚轮动作，则会合批发送。在有序 WebSocket 和 WebRTC 通道上，同一租约的松手、点击或按键可紧跟最后的移动或滚动发出，无需等待上一次移动或滚动的回执。 非计量 HTTP 同时检查控制回显和媒体流量。可靠通道同时丢失输入回执和回显时，会报告结果未知并重新连接。断开的批次不会跨连接重发，批量输入保留原始帧和几何校验条件。
 
 会话画质变更在所有媒体传输方式下均通过带确认的 HTTP 控制端点下发，确保后续订阅以已保存的预设打开。
 
@@ -306,6 +373,24 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 `HostClient` 与 `HostDirectory` 还暴露类型化的 GenUI 界面 API（`publishAgentGenui`、`listAgentGenui`、`publishCompanionGenui`、`listCompanionGenui`，以及支持条件 ETag/`304` 缓存与多 Host ID 路由的 `getGenui`）。
 
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
+
+## 区域热备
+
+`createRemoteHostConnection` 提供手动启用的前台试验开关 `setRelayStandby(true)`。自动模式下，非计量 Relay 路径最多保留一条通过同一 Host 运行实例与当前会话校验的 WSS 备用连接。业务空闲 60 秒后退回冷备，证明有效期为 30 秒。适配器须提供实际会话的存活信号。直连已生效、后台空闲、蜂窝网络、低带宽模式或授权到期时停用额外热备。
+
+单次校验最长四秒，实际期限取授权与业务空闲剩余时间中的更短值。即使适配器忽略取消，SDK 也会在到期时结束本次校验。迟到的结果和校验期间的时钟回拨都无法使该路径进入热备。
+
+初次选路中已认证的备用连接可复用尚未到期的证明，保留原到期时间。复用要求网络代次、套接字生命周期、实例和非计量授权均匹配。经核验的备用授权或回执响应可以刷新有效期。挂起期间超出有效期的时间不计入热备时长。
+
+`relayStandbyStatus()` 返回符合条件和已热备的毫秒数、校验状态及接管次数。新的业务活动可延长活跃时段，原有校验的到期时间保持不变。热备时长只计算授权、活跃时段与校验同时有效的时间。文件传输期间，符合条件的授权与回执读取可走已验证的备用连接。命令只交给一条路径。写入中断后使用原命令回执确认结果。调用 `setRelayStandby(false)` 停止刷新，调用 `stop()` 结束连接。
+
+备用读请求遇到计量路径或不可用的 Relay 而回退时，只撤回该备用连接。同一前台连接更新状态时保留重试期限。后续验证超时会延长退避时间。
+
+在仓库根目录运行 `pnpm exec node scripts/bench-relay-regions.ts --projection --runs=50`，对比 SDK 冷启动与新连接复用授权范围内的内存缓存。每对交替启用和停用热备，关闭穿透。分别记录首份可用投影、授权校验完成和事件流上线时间。模拟偏好写入失败，再手动选择仅用 Relay，核对请求数、订阅数及原 Relay 事件流的连续性。追加 `--cold-backup` 可模拟备用区不可达。该回环检查不覆盖浏览器持久存储或真实网络切换。
+
+运行 `pnpm exec node scripts/bench-relay-regions.ts --runs=50` 重复测量慢读触发的选路。每轮新建连接，在文件传输过程中比较两条路径。加上 `--transient` 后，原路径在两次签名测量之间恢复，预期原事件流保持不变。持续变慢时，预期只切换一次，事件流续订，原路径上的文件完整传完。
+
+用 `--fault=process --runs=100` 终止承载当前事件流的 Relay 进程。两个 Relay 分别运行在本地子进程中。夹具等到 SDK 应用新提交的变更后，才重新启动被终止的 Relay 供下一轮使用。分别记录进程退出、会话失效、接管、订阅成功与追平积压的时间。加上 `--fault=outage` 后，两条设备连接同时中断至少 1.2 秒。本地投影必须仍可用，仅恢复备用区后要能追上最新状态。这些试验都共用一台机器和一个 Host。
 
 ## 视频工作室
 
@@ -333,12 +418,32 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 ## 设置与配置读取
 
+迁移项目时，`libraryProjectExport` 读取选定的来源工作区，`libraryProjectReview` 指向接收工作区。Host 目录分别解析带作用域的 ID，两台 Host 的本地工作区 ID 相同时也按各自归属处理。先用项目包和模式预览，再带上返回的版本应用。遇到冲突请重新预览。技能差异和修订导出仅限操作者在所属 Host 上调用。缺少复核接口时，该功能不可用。
+
 `settingsTargets`、`settingsQuery` 和 `watchSettings` 分别支持目标发现、预览和向在线窗口定向投递。通过 `command("settings.apply", …)` 提交变更并保留回执。重连后重新选择目标并读取最新值。通过 `agentConfig`、`resolveLaunch` 和 `libraryResolution` 查询会话配置、启动偏好及授权范围内的分配元数据。使用前检查方法和 Host 支持情况。
 
 操作者可用 `agentIdentity` 和 `libraryConsumers` 检查身份与采用情况。目录按所属 Host 标记会话、工作区与执行器 ID，拒绝混用不同 Host 的启动解析或会话比较。账号引用和窗口连接使用所属 Host 的客户端。`libraryPluginChange` 省略版本时预览受影响条目。`libraryMcpOAuthStatus` 只查指定流程，不会重新发起登录。`previewChats` 和 `previewBackup` 由服务端校验，复核后把版本交给 `restoreReviewed`。接口不可用时保留草稿并报告缺失的能力。
 
-在目标 Host 上，`bindings.review` 接收解析请求或拟议的绑定、账号池变更。省略版本查看影响范围，带上返回的版本并提交相同提案即可应用。过期版本需重新复核。原生登录状态查询与取消沿用原 `agentAuth` 会话 ID。
+应用账号或账号池变更至少需要复核协议 1。缺少该协议的旧客户端需要升级。SDK 在预览时协商协议，默认用 `newAccountCommandId()` 生成命令编号。需要持久保存恢复信息时，提交前调用一次这个公开函数，将返回的 `account-c-…` 编号和带版本的原始请求或脱敏引用一起保存。这个格式也兼容早期支持协议 1 的主机。新版主机的复核接口还接受显式传入的 `newCommandId()` 编号（`c-…`）。SDK 原样发送编号，两种格式对应不同回执，恢复时不要增删前缀。缺少 SubtleCrypto 的普通 HTTP 客户端仍对原始请求字节使用同一 SHA-256 摘要。
 
-连接器请求区分省略目标与显式空数组。核对登录结果时同时匹配资源和流程。原生切换或退出缺少 `readback` 时结果未知。更新账号池后按返回的成员 ID 核对租约。
+调用 `pools.create(input, commandId?)` 时，显式编号须符合 `newAccountCommandId()` 的格式。若所选执行器不支持 `accountLifecycle.poolCreateReceipt`，SDK 会在 POST 前以 `409 unsupported` 拒绝带编号的调用。省略编号时沿用旧行为。使用 `pools.create(input, commandId, { register, isCurrent })` 在写前保存脱敏的 `PoolCreateReference`。响应丢失后用 `pools.confirmCreate(reference)` 只读核对池编号及创建时的修订，核对不会执行绑定。移除带 `policy` 的池时，通过 `bindings.review` 预览并提交 `removePool`。
+
+调用 `agentAuth.switchAccount` 和 `agentAuth.logout` 时，传入服务商、账号 ID 和确认时的 `LoginReview`。操作隔离登录还需指定所选档案 ID。切换时传入目标的 `organizationId` 与 `workspaceAccountId`，移除另一条连接时在复核信息中提供 `targetOrganizationId` 与 `targetWorkspaceAccountId`，缺失的维度用 `null` 表示。旧调用形式仍可编译，要求这些字段的 Host 会对不完整的请求返回 `409 account_changed`。刷新相关视图后重新确认。
+
+这两项操作传入 `register` 或显式 `commandId` 时，除 `targetedLogin` 外还要求 `accountLifecycle.loginReceipt`。用 `register` 在发送前保存脱敏的 `LoginActionReference`。响应丢失或收到 HTTP 401/403 时保留引用，在原 Host、数据代次和授权下调用 `agentAuth.confirmLogin(reference)`。此只读核对要求 `requestMatched: true`。只有回执明确确认写前拒绝，才能判为 `login_not_applied`。结果未知时保留待核对状态，勿重发。
+
+`profiles.references(id, signal)` 读取 Host 当前阻止删除的依赖。旧版 Host 缺少接口时无法判断占用情况。实际删除时还会重新核对全部引用。
+
+在目标 Host 上，先检查 `ExecutorInfo.accountLifecycle?.reviewedBindings` 再提供复核变更操作。调用 `bindings.review(input)` 时省略版本可解析绑定或预览绑定、账号池变更。确认返回 `reviewProtocol: 1` 后，将返回的版本加入原提案，通过 `bindings.review(input, signal, commandId)` 提交。过期版本需重新复核。`bindings.remove` 通过复核解绑恢复认证继承，同时保留自定义启动设置。原生登录状态查询与取消沿用原 `agentAuth` 会话 ID。
+
+应用响应丢失时，SDK 会查询原始回执，避免重复写入。请保留带版本的原始输入、JSON 字段顺序和原命令编号。遇到 `CommandOutcomeUnknownError` 时，使用其中的 `commandId`，在相同 Host、数据代次和授权下调用 `bindings.recoverReview(commandId, input, signal)`。此只读查询会核验已接受的回执、载荷摘要和复核结果。仅当匹配的结果为 `applied` 或 `unchanged` 时才确认完成。无法核实的操作应保留为待核对。
+
+指定原生账号、编辑或移除池时，对带版本的最终请求调用 `accountReviewDigest(input)`，将 `AccountReviewReference` 与命令编号一起保存。在相同授权下调用 `bindings.confirmReview(commandId, reference, signal)`，只读一次原回执。核对主机、数据代次、请求摘要、动作、执行器、版本和范围或池编号，不返回目标或撤销操作。恢复记录不保存账号身份、成员清单或策略。
+
+用 `getReceipt(id)` 查看回执。核对待确认的 `agent.create` 或 `agent.send` 时，保留原命令和授权范围。将保存的原授权范围作为第三个参数传给 `recoverSubmission(command, signal, original)` 或存储的 `recoverReceipt(command, signal, original)`。绑定原配对设备的客户端也可以沿用其固定身份。多主机目录调用 `recoverOn(key, reference, commandId, command)`。目录沿用发送时的本地编号、提及和附件映射。核对只在 GET 请求头携带请求摘要，需要主机明确确认匹配。回执缺失或无法核实、主机、数据代次或授权变化，以及旧主机无法确认匹配时，均保留待核对状态。不得自动重复写入。
+
+修改启动设置前，先检查 `accountLifecycle.bindingLaunch`，再调用 `bindings.updateLaunch({ executor, scope, expectedRevision, envPatch, customBinary })`。只传改动的设置，逐项用 `null` 清除指定环境变量或程序路径，省略账号目标。以开始编辑时的 `updatedAt` 作为 `expectedRevision`，当时该范围没有绑定则传 `null`。新建的启动配置继承认证。直接调用 `bindings.upsert` 覆写已有值或重新使用已移除绑定的范围时也需要修订号。收到 `409 binding_changed` 后保留编辑内容，核对最新绑定再提交。
+
+连接器请求区分省略目标与显式空数组。核对登录结果时同时匹配资源和流程。查询伙伴连接状态、连接应用和刷新应用时传入带 Host 限定的 `companionId`。目录将请求路由到伙伴所属的本机 Host，发送前移除路由提示。原生切换或退出缺少 `readback` 时结果未知。更新账号池后按返回的成员 ID 核对租约。
 
 可选方法 `librarySkillFileChange` 将复核后的编辑请求发送至技能所属的 Host，并保留带 Host 限定的条目标识。旧版 Host 缺少支持时应提示错误并保留原文件。禁止将条件变更降级为旧版无条件写入或删除。

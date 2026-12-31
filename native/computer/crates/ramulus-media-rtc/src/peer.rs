@@ -24,7 +24,7 @@ use ramulus_media_core::{
 };
 use serde::{Deserialize, Serialize};
 use str0m::bwe::{Bitrate, BweKind};
-use str0m::change::SdpOffer;
+use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
@@ -405,29 +405,7 @@ pub async fn spawn_rtc_peer(
         .accept_offer(offer)
         .map_err(|e| anyhow!("str0m accept_offer failed: {e}"))?;
 
-    // Drain initial MediaAdded events emitted by accept_offer to discover negotiated mids & payload types.
-    let (mut video_mid, mut video_pt, mut video_codec) = (None, None, None);
-    let (mut audio_mid, mut audio_pt) = (None, None);
-    while let Ok(Output::Event(ev)) = rtc.poll_output() {
-        if let Event::MediaAdded(ma) = ev {
-            match ma.kind {
-                MediaKind::Video if video_mid.is_none() => {
-                    if let Some((pt, codec)) = select_video_pt(&mut rtc, ma.mid, cfg.prefer_hevc) {
-                        video_mid = Some(ma.mid);
-                        video_pt = Some(pt);
-                        video_codec = Some(codec);
-                    }
-                }
-                MediaKind::Audio if cfg.enable_opus && audio_mid.is_none() => {
-                    if let Some(pt) = select_opus_pt(&mut rtc, ma.mid) {
-                        audio_mid = Some(ma.mid);
-                        audio_pt = Some(pt);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let media = negotiated_media(&mut rtc, &answer, cfg.prefer_hevc, cfg.enable_opus);
 
     if cfg.live_tuning.pre_negotiated_control_channel {
         let _ = attach_pre_negotiated_control_channel(&mut rtc);
@@ -440,8 +418,8 @@ pub async fn spawn_rtc_peer(
         peer_id: cfg.peer_id.clone(),
         sdp: answer.to_sdp_string(),
         candidates: wire_candidates,
-        negotiated_video_codec: video_codec.map(|c| c.as_str().to_owned()),
-        negotiated_audio_opus: audio_mid.is_some() && audio_pt.is_some(),
+        negotiated_video_codec: media.video.map(|(_, _, codec)| codec.as_str().to_owned()),
+        negotiated_audio_opus: media.audio.is_some(),
     };
 
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
@@ -452,11 +430,38 @@ pub async fn spawn_rtc_peer(
         cmd_tx,
     };
 
-    tokio::spawn(run_peer_loop(
-        cfg, rtc, transport, video_mid, video_pt, audio_mid, audio_pt, cmd_rx, event_tx,
-    ));
+    tokio::spawn(run_peer_loop(cfg, rtc, transport, media, cmd_rx, event_tx));
 
     Ok((handle, offer_answer))
+}
+
+#[derive(Default)]
+struct NegotiatedMedia {
+    video: Option<(Mid, Pt, EncodedCodec)>,
+    audio: Option<(Mid, Pt)>,
+}
+
+// The answer already identifies the negotiated senders. MediaAdded may arrive
+// only after ICE is connected. Leave every output, including the first packet,
+// for the peer loop instead of polling for an event during offer handling.
+fn negotiated_media(rtc: &mut Rtc, answer: &SdpAnswer, prefer_hevc: bool, enable_opus: bool) -> NegotiatedMedia {
+    let mut media = NegotiatedMedia::default();
+    for line in &answer.media_lines {
+        if line.disabled || line.pts.is_empty() || !line.direction().is_sending() {
+            continue;
+        }
+        let mid = line.mid();
+        match rtc.media(mid).map(|m| m.kind()) {
+            Some(MediaKind::Video) if media.video.is_none() => {
+                media.video = select_video_pt(rtc, mid, prefer_hevc).map(|(pt, codec)| (mid, pt, codec));
+            }
+            Some(MediaKind::Audio) if enable_opus && media.audio.is_none() => {
+                media.audio = select_opus_pt(rtc, mid).map(|pt| (mid, pt));
+            }
+            _ => {}
+        }
+    }
+    media
 }
 
 fn select_video_pt(rtc: &mut Rtc, mid: Mid, prefer_hevc: bool) -> Option<(Pt, EncodedCodec)> {
@@ -491,22 +496,18 @@ fn select_opus_pt(rtc: &mut Rtc, mid: Mid) -> Option<Pt> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_peer_loop(
     cfg: RtcPeerConfig,
     mut rtc: Rtc,
     transport: BoundIceTransport,
-    video_mid: Option<Mid>,
-    video_pt: Option<Pt>,
-    audio_mid: Option<Mid>,
-    audio_pt: Option<Pt>,
+    media: NegotiatedMedia,
     mut cmd_rx: mpsc::Receiver<PeerCommand>,
     event_tx: mpsc::UnboundedSender<RtcPeerEvent>,
 ) {
     let start_instant = Instant::now();
     let local_addr = transport.local_send_addr();
     let mut bwe = BweController::new(cfg.bwe_config.clone());
-    let mut opus_enc = if cfg.enable_opus && audio_mid.is_some() {
+    let mut opus_enc = if cfg.enable_opus && media.audio.is_some() {
         OpusAudioEncoder::new(cfg.opus_bitrate_bps, true).ok()
     } else {
         None
@@ -712,7 +713,7 @@ async fn run_peer_loop(
         }
 
         if connected
-            && video_mid.is_some()
+            && media.video.is_some()
             && should_send_bwe_keepalive(&cfg.live_tuning, last_video_sent_at, last_bwe_keepalive_at, now)
         {
             last_bwe_keepalive_at = Some(now);
@@ -741,7 +742,7 @@ async fn run_peer_loop(
                     w = exp;
                 }
             }
-            if connected && video_mid.is_some() {
+            if connected && media.video.is_some() {
                 if let Some(ka_at) = next_bwe_keepalive_at(&cfg.live_tuning, last_video_sent_at, last_bwe_keepalive_at)
                 {
                     if ka_at < w {
@@ -803,7 +804,7 @@ async fn run_peer_loop(
                         if !connected || !frame.meta.codec.is_video() {
                             continue;
                         }
-                        let (Some(mid), Some(pt)) = (video_mid, video_pt) else {
+                        let Some((mid, pt, _)) = media.video else {
                             continue;
                         };
                         if video_start_ts_us.is_none() {
@@ -840,7 +841,7 @@ async fn run_peer_loop(
                         if !connected {
                             continue;
                         }
-                        if let (Some(mid), Some(pt)) = (audio_mid, audio_pt) {
+                        if let Some((mid, pt)) = media.audio {
                             if let Some(writer) = rtc.writer(mid) {
                                 let _ = writer.write(
                                     pt,
@@ -855,7 +856,7 @@ async fn run_peer_loop(
                         if !connected {
                             continue;
                         }
-                        if let (Some(enc), Some(mid), Some(pt)) = (opus_enc.as_mut(), audio_mid, audio_pt) {
+                        if let (Some(enc), Some((mid, pt))) = (opus_enc.as_mut(), media.audio) {
                             if let Ok(opus_frames) = enc.push_pcm16_le(&pcm16, capture_ts_us) {
                                 for f in opus_frames {
                                     if let Some(writer) = rtc.writer(mid) {
@@ -990,6 +991,36 @@ mod tests {
     use crate::opus::{OPUS_FRAME_PCM16_BYTES, OPUS_FRAME_SAMPLES};
     use str0m::media::Direction;
 
+    #[tokio::test]
+    async fn viewer_offer_reports_a_video_sender_before_ice_connects() {
+        let mut viewer = Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m_rust_crypto::default_provider()))
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .build(Instant::now());
+        let mut change = viewer.sdp_api();
+        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        change.add_channel("control".into());
+        let (offer, _pending) = change.apply().expect("viewer offer");
+        let (events, _rx) = mpsc::unbounded_channel();
+        let cfg = RtcPeerConfig {
+            enable_opus: false,
+            ice_policy: IcePolicy::LanOnly,
+            ..Default::default()
+        };
+        let (peer, answer) = spawn_rtc_peer(cfg, &offer.to_sdp_string(), events)
+            .await
+            .expect("answer");
+        peer.close("finished").await;
+        assert_eq!(
+            answer.negotiated_video_codec.as_deref(),
+            Some(EncodedCodec::H264AnnexB.as_str())
+        );
+        assert!(!answer.negotiated_audio_opus);
+    }
+
     #[test]
     fn str0m_end_to_end_dtls_h264_opus_datachannel_and_pli() {
         let mut now = Instant::now();
@@ -1026,6 +1057,11 @@ mod tests {
         let (offer, pending) = change.apply().expect("create offer");
 
         let answer = host.sdp_api().accept_offer(offer).expect("host accept offer");
+        // Use the production sender selection before either endpoint polls any events.
+        let media = negotiated_media(&mut host, &answer, false, true);
+        let (v_mid, v_pt, v_codec) = media.video.expect("pre-handshake video sender");
+        let (a_mid, a_pt) = media.audio.expect("pre-handshake audio sender");
+        assert_eq!(v_codec, EncodedCodec::H264AnnexB);
         client
             .sdp_api()
             .accept_answer(pending, answer)
@@ -1035,8 +1071,6 @@ mod tests {
         let mut host_connected = false;
         let mut client_connected = false;
         let mut host_ctrl_cid = None;
-        let mut v_mid = None;
-        let mut a_mid = None;
         for step in 0..40 {
             now += Duration::from_millis(25);
             let _ = host.handle_input(Input::Timeout(now));
@@ -1045,8 +1079,8 @@ mod tests {
             for e in he {
                 match e {
                     Event::Connected => host_connected = true,
-                    Event::MediaAdded(ma) if ma.kind == MediaKind::Video => v_mid = Some(ma.mid),
-                    Event::MediaAdded(ma) if ma.kind == MediaKind::Audio => a_mid = Some(ma.mid),
+                    Event::MediaAdded(ma) if ma.kind == MediaKind::Video => assert_eq!(ma.mid, v_mid),
+                    Event::MediaAdded(ma) if ma.kind == MediaKind::Audio => assert_eq!(ma.mid, a_mid),
                     Event::ChannelOpen(cid, label) if label == "control" => host_ctrl_cid = Some(cid),
                     _ => {}
                 }
@@ -1065,12 +1099,6 @@ mod tests {
         let host_ctrl_cid = host_ctrl_cid.expect("control DC opened on host");
 
         // Send a synthetic H.264 Annex-B IDR frame + Opus audio frame + control JSON
-        let v_mid = v_mid.expect("video mid added");
-        let (v_pt, v_codec) = select_video_pt(&mut host, v_mid, false).expect("h264 pt");
-        assert_eq!(v_codec, EncodedCodec::H264AnnexB);
-        let a_mid = a_mid.expect("audio mid added");
-        let a_pt = select_opus_pt(&mut host, a_mid).expect("opus pt");
-
         // Synthetic Annex-B SPS + PPS + IDR (16 KiB)
         let mut idr = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1f];
         idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80]);

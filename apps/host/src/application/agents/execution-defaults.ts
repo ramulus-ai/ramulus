@@ -51,6 +51,17 @@ export interface ResolveInheritedExecutionInput {
   executors: Executors;
 }
 
+/** Omission inherits a local parent's explicit choice. Null deliberately follows the destination defaults. */
+export function resolveAuthOverride(
+  executor: ExecutorId,
+  requested: Agent["authBindingOverride"],
+  parent?: Pick<Agent, "executor" | "authBindingOverride"> | null,
+  isRemote = false,
+) {
+  if (requested !== undefined) return requested;
+  return !isRemote && parent?.executor === executor ? parent.authBindingOverride : undefined;
+}
+
 export interface ResolveExecutionWithRoutingInput extends ResolveInheritedExecutionInput {
   suiteName?: string | null | undefined;
   capabilityRouting?: CapabilityRoutingSettings | null | undefined;
@@ -515,12 +526,7 @@ export function resolveExecutionWithRouting(
           ? remembered?.fast
           : undefined;
 
-  const authBindingOverride =
-    requestedAuthBindingOverride !== undefined
-      ? requestedAuthBindingOverride
-      : !isRemote && sameExecutor && parent?.authBindingOverride !== undefined
-        ? parent.authBindingOverride
-        : undefined;
+  const authBindingOverride = resolveAuthOverride(executor, requestedAuthBindingOverride, parent, isRemote);
 
   return {
     executor,

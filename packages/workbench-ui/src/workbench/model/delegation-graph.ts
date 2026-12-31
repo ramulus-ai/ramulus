@@ -12,6 +12,7 @@ import type {
   RoutingSource,
   Workspace,
 } from "@ramulus/core";
+import { indexAssignmentReports, isReportReason, reportPreview } from "./agent-reports.ts";
 import { type GraphSide, oppositeSide, planWorkerHub, spokePath } from "./delegation-hub.ts";
 
 export { type GraphSide, oppositeSide } from "./delegation-hub.ts";
@@ -323,7 +324,7 @@ export function buildEnrichedGraph(dag: GraphDag, store: StoreGraphSlice): Enric
   const workspacesById = new Map(store.workspaces.map((w) => [w.id, w]));
   const assignmentsById = new Map((store.assignments ?? []).map((a) => [a.id, a]));
   const reports = store.reports ?? [];
-  const reportsById = new Map(reports.map((r) => [r.id, r]));
+  const reportFor = indexAssignmentReports(reports);
   const openQuestionsAll = (store.crossQuestions ?? []).filter((q) => q.status === "open");
 
   const rawNodes: GraphNodeSummary[] = [...dag.nodes];
@@ -432,17 +433,11 @@ export function buildEnrichedGraph(dag: GraphDag, store: StoreGraphSlice): Enric
     const agent = resolvedAgentId ? (agentsById.get(resolvedAgentId) ?? null) : null;
     const ws = workspacesById.get(assignment?.targetWorkspaceId ?? raw.workspaceId);
 
-    const linkedReport = assignment?.latestReportId ? reportsById.get(assignment.latestReportId) : undefined;
-    const latestReport =
-      linkedReport ??
-      [...reports]
-        .reverse()
-        .find(
-          (r) =>
-            (raw.assignmentId && r.assignmentId === raw.assignmentId) ||
-            (resolvedAgentId && r.agentId === resolvedAgentId),
-        ) ??
-      null;
+    const latestReport = raw.assignmentId
+      ? (reportFor(raw.assignmentId, assignment?.latestReportId) ?? null)
+      : (reports.findLast(
+          (r) => !r.assignmentId && r.agentId === resolvedAgentId && r.coordinationId === dag.coordinationId,
+        ) ?? null);
 
     const openQuestions = openQuestionsAll.filter(
       (q) =>
@@ -494,7 +489,10 @@ export function buildEnrichedGraph(dag: GraphDag, store: StoreGraphSlice): Enric
       openQuestions.length > 0;
     const isCritical = criticalSet.has(raw.id);
 
-    const reason = assignment?.reason ?? null;
+    const reason =
+      isReportReason(assignment?.reason, mergedNode.latestReportSummary) && mergedNode.latestReportStatus
+        ? null
+        : (assignment?.reason ?? null);
     let insightKind: NodeInsightKind | null = null;
     let insightText: string | null = null;
     if (mergedNode.offline) {
@@ -517,7 +515,7 @@ export function buildEnrichedGraph(dag: GraphDag, store: StoreGraphSlice): Enric
       insightText = reason;
     } else if (mergedNode.latestReportSummary) {
       insightKind = "report";
-      insightText = mergedNode.latestReportSummary;
+      insightText = reportPreview(mergedNode.latestReportSummary);
     } else if (assignment?.context.objective) {
       insightKind = "objective";
       insightText = assignment.context.objective;

@@ -24,6 +24,7 @@ export type SettingPageId =
   | "voice"
   | "computer"
   | "host"
+  | "teams"
   | "peers"
   | "systemPermissions"
   | "data"
@@ -48,6 +49,7 @@ export interface SettingPageDef {
   hideOnRemoteOnly?: boolean;
   /** Show only when the native Desktop systemPermissions bridge is present. */
   requiresSystemPermissions?: boolean;
+  nightlyOnly?: boolean;
   keywords: readonly string[];
 }
 
@@ -74,7 +76,7 @@ export const SETTING_GROUPS: readonly { g: MessageKey; pages: readonly SettingPa
     pages: ["account", "general", "notifications", "appearance", "typography", "editor", "keys"],
   },
   { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
-  { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
+  { g: "set.group.device", pages: ["host", "teams", "peers", "systemPermissions"] },
   { g: "set.group.system", pages: ["data", "nativeCli", "system", "about"] },
 ];
 
@@ -513,6 +515,16 @@ const SETTING_PAGES: readonly SettingPageDef[] = [
       "远程",
       "连接",
     ],
+  },
+  {
+    id: "teams",
+    nightlyOnly: true,
+    group: "set.group.device",
+    label: "team.title",
+    rootSub: "team.lead",
+    icon: "user",
+    scope: "device",
+    keywords: ["team", "members", "collaboration", "团队", "协作", "成员"],
   },
   {
     id: "peers",
@@ -2179,26 +2191,28 @@ export interface SettingSearchHit {
   scope?: SettingScope;
 }
 
-export interface SettingSearchContext {
+interface SettingVisibility {
+  remoteOnly?: boolean;
+  hasSystemPermissions?: boolean;
+  nightly?: boolean;
+}
+
+export interface SettingSearchContext extends SettingVisibility {
   t: T;
   isVirtualKb: boolean;
   isTouch?: boolean;
-  remoteOnly?: boolean;
-  hasSystemPermissions?: boolean;
   platform?: PlatformKind;
   executors: readonly ExecutorInfo[];
   shortcuts: ShortcutPrefs;
 }
 
-export function visibleSettingPages(
-  isVirtualKb: boolean,
-  options?: { remoteOnly?: boolean; hasSystemPermissions?: boolean },
-): SettingPageDef[] {
+export function visibleSettingPages(isVirtualKb: boolean, options?: SettingVisibility): SettingPageDef[] {
   const remoteOnly = Boolean(options?.remoteOnly);
   const hasSystemPermissions = Boolean(options?.hasSystemPermissions);
   return SETTING_PAGES.filter(
     (p) =>
       !(isVirtualKb && p.hideOnVirtualKb) &&
+      (!p.nightlyOnly || options?.nightly) &&
       !(remoteOnly && p.hideOnRemoteOnly) &&
       (!p.requiresSystemPermissions || hasSystemPermissions),
   );
@@ -2221,7 +2235,7 @@ export function searchSettings(query: string, ctx: SettingSearchContext): Settin
 
   const hits: SettingSearchHit[] = [];
 
-  for (const page of visibleSettingPages(isVirtualKb, { remoteOnly, hasSystemPermissions })) {
+  for (const page of visibleSettingPages(isVirtualKb, ctx)) {
     const label = t(page.label);
     const sub = t(page.rootSub);
     const matches =

@@ -2,11 +2,16 @@
 // Unit & component tests for the multi-layer GPU CompanionAvatar puppet engine,
 // 4-tier Custom Avatar rendering (still, stickers, spritesheet, layered_svg),
 // and LookStudio + CustomAvatarWorkshop interactive workflows.
-import { createHostStore } from "@ramulus/client";
-import { COMPANION_ACCESSORIES, encodeCompanionShareCode, LEGACY_8X11_SPRITESHEET_SPEC } from "@ramulus/companion";
+import { CommandOutcomeUnknownError, createHostStore, HostRequestError } from "@ramulus/client";
+import {
+  COMPANION_ACCESSORIES,
+  defaultPersonaForSpecies,
+  encodeCompanionShareCode,
+  LEGACY_8X11_SPRITESHEET_SPEC,
+} from "@ramulus/companion";
 import { type CompanionAppearance, type CompanionCustomAvatar, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { companionDestination } from "../destinations/companion.tsx";
@@ -19,6 +24,7 @@ import { createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import * as imageTools from "./companion-image-tools.ts";
 import { LookStudio } from "./LookStudio.tsx";
 
 const disposers: (() => void)[] = [];
@@ -37,13 +43,14 @@ function mountLookStudio(locale: "en" | "zh-CN" = "zh-CN") {
   ui.getState().set((s) => ({ prefs: { ...s.prefs, locale } }));
   const i18n = createI18n(locale);
   const openTab = vi.fn();
+  const toast = vi.fn();
 
   function Inner({ children }: { children: ReactNode }) {
     const overlays = useOverlays();
     const api = {
       host,
       ui,
-      overlays,
+      overlays: { ...overlays, toast },
       t: (key: never, values?: never) => translate(i18n, key, values),
       platform: { kind: "web", openExternal: vi.fn() },
       actions: {
@@ -90,7 +97,7 @@ function mountLookStudio(locale: "en" | "zh-CN" = "zh-CN") {
     fixture.dispose();
   });
 
-  return { ...utils, host, ui, fixture, openTab };
+  return { ...utils, host, ui, fixture, openTab, toast };
 }
 
 describe("Multi-layer GPU CompanionAvatar puppet engine", () => {
@@ -303,6 +310,209 @@ describe("Multi-layer GPU CompanionAvatar puppet engine", () => {
 });
 
 describe("LookStudio & CustomAvatarWorkshop interactive workflows", () => {
+  async function openPacks() {
+    const context = mountLookStudio("en");
+    fireEvent.click(await screen.findByRole("button", { name: "Custom" }));
+    fireEvent.click(await screen.findByText("More ways to create"));
+    fireEvent.click(await screen.findByRole("button", { name: /Packs & AI craft/ }));
+    await screen.findByPlaceholderText(/ramulus-companion:v1:/);
+    return context;
+  }
+
+  it("changes only the look even if the saved name and greeting match the old defaults", async () => {
+    const { host } = mountLookStudio("en");
+    const companionId = "companion-ramulus";
+    const persona = defaultPersonaForSpecies("ramulus", "en");
+    await waitFor(() => expect(host.getState().connection).toBe("live"));
+    await act(async () => {
+      await host.command("companion.configure", { companionId, patch: { persona } });
+    });
+    const command = vi.spyOn(host, "command");
+    fireEvent.click(await screen.findByRole("button", { name: /Shiba/ }));
+    const config = () => host.getState().companionConfigs?.[companionId];
+    await waitFor(() => expect(config()?.appearance.speciesId).toBe("shiba"));
+    expect(config()?.persona).toEqual(persona);
+    expect(command.mock.calls[0]?.[1]).not.toHaveProperty("patch.persona");
+  });
+
+  it("previews the reset, preserves custom rules on cancel and apply, and restores the original text on undo", async () => {
+    const { host, toast } = mountLookStudio("en");
+    const companionId = "companion-ramulus";
+    const persona = {
+      name: "Weekly notes",
+      tone: "Direct",
+      greeting: "What changed?",
+      rules: ["Ask first", "Cite sources"],
+    };
+    const current = () => host.getState().companionConfigs?.[companionId]?.persona;
+    await waitFor(() => expect(host.getState().connection).toBe("live"));
+    await act(async () => {
+      await host.command("companion.configure", { companionId, patch: { persona } });
+    });
+    await screen.findByDisplayValue(persona.name);
+    const command = vi.spyOn(host, "command");
+    const reset = screen.getByRole("button", { name: "Reset name and tone" });
+    const defaults = defaultPersonaForSpecies("ramulus", "en");
+    const open = async () => {
+      fireEvent.click(reset);
+      return screen.findByRole("dialog", { name: /Use Ramulus/ });
+    };
+    const dialog = await open();
+    for (const value of [defaults.name, defaults.tone, defaults.greeting, "Your standing rules will stay the same."]) {
+      expect(within(dialog).getByText(value)).toBeTruthy();
+    }
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(command).not.toHaveBeenCalled();
+    expect(current()).toEqual(persona);
+    command.mockRejectedValueOnce(new CommandOutcomeUnknownError("reset", null));
+    fireEvent.click(within(await open()).getByRole("button", { name: "Reset name and tone" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.any(String), { kind: "err" }));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    expect(current()).toEqual(persona);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(within(await open()).getByRole("button", { name: "Reset name and tone" }));
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    expect(current()).toEqual({ ...defaults, rules: persona.rules });
+    expect(command.mock.calls[1]?.[1]).not.toHaveProperty("patch.persona.rules");
+    fireEvent.click(undo);
+    await waitFor(() => expect(current()).toEqual(persona));
+    expect(command.mock.calls[2]?.[1]).not.toHaveProperty("patch.persona.rules");
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+  });
+
+  it("offers image selection first and undoes a local portrait preview without uploading", async () => {
+    const { host, fixture } = mountLookStudio("en");
+    await waitFor(() => expect(host.getState().connection).toBe("live"));
+    const command = vi.spyOn(host, "command");
+    const upload = vi.spyOn(fixture.companion!, "uploadAvatar");
+    fireEvent.click(await screen.findByRole("button", { name: "Custom" }));
+    const choose = await screen.findByRole("button", { name: "Choose image" });
+    expect(screen.queryByRole("button", { name: "Packs & AI craft" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Name" })).toBeNull();
+    const fileInput = document.querySelector<HTMLInputElement>(".companion-portrait-panel input[type=file]");
+    if (!fileInput) throw new Error("Missing portrait picker");
+    const pick = vi.spyOn(fileInput, "click");
+    fireEvent.click(choose);
+    expect(pick).toHaveBeenCalledOnce();
+    const file = new File(["image"], "portrait.png", { type: "image/png" });
+    const prepare = vi.spyOn(imageTools, "prepareAvatarSlotBlob").mockResolvedValueOnce({
+      blob: file,
+      probed: { width: 96, height: 96, mime: file.type, image: new Image(), animated: false, dominantGlow: null },
+    });
+    try {
+      fireEvent.change(fileInput, { target: { files: [file] } });
+      const undo = await screen.findByRole("button", { name: "Undo" });
+      const portrait = () => document.querySelector<HTMLImageElement>(".companion-studio-stage img[src^='blob:']");
+      await waitFor(() => expect(portrait()).toBeTruthy());
+      expect(screen.getByRole("button", { name: "Save & apply avatar" })).toBeTruthy();
+      fireEvent.click(undo);
+      await waitFor(() => expect(portrait()).toBeNull());
+      expect(screen.getByRole("button", { name: "Choose image" })).toBeTruthy();
+      expect(command).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  it("keeps the code offline and after an unconfirmed save, then clears it on accepted retry", async () => {
+    const { host, toast } = await openPacks();
+    const input = screen.getByPlaceholderText<HTMLInputElement>(/ramulus-companion:v1:/);
+    const code = encodeCompanionShareCode({ ...DEFAULT_COMPANION_APPEARANCE, speciesId: "fox", colorwayId: "autumn" });
+    fireEvent.change(input, { target: { value: code } });
+    const apply = screen.getByRole("button", { name: "Apply code" });
+    const command = vi.spyOn(host, "command");
+    act(() => host.stop());
+    fireEvent.click(apply);
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ kind: "err" })),
+    );
+    expect(toast).not.toHaveBeenCalledWith(expect.any(String), { kind: "ok" });
+    expect(input.value).toBe(code);
+    expect(command).not.toHaveBeenCalled();
+    act(() => host.start());
+    await waitFor(() => expect(host.getState().connection).toBe("live"));
+    toast.mockClear();
+    command.mockRejectedValueOnce(new CommandOutcomeUnknownError("save", null));
+    fireEvent.click(apply);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.any(String), { kind: "err" }));
+    expect(toast).not.toHaveBeenCalledWith(expect.any(String), { kind: "ok" });
+    expect(input.value).toBe(code);
+    expect(host.getState().companionConfigs?.["companion-ramulus"]?.appearance.speciesId).not.toBe("fox");
+    fireEvent.click(apply);
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(command).toHaveBeenCalledTimes(2);
+    expect(toast).toHaveBeenCalledWith("Applied shared Companion look", { kind: "ok" });
+  });
+
+  it("keeps edits made while a previous share code is saving and prevents repeat submits", async () => {
+    const { host, toast } = await openPacks();
+    const input = screen.getByPlaceholderText<HTMLInputElement>(/ramulus-companion:v1:/);
+    const code = encodeCompanionShareCode(DEFAULT_COMPANION_APPEARANCE);
+    const replacement = encodeCompanionShareCode({
+      ...DEFAULT_COMPANION_APPEARANCE,
+      speciesId: "fox",
+      colorwayId: "autumn",
+    });
+    fireEvent.change(input, { target: { value: code } });
+    let accept!: () => void;
+    const command = vi.spyOn(host, "command").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          accept = () => resolve({ commandId: "save", status: "accepted", at: 1, result: null, error: null });
+        }),
+    );
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: replacement } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(command).toHaveBeenCalledTimes(1);
+    accept();
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Applied shared Companion look", { kind: "ok" }));
+    expect(input.value).toBe(replacement);
+  });
+
+  it("requires an accepted configure after uploading a parametric pack", async () => {
+    const { host, fixture, toast } = await openPacks();
+    const upload = vi.spyOn(fixture.companion!, "uploadAvatar").mockResolvedValue({
+      kind: "parametric",
+      parametric: { speciesId: "fox", colorwayId: "autumn", accessoryId: "none", customCoatColor: null },
+    });
+    const command = vi.spyOn(host, "command").mockResolvedValueOnce({
+      status: "rejected",
+      commandId: "appearance",
+      result: null,
+      at: 1,
+      error: { code: "forbidden", message: "Denied" },
+    });
+    const input = document.querySelector<HTMLInputElement>('input[accept^=".rmcompanion"]')!;
+    const file = new File(["pack"], "look.rmcompanion");
+    fireEvent.change(input, { target: { files: [file] } });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.any(String), { kind: "err" }));
+    expect(toast).not.toHaveBeenCalledWith(expect.any(String), { kind: "ok" });
+    expect(command.mock.calls[0]?.[0]).toBe("companion.configure");
+    fireEvent.change(input, { target: { files: [file] } });
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith("Imported and applied parametric look pack", { kind: "ok" }),
+    );
+    expect(upload).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports unavailable source files at both export buttons", async () => {
+    const { fixture, toast } = await openPacks();
+    vi.spyOn(fixture.companion!, "exportAvatar").mockRejectedValue(
+      new HostRequestError(404, "not_found", "Missing slot"),
+    );
+    for (const name of ["Export .rmcompanion", ".rmcompanion"]) {
+      if (name === ".rmcompanion") fireEvent.click(screen.getByRole("button", { name: "Presets" }));
+      toast.mockClear();
+      fireEvent.click(screen.getByRole("button", { name }));
+      await waitFor(() =>
+        expect(toast).toHaveBeenCalledWith(expect.stringContaining("missing or damaged"), { kind: "err" }),
+      );
+    }
+  });
+
   it("previews eye and accent colors without sending intermediate samples to the Host", async () => {
     const { host } = mountLookStudio();
     fireEvent.click(await screen.findByText("精调配色与神态"));
@@ -380,6 +590,9 @@ describe("LookStudio & CustomAvatarWorkshop interactive workflows", () => {
     // Switch to Custom Avatar category and verify all 4 workshop sub-tabs
     const customTab = screen.getByRole("button", { name: "自定义" });
     fireEvent.click(customTab);
+    expect(await screen.findByRole("button", { name: "选择图片" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /多状态表情包/ })).toBeNull();
+    fireEvent.click(screen.getByText("更多制作方式"));
     expect(await screen.findByRole("button", { name: /单图 \/ 动图/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /多状态表情包/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /精灵表切图/ })).toBeTruthy();

@@ -21,9 +21,11 @@ import {
   inferMemoryTier,
   inferMemoryTopic,
   isMemoryFileExpired,
+  memoryArchiveEntries,
   memoryTitleFromContent,
   normalizeMemoryFilePath,
   normalizeMemoryPath,
+  parseMemoryArchiveEntryTarget,
   parseMemoryFrontmatter,
   removeMemoryIndexEntry,
   renderDefaultMemoryMd,
@@ -50,6 +52,7 @@ import {
   assertCompanionPathContained,
   atomicWriteText,
   type CompanionWorkspaceSyncService,
+  companionFileVersion,
   companionMemorySnapshotDir,
 } from "./workspace-sync.ts";
 
@@ -61,10 +64,14 @@ interface SnapshotFileManifestEntry {
 
 interface SnapshotManifest {
   snapshotId: string;
+  workspaceScope: string;
   runId: string;
   companionId: string;
   createdAt: number;
   files: SnapshotFileManifestEntry[];
+  /** Only new, single-entry removals have this field. Legacy and whole-file
+   * snapshots retain their original replacement semantics. */
+  deletedArchiveEntry?: number;
 }
 
 const AUTO_REVIEW_INTERVAL_MS = 24 * 60 * 60_000;
@@ -105,6 +112,31 @@ function appendToArchiveMarkdown(
   return `${base}${section}`;
 }
 
+function restoreArchiveEntry(before: string, index: number, path: string): string {
+  const original = memoryArchiveEntries(before);
+  const note = original[index];
+  const first = original[0];
+  if (!note || !first) throw new CommandError("invalid_state", "Archived note missing from snapshot");
+  const block = before.slice(note.start, note.end);
+  if (!existsSync(path)) return before.slice(0, first.start) + block;
+
+  const bytes = readFileSync(path);
+  const current = bytes.toString("utf8");
+  // The common case is also byte-exact, including the original note order.
+  if (current === before.slice(0, note.start) + before.slice(note.end)) return before;
+
+  // A later archive, edit or removal must survive undo. Only append the
+  // missing block, and don't duplicate a note the user has already restored.
+  const live = memoryArchiveEntries(current);
+  if (!live.length || !Buffer.from(current).equals(bytes)) {
+    throw new CommandError("invalid_state", "Cannot safely restore a note into the current archive");
+  }
+  const copies = (content: string, entries: typeof original) =>
+    entries.filter(({ start, end }) => content.slice(start, end).trimEnd() === block.trimEnd()).length;
+  if (copies(current, live) >= copies(before, original)) return current;
+  return current + (current.endsWith("\n") ? "\n" : "\n\n") + block;
+}
+
 export class CompanionMemoryService {
   private readonly repo: CommandStore;
   private readonly registry: CompanionRegistryService;
@@ -138,6 +170,7 @@ export class CompanionMemoryService {
     companion: CompanionInstanceConfig,
     changedFiles: string[],
     review?: MemoryReview,
+    turnId?: string,
   ): string {
     const snap = this.sync.computeMemorySnapshot(companion.workspacePath);
     if (review) review.revision = snap.memoryRevision;
@@ -158,6 +191,8 @@ export class CompanionMemoryService {
         this.repo.emitCompanionMemoryUpdated(companion.companionId, snap.memoryRevision, changedFiles);
       });
     }
+    if (turnId)
+      this.dispatcher.acknowledgeMemoryEdit(companion.companionId, turnId, changedFiles, snap.memoryFileHashes);
     return snap.memoryRevision;
   }
 
@@ -168,9 +203,24 @@ export class CompanionMemoryService {
     }
   }
 
-  private createSnapshot(companion: CompanionInstanceConfig, runId: string, relPaths: readonly string[]): string {
+  private history(companion: CompanionInstanceConfig, limit: number): CompanionMemoryRun[] {
+    // The opaque ID carries the binding so history reads don't open every snapshot on disk.
+    const prefix = `snap-${this.registry.memoryScope(companion)}-`;
+    return this.repo
+      .companionMemoryRuns(companion.companionId, limit)
+      .filter((run) => !run.snapshotId || run.snapshotId.startsWith(prefix))
+      .map(memoryHistory);
+  }
+
+  private createSnapshot(
+    companion: CompanionInstanceConfig,
+    runId: string,
+    relPaths: readonly string[],
+    deletedArchiveEntry?: number,
+  ): string {
     const uniquePaths = [...new Set(relPaths)];
-    const snapshotId = newId("snap");
+    const workspaceScope = this.registry.memoryScope(companion);
+    const snapshotId = newId(`snap-${workspaceScope}`);
     const snapDir = companionMemorySnapshotDir(this.dataDir, companion.companionId, snapshotId);
     mkdirSync(snapDir, { recursive: true, mode: 0o700 });
 
@@ -179,7 +229,9 @@ export class CompanionMemoryService {
       const rel = uniquePaths[i];
       if (!rel) continue;
       const checked = assertCompanionPathContained(companion.workspacePath, rel, { allowMissing: true });
-      const existed = existsSync(checked.absPath) && statSync(checked.absPath).isFile();
+      const existing = statSync(checked.absPath, { throwIfNoEntry: false });
+      if (existing && !existing.isFile()) throw new CommandError("invalid_path", "Memory target must be a file");
+      const existed = Boolean(existing);
       const backupRelPath = `file-${i}.md`;
       if (existed) {
         const prev = readFileSync(checked.absPath, "utf8");
@@ -190,10 +242,12 @@ export class CompanionMemoryService {
 
     const manifest: SnapshotManifest = {
       snapshotId,
+      workspaceScope,
       runId,
       companionId: companion.companionId,
       createdAt: this.now(),
       files,
+      ...(deletedArchiveEntry !== undefined ? { deletedArchiveEntry } : {}),
     };
     atomicWriteText(join(snapDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
     return snapshotId;
@@ -327,7 +381,7 @@ export class CompanionMemoryService {
       return a.relPath.localeCompare(b.relPath);
     });
 
-    const recentRuns = this.repo.companionMemoryRuns(companionId, 30).map(memoryHistory);
+    const recentRuns = this.history(companion, 30);
 
     return {
       companionId,
@@ -398,12 +452,12 @@ export class CompanionMemoryService {
   }
 
   listRuns(companionId: string): CompanionMemoryRun[] {
-    this.registry.checkAvailability(companionId, { throwIfUnavailable: true });
-    return this.repo.companionMemoryRuns(companionId, 50).map(memoryHistory);
+    const companion = this.registry.checkAvailability(companionId, { throwIfUnavailable: true });
+    return this.history(companion, 50);
   }
 
   /** Writes or updates `MEMORY.md` or `memory/<topic>.md` with secret gate, size budget, snapshot & soft revision sync. */
-  write(cmd: CommandOf<"companion.memory.write">, review?: MemoryReview): Record<string, string> {
+  write(cmd: CommandOf<"companion.memory.write">, review?: MemoryReview, turnId?: string): Record<string, string> {
     const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
     this.checkReviewRevision(companion, review);
     if (companion.status === "archived") {
@@ -555,7 +609,7 @@ export class CompanionMemoryService {
       createdAt: this.now(),
     };
     this.repo.write(() => this.repo.saveCompanionMemoryRun(run));
-    const memoryRevision = this.refreshMemoryRevision(companion, changedFiles, review);
+    const memoryRevision = this.refreshMemoryRevision(companion, changedFiles, review, turnId);
 
     return {
       status: "applied",
@@ -567,7 +621,7 @@ export class CompanionMemoryService {
   }
 
   /** Toggles `pinned` flag in YAML frontmatter on a warm memory topic file (soft revision sync only). */
-  pin(cmd: CommandOf<"companion.memory.pin">): Record<string, string> {
+  pin(cmd: CommandOf<"companion.memory.pin">, turnId?: string): Record<string, string> {
     const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
     const relPath = normalizeMemoryPath(cmd.relPath);
     if (!relPath) {
@@ -601,12 +655,12 @@ export class CompanionMemoryService {
         createdAt: this.now(),
       }),
     );
-    const memoryRevision = this.refreshMemoryRevision(companion, [relPath]);
+    const memoryRevision = this.refreshMemoryRevision(companion, [relPath], undefined, turnId);
     return { relPath, pinned: String(cmd.pinned), runId, snapshotId, memoryRevision };
   }
 
   /** Moves a warm topic file to `memory/.archive/YYYY-MM.md` and cleans up its `MEMORY.md` index row. */
-  archive(cmd: CommandOf<"companion.memory.archive">, review?: MemoryReview): Record<string, string> {
+  archive(cmd: CommandOf<"companion.memory.archive">, review?: MemoryReview, turnId?: string): Record<string, string> {
     const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
     this.checkReviewRevision(companion, review);
     const relPath = normalizeMemoryPath(cmd.relPath);
@@ -660,14 +714,15 @@ export class CompanionMemoryService {
         createdAt: this.now(),
       }),
     );
-    const memoryRevision = this.refreshMemoryRevision(companion, changedFiles, review);
+    const memoryRevision = this.refreshMemoryRevision(companion, changedFiles, review, turnId);
     return { runId, snapshotId, archivedFile: relPath, archiveRelPath, memoryRevision };
   }
 
   /** Deletes a warm or archive memory file (never MEMORY.md) with rollback snapshot. */
-  deleteFile(cmd: CommandOf<"companion.memory.delete">): Record<string, string> {
+  deleteFile(cmd: CommandOf<"companion.memory.delete">, turnId?: string): Record<string, string> {
     const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
-    const relPath = normalizeMemoryFilePath(cmd.relPath);
+    const entry = parseMemoryArchiveEntryTarget(cmd.relPath);
+    const relPath = entry?.relPath ?? normalizeMemoryFilePath(cmd.relPath);
     if (!relPath || relPath === "MEMORY.md") {
       throw new CommandError("invalid_path", "Cannot delete MEMORY.md; edit its contents instead");
     }
@@ -675,11 +730,29 @@ export class CompanionMemoryService {
     const hotTarget = assertCompanionPathContained(companion.workspacePath, "MEMORY.md", { allowMissing: true });
 
     const runId = newId("mrun");
-    const snapshotId = this.createSnapshot(companion, runId, [relPath, "MEMORY.md"]);
-    unlinkSync(target.absPath);
+    let remaining: string | null = null;
+    if (entry) {
+      if (target.absPath !== join(target.realRoot, relPath)) {
+        throw new CommandError("invalid_path", "Cannot edit a redirected archive");
+      }
+      const bytes = readFileSync(target.absPath);
+      if (companionFileVersion(bytes) !== entry.version) {
+        throw new CommandError("invalid_state", "Archive changed. Refresh before forgetting this note.");
+      }
+      const content = bytes.toString("utf8");
+      const entries = memoryArchiveEntries(content);
+      const selected = entries[entry.index];
+      if (!selected || !Buffer.from(content).equals(bytes)) {
+        throw new CommandError("invalid_path", "Cannot identify the archived note");
+      }
+      if (entries.length > 1) remaining = content.slice(0, selected.start) + content.slice(selected.end);
+    }
+    const snapshotId = this.createSnapshot(companion, runId, entry ? [relPath] : [relPath, "MEMORY.md"], entry?.index);
+    if (remaining !== null) atomicWriteText(target.absPath, remaining);
+    else unlinkSync(target.absPath);
 
     const changedFiles = [relPath];
-    if (existsSync(hotTarget.absPath)) {
+    if (!entry && existsSync(hotTarget.absPath)) {
       const prevHot = readFileSync(hotTarget.absPath, "utf8");
       const nextHot = removeMemoryIndexEntry(prevHot, relPath);
       if (nextHot !== prevHot) {
@@ -694,7 +767,8 @@ export class CompanionMemoryService {
         companionId: companion.companionId,
         kind: "write",
         status: "applied",
-        summary: `Deleted ${relPath}`,
+        summary: entry ? `Removed entry ${entry.index + 1} from ${relPath}` : `Deleted ${relPath}`,
+        ...(entry ? { restoreScope: "archive_entry" as const } : {}),
         changedFiles,
         archivedFiles: [],
         snapshotId,
@@ -702,8 +776,8 @@ export class CompanionMemoryService {
         createdAt: this.now(),
       }),
     );
-    const memoryRevision = this.refreshMemoryRevision(companion, changedFiles);
-    return { runId, snapshotId, deleted: relPath, memoryRevision };
+    const memoryRevision = this.refreshMemoryRevision(companion, changedFiles, undefined, turnId);
+    return { runId, snapshotId, deleted: entry ? cmd.relPath : relPath, memoryRevision };
   }
 
   /**
@@ -950,6 +1024,10 @@ export class CompanionMemoryService {
     if (!run.snapshotId) {
       throw new CommandError("invalid", "This memory run has no rollback snapshot");
     }
+    const workspaceScope = this.registry.memoryScope(companion);
+    if (!run.snapshotId.startsWith(`snap-${workspaceScope}-`)) {
+      throw new CommandError("invalid_state", "Memory snapshot does not belong to this workspace binding");
+    }
     if (run.status === "rolled_back") {
       return { runId: run.runId, status: "rolled_back" };
     }
@@ -959,7 +1037,15 @@ export class CompanionMemoryService {
     if (!existsSync(manifestPath)) {
       throw new CommandError("not_found", `Memory snapshot manifest missing: ${run.snapshotId}`);
     }
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as SnapshotManifest;
+    let manifest: SnapshotManifest;
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as SnapshotManifest;
+    } catch {
+      throw new CommandError("invalid_state", "Memory snapshot manifest cannot be read");
+    }
+    if (manifest?.workspaceScope !== workspaceScope || !Array.isArray(manifest.files)) {
+      throw new CommandError("invalid_state", "Memory snapshot workspace cannot be verified");
+    }
     if (
       manifest.companionId !== companion.companionId ||
       manifest.runId !== run.runId ||
@@ -972,19 +1058,39 @@ export class CompanionMemoryService {
     // and validate the complete backup before replacing anything.
     const restore = run.changedFiles.map((filePath) => {
       const entry = manifest.files.find((file) => file.filePath === filePath);
-      if (!entry || !/^file-\d+\.md$/.test(entry.backupRelPath)) {
+      if (!entry || typeof entry.existed !== "boolean" || !/^file-\d+\.md$/.test(entry.backupRelPath)) {
         throw new CommandError("not_found", "Incomplete memory snapshot");
       }
       const target = assertCompanionPathContained(companion.workspacePath, filePath, { allowMissing: true });
+      if (target.absPath !== join(target.realRoot, filePath)) {
+        throw new CommandError("invalid_path", "Cannot roll back a redirected memory file");
+      }
       const backup = join(snapDir, entry.backupRelPath);
       if (entry.existed && !existsSync(backup)) throw new CommandError("not_found", "Missing memory backup");
-      return { filePath, target, content: entry.existed ? readFileSync(backup, "utf8") : null };
+      let content = entry.existed ? readFileSync(backup, "utf8") : null;
+      if (manifest.deletedArchiveEntry !== undefined) {
+        if (content === null || run.changedFiles.length !== 1 || inferMemoryTier(filePath) !== "archive") {
+          throw new CommandError("invalid_state", "Invalid archived note snapshot");
+        }
+        content = restoreArchiveEntry(content, manifest.deletedArchiveEntry, target.absPath);
+      }
+      return { filePath, target, content };
     });
+    const rollbackRunId = newId("mrun");
+    const snapshotId = this.createSnapshot(companion, rollbackRunId, run.changedFiles);
     const restoredFiles: string[] = [];
-    for (const { filePath, target, content } of restore) {
-      if (content !== null) atomicWriteText(target.absPath, content);
-      else if (existsSync(target.absPath)) unlinkSync(target.absPath);
-      restoredFiles.push(filePath);
+    let partial = false;
+    try {
+      for (const { filePath, target, content } of restore) {
+        if (content !== null) atomicWriteText(target.absPath, content);
+        else if (existsSync(target.absPath)) unlinkSync(target.absPath);
+        restoredFiles.push(filePath);
+      }
+    } catch {
+      if (!restoredFiles.length) throw new CommandError("invalid_state", "Could not restore memory files");
+      // A multi-file restore can fail between atomic writes. Expose the backup
+      // for exactly the completed writes and leave the original run retryable.
+      partial = true;
     }
 
     const nowMs = this.now();
@@ -994,26 +1100,31 @@ export class CompanionMemoryService {
       resolvedAt: nowMs,
     };
     const rollbackRun: CompanionMemoryRun = {
-      runId: newId("mrun"),
+      runId: rollbackRunId,
       companionId: companion.companionId,
       kind: "rollback",
       status: "applied",
-      summary: `Rolled back: ${memoryHistory(run).summary}`,
+      summary: partial
+        ? `Partially restored ${restoredFiles.join(", ")}`
+        : `Rolled back: ${memoryHistory(run).summary}`,
       changedFiles: restoredFiles,
       archivedFiles: [],
-      snapshotId: null,
+      snapshotId,
       conflicts: [],
       createdAt: nowMs,
     };
     this.repo.write(() => {
-      this.repo.saveCompanionMemoryRun(updatedRun);
+      if (!partial) this.repo.saveCompanionMemoryRun(updatedRun);
       this.repo.saveCompanionMemoryRun(rollbackRun);
     });
     const memoryRevision = this.refreshMemoryRevision(companion, restoredFiles);
+    if (partial)
+      throw new CommandError("invalid_state", "Memory was only partially restored", { rollbackRunId, snapshotId });
 
     return {
       runId: updatedRun.runId,
       rollbackRunId: rollbackRun.runId,
+      snapshotId,
       status: "rolled_back",
       restoredCount: String(restoredFiles.length),
       memoryRevision,

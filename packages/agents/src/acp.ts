@@ -41,12 +41,14 @@ import {
   type SkillInjectionMode,
   type SlashCommand,
   type StartOptions,
+  sameLoginIdentity,
   sanitizeNativeTitle,
   splitFastEffortToken,
   stripInjectedPromptEnvelopes,
   type ToolKind,
   type TurnInput,
   type TurnOrigin,
+  uniqueActiveAccount,
 } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
 import {
@@ -159,6 +161,7 @@ import {
   withDiscoveryPriority,
   withTimeout,
 } from "./internal/process.ts";
+import { applyAccountQuota } from "./internal/quota.ts";
 import { SessionCore } from "./internal/session.ts";
 import { sessionEnv } from "./internal/session-env.ts";
 import { type ParsedAcpCommands, parseAcpCommandsWithSkills } from "./internal/slash-commands.ts";
@@ -412,6 +415,139 @@ const mergeOpenCodeAskPermission = (env: NodeJS.ProcessEnv) =>
   mergeOpenCodePermissionConfig(env, OPENCODE_ASK_PERMISSION);
 const mergeOpenCodeAllowPermission = (env: NodeJS.ProcessEnv) => mergeOpenCodePermissionConfig(env, "allow");
 
+// Both sources describe the same connections. Never manufacture a principal from
+// list order, a display name, or an API key supplied by the environment.
+function openCodeAccounts(groups: unknown[], root: JsonObject, disk: boolean): AccountSummary[] {
+  const rows: { account: AccountSummary; flag: boolean | undefined }[] = [];
+  let conflict = false;
+  let omittedConnection = false;
+  const activeIds = (entry: JsonObject) =>
+    [entry.activeAccountId, entry.activeConnectionId, entry.selectedAccountId, entry.selectedConnectionId]
+      .map((v) => str(v).trim())
+      .filter(Boolean);
+  const rootIds = new Set(activeIds(root));
+  // Connection IDs are local to a provider. All group selections must name
+  // the same pair, even when different providers reuse the same native ID.
+  const connectionKey = (provider: string, id: string) => JSON.stringify([provider, id]);
+  const groupSelections = new Set<string>();
+  const providerHint = str(root.activeProvider).trim() || str(root.activeProviderId).trim();
+  if (root.activeProvider && root.activeProviderId && root.activeProvider !== root.activeProviderId) conflict = true;
+  for (const raw of groups) {
+    const item = obj(raw);
+    const nested = Array.isArray(item.connections) || Array.isArray(item.accounts);
+    const provider = str(item.provider).trim() || (nested ? str(item.id).trim() : "");
+    const label = str(item.name) || provider;
+    if (item.declaredProvider && item.declaredProvider !== provider) conflict = true;
+    if (!provider && !label) {
+      if (nested || item.active === true || item.isActive === true) conflict = true;
+      continue;
+    }
+    const connections = nested ? arr(item.connections ?? item.accounts) : [item];
+    const ids = activeIds(item);
+    const providerFlags = nested
+      ? [item.active, item.isActive, item.selected, item.isSelected].filter((flag) => flag !== undefined)
+      : [];
+    const inactive = providerFlags.includes(false);
+    if (
+      providerFlags.some((flag) => typeof flag !== "boolean" || flag !== providerFlags[0]) ||
+      (inactive && (ids.length > 0 || providerHint === provider))
+    )
+      conflict = true;
+    for (const id of ids) {
+      groupSelections.add(connectionKey(provider, id));
+      if (!provider || !connections.some((connection) => str(obj(connection).id).trim() === id)) conflict = true;
+    }
+    for (const rawConnection of connections) {
+      const conn = obj(rawConnection);
+      const flags = [conn.active, conn.isActive, conn.selected, conn.isSelected].filter((v) => v !== undefined);
+      if (inactive && flags.includes(true)) conflict = true;
+      if (flags.some((v) => typeof v !== "boolean" || v !== flags[0]) || (conn.provider && conn.provider !== provider))
+        conflict = true;
+      const id = str(conn.id).trim();
+      if (disk && !conn.key && !conn.access && !conn.refresh && !conn.token) {
+        // Filtering login material must not turn a different connection into the sole active account.
+        if (nested || id || flags.length) omittedConnection = true;
+        const selectedAtRoot = rootIds.has(id) && (!providerHint || providerHint === provider);
+        if (flags.includes(true) || ids.includes(id) || selectedAtRoot) conflict = true;
+        continue;
+      }
+      const email = str(conn.email) || str(item.email) || null;
+      const method = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
+      const workspace = str(conn.workspaceAccountId);
+      const organization = str(conn.organizationId);
+      rows.push({
+        flag: inactive ? false : typeof flags[0] === "boolean" ? flags[0] : undefined,
+        account: {
+          id: id || `opencode:${provider}:${rows.length}`,
+          stableIdentity: Boolean(provider && id && id !== provider && !id.startsWith("opencode:")),
+          provider: provider || label,
+          source: "native_store",
+          authKind: method.includes("oauth") ? "subscription_oauth" : "api_key",
+          status: "active",
+          email,
+          displayName: email || str(conn.label) || label,
+          orgOrWorkspace: null,
+          ...(workspace ? { workspaceAccountId: workspace } : {}),
+          ...(organization ? { organizationId: organization } : {}),
+          plan: str(conn.plan) || str(item.plan) || null,
+          endpoint: null,
+          expiresAt: typeof conn.expires === "number" ? conn.expires : null,
+          rateLimits: null,
+          isActive: false,
+        },
+      });
+    }
+  }
+
+  const marked = rows.filter(({ flag }) => flag);
+  const matching = rows.filter(
+    ({ account }) =>
+      (!providerHint || providerHint === account.provider) &&
+      (!rootIds.size || rootIds.has(account.id)) &&
+      (!groupSelections.size || groupSelections.has(connectionKey(account.provider, account.id))),
+  );
+  // Check uniqueness before excluding inactive rows. An unqualified ID alone
+  // cannot establish that a different provider's unmarked connection is active.
+  const selectedById = (rootIds.size > 0 || groupSelections.size > 0) && matching.length === 1;
+  const soleConnection = rows.length === 1 && !omittedConnection;
+  const candidates = matching.filter(
+    ({ flag }) => flag === true || (flag === undefined && (selectedById || soleConnection)),
+  );
+  const active = candidates.length === 1 ? candidates[0] : undefined;
+  const keys = new Set(rows.map(({ account }) => connectionKey(account.provider, account.id)));
+  if (
+    conflict ||
+    keys.size !== rows.length ||
+    rootIds.size > 1 ||
+    groupSelections.size > 1 ||
+    marked.length > 1 ||
+    !active?.account.stableIdentity ||
+    (marked.length && active !== marked[0])
+  ) {
+    for (const { account } of rows) account.stableIdentity = false;
+  } else {
+    active.account.isActive = true;
+  }
+  return rows.map(({ account }) => account);
+}
+
+function openCodeAuth(accounts: AccountSummary[], now: number): ExecutorAuthInfo {
+  const active = accounts.find((account) => account.isActive && account.stableIdentity);
+  return {
+    topology: "multi-provider",
+    state: accounts.length ? "authenticated" : "unauthenticated",
+    accounts,
+    activeAccountId: active?.id ?? null,
+    canSwitchAccount: !!active && accounts.some((account) => !account.isActive && account.stableIdentity),
+    canPinAccount: false,
+    canLogout: !!active,
+    supportsIsolatedProfiles: true,
+    methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
+    manualCommand: "opencode auth login",
+    lastCheckedAt: now,
+  };
+}
+
 export const opencodeConfig: AcpAgentConfig = {
   id: "opencode",
   liveEffort: true,
@@ -439,7 +575,9 @@ export const opencodeConfig: AcpAgentConfig = {
     ],
   }),
   switchAccount: async (binary, { accountId, provider }, env, extraArgs) => {
-    const args = provider ? ["auth", "switch", provider, accountId] : ["auth", "switch", accountId];
+    if (!provider || !accountId || accountId.startsWith("opencode:") || accountId === provider)
+      throw new AgentError("unsupported", "Select a specific OpenCode connection");
+    const args = ["auth", "switch", provider, accountId];
     if (extraArgs?.length) args.push(...extraArgs);
     const res = await runCommand(binary, args, { env, timeoutMs: 12_000 });
     if (!res.ok) {
@@ -447,12 +585,9 @@ export const opencodeConfig: AcpAgentConfig = {
     }
   },
   logout: async (binary, { provider, accountId }, env, extraArgs) => {
-    const args = ["auth", "logout"];
-    if (provider) args.push(provider);
-    // Preserve real credential IDs for logout; omit synthetic disk placeholders (`opencode:*`).
-    if (provider && accountId && !accountId.startsWith("opencode:") && accountId !== provider) {
-      args.push(accountId);
-    }
+    if (!provider || !accountId || accountId.startsWith("opencode:") || accountId === provider)
+      throw new AgentError("unsupported", "Select a specific OpenCode connection");
+    const args = ["auth", "logout", provider, accountId];
     if (extraArgs?.length) args.push(...extraArgs);
     const res = await runCommand(binary, args, { env, timeoutMs: 12_000 });
     if (!res.ok) {
@@ -503,6 +638,7 @@ export const opencodeConfig: AcpAgentConfig = {
         seen.add(provider);
         added.push({
           id: `opencode:env:${provider}`,
+          stableIdentity: false,
           provider,
           source: "host_env",
           authKind: "api_key",
@@ -539,76 +675,20 @@ export const opencodeConfig: AcpAgentConfig = {
         env.OPENCODE_CONFIG_CONTENT?.trim() || cfgCandidateRaws.find((content) => Boolean(content?.trim())) || null;
       const diskAccounts: AccountSummary[] = [];
       const seenProviders = new Set<string>();
-      let realSwitchableAccountCount = 0;
       if (authRaw) {
         try {
-          const parsed = JSON.parse(authRaw) as Record<string, unknown>;
-          for (const [provider, rawVal] of Object.entries(parsed)) {
-            if (!provider || !rawVal || typeof rawVal !== "object") continue;
-            const entry = rawVal as Record<string, unknown>;
-            const rawConnections = Array.isArray(rawVal)
-              ? rawVal
-              : Array.isArray(entry.connections)
-                ? entry.connections
-                : Array.isArray(entry.accounts)
-                  ? entry.accounts
-                  : null;
-            if (rawConnections && rawConnections.length > 0) {
-              for (const [cIdx, rawConn] of rawConnections.entries()) {
-                const conn = obj(rawConn);
-                if (!conn.key && !conn.access && !conn.refresh && !conn.token) continue;
-                seenProviders.add(provider);
-                const realId = str(conn.id).trim();
-                if (realId) realSwitchableAccountCount += 1;
-                const connType = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
-                const email = str(conn.email) || str(entry.email) || null;
-                const explicitActive = conn.active === true || conn.isActive === true || conn.selected === true;
-                diskAccounts.push({
-                  id: realId || `opencode:${provider}:${cIdx}`,
-                  provider,
-                  source: "native_store",
-                  authKind: connType.includes("oauth") ? "subscription_oauth" : "api_key",
-                  status: "active",
-                  email,
-                  displayName: email || str(conn.label) || provider,
-                  orgOrWorkspace: null,
-                  plan: str(conn.plan) || null,
-                  endpoint: null,
-                  expiresAt: typeof conn.expires === "number" ? conn.expires : null,
-                  rateLimits: null,
-                  isActive: explicitActive,
-                });
-              }
-              continue;
-            }
-            const type = str(entry.type).toLowerCase();
-            if (!entry.key && !entry.access && !entry.refresh && !entry.token) continue;
-            seenProviders.add(provider);
-            const realId = str(entry.id).trim();
-            if (realId) realSwitchableAccountCount += 1;
-            const explicitActive = entry.active === true || entry.isActive === true || entry.selected === true;
-            diskAccounts.push({
-              id: realId || `opencode:${provider}`,
-              provider,
-              source: "native_store",
-              authKind: type.includes("oauth") ? "subscription_oauth" : "api_key",
-              status: "active",
-              email: str(entry.email) || null,
-              displayName: str(entry.email) || str(entry.label) || provider,
-              orgOrWorkspace: null,
-              plan: str(entry.plan) || null,
-              endpoint: null,
-              expiresAt: typeof entry.expires === "number" ? entry.expires : null,
-              rateLimits: null,
-              isActive: explicitActive || diskAccounts.length === 0,
-            });
-          }
-          const firstAccount = diskAccounts[0];
-          if (firstAccount && !diskAccounts.some((a) => a.isActive)) {
-            firstAccount.isActive = true;
-          }
+          const parsed = obj(JSON.parse(authRaw));
+          const groups = Array.isArray(parsed.providers)
+            ? parsed.providers
+            : Object.entries(parsed).map(([provider, entry]) =>
+                Array.isArray(entry)
+                  ? { provider, connections: entry }
+                  : { ...obj(entry), provider, declaredProvider: obj(entry).provider },
+              );
+          diskAccounts.push(...openCodeAccounts(groups, parsed, true));
+          for (const account of diskAccounts) seenProviders.add(account.provider);
         } catch {
-          // ignore malformed auth.json and fall back below
+          // A malformed file cannot establish a login. Try the native list below.
         }
       }
       if (cfgRaw) {
@@ -632,6 +712,7 @@ export const opencodeConfig: AcpAgentConfig = {
               null;
             cfgAccounts.push({
               id: `opencode:cfg:${provider}`,
+              stableIdentity: false,
               provider,
               source: "native_store",
               authKind: "custom_gateway",
@@ -646,8 +727,7 @@ export const opencodeConfig: AcpAgentConfig = {
               isActive: Boolean(defaultProvider && provider.toLowerCase() === defaultProvider),
             });
           }
-          if (defaultProvider && cfgAccounts.some((a) => a.isActive)) {
-            for (const existing of diskAccounts) existing.isActive = false;
+          if (!diskAccounts.length && defaultProvider && cfgAccounts.some((a) => a.isActive)) {
             cfgAccounts.sort((a, b) => Number(b.isActive) - Number(a.isActive));
             diskAccounts.unshift(...cfgAccounts);
           } else {
@@ -660,26 +740,9 @@ export const opencodeConfig: AcpAgentConfig = {
           // ignore malformed opencode.json
         }
       }
-      const hasStoredAccounts = diskAccounts.length > 0;
       diskAccounts.push(...collectEnvAccounts(seenProviders, diskAccounts.length));
       if (diskAccounts.length > 0) {
-        const activeAccount = diskAccounts.find((acct) => acct.isActive) ?? diskAccounts[0] ?? null;
-        return {
-          state: "ready",
-          auth: {
-            topology: "multi-provider",
-            state: "authenticated",
-            accounts: diskAccounts,
-            activeAccountId: activeAccount?.id ?? null,
-            // Enable account switching only when real multi-account credential IDs exist on disk.
-            canSwitchAccount: realSwitchableAccountCount > 1,
-            canLogout: hasStoredAccounts,
-            supportsIsolatedProfiles: true,
-            methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
-            manualCommand: "opencode auth login",
-            lastCheckedAt: now,
-          },
-        };
+        return { state: "ready", auth: openCodeAuth(diskAccounts, now) };
       }
     }
 
@@ -694,87 +757,15 @@ export const opencodeConfig: AcpAgentConfig = {
         const list = Array.isArray(parsed)
           ? parsed
           : arr(obj(parsed).providers ?? obj(parsed).credentials ?? obj(parsed).accounts);
-        const accounts: AccountSummary[] = [];
-        list.forEach((raw, idx) => {
-          const item = obj(raw);
-          const provider = str(item.provider) || str(item.id) || str(item.name);
-          if (!provider) return;
-          const providerLabel = str(item.name) || provider;
-          const connections = arr(item.connections);
-          if (connections.length > 0) {
-            connections.forEach((connRaw, cIdx) => {
-              const conn = obj(connRaw);
-              const method = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
-              const isOAuth = method.includes("oauth");
-              const email = str(conn.email) || str(item.email) || null;
-              const connLabel = str(conn.label);
-              const display =
-                email ||
-                (connLabel && connLabel.toLowerCase() !== providerLabel.toLowerCase()
-                  ? `${providerLabel} (${connLabel})`
-                  : providerLabel);
-              const explicitActive = conn.active === true || conn.isActive === true || conn.selected === true;
-              accounts.push({
-                id: str(conn.id) || `${provider}-${idx}-${cIdx}`,
-                stableIdentity: Boolean(str(conn.id)),
-                provider,
-                source: "native_store",
-                authKind: isOAuth ? "subscription_oauth" : "api_key",
-                status: "active",
-                email,
-                displayName: display,
-                orgOrWorkspace: null,
-                plan: str(conn.plan) || str(item.plan) || null,
-                endpoint: null,
-                expiresAt: null,
-                rateLimits: null,
-                isActive: explicitActive,
-              });
-            });
-            return;
-          }
-          const explicitActive = item.active === true || item.isActive === true || item.selected === true;
-          accounts.push({
-            id: str(item.id) || `${provider}-${idx}`,
-            stableIdentity: Boolean(str(item.id)),
-            provider,
-            source: "native_store",
-            authKind: str(item.type).toLowerCase().includes("oauth") ? "subscription_oauth" : "api_key",
-            status: "active",
-            email: str(item.email) || null,
-            displayName: str(item.label) || str(item.email) || providerLabel,
-            orgOrWorkspace: null,
-            plan: str(item.plan) || null,
-            endpoint: null,
-            expiresAt: null,
-            rateLimits: null,
-            isActive: explicitActive,
-          });
-        });
-        const cliAccountCount = accounts.length;
-        const seenCliProviders = new Set(accounts.map((acct) => acct.provider));
-        accounts.push(...collectEnvAccounts(seenCliProviders, accounts.length));
-        const activeAccount = accounts.find((acct) => acct.isActive) ?? accounts[0] ?? null;
-        if (activeAccount) activeAccount.isActive = true;
-        if (accounts.length > 0) {
-          return {
-            state: "ready",
-            auth: {
-              topology: "multi-provider",
-              state: "authenticated",
-              accounts,
-              activeAccountId: activeAccount?.id ?? null,
-              canSwitchAccount:
-                cliAccountCount > 1 &&
-                accounts.some((account) => account.isActive && account.stableIdentity === true) &&
-                accounts.some((account) => !account.isActive && account.stableIdentity === true),
-              canLogout: cliAccountCount > 0,
-              supportsIsolatedProfiles: true,
-              methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
-              manualCommand: "opencode auth login",
-              lastCheckedAt: now,
-            },
-          };
+        const accounts = openCodeAccounts(list, obj(parsed), false);
+        const seen = new Set(accounts.map((account) => account.provider));
+        accounts.push(...collectEnvAccounts(seen, accounts.length));
+        if (
+          accounts.length ||
+          Array.isArray(parsed) ||
+          ["providers", "credentials", "accounts"].some((k) => Array.isArray(obj(parsed)[k]))
+        ) {
+          return { state: accounts.length ? "ready" : "needs-login", auth: openCodeAuth(accounts, now) };
         }
       } catch {
         // non-JSON output (e.g. fixture) — fall through to ACP catalog probe
@@ -1218,20 +1209,23 @@ function diffsOf(content: unknown, cwd = ""): FileDiff[] {
         oldText,
         newText: str(c.newText),
       });
-    });
+    })
+    .filter((diff) => diff.path);
 }
 
 function locationsOf(value: unknown, cwd = ""): { path: string; line: number | null; external?: boolean }[] {
-  return arr(value).map((l) => {
-    const loc = obj(l);
-    const norm = normalizeWorkspacePath(str(loc.path), cwd);
-    const line = num(loc.line);
-    return {
-      path: norm.path,
-      line: line === null ? null : Math.trunc(line),
-      ...(norm.external ? { external: true } : {}),
-    };
-  });
+  return arr(value)
+    .map((l) => {
+      const loc = obj(l);
+      const norm = normalizeWorkspacePath(str(loc.path), cwd);
+      const line = num(loc.line);
+      return {
+        path: norm.path,
+        line: line === null ? null : Math.trunc(line),
+        ...(norm.external ? { external: true } : {}),
+      };
+    })
+    .filter((location) => location.path);
 }
 
 type Pending =
@@ -1487,6 +1481,10 @@ export function normalizeAcpPromptUsage(rawUsage: unknown, executor?: string): N
   };
 }
 
+function grokTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 const GEMINI_DOTENV_LAUNCH_KEYS = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -1711,6 +1709,11 @@ function addHermesGatewayGoal({ commands }: ParsedAcpCommands, raw: unknown[]) {
   });
 }
 
+interface AgyCompaction {
+  usage?: { used: number; size: number | null; costUsd: number | null };
+  boundary?: { summary: string | null; before: number | null; after: number | null };
+}
+
 interface AcpCatalogDiscovery {
   models: ModelOption[];
   /** Some CLIs offer plan only in newer versions. Older builds use manual approval. */
@@ -1761,6 +1764,9 @@ class AcpSession implements AgentSession {
   #taskFiles?: TaskFiles;
   #grokTasks: GrokTasks | null = null;
   #grokTurnUsage: NormalizedAcpPromptUsage | null = null;
+  #grokWindows?: Map<string, number>;
+  #grokWindowModel = "";
+  #grokCompact: { method: string; before: number | null; after?: number | null } | null = null;
   readonly #env: NodeJS.ProcessEnv;
   #cancelling = false;
   #startedTools = new Set<string>();
@@ -1858,16 +1864,18 @@ class AcpSession implements AgentSession {
   #compactions = new Map<string, { summary: string; error: string; terminal: boolean }>();
   #compacting: {
     pendingId: string | null;
+    agy: AgyCompaction | null;
     completed: boolean;
     tokensBefore: number | null;
     tokensAfter: number | null;
     textParts: string[];
     failure: AgentError | null;
+    grokResult: { summary: string | null } | null;
   } | null = null;
   /** Wake command discovery only after a non-empty snapshot for the new session. */
   #commandsListener: ((sessionId: string) => void) | null = null;
   /** First-turn compact instructions + staged skills fallback (and post-compaction reminder) for ACP agents without native config flags. */
-  #pendingPromptContext: string | null = null;
+  #pendingPromptContext: (() => string | null) | null = null;
   /** True when the session uses native systemPrompt injection (ACP `systemPrompt`, agy `_meta`, grok `_meta.rules`, or CLI `--append-system-prompt`). */
   #usesNativeSystemPrompt = false;
   /** Suppresses premature intermediate `session.mode` / `session.model` notifications pushed while Ramulus is applying a multi-step config sequence (e.g. model + effort). */
@@ -2014,21 +2022,22 @@ class AcpSession implements AgentSession {
       ) {
         this.#grokTasks.update(obj(msg.params));
       }
-      if (msg.method === "_x.ai/session/update" && msg.id === undefined) {
+      if (this.executor === "grok" && msg.id === undefined && !this.#core.closing) {
         const params = obj(msg.params);
-        const upd = obj(params.update);
-        const kind = str(upd.sessionUpdate);
-        if (kind === "turn_completed") {
-          const normalized = normalizeAcpPromptUsage(upd.usage, this.executor);
-          if (normalized) this.#grokTurnUsage = normalized;
-        } else if (kind === "goal_updated") {
-          const sid = str(params.sessionId) || this.#sessionId;
-          if (sid) {
-            const parsed = parseGrokGoalUpdate(upd, sid, this.#goal ?? null);
-            if (parsed !== undefined) this.#recordNativeGoal(sid, parsed);
+        if (msg.method === "_x.ai/models/update") {
+          if (
+            !this.#replaying &&
+            this.#sessionId &&
+            (params.sessionId === undefined || params.sessionId === this.#sessionId)
+          ) {
+            this.#readGrokWindows(params);
           }
+          return;
         }
-        return;
+        if (msg.method === "_x.ai/session/update" || msg.method === "_x.ai/session_notification") {
+          this.#onGrokNotificationUpdate(msg.method, params);
+          return;
+        }
       }
       controller.enqueue(message);
     };
@@ -2558,7 +2567,8 @@ class AcpSession implements AgentSession {
       await this.#initialize(10_000);
       await withTimeout(
         this.#conn.agent.request("authenticate", { methodId }),
-        30_000,
+        // Interactive browser approval can take the entire Host sign-in session.
+        10 * 60_000,
         `${this.#config.name} authenticate`,
       );
     } finally {
@@ -2788,15 +2798,13 @@ class AcpSession implements AgentSession {
         !usesCliNativeLibrary &&
         this.#options.library
       ) {
-        if (this.#config.id === "copilot") {
-          const instr = this.#options.library.instructions.trim();
-          this.#pendingPromptContext = instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
-        } else {
-          this.#pendingPromptContext = buildGenericAcpPromptContext(
-            this.#options.library,
-            join(this.#options.library.directory, "skills"),
-          );
-        }
+        const library = this.#options.library;
+        this.#pendingPromptContext = () => {
+          if (this.#config.id !== "copilot")
+            return buildGenericAcpPromptContext(library, join(library.directory, "skills"));
+          const instr = library.instructions.trim();
+          return instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
+        };
       } else {
         this.#pendingPromptContext = null;
       }
@@ -2954,6 +2962,10 @@ class AcpSession implements AgentSession {
       }
       this.#configOptions = configOptions ?? [];
       this.#legacyModels = models;
+      if (this.executor === "grok") {
+        if (init.modelState) this.#readGrokWindows(init.modelState);
+        this.#readGrokWindows(models);
+      }
       const advertisedModes = (modes?.availableModes ?? []).map((m) => m.id);
       if (advertisedModes.length > 0) {
         this.#modes = advertisedModes;
@@ -3424,6 +3436,12 @@ class AcpSession implements AgentSession {
         }
       }
     }
+
+    if (this.executor === "grok") {
+      const current =
+        selectConfig(this.#configOptions, "model")?.currentValue ?? str(this.#legacyModels.currentModelId);
+      if (current) this.#selectGrokWindow(current);
+    }
   }
 
   async #setBooleanConfig(
@@ -3504,6 +3522,7 @@ class AcpSession implements AgentSession {
     this.#turnContextUsed = null;
     this.#turnUsageCostUsd = null;
     this.#grokTurnUsage = null;
+    this.#grokCompact = null;
     this.#turn++;
     this.#startedTools.clear();
     this.#toolMeta.clear();
@@ -3554,7 +3573,7 @@ class AcpSession implements AgentSession {
       const normalized = normalizePromptComparisonText(baseText);
       if (normalized) this.#firstUserPrompt = normalized;
     }
-    const pendingContext = isCommand ? null : this.#pendingPromptContext;
+    const pendingContext = isCommand ? null : this.#pendingPromptContext?.();
     if (!isCommand) this.#pendingPromptContext = null;
     // Place user text ahead of fallback `<ramulus-library-context>` / `<ramulus-env-reminder>` so
     // ACP agents that derive titles from the opening of Turn 1 never surface injected guidance.
@@ -3587,12 +3606,15 @@ class AcpSession implements AgentSession {
     const commandText = trimmed ? `${compactCmd} ${trimmed}` : compactCmd;
     const state = {
       pendingId: null as string | null,
+      agy: this.executor === "agy" ? ({} as AgyCompaction) : null,
       completed: false,
       tokensBefore: this.#lastContextUsed,
       tokensAfter: null as number | null,
       textParts: [] as string[],
       failure: null as AgentError | null,
+      grokResult: null as { summary: string | null } | null,
     };
+    this.#grokCompact = null;
     this.#compacting = state;
     try {
       const result = await withTimeout(
@@ -3617,6 +3639,22 @@ class AcpSession implements AgentSession {
           defaultMessage: `${this.#config.name} failed to compact context`,
         });
       }
+      if (state.grokResult) {
+        // A notification can precede a cancelled or rejected prompt. Publish
+        // manual completion only after the matching response has succeeded.
+        const meta = obj(rawResult._meta);
+        if (
+          stopReason !== "end_turn" ||
+          rawResult.error ||
+          meta.error ||
+          meta.errorMessage ||
+          (meta.sessionId !== undefined && meta.sessionId !== this.#sessionId)
+        ) {
+          throw new AgentError("protocol_error", `${this.#config.name} did not confirm context compaction`);
+        }
+        this.#recordCompaction(state.grokResult.summary, state.tokensBefore, state.tokensAfter);
+        return;
+      }
       if (
         !state.completed &&
         text &&
@@ -3625,6 +3663,49 @@ class AcpSession implements AgentSession {
         )
       ) {
         throw new AgentError("invalid_request", text);
+      }
+      if (state.agy) {
+        const { boundary, usage } = state.agy;
+        const request = obj(rawResult.usage);
+        const meta = obj(rawResult._meta);
+        // A silent end_turn may report the summarizer's own request as usage.
+        // Only a matching, non-empty result can confirm it without a native boundary.
+        const summarizer = usage && usage.used === num(request.totalTokens);
+        const silentSummary = summarizer && !text && (num(request.outputTokens) ?? 0) > 0;
+        const sample = summarizer ? undefined : usage;
+        const reduced = sample && state.tokensBefore !== null && sample.used < state.tokensBefore;
+        if (
+          stopReason !== "end_turn" ||
+          rawResult.error ||
+          meta.error ||
+          meta.errorMessage ||
+          (!boundary && (state.pendingId || (!reduced && !silentSummary)))
+        ) {
+          throw new AgentError("protocol_error", `${this.#config.name} did not confirm context compaction`);
+        }
+
+        // A native count supersedes earlier samples. Only a later usage_update can follow it.
+        if (boundary?.after != null) this.#recordCompaction(boundary.summary, boundary.before, boundary.after);
+        if (sample) {
+          this.#lastContextUsed = sample.used;
+          this.#lastContextWindow = sample.size ?? this.#lastContextWindow;
+          this.#core.emit({
+            type: "usage",
+            scope: "context",
+            inputTokens: sample.used,
+            outputTokens: 0,
+            contextTokens: sample.used,
+            contextWindow: this.#lastContextWindow,
+            ...(sample.costUsd !== null ? { costUsd: sample.costUsd } : {}),
+          });
+        }
+        if (boundary?.after == null) {
+          // Keep the boundary last so the Host retains it even when usage arrived first.
+          this.#lastContextUsed = sample?.used ?? null;
+          const summary = boundary ? boundary.summary : silentSummary ? null : compactSubagentSummary(text);
+          this.#recordCompaction(summary, boundary?.before ?? state.tokensBefore, this.#lastContextUsed);
+        }
+        return;
       }
       if (!state.completed) {
         // Some slash implementations emit only usage_update. A normal prompt
@@ -3824,6 +3905,25 @@ class AcpSession implements AgentSession {
     const promptUsage =
       normalizeAcpPromptUsage(rawResult.usage ?? obj(rawResult._meta).usage, this.executor) ?? this.#grokTurnUsage;
     this.#grokTurnUsage = null;
+    if (this.executor === "grok") {
+      // The turn may include multiple model calls. Only the final request measures occupancy.
+      const meta = obj(rawResult._meta);
+      const used = grokTokenCount(meta.totalTokens ?? meta.total_tokens);
+      if (used !== null && (meta.sessionId === undefined || meta.sessionId === this.#sessionId)) {
+        this.#lastContextUsed = used;
+        this.#turnContextUsed = used;
+        if (!promptUsage) {
+          this.#core.emit({
+            type: "usage",
+            scope: "context",
+            inputTokens: used,
+            outputTokens: 0,
+            contextTokens: used,
+            contextWindow: this.#lastContextWindow,
+          });
+        }
+      }
+    }
     if (promptUsage) {
       const costUsd = promptUsage.costUsd ?? this.#turnUsageCostUsd;
       const contextTokens =
@@ -4839,6 +4939,88 @@ class AcpSession implements AgentSession {
     );
   }
 
+  // Window notifications can be partial. They must never replace the session's model selector.
+  #readGrokWindows(models: JsonObject): void {
+    this.#grokWindows ??= new Map();
+    for (const entry of arr(models.availableModels)) {
+      const model = obj(entry);
+      const id = str(model.modelId).trim();
+      const size = grokTokenCount(obj(model._meta).totalContextTokens);
+      if (id && size !== null) this.#grokWindows.set(id, size);
+    }
+    this.#selectGrokWindow(str(models.currentModelId).trim() || this.#grokWindowModel);
+  }
+
+  #selectGrokWindow(model: string): void {
+    this.#grokWindowModel = model;
+    this.#lastContextWindow = this.#grokWindows?.get(model) ?? null;
+  }
+
+  #onGrokNotificationUpdate(method: string, params: JsonObject): void {
+    const upd = obj(params.update);
+    const kind = str(upd.sessionUpdate);
+    if (kind === "goal_updated" && method === "_x.ai/session/update") {
+      const sid = str(params.sessionId) || this.#sessionId;
+      if (sid) {
+        const parsed = parseGrokGoalUpdate(upd, sid, this.#goal ?? null);
+        if (parsed !== undefined) this.#recordNativeGoal(sid, parsed);
+      }
+      return;
+    }
+    if (!this.#sessionId || this.#replaying || params.sessionId !== this.#sessionId) return;
+    if (kind === "turn_completed" && this.#core.turnActive) {
+      const normalized = normalizeAcpPromptUsage(upd.usage, this.executor);
+      if (normalized) this.#grokTurnUsage = normalized;
+      return;
+    }
+    if ((!this.#core.turnActive && !this.#compacting) || this.#compacting?.completed || this.#compacting?.failure)
+      return;
+    const last = this.#grokCompact;
+    if (kind === "auto_compact_started") {
+      const tokens = grokTokenCount(upd.tokens_used ?? upd.tokensUsed);
+      // Grok can mirror an entire lifecycle on the other method after it finished.
+      // A new start on the original method still begins a distinct compaction.
+      if (last && (last.after === undefined || (last.method !== method && last.before === tokens))) return;
+      this.#grokCompact = { method, before: tokens };
+      const window = grokTokenCount(upd.context_window ?? upd.contextWindow);
+      if (window !== null) this.#lastContextWindow = window;
+      if (tokens !== null) {
+        this.#lastContextUsed = tokens;
+        if (this.#core.turnActive) this.#turnContextUsed = tokens;
+        if (this.#compacting) this.#compacting.tokensBefore = tokens;
+        this.#core.emit({
+          type: "usage",
+          scope: "context",
+          inputTokens: tokens,
+          outputTokens: 0,
+          contextTokens: tokens,
+          contextWindow: this.#lastContextWindow,
+        });
+      }
+      return;
+    }
+    if (kind === "auto_compact_completed") {
+      const before = upd.tokens_before ?? upd.tokensBefore;
+      const after = upd.tokens_after ?? upd.tokensAfter;
+      const tokensBefore = grokTokenCount(before) ?? this.#compacting?.tokensBefore ?? this.#lastContextUsed;
+      const tokensAfter = after === 0 ? 0 : grokTokenCount(after);
+      if ((before != null && grokTokenCount(before) === null) || (after != null && tokensAfter === null) || upd.error)
+        return;
+      if ((!last || last.after !== undefined) && tokensAfter === null) return;
+      if (last && last.after === tokensAfter && (before == null || last.before === tokensBefore)) return;
+      this.#grokCompact = { method, before: tokensBefore, after: tokensAfter };
+      const summary = str(upd.summary_preview ?? upd.summaryPreview).trim() || null;
+      if (this.#compacting) {
+        this.#compacting.completed = true;
+        if (tokensBefore !== null) this.#compacting.tokensBefore = tokensBefore;
+        this.#compacting.tokensAfter = tokensAfter;
+        this.#compacting.grokResult = { summary };
+        return;
+      }
+      this.#recordCompaction(summary, tokensBefore, tokensAfter);
+    }
+  }
+
   #publishCommands({ commands, discoveredSkills }: ParsedAcpCommands) {
     this.#discoveredSkills = discoveredSkills;
     const compactCmd = findCompactSlashCommand(commands);
@@ -4863,10 +5045,10 @@ class AcpSession implements AgentSession {
       this.executor !== "codebuddy" &&
       this.#options.library
     ) {
-      this.#pendingPromptContext = buildGenericAcpCompactionReminder(
-        this.#options.library,
-        join(this.#options.library.directory, "skills"),
-      );
+      // The Host can refresh trusted Companion guidance between compaction
+      // and the next non-command prompt. Do not capture an obsolete snapshot.
+      const library = this.#options.library;
+      this.#pendingPromptContext = () => buildGenericAcpCompactionReminder(library, join(library.directory, "skills"));
     }
     this.#core.emit({ type: "context.compacted", summary, tokensBefore, tokensAfter });
   }
@@ -4876,6 +5058,16 @@ class AcpSession implements AgentSession {
     const active = this.#compacting;
     const before = num(update.tokensBefore) ?? active?.tokensBefore ?? null;
     const after = num(update.tokensAfter) ?? active?.tokensAfter ?? null;
+    const complete = (summary: string | null, manual: typeof active) => {
+      if (manual) manual.completed = true;
+      if (manual?.agy) {
+        // Wait for the prompt response to distinguish request usage from occupancy.
+        manual.agy.boundary = { summary, before, after };
+        if (after !== null) delete manual.agy.usage;
+        return;
+      }
+      this.#recordCompaction(summary, before, after);
+    };
     if (!id) {
       // Some agents report a single token boundary without the ACP lifecycle.
       if (
@@ -4889,8 +5081,7 @@ class AcpSession implements AgentSession {
         num(update.tokensAfter) === null
       )
         return;
-      if (active) active.completed = true;
-      this.#recordCompaction(extractAcpContentText(update.summary) || null, before, after);
+      complete(extractAcpContentText(update.summary) || null, active);
       return;
     }
     const entry = this.#compactions.get(id) ?? { summary: "", error: "", terminal: false };
@@ -4913,8 +5104,7 @@ class AcpSession implements AgentSession {
     entry.terminal = true;
     const manual = active?.pendingId === id ? active : null;
     if (status === "completed") {
-      if (manual) manual.completed = true;
-      this.#recordCompaction(entry.summary || null, before, after);
+      complete(entry.summary || null, manual);
     } else if (manual) {
       manual.failure = new AgentError("internal", entry.error || `${this.#config.name} context compaction ${status}`);
     }
@@ -5152,6 +5342,9 @@ class AcpSession implements AgentSession {
               this.#core.emit({ type: "session.mode", mode: nextPerm });
             }
             const nextModel = extractConfigModelSnapshot(nextOptions);
+            if (this.executor === "grok" && nextModel.model !== prevModel.model) {
+              this.#selectGrokWindow(nextModel.model ?? "");
+            }
             if (
               nextModel.model !== prevModel.model ||
               nextModel.effort !== prevModel.effort ||
@@ -5503,6 +5696,12 @@ class AcpSession implements AgentSession {
         const size = Number.isFinite(uu.size) && Math.trunc(uu.size) > 0 ? Math.trunc(uu.size) : null;
         const costObj = obj(rawUpdate.cost);
         const costUsd = num(costObj.amount);
+        if (this.#compacting?.agy) {
+          // Stage the sample until the prompt succeeds. Never publish request
+          // usage or let a cancelled command change the next turn's baseline.
+          if (Number.isSafeInteger(uu.used) && used > 0) this.#compacting.agy.usage = { used, size, costUsd };
+          return;
+        }
         if (size !== null) this.#lastContextWindow = size;
         if (used > 0 || this.#core.turnActive || this.#compacting) this.#lastContextUsed = used;
         if (this.#compacting && used > 0) this.#compacting.tokensAfter = used;
@@ -5882,6 +6081,7 @@ const ACP_SECONDARY_ENTERPRISE_RE =
 function mergeAcpAuthMethods(
   existing: readonly AuthMethodDescriptor[],
   acpAuthMethods: readonly JsonObject[],
+  preferNativeTerminal: boolean,
 ): AuthMethodDescriptor[] {
   const result: AuthMethodDescriptor[] = existing.map((m) => ({ ...m }));
   const hasBuiltinApiKey = result.some((m) => m.channel === "api_key");
@@ -5910,7 +6110,8 @@ function mergeAcpAuthMethods(
     if (isTerminal) {
       const existingPty = result.find((m) => m.id === "auth_pty" && m.channel === "auth_pty");
       if (existingPty) {
-        if (!existingPty.terminalArgs?.length && terminalArgs?.length) {
+        // agy advertises ["--login"] relative to "agy acp". Its built-in command owns that prefix.
+        if (!preferNativeTerminal && !existingPty.terminalArgs?.length && terminalArgs?.length) {
           existingPty.terminalArgs = terminalArgs;
         }
         continue;
@@ -5927,7 +6128,8 @@ function mergeAcpAuthMethods(
       continue;
     }
 
-    const isPrimaryPersonalOAuth = !isTerminal && ACP_PRIMARY_OAUTH_METHOD_RE.test(normalizedId);
+    const isPrimaryPersonalOAuth =
+      !preferNativeTerminal && !isTerminal && ACP_PRIMARY_OAUTH_METHOD_RE.test(normalizedId);
     const isSecondaryEnterprise = !isTerminal && ACP_SECONDARY_ENTERPRISE_RE.test(normalizedId);
     const descriptor: AuthMethodDescriptor = {
       id,
@@ -5977,6 +6179,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
   // Keep cancellation and cleanup inside the Host deadline, including cold local gateways.
   const loginBudgetMs = Math.max(config.modelCatalog ? 43_000 : 26_000, config.loginTimeoutMs ?? 0);
   const { switchAccount, readRateLimits: readRateLimitsFn } = config;
+  const preferNativeTerminal = !config.custom && config.id === "agy";
   const defaultMethods = config.authMethods
     ? [...config.authMethods]
     : buildDefaultAcpAuthMethods(config.id, config.name, config.loginCommand);
@@ -6394,21 +6597,8 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
             report = { ...report, auth: buildDefaultAuth(report.state) };
           }
 
-          const applyRateLimits = (
-            accounts: AccountSummary[],
-            liveRateLimits: RateLimitSummary | null,
-          ): AccountSummary[] => {
-            if (!liveRateLimits || accounts.length === 0) return accounts;
-            return accounts.map((acct, index) =>
-              index === 0 && !acct.rateLimits
-                ? {
-                    ...acct,
-                    rateLimits: liveRateLimits,
-                    ...(liveRateLimits.ordinaryUsageAllowed === false ? { status: "rate_limited" as const } : {}),
-                  }
-                : acct,
-            );
-          };
+          const applyRateLimits = (accounts: AccountSummary[], liveRateLimits: RateLimitSummary | null) =>
+            applyAccountQuota(accounts, liveRateLimits, report.auth?.activeAccountId);
 
           const rateLimitPromise =
             config.readRateLimits && report.state !== "needs-login" && !sig?.aborted
@@ -6437,8 +6627,8 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                   ? {
                       auth: {
                         ...report.auth,
-                        methods: mergeAcpAuthMethods(report.auth.methods, init.authMethods),
-                        ...(init.supportsLogout ? { canLogout: true } : {}),
+                        methods: mergeAcpAuthMethods(report.auth.methods, init.authMethods, preferNativeTerminal),
+                        ...(init.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                       },
                     }
                   : {}),
@@ -6500,6 +6690,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                 accounts = [
                   {
                     id: gatewayId,
+                    stableIdentity: true,
                     provider: "magpie",
                     source: "host_vault",
                     authKind: "custom_gateway",
@@ -6520,35 +6711,32 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                   accounts = [
                     {
                       id: "agy-account",
+                      stableIdentity: false,
                       provider: "google",
                       source: "native_store",
                       authKind: "subscription_oauth",
-                      status: liveRateLimits?.ordinaryUsageAllowed === false ? "rate_limited" : "active",
+                      status: "active",
                       email: null,
                       displayName: "Antigravity Account",
                       orgOrWorkspace: null,
                       plan: catalog.tierPlan,
                       endpoint: null,
                       expiresAt: null,
-                      rateLimits: liveRateLimits,
+                      rateLimits: null,
                       isActive: true,
                     },
                   ];
                 } else {
                   accounts = accounts.map((acct, index) => {
                     if (index !== 0) return acct;
-                    const nextRl = acct.rateLimits ?? liveRateLimits;
                     return {
                       ...acct,
                       ...(catalog.tierPlan && !acct.plan ? { plan: catalog.tierPlan } : {}),
-                      ...(nextRl ? { rateLimits: nextRl } : {}),
-                      ...(nextRl?.ordinaryUsageAllowed === false ? { status: "rate_limited" as const } : {}),
                     };
                   });
                 }
-              } else {
-                accounts = applyRateLimits(accounts, liveRateLimits);
               }
+              accounts = applyRateLimits(accounts, liveRateLimits);
               report = {
                 ...report,
                 ...(capabilities ? { capabilities } : {}),
@@ -6557,7 +6745,10 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                 auth: {
                   ...prevAuth,
                   accounts,
-                  activeAccountId: gatewayId ?? prevAuth.activeAccountId ?? accounts[0]?.id ?? null,
+                  activeAccountId:
+                    gatewayId ??
+                    prevAuth.activeAccountId ??
+                    (config.id === "opencode" ? null : (accounts[0]?.id ?? null)),
                   ...(gatewayId ? { canLogout: true, canSwitchAccount: false } : {}),
                   state: prevAuth.state === "unknown" ? "authenticated" : prevAuth.state,
                 },
@@ -6574,8 +6765,12 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                     ? {
                         auth: {
                           ...report.auth,
-                          methods: mergeAcpAuthMethods(report.auth.methods, failedInit.authMethods),
-                          ...(failedInit.supportsLogout ? { canLogout: true } : {}),
+                          methods: mergeAcpAuthMethods(
+                            report.auth.methods,
+                            failedInit.authMethods,
+                            preferNativeTerminal,
+                          ),
+                          ...(failedInit.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                         },
                       }
                     : {}),
@@ -6649,7 +6844,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
             const prevAuth = report.auth as ExecutorAuthInfo;
             const accounts = applyRateLimits(prevAuth.accounts, liveRateLimits);
             if (init) {
-              const mergedMethods = mergeAcpAuthMethods(prevAuth.methods, init.authMethods);
+              const mergedMethods = mergeAcpAuthMethods(prevAuth.methods, init.authMethods, preferNativeTerminal);
               report = {
                 ...report,
                 ...(init.agentVersion ? { version: init.agentVersion } : {}),
@@ -6658,7 +6853,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                   ...prevAuth,
                   accounts,
                   methods: mergedMethods,
-                  ...(init.supportsLogout ? { canLogout: true } : {}),
+                  ...(init.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                 },
               };
             } else if (accounts !== prevAuth.accounts) {
@@ -6675,6 +6870,8 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
         },
       }),
     auth: {
+      // agy currently exposes file presence and quota, but no stable Google principal.
+      ...(config.id === "agy" ? { canVerifyProfileIdentity: false } : {}),
       async startProtocolLogin({ methodId, env, extraArgs }): Promise<AgentProtocolLoginHandle> {
         const launch = await resolveAgentLaunch(config.id, config.command, { ...options, env });
         if (!launch) throw new AgentError("unsupported", `${config.name} (${config.command}) was not found`);
@@ -6736,6 +6933,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
             timeoutMs: 10_000,
           });
           if (res.ok) return;
+          throw new AgentError("internal", "Check the native login before trying to sign out again");
         }
         const session = new AcpSession(
           config,
@@ -6780,7 +6978,24 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
         if (!launch) return { state: "unknown", account: null };
         const merged = { ...launch.env, ...mergedInput };
         const report = await config.probeLogin(launch.binary, merged, signal, extraArgs);
-        let account = report.auth?.accounts[0] ?? null;
+        let account =
+          config.id === "opencode" || config.id === "agy"
+            ? uniqueActiveAccount(report.auth)
+            : (report.auth?.accounts.find((item) => item.isActive) ?? null);
+        if (config.id === "agy") {
+          // A file or placeholder cannot identify a profile. Even a named
+          // login can be stale, so require ACP to confirm it in the same home.
+          if (report.state === "needs-login") return { state: "unauthenticated", account: null };
+          if (!account?.stableIdentity || account.id === "agy-account") return { state: "unknown", account: null };
+          if (!config.custom) {
+            const checked = await adapter.probe(signal, env, extraArgs ? { extraArgs } : {});
+            if (checked.status === "needs-login") return { state: "unauthenticated", account: null };
+            const confirmed = uniqueActiveAccount(checked.auth);
+            if (checked.status !== "ready" || !confirmed || !sameLoginIdentity(account, confirmed))
+              return { state: "unknown", account: null };
+            return { state: "authenticated", account: confirmed };
+          }
+        }
         if (config.readRateLimits && account && !account.rateLimits && report.state !== "needs-login") {
           const rl = await config.readRateLimits(launch.binary, merged, signal, extraArgs).catch(() => null);
           if (rl) {

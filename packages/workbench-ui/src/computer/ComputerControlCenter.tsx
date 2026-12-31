@@ -1,8 +1,9 @@
 import type { ComputerQualityPreset, ComputerTouchMode } from "@ramulus/core";
-import { type ReactNode, useLayoutEffect, useRef } from "react";
+import type { ReactNode } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import type { ComputerScaleModePref } from "../state/ui-store.ts";
+import { useComputerPanel } from "./use-computer-panel.ts";
 
 const TOUCH_MODES: readonly ComputerTouchMode[] = ["direct", "touchpad", "pan_zoom"];
 const QUALITY_PRESETS: readonly ComputerQualityPreset[] = ["auto", "sharp", "smooth", "saver"];
@@ -41,22 +42,7 @@ export interface ComputerControlCenterProps {
 
 export function ComputerControlCenter(p: ComputerControlCenterProps) {
   const t = useT();
-  const panel = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    const root = panel.current;
-    if (!p.open || !root) return;
-    const trigger = document.activeElement;
-    root.querySelector("button")?.focus({ preventScroll: true });
-    return () => {
-      if (
-        (root.contains(document.activeElement) || document.activeElement === document.body) &&
-        trigger instanceof HTMLElement &&
-        trigger.isConnected
-      ) {
-        trigger.focus({ preventScroll: true });
-      }
-    };
-  }, [p.open]);
+  const panel = useComputerPanel(p.open, p.onClose);
   if (!p.open) return null;
 
   return (
@@ -70,26 +56,11 @@ export function ComputerControlCenter(p: ComputerControlCenterProps) {
       }}
     >
       <aside
-        ref={panel}
+        {...panel}
         className="comp-center-panel"
         role="dialog"
         aria-modal="true"
         aria-label={t("computer.hud.moreControls")}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            p.onClose();
-          } else if (event.key === "Tab") {
-            const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not([disabled])");
-            const first = buttons[0];
-            const last = buttons[buttons.length - 1];
-            if (event.target === (event.shiftKey ? first : last)) {
-              event.preventDefault();
-              (event.shiftKey ? last : first)?.focus();
-            }
-          }
-        }}
       >
         <header className="comp-center-head">
           <Icon name="sliders" />

@@ -8,6 +8,7 @@ export async function readConnectorLogin(
   client: Pick<HostClient, "libraryMcpOAuthStatus" | "libraryComposioStatus">,
   login: ConnectorLogin,
   legacyEvent?: string,
+  companionId?: string,
 ): Promise<"waiting" | "failed" | ComposioStatus> {
   if (login.flowId) {
     const result = await client.libraryMcpOAuthStatus?.(login.entryId, login.flowId);
@@ -19,6 +20,6 @@ export async function readConnectorLogin(
     if (legacyEvent === "error" || Date.now() >= login.expiresAt) return "failed";
     if (legacyEvent !== "connected") return "waiting";
   }
-  const status = await client.libraryComposioStatus?.({ refresh: false });
+  const status = await client.libraryComposioStatus?.({ refresh: false, ...(companionId ? { companionId } : {}) });
   return status?.entryId === login.entryId && status.connected && status.mode === "oauth" ? status : "failed";
 }

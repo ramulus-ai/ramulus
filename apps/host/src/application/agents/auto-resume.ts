@@ -35,7 +35,7 @@ import type { NotificationService } from "../notifications.ts";
 import type { Scheduler } from "../scheduling/scheduler.ts";
 import type { Executors } from "./executors.ts";
 import { hasComputerLiveInput } from "./interrupted-carry.ts";
-import type { AgentRuntime } from "./runtime.ts";
+import { type AgentRuntime, canResumeFollowUps, unconfirmedTurnInput } from "./runtime.ts";
 
 export interface AutoResumeOverrides extends Partial<AutoResumeSettings> {
   /** Convenience test/env toggle; `false` forces effective mode to `"off"`. */
@@ -557,6 +557,7 @@ export class AutoResumeCoordinator {
 
     // If only a held run exists (previous turn completed cleanly before restart):
     if (!resumableTurn && heldRun) {
+      if (latestTurn && latestTurn.status !== "completed") return { kind: "none" };
       const heldAge = now - (heldRun.run.createdAt || now);
       if (heldAge > cfg.freshnessWindowMs) return { kind: "none" };
       if (!ws || ws.unavailable) {
@@ -622,16 +623,15 @@ export class AutoResumeCoordinator {
     }
 
     // Neither a replay nor an automatic continuation can restore a Live grant.
-    if (hasComputerLiveInput(this.repo.itemsForTurns(agent.id, [turn.id], false))) return { kind: "none" };
+    const turnItems = this.repo.itemsForTurns(agent.id, [turn.id], false);
+    if (hasComputerLiveInput(turnItems)) return { kind: "none" };
 
     // Classify tier.
     const originalRun = this.scheduler.runRecordForTurn(turn.id);
     const wasNeverDispatched =
       turn.status === "interrupted" &&
       (turn.nativeDispatched === false ||
-        (originalRun !== null && originalRun.run.dispatchAt === null) ||
-        (turn.message?.includes("before dispatch") ?? false) ||
-        (turn.message?.includes("before this turn started") ?? false));
+        (turn.nativeDispatched === undefined && originalRun?.run.dispatchAt === null));
 
     const toolNames = turn.interruptedToolNames ?? agent.autoResumeState?.toolNames ?? [];
     const tier: AutoResumeTier = isTransientFailedAutoResume
@@ -652,6 +652,30 @@ export class AutoResumeCoordinator {
         attempt: priorAttempts,
         maxAttempts: cfg.maxAttempts,
         reason: "awaiting_human",
+        notify: true,
+        toolNames,
+      };
+    }
+
+    // Only an unknown turn goes through the read-only native check below.
+    // Other tiers must never replay incomplete input or unresolved effects.
+    if (
+      turn.status !== "unknown" &&
+      (turn.interruptedWithOpenTool ||
+        unconfirmedTurnInput(turn) ||
+        turnItems.some((item) => item.kind === "tool_call" && item.status === "running") ||
+        (tier === "not_dispatched" &&
+          (turnItems.filter((item) => item.kind === "user_message").length !== 1 ||
+            turnItems.some((item) => item.kind === "tool_call" || item.kind === "agent_message"))))
+    ) {
+      return {
+        kind: "skip",
+        rootTurnId,
+        trigger,
+        tier,
+        attempt: priorAttempts,
+        maxAttempts: cfg.maxAttempts,
+        reason: "unconfirmed_side_effects",
         notify: true,
         toolNames,
       };
@@ -1023,6 +1047,34 @@ export class AutoResumeCoordinator {
       try {
         const check = await this.runtime.reconcileUnknown(agent.id, "check");
         if (this.closed) return;
+        const current = this.repo.agent(agent.id);
+        if (
+          !current ||
+          current.archived ||
+          this.repo.latestTurn(agent.id)?.id !== latestTurn.id ||
+          this.runtime.isBusyForConfig(agent.id) ||
+          current.autoResumeState?.status === "cancelled" ||
+          effectiveAgentAutoResumeMode(this.settings(), current.autoResume) === "off"
+        ) {
+          this.releaseDeferredParentsForChild(agent.id);
+          return;
+        }
+        if (originalRun && !this.scheduler.scheduleGrantValid(originalRun)) {
+          this.persistState(agent.id, {
+            rootTurnId: freshCheck.rootTurnId,
+            trigger: freshCheck.trigger,
+            tier: resolvedTier,
+            status: "skipped",
+            attempt: freshCheck.priorAttempts,
+            maxAttempts: freshCheck.maxAttempts,
+            scheduledAt: now,
+            runAt: null,
+            updatedAt: this.now(),
+            reason: "schedule_disabled",
+          });
+          this.releaseDeferredParentsForChild(agent.id);
+          return;
+        }
         if (check.settledAs === "completed") {
           // Native runtime already finished the turn! No redundant resume prompt needed.
           // If a restart-held run or pending follow-up is waiting behind it, advance it cleanly.
@@ -1033,7 +1085,7 @@ export class AutoResumeCoordinator {
             const pending = pendingFollowUps(this.repo.items(agent.id));
             // Recovered native history confirms only this turn. A paused queue or an
             // unacknowledged steer still needs an explicit decision before replay.
-            if (pending[0]?.afterTurnId === latestTurn.id) {
+            if (pending[0] && canResumeFollowUps(latestTurn, pending)) {
               const followCmdId = autoResumeCommandId(freshCheck.rootTurnId, freshCheck.priorAttempts + 1);
               try {
                 this.scheduler.admitAutoResume(
@@ -1064,30 +1116,24 @@ export class AutoResumeCoordinator {
           // Native history proved a clean interruption with no open tool!
           resolvedTier = "clean_interrupted";
         } else {
-          // Still unconfirmed (`unknown`).
-          if (effectiveMode === "safe" || (latestTurn.interruptedWithOpenTool && latestTurn.poolRecovery)) {
-            this.persistState(agent.id, {
-              rootTurnId: freshCheck.rootTurnId,
-              trigger: freshCheck.trigger,
-              tier: "unknown_aggressive",
-              status: "skipped",
-              attempt: freshCheck.priorAttempts,
-              maxAttempts: freshCheck.maxAttempts,
-              scheduledAt: now,
-              runAt: null,
-              updatedAt: this.now(),
-              reason: "unconfirmed_side_effects",
-              ...(freshCheck.toolNames.length > 0 ? { toolNames: freshCheck.toolNames } : {}),
-            });
-            this.notifySkippedOrExhausted(agent, "unconfirmed_side_effects", false);
-            this.releaseDeferredParentsForChild(agent.id);
-            return;
-          }
-          // Aggressive mode: explicitly settle & release the unknown turn with full audit trail.
-          await this.runtime.reconcileUnknown(agent.id, "settle", {
-            reason: "Auto-resume (aggressive) released unconfirmed turn after disconnect",
+          // A missing or partial native record cannot prove delivery, effect
+          // completion or clean interruption, even in aggressive mode.
+          this.persistState(agent.id, {
+            rootTurnId: freshCheck.rootTurnId,
+            trigger: freshCheck.trigger,
+            tier: "unknown_aggressive",
+            status: "skipped",
+            attempt: freshCheck.priorAttempts,
+            maxAttempts: freshCheck.maxAttempts,
+            scheduledAt: now,
+            runAt: null,
+            updatedAt: this.now(),
+            reason: "unconfirmed_side_effects",
+            ...(freshCheck.toolNames.length > 0 ? { toolNames: freshCheck.toolNames } : {}),
           });
-          resolvedTier = "unknown_aggressive";
+          this.notifySkippedOrExhausted(agent, "unconfirmed_side_effects", false);
+          this.releaseDeferredParentsForChild(agent.id);
+          return;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1120,13 +1166,10 @@ export class AutoResumeCoordinator {
     if (resolvedTier === "not_dispatched") {
       const turnItems = this.repo.itemsForTurns(agent.id, [latestTurn.id], false);
       const userMsg = turnItems.find((i) => i.kind === "user_message");
-      if (userMsg) {
-        text = userMsg.text;
-        mentions = userMsg.mentions;
-        attachments = userMsg.attachments;
-      } else {
-        text = buildAutoResumePrompt({ tier: "clean_interrupted", trigger: freshCheck.trigger });
-      }
+      if (!userMsg) return;
+      text = userMsg.text;
+      mentions = userMsg.mentions;
+      attachments = userMsg.attachments;
     } else {
       text = buildAutoResumePrompt({
         tier: resolvedTier === "unknown_aggressive" ? "unknown_aggressive" : "clean_interrupted",
@@ -1212,6 +1255,22 @@ export class AutoResumeCoordinator {
     const errItem = [...turnItems].reverse().find((i) => i.kind === "error");
     const errCode = errItem?.code ?? "start_failed";
     const now = this.now();
+
+    if (turn.interruptedWithOpenTool || unconfirmedTurnInput(turn) || turn.interruptedWaitingForHuman) {
+      this.persistState(agentId, {
+        rootTurnId,
+        trigger: agent.autoResumeState?.trigger ?? "transport_lost",
+        tier: "unknown_aggressive",
+        status: "skipped",
+        attempt,
+        maxAttempts: cfg.maxAttempts,
+        scheduledAt: now,
+        runAt: null,
+        updatedAt: now,
+        reason: turn.interruptedWaitingForHuman ? "awaiting_human" : "unconfirmed_side_effects",
+      });
+      return;
+    }
 
     // Optional carried-context fallback when native session expired.
     if (errCode === "session_expired" && cfg.allowExpiredContextCarry && attempt < cfg.maxAttempts) {

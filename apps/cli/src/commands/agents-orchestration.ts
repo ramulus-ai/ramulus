@@ -51,6 +51,7 @@ import { cliName, cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
 import { registerAgentConfig } from "./agent-config.ts";
 import { registerAgentDefaults } from "./agent-defaults.ts";
+import { checkCarriedCreate, explainCarriedCreateReview, readCarriedCreate } from "./carried-create.ts";
 import { formatSearchQualifier } from "./history.ts";
 
 interface RefParseContext {
@@ -1107,11 +1108,21 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
   registry.register({
     family: "agent",
     subcommand: "create",
-    examples: ['ramulus agent create --executor codex "Review the change"'],
+    examples: [
+      'ramulus agent create --executor codex "Review the change"',
+      'ramulus agent create --executor codex --carried-context-from <agentId> --preset compact "Continue the review"',
+    ],
     view: "summary",
-    summary: "Create and launch a new Agent (supports --permission-mode, --suite, --profile, --parent)",
+    summary: cliText(
+      "Create and launch a new Agent (supports --permission-mode, --suite, --profile, --parent)",
+      "创建并启动 Agent（支持 --permission-mode、--suite、--profile、--parent）",
+    ),
+    description: cliText(
+      "The selected executor must support carriedCreate to include history. After approving the create receipt, repeat with --carried-context-review <review-id> --command-id <confirmCommandId>.",
+      "携带历史要求所选执行器支持 carriedCreate。请先复核创建回执，确认后再用原请求加 --carried-context-review <复核号> --command-id <confirmCommandId> 提交。",
+    ),
     usage:
-      "ramulus agent create --executor <exec> <prompt> [--workspace <wsId>] [--model <id>] [--effort <lvl>] [--permission <read-only|ask|auto|full>] [--suite <name>] [--profile <name>]",
+      "ramulus agent create --executor <exec> <prompt> [--workspace <wsId>] [--model <id>] [--effort <lvl>] [--permission <read-only|ask|auto|full>] [--suite <name>] [--profile <name>] [--carried-context-from <agentId> [--preset compact|standard|full] [--carried-context-review <review-id> --command-id <confirmCommandId>]]",
     flags: [
       { name: "workspace", type: "string", description: "Target Workspace ID (defaults to RAMULUS_WORKSPACE_ID)" },
       { name: "executor", type: "string", required: true, description: "Executor ID (e.g. codex, claude, pi)" },
@@ -1159,9 +1170,29 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
       {
         name: "carried-context-from",
         type: "string",
-        description: "Source Agent ID whose ContextBundle should be attached on turn 0",
+        description: cliText("Source Agent ID for the first message's history", "首条消息携带历史的来源 Agent 编号"),
       },
-      { name: "preset", type: "string", description: "Carried context budget preset: compact | standard | full" },
+      {
+        name: "preset",
+        type: "string",
+        description: cliText("History budget (compact | standard | full)", "历史预算可选 compact、standard 或 full"),
+      },
+      {
+        name: "carried-context-review",
+        type: "string",
+        description: cliText(
+          "Operator only. Use the original agent create review ID within five minutes. An agent send review cannot be used.",
+          "仅限操作者在五分钟内提供原 agent create 的复核号。不能使用 agent send 的复核号。",
+        ),
+      },
+      {
+        name: "command-id",
+        type: "string",
+        description: cliText(
+          "Idempotency ID. When confirming, use the exact confirmCommandId from the create receipt.",
+          "幂等命令号。确认时须使用创建复核回执中的 confirmCommandId。",
+        ),
+      },
       { name: "text", aliases: ["prompt"], type: "string", description: "Initial prompt" },
       { name: "text-file", type: "string", description: "Read initial prompt from file (or - for stdin)" },
       { name: "stdin", type: "boolean", description: "Read initial prompt from stdin" },
@@ -1204,8 +1235,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
       }
       const browserSessionId = flagStr(parsed, "browser-session") ?? null;
       const computerSessionId = flagStr(parsed, "computer-session") ?? null;
-      const rawCarriedSourceId = flagStr(parsed, "carried-context-from");
-      const carriedSourceId = rawCarriedSourceId ? normalizeAgentIdInput(rawCarriedSourceId) : undefined;
+      const carry = readCarriedCreate(parsed, env);
       const rawParentId = flagStr(parsed, "parent");
       const parentId = rawParentId ? normalizeAgentIdInput(rawParentId) : null;
       const presetRaw = flagStr(parsed, "preset");
@@ -1238,38 +1268,39 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
       }
       const target = await resolveSingleTarget(parsed, env);
       try {
-        const receipt = assertReceiptAccepted(
-          await target.client.command(
-            "agent.create",
-            {
-              workspaceId,
-              executor,
-              model: flagStr(parsed, "model") ?? null,
-              effort: flagStr(parsed, "effort") ?? null,
-              ...(flagBool(parsed, "fast") ? { fast: true } : {}),
-              ...(permissionMode !== undefined ? { permissionMode } : {}),
-              parentId,
-              ...(guidanceScenario ? { guidanceScenario } : {}),
-              ...(browserSessionId ? { browserSessionId } : {}),
-              ...(computerSessionId ? { computerSessionId } : {}),
-              text,
-              mentions: [],
-              profile: flagStr(parsed, "profile") ?? null,
-              suite: flagStr(parsed, "suite") ?? null,
-              ...(allowedPeerHostIds.length ? { allowedPeerHostIds } : {}),
-              ...(carriedSourceId
-                ? {
-                    carriedContext: {
-                      sourceAgentId: carriedSourceId,
-                      ...(carriedPreset ? { preset: carriedPreset } : {}),
-                    },
-                  }
-                : {}),
-            },
-            flagStr(parsed, "command-id"),
-          ),
-          "agent create",
+        if (carry) await checkCarriedCreate(target.client, executor, carry.review, env);
+        const receipt = await target.client.command(
+          "agent.create",
+          {
+            workspaceId,
+            executor,
+            model: flagStr(parsed, "model") ?? null,
+            effort: flagStr(parsed, "effort") ?? null,
+            ...(flagBool(parsed, "fast") ? { fast: true } : {}),
+            ...(permissionMode !== undefined ? { permissionMode } : {}),
+            parentId,
+            ...(guidanceScenario ? { guidanceScenario } : {}),
+            ...(browserSessionId ? { browserSessionId } : {}),
+            ...(computerSessionId ? { computerSessionId } : {}),
+            text,
+            mentions: [],
+            profile: flagStr(parsed, "profile") ?? null,
+            suite: flagStr(parsed, "suite") ?? null,
+            ...(allowedPeerHostIds.length ? { allowedPeerHostIds } : {}),
+            ...(carry
+              ? {
+                  carriedContext: {
+                    sourceAgentId: carry.sourceAgentId,
+                    ...(carriedPreset ? { preset: carriedPreset } : {}),
+                  },
+                }
+              : {}),
+            ...(carry?.review ? { carriedContextConsent: { reviewCommandId: carry.review.reviewCommandId } } : {}),
+          },
+          flagStr(parsed, "command-id"),
         );
+        if (carry && !carry.review) explainCarriedCreateReview(receipt, parsed, env);
+        assertReceiptAccepted(receipt, "agent create");
         return { data: receipt.result, receipt, summary: () => submission(receipt, parsed, env) };
       } finally {
         target.close();
@@ -1283,8 +1314,16 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
     examples: ['ramulus agent send <agentId> "Check the empty state"'],
     view: "summary",
     summary: "Send a message or steer an active Agent",
-    usage: "ramulus agent send <agentId> [--mode queue|steer] <text>",
+    usage: "ramulus agent send <agentId> [--mode queue|steer] [--account-review <id> --command-id <id>] <text>",
     flags: [
+      {
+        name: "account-review",
+        type: "string",
+        description: cliText(
+          "Operator approval of the exact pending message. Use the review receipt ID and its confirmation command ID.",
+          "操作者确认待发送的原消息。请提供复核回执编号及其确认命令编号。",
+        ),
+      },
       {
         name: "agent",
         aliases: ["id"],
@@ -1328,6 +1367,16 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
         });
       }
       const mode = modeRaw;
+      const reviewCommandId = flagStr(parsed, "account-review");
+      if (reviewCommandId && !flagStr(parsed, "command-id"))
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "missing_argument",
+          message: cliText(
+            "Use --command-id with the confirmation ID from the review receipt.",
+            "请通过 --command-id 指定复核回执中的确认命令编号。",
+          ),
+        });
       const preferSteer = !explicitMode && !!env.RAMULUS_AGENT_ID && env.RAMULUS_AGENT_ID !== id;
       const target = await resolveSingleTarget(parsed, env);
       try {
@@ -1339,6 +1388,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
               text,
               mentions: [],
               mode,
+              ...(reviewCommandId ? { accountTransferConsent: { reviewCommandId } } : {}),
               ...(preferSteer ? { preferSteer: true as const } : {}),
             },
             flagStr(parsed, "command-id"),

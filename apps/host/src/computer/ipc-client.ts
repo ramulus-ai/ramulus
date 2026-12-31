@@ -51,6 +51,8 @@ export interface DaemonMediaCapabilities {
   browserMedia: boolean;
   inputFastPath: boolean;
   relayMux: boolean;
+  relayMuxBridgeAuth?: boolean;
+  relayMuxProbe?: boolean;
 }
 
 export interface DaemonHelloInfo {
@@ -171,6 +173,26 @@ export interface DaemonMediaRelayStatusNotify {
   activeSessions: number;
   activeStreams: number;
   directMediaFramesForwarded: number;
+  /** Optional on-demand aggregates for the current native registration. */
+  egress?: {
+    devices: number;
+    sessions: number;
+    activeStreams: number;
+    queuedFrames: number;
+    queuedBytes: number;
+    peakQueuedBytes: number;
+    bulkInFlight: number;
+    deliveredBulkBytes: number;
+    bulkBytesPerMs: number;
+    reservedBulkBytes: number;
+    activeReaders: number;
+    dequeuedByTier: [number, number, number, number];
+    muxBytesByTier: [number, number, number, number];
+    fairnessGrants: number;
+    cancelledFrames: number;
+    overflowedSessions: number;
+    mediaDrops: number;
+  };
 }
 
 export interface DaemonPermissionsStatus {
@@ -260,6 +282,8 @@ export interface MediaPipeFrame {
   rawFrame: Uint8Array;
   payload: Uint8Array;
 }
+
+export class IpcCallTimeout extends Error {}
 
 export class IpcRpcError extends Error {
   readonly code: number;
@@ -773,7 +797,7 @@ export class PersistentIpcClient extends EventEmitter<PersistentIpcEvents> {
         } catch {
           // ignore
         }
-        reject(new Error(`Control RPC '${method}' timed out after ${effectiveTimeoutMs}ms`));
+        reject(new IpcCallTimeout(`Control RPC '${method}' timed out after ${effectiveTimeoutMs}ms`));
       }, effectiveTimeoutMs);
       timer.unref?.();
 
@@ -1166,12 +1190,17 @@ export class PersistentIpcClient extends EventEmitter<PersistentIpcEvents> {
       registrationToken: string;
       privateKey: string;
       localHttpOrigin: string;
+      bridgeToken?: string;
       entitlementsJwt?: string | null;
       publicHooks?: Array<{ publicHookId: string; offlinePolicy: string }>;
     },
     signal?: AbortSignal,
   ): Promise<DaemonMediaRelayStatusNotify> {
     return this.call("media.relay.configure", params, signal);
+  }
+
+  mediaRelayProbe(timeoutMs: number, signal?: AbortSignal): Promise<{ acknowledged: boolean }> {
+    return this.call("media.relay.probe", { timeoutMs }, signal);
   }
 
   mediaRelayStatus(signal?: AbortSignal): Promise<DaemonMediaRelayStatusNotify> {

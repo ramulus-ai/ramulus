@@ -58,6 +58,51 @@ it("reuses a process with fresh streams, isolates queued audio and replaces it o
   }
 });
 
+it("passes short signed PCM to the offline recognizer at the WAV sample rate and amplitude", async () => {
+  const options = fixture();
+  const worker = new SherpaWorker();
+  try {
+    const pcm16 = Buffer.from([0, 128, 255, 255, 0, 0, 255, 127]).toString("base64");
+    const result = JSON.parse((await worker.run(options, { pcm16 }))!);
+    expect(result.path.sampleRate).toBe(16000);
+    expect(Object.values(result.path.samples)).toEqual([-1, -1 / 32768, 0, 32767 / 32768]);
+    const next = JSON.parse((await worker.run(options, { wav: "next" }))!);
+    expect(next).toMatchObject({ pid: result.pid, id: 2, path: "next" });
+  } finally {
+    await worker.close();
+  }
+});
+
+it("keeps a matching recognizer across silent Live sessions until the last microphone closes", async () => {
+  const options = fixture();
+  const worker = new SherpaWorker();
+  const first = new AbortController();
+  const second = new AbortController();
+  const other = new AbortController();
+  const pid = async () => JSON.parse((await worker.run(options, { wav: "idle" }))!).pid;
+  try {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    expect(worker.retain(options.config, first.signal)).toBe(false);
+    const original = await pid();
+    vi.advanceTimersByTime(180_000);
+    expect(worker.retain(options.config, second.signal)).toBe(true);
+    first.abort();
+    vi.advanceTimersByTime(60_001);
+    expect(await pid()).toBe(original);
+    expect(worker.retain({ ...options.config, language: "other" }, other.signal)).toBe(false);
+    second.abort();
+    vi.advanceTimersByTime(60_001);
+    expect(await pid()).not.toBe(original);
+    expect(worker.retain(options.config, new AbortController().signal)).toBe(true);
+    const current = await pid();
+    worker.reset();
+    expect(await pid()).not.toBe(current);
+  } finally {
+    other.abort();
+    await worker.close();
+  }
+});
+
 it("honors active cancellation, recovers and releases an idle recognizer", async () => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const options = fixture();

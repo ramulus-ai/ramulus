@@ -93,9 +93,18 @@ export function DeviceKeyboard({
       return;
     }
     if (android && device.androidIme !== "adbKeyboard" && !androidInputText(value)) {
-      api.overlays.toast(t(extended ? "mobileTools.textUnsupported" : "mobileTools.androidText"), {
-        dedupeKey: "device-keyboard",
-      });
+      api.overlays.toast(
+        t(
+          !extended
+            ? "mobileTools.androidText"
+            : device.avd
+              ? "mobileTools.textUnsupported"
+              : "mobileTools.devicePaste",
+        ),
+        {
+          dedupeKey: "device-keyboard",
+        },
+      );
       return;
     }
     enqueue({ kind: "text", id: device.id, text: value });

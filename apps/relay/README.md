@@ -8,6 +8,16 @@ It also optionally serves the built `@ramulus/web` static bundle in zero-install
 
 The local server's `sessionTraffic()` returns a snapshot of binary WebSocket session messages and payload bytes received from Hosts and devices since server creation. Each routed payload is counted once before forwarding, excluding the Host session ID, text control messages and UDP traffic. These aggregate counters do not track individual connections or confirm delivery. They stay in process memory and are not exposed over HTTP.
 
+## Queue limits and optional upload scheduling
+
+Use `sessionEndStats()` alongside `deviceWriterStats()` when investigating resets. It counts each ended device link once and records the maximum queue bytes, queued frames, socket bytes and oldest frame age in milliseconds **at teardown** since this server started. The maxima can come from different links. The in-process snapshot uses fixed categories for writer byte limits, frame limits, queue age, lack of progress and socket failures. A Host close request always counts as `host_closed`. No supplied reason or connection identifier is recorded. Host control messages retain the existing `device_write_stalled` reason for writer failures.
+
+The `writerSocketCauses` counters sum to `counts.writer_socket`. Only the first operation that ends the link counts. A device socket may already be closing (`device_closing`) or otherwise unavailable (`device_unavailable`). The writer also distinguishes an ended Host registration (`registration_closed`), a send callback reporting an error (`send_callback`) and a synchronous writer exception (`pump_exception`). These counters hold no error text. Observing a closing socket alone cannot establish why it closed.
+
+Each device has a FIFO writer. Reaching the high-water mark pauses writes, including the first record. A drain check resumes the queue at low water even without another message. A stalled or over-budget device loses its own session. Other devices keep their registration. The in-process `deviceWriterStats()` snapshot separates FIFO bytes from socket buffering. It also reports the number of active, paused and scheduled writers and the oldest pending record’s age in milliseconds. Reading it does not start a timer or return device identifiers.
+
+`RAMULUS_RELAY_FAIR_INGRESS=1` enables experimental rotation of complete opaque records per Host registration. `RAMULUS_RELAY_INGRESS_MBPS` optionally caps that registration’s aggregate upload rate in decimal megabits per second. Zero or unset leaves it uncapped. Rotation cannot undo queueing beyond the Relay socket. Use only a measured, operator-controlled budget. For live rollback, call `withdrawIngress()` on the in-process server. New registrations bypass rotation immediately. Existing writers remove the cap and finish queued records before returning each socket to direct forwarding. Unset both options before restarting. No client flag or frame change is required.
+
 ## Authentication modes
 
 1. **Stateless auto-provisioning (recommended, zero database)**:

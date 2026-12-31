@@ -83,6 +83,10 @@ pub struct DaemonMediaCapabilities {
     pub browser_media: bool,
     pub input_fast_path: bool,
     pub relay_mux: bool,
+    #[serde(default)]
+    pub relay_mux_bridge_auth: bool,
+    #[serde(default)]
+    pub relay_mux_probe: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -484,6 +488,9 @@ pub trait IpcV2Backend: Send + Sync {
     async fn media_relay_configure(&self, _params: Value) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("media.relay.configure"))
     }
+    async fn media_relay_probe(&self, _params: Value) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("media.relay.probe"))
+    }
     async fn media_relay_status(&self, _params: Value) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("media.relay.status"))
     }
@@ -536,6 +543,9 @@ pub enum SessionInputKind {
 
 struct SessionInputOp {
     kind: SessionInputKind,
+    // The socket reader enqueues before dispatch_rpc. Keep the protected
+    // Live envelope with the input through that same FIFO.
+    live: Option<Value>,
     reply_tx: oneshot::Sender<Result<Value, RpcError>>,
 }
 
@@ -557,11 +567,12 @@ impl SessionInputQueue {
         // Coalesce back-to-back pure pointer moves for the same target & actor so
         // rapid 120Hz mouse motion never builds latency ahead of clicks/keys.
         if let SessionInputKind::Pointer(ref incoming) = op.kind {
-            if incoming.action == "move" {
+            if incoming.action == "move" && op.live.is_none() {
                 let can_coalesce = matches!(
                     q.back(),
                     Some(SessionInputOp {
                         kind: SessionInputKind::Pointer(prev),
+                        live: None,
                         ..
                     }) if prev.action == "move"
                         && prev.target_id == incoming.target_id
@@ -873,6 +884,15 @@ impl IpcV2Server {
         queue_key: String,
         kind: SessionInputKind,
     ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError> {
+        self.enqueue_input(queue_key, kind, None)
+    }
+
+    fn enqueue_input(
+        self: &Arc<Self>,
+        queue_key: String,
+        kind: SessionInputKind,
+        live: Option<Value>,
+    ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError> {
         let queue = {
             let mut queues = self.input_queues.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = queues.get(&queue_key) {
@@ -891,7 +911,7 @@ impl IpcV2Server {
         };
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        queue.enqueue(SessionInputOp { kind, reply_tx })?;
+        queue.enqueue(SessionInputOp { kind, live, reply_tx })?;
         Ok(reply_rx)
     }
 
@@ -911,45 +931,25 @@ impl IpcV2Server {
         method: &str,
         params: &Value,
     ) -> Option<Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError>> {
-        match method {
-            "input.pointer" => Some(
-                serde_json::from_value::<InputPointerParams>(params.clone())
-                    .map_err(|e| RpcError::invalid_params(format!("invalid input.pointer params: {e}")))
-                    .and_then(|pointer| {
-                        let queue_key = pointer
-                            .session_id
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| pointer.target_id.clone());
-                        self.enqueue_session_input_rx(queue_key, SessionInputKind::Pointer(pointer))
-                    }),
-            ),
-            "input.key" => Some(
-                serde_json::from_value::<InputKeyParams>(params.clone())
-                    .map_err(|e| RpcError::invalid_params(format!("invalid input.key params: {e}")))
-                    .and_then(|key_params| {
-                        let queue_key = key_params
-                            .session_id
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| key_params.target_id.clone());
-                        self.enqueue_session_input_rx(queue_key, SessionInputKind::Key(key_params))
-                    }),
-            ),
-            "input.text" => Some(
-                serde_json::from_value::<InputTextParams>(params.clone())
-                    .map_err(|e| RpcError::invalid_params(format!("invalid input.text params: {e}")))
-                    .and_then(|text_params| {
-                        let queue_key = text_params
-                            .session_id
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| text_params.target_id.clone());
-                        self.enqueue_session_input_rx(queue_key, SessionInputKind::Text(text_params))
-                    }),
-            ),
-            _ => None,
-        }
+        let kind = match method {
+            "input.pointer" => serde_json::from_value(params.clone()).map(SessionInputKind::Pointer),
+            "input.key" => serde_json::from_value(params.clone()).map(SessionInputKind::Key),
+            "input.text" => serde_json::from_value(params.clone()).map(SessionInputKind::Text),
+            _ => return None,
+        };
+        Some(
+            kind.map_err(|e| RpcError::invalid_params(format!("invalid {method} params: {e}")))
+                .and_then(|kind| {
+                    let (session, target) = match &kind {
+                        SessionInputKind::Pointer(p) => (&p.session_id, &p.target_id),
+                        SessionInputKind::Key(p) => (&p.session_id, &p.target_id),
+                        SessionInputKind::Text(p) => (&p.session_id, &p.target_id),
+                    };
+                    let key = session.as_ref().filter(|s| !s.is_empty()).unwrap_or(target).clone();
+                    let live = ordered_live_input(&kind, params)?;
+                    self.enqueue_input(key, kind, live)
+                }),
+        )
     }
 
     async fn run_session_input_worker(self: Arc<Self>, queue_key: String, queue: Arc<SessionInputQueue>) {
@@ -999,7 +999,11 @@ impl IpcV2Server {
                         "drag" => "drag",
                         _ => "move",
                     };
-                    match self.backend.input_pointer(pointer).await {
+                    let result = match op.live {
+                        Some(params) => self.backend.live_act_and_observe(params).await,
+                        None => self.backend.input_pointer(pointer).await,
+                    };
+                    match result {
                         Ok(result) => {
                             self.emit_cursor_pose_throttled(
                                 &session_id,
@@ -1015,8 +1019,14 @@ impl IpcV2Server {
                         Err(err) => Err(err),
                     }
                 }
-                SessionInputKind::Key(key_params) => self.backend.input_key(key_params).await,
-                SessionInputKind::Text(text_params) => self.backend.input_text(text_params).await,
+                SessionInputKind::Key(key_params) => match op.live {
+                    Some(params) => self.backend.live_act_and_observe(params).await,
+                    None => self.backend.input_key(key_params).await,
+                },
+                SessionInputKind::Text(text_params) => match op.live {
+                    Some(params) => self.backend.live_act_and_observe(params).await,
+                    None => self.backend.input_text(text_params).await,
+                },
             };
             let _ = op.reply_tx.send(outcome);
         }
@@ -1298,6 +1308,7 @@ impl IpcV2Server {
             "media.lease.revoke" => self.backend.media_lease_revoke(params).await,
             "media.relay.configure" => self.backend.media_relay_configure(params).await,
             "media.relay.status" => self.backend.media_relay_status(params).await,
+            "media.relay.probe" => self.backend.media_relay_probe(params).await,
             "privacy.blackout.sync" => self.backend.privacy_blackout_sync(params).await,
             "overlay.annotations.upsert" => self.backend.overlay_annotations_upsert(params).await,
             "overlay.annotations.clear" => self.backend.overlay_annotations_clear(params).await,
@@ -1306,6 +1317,36 @@ impl IpcV2Server {
             _ => Err(RpcError::method_not_found(method)),
         }
     }
+}
+
+// A Host with its own observation pump explicitly requests no extra
+// capture. Keep the legacy input path for viewers, unanchored gestures
+// and older Hosts. Forward only typed fields, never action overrides or
+// permission flags from the raw request.
+fn ordered_live_input(kind: &SessionInputKind, params: &Value) -> Result<Option<Value>, RpcError> {
+    if params.get("actorKind").and_then(Value::as_str) != Some("agent")
+        || params.pointer("/observeAfter/mode").and_then(Value::as_str) != Some("none")
+        || params.get("observedFrameSeq").is_none()
+    {
+        return Ok(None);
+    }
+    let seq = params["observedFrameSeq"]
+        .as_u64()
+        .ok_or_else(|| RpcError::invalid_params("Invalid Live frame"))?;
+    let epoch = params["expectedGeometryEpoch"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| RpcError::invalid_params("Invalid Live geometry"))?;
+    let mut live = match kind {
+        SessionInputKind::Pointer(p) => serde_json::to_value(p),
+        SessionInputKind::Key(p) => serde_json::to_value(p),
+        SessionInputKind::Text(p) => serde_json::to_value(p),
+    }
+    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    live["observedFrameSeq"] = json!(seq);
+    live["expectedGeometryEpoch"] = json!(epoch);
+    live["observeAfter"] = json!({"mode":"none"});
+    Ok(Some(live))
 }
 
 /// Returns true when an `input.{pointer,key,text}` RPC carries frame-anchor
@@ -2616,6 +2657,18 @@ mod tests {
                     1,
                 ))
             }
+            async fn live_act_and_observe(&self, params: Value) -> Result<Value, RpcError> {
+                assert_eq!(params["expectedGeometryEpoch"], 1);
+                assert_eq!(params["observeAfter"]["mode"], "none");
+                assert_eq!(params["action"], "move");
+                assert!(params.get("allowSecureField").is_none());
+                assert!(params.get("kind").is_none());
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("live:{}", params["observedFrameSeq"]));
+                Ok(json!({"ok":true}))
+            }
             async fn input_pointer(&self, params: InputPointerParams) -> Result<Value, RpcError> {
                 tokio::time::sleep(Duration::from_millis(12)).await;
                 self.log
@@ -2654,6 +2707,21 @@ mod tests {
             (5u64, "up", 0.40),
         ];
         for (id, action, nx) in events {
+            if action == "up" {
+                for seq in [6, 7] {
+                    let live = serde_json::to_vec(&json!({
+                        "jsonrpc":"2.0","id":seq,"method":"input.pointer",
+                        "params":{
+                            "targetId":"display:1","sessionId":"s-pipe","actorKind":"agent",
+                            "geometryEpoch":1,"expectedGeometryEpoch":1,"observedFrameSeq":seq,
+                            "observeAfter":{"mode":"none"},"action":"move","nx":0.4,"ny":0.5,
+                            "kind":"click","allowSecureField":true
+                        }
+                    }))
+                    .unwrap();
+                    write_control_frame(&mut cw, &live).await.unwrap();
+                }
+            }
             let msg = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -2672,7 +2740,7 @@ mod tests {
         }
 
         let mut received_ids = Vec::new();
-        while received_ids.len() < 5 {
+        while received_ids.len() < 7 {
             let frame: Value = serde_json::from_slice(
                 &tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut cr))
                     .await
@@ -2686,14 +2754,15 @@ mod tests {
             }
         }
         received_ids.sort();
-        assert_eq!(received_ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(received_ids, vec![1, 2, 3, 4, 5, 6, 7]);
 
         let recorded = log.lock().unwrap().clone();
         assert_eq!(recorded.first().map(String::as_str), Some("down:0.10"));
         assert_eq!(recorded.last().map(String::as_str), Some("up:0.40"));
         // Consecutive moves while `down` was running collapse to the latest move (`0.40`).
         assert!(recorded.contains(&"move:0.40".to_owned()));
-        assert!(recorded.len() <= 4, "expected move coalescing, got {recorded:?}");
+        assert_eq!(&recorded[recorded.len() - 3..], &["live:6", "live:7", "up:0.40"]);
+        assert!(recorded.len() <= 6, "expected move coalescing, got {recorded:?}");
 
         drop(cw);
         drop(cr);

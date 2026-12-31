@@ -2,7 +2,7 @@
 // accurate auth methods, and zero fake-ready states.
 import { access, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import {
   type AccountSummary,
   type AuthMethodDescriptor,
@@ -17,6 +17,7 @@ import { type AcpAgentConfig, buildDefaultAcpAuthMethods } from "./acp.ts";
 import { normalizeEffortOptions } from "./internal/acp-catalog.ts";
 import {
   AGY_API_KEY_MODE_ENV,
+  agyHome,
   agyUsesFileStore,
   isolateAgyDiscovery,
   isolateClineDiscovery,
@@ -51,6 +52,7 @@ import {
 } from "./internal/native-gateways.ts";
 import type { ProbeLoginReport } from "./internal/probe.ts";
 import { runCommand, signalAgentGroup, spawnAgentProcess } from "./internal/process.ts";
+import { quotaModels, quotaSubject } from "./internal/quota.ts";
 
 const DEVIN_EFFORT_SUFFIX_RE =
   /^-(off|none|minimal|low|medium|high|xhigh|max|ultra)(?:-(lightning|fast|priority))?(?:-(?:1m|200k))?$/i;
@@ -1040,31 +1042,22 @@ export function parseAgyUsageOutput(raw: JsonObject | null, now = Date.now()): R
   if (!raw) return null;
   const commandData = obj(obj(raw.command).data);
   const rawGroups = arr(commandData.groups ?? raw.groups);
-  if (rawGroups.length === 0) return null;
-
   const windows: RateLimitSummary["windows"] = [];
-  const groupExhausted: boolean[] = [];
 
   for (let gIdx = 0; gIdx < rawGroups.length; gIdx++) {
     const group = obj(rawGroups[gIdx]);
     const groupName = str(group.name) || null;
     const buckets = arr(group.buckets);
-    let anyBucket = false;
-    let thisGroupExhausted = false;
+    const family =
+      groupName === "Gemini Models" ? "gemini" : groupName === "Claude and GPT models" ? "claude_gpt" : null;
     for (let bIdx = 0; bIdx < buckets.length; bIdx++) {
       const bucket = obj(buckets[bIdx]);
       const rem = num(bucket.remaining_fraction ?? bucket.remainingFraction);
       const usedFrac = num(bucket.used_fraction ?? bucket.usedFraction);
-      let usedPercent: number | null = null;
-      if (rem !== null) {
-        const clampedRem = Math.max(0, Math.min(1, rem));
-        usedPercent = Math.round((1 - clampedRem) * 1000) / 10;
-      } else if (usedFrac !== null) {
-        usedPercent = Math.round(Math.max(0, Math.min(1, usedFrac)) * 1000) / 10;
-      }
-      if (usedPercent === null) continue;
-      anyBucket = true;
-      if (usedPercent >= 100) thisGroupExhausted = true;
+      const fraction = rem ?? usedFrac;
+      if (fraction === null || fraction < 0 || fraction > 1) continue;
+      const usedPercent = rem !== null ? 100 - rem * 100 : fraction * 100;
+      const modelIds = quotaModels(bucket) ?? quotaModels(group);
       const winKind = str(bucket.window).toLowerCase();
       const label =
         winKind === "5h"
@@ -1077,17 +1070,19 @@ export function parseAgyUsageOutput(raw: JsonObject | null, now = Date.now()): R
         id: str(bucket.id) || `agy-${gIdx}-${bIdx}`,
         label,
         ...(groupName ? { group: groupName } : {}),
-        usedPercent: Math.max(0, Math.min(100, usedPercent)),
+        ...(modelIds ? { modelIds } : family ? { modelFamily: family } : { scope: "unknown" as const }),
+        usedPercent,
         resetsAt,
       });
     }
-    if (anyBucket) groupExhausted.push(thisGroupExhausted);
   }
 
-  if (windows.length === 0) return null;
-  const allGroupsExhausted = groupExhausted.length > 0 && groupExhausted.every(Boolean);
+  const allowed = commandData.ordinaryUsageAllowed ?? raw.ordinaryUsageAllowed;
+  const subject = quotaSubject(raw, commandData);
+  if (!subject || (!windows.length && typeof allowed !== "boolean")) return null;
   return {
-    ordinaryUsageAllowed: !allGroupsExhausted,
+    ...subject,
+    ordinaryUsageAllowed: typeof allowed === "boolean" ? allowed : null,
     windows,
     spendControlReached: null,
     updatedAt: now,
@@ -2491,9 +2486,8 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
       const agyDir = parsedDirs.appDataPath;
       const geminiHome = parsedDirs.geminiHome;
       const defaultHome = resolve(homedir());
-      const effectiveHome = resolve(env.HOME || env.USERPROFILE || defaultHome);
-      const isCustomHome =
-        parsedDirs.hasExplicitArgs || Boolean(env.ANTIGRAVITY_APP_DATA_DIR?.trim()) || effectiveHome !== defaultHome;
+      const effectiveHome = resolve(agyHome(env));
+      const isCustomHome = agyUsesFileStore(env, parsedDirs) || relative(defaultHome, effectiveHome) !== "";
 
       const hasApiKey = Boolean(env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim());
       const explicitApiKey = env[AGY_API_KEY_MODE_ENV] === "1" && hasApiKey;
@@ -2548,6 +2542,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         const apiKeyAuth = usesApiKey;
         const account: AccountSummary = {
           id: "agy-account",
+          stableIdentity: false,
           provider: "google",
           source: apiKeyAuth ? "host_env" : "native_store",
           authKind: apiKeyAuth ? "api_key" : "subscription_oauth",

@@ -1,11 +1,12 @@
 // Contract between the Host and Agent adapters (packages/agents & packages/engine).
 // See docs/en/architecture/agent-integration.md and native-capabilities.md.
 import { z } from "zod";
-import { type AccountSummary, ExecutorAuthInfo, type RateLimitSummary } from "./accounts.ts";
+import { type AccountSummary, ExecutorAuthInfo, RateLimitNotice, type RateLimitSummary } from "./accounts.ts";
 import { AgentManifestSummary, InstallProvenance, NativeEnvironmentInfo } from "./agent-manifest.ts";
 import { AgentSoftwareStatus } from "./agent-software.ts";
 import { ApprovalRiskView } from "./approval.ts";
 import { TurnOrigin } from "./auto-resume.ts";
+import type { ComputerLivePlanRequest } from "./computer.ts";
 import { LibraryAdoption, type LibraryLaunch } from "./library.ts";
 import {
   ExecutorId,
@@ -156,6 +157,20 @@ export type AgentCapabilities = z.infer<typeof AgentCapabilities>;
 
 export const ExecutorInfo = z.object({
   accountRoutingVersion: z.number().int().positive().optional(),
+  /** Operation-level guarantees. Absence means only the legacy account contract is available. */
+  accountLifecycle: z
+    .object({
+      carriedCreate: z.boolean().optional(),
+      pooledReadiness: z.boolean().optional(),
+      reviewedBindings: z.boolean().optional(),
+      bindingLaunch: z.boolean().optional(),
+      targetedLogin: z.boolean().optional(),
+      loginReceipt: z.boolean().optional(),
+      memberProbe: z.boolean().optional(),
+      poolModelPreview: z.boolean().optional(),
+      poolCreateReceipt: z.boolean().optional(),
+    })
+    .optional(),
   id: ExecutorId,
   name: z.string(),
   kind: z.enum(["builtin", "external"]),
@@ -550,15 +565,25 @@ export const NativeSessionSummary = z.object({
 export type NativeSessionSummary = z.infer<typeof NativeSessionSummary>;
 
 export const NativeHistoryToolSummary = z.object({
+  /** Native call ID as emitted by tool.started. Never synthesize this from a title or position. */
+  callId: z.string().min(1).optional(),
   toolKind: ToolKind.optional(),
   title: z.string(),
-  status: z.enum(["completed", "failed", "unknown"]).default("completed"),
+  status: z.enum(["completed", "failed", "unknown"]).default("unknown"),
   files: z.array(z.string()).default([]),
   outputPreview: z.string().nullable().optional(),
 });
 export type NativeHistoryToolSummary = z.infer<typeof NativeHistoryToolSummary>;
 
 export const NativeHistoryTurn = z.object({
+  /** Match the anchors emitted by the live session, including earlier Claude assistant frames in the same turn. */
+  nativeTurnId: z.string().min(1).optional(),
+  nativeTurnAnchors: z.array(z.string().min(1)).optional(),
+  nativeEntryId: z.string().min(1).optional(),
+  /** Distinct user messages in delivery order when a turn includes in-flight corrections. */
+  userInputs: z.array(z.string()).min(1).optional(),
+  /** Explicit native outcome from a complete read. Older display-only status values cannot settle a turn. */
+  nativeTerminal: z.enum(["completed", "interrupted", "failed"]).optional(),
   runtimeModel: RuntimeModel.optional(),
   turnIndex: z.number().int().positive().optional(),
   userText: z.string(),
@@ -747,6 +772,10 @@ export const AgentEvent = z.discriminatedUnion("type", [
   /** Non-fatal live warning, info notice, or transient retry progress reported by an Agent. */
   z.object({
     type: z.literal("status.notice"),
+    /** Only a structured rejection is blocking. Legacy notices and forecasts remain display-only. */
+    rateLimitStatus: RateLimitNotice.shape.rateLimitStatus.optional(),
+    usedPercent: RateLimitNotice.shape.usedPercent,
+    rateLimitType: RateLimitNotice.shape.rateLimitType,
     level: z.enum(["info", "warning", "retry"]),
     title: z.string().nullable().optional(),
     message: z.string(),
@@ -830,8 +859,40 @@ export function supportsLiveObservations(
 export interface AgentLiveObservation {
   /** Prioritize action outcomes over motion without overtaking operator instructions. */
   hasActionResult?: boolean;
+  /** Changed protected pixels captured after dispatch, before the input receipt. */
+  duringInput?: boolean;
+  /** One-based input within a bound native plan. Never derived from model text. */
+  planInput?: number;
+  /** The plan's read-only wait explicitly requested this enabled view. */
+  controlReady?: true;
   text: string;
   image: { data: string; mimeType: "image/jpeg" | "image/png" | "image/webp" };
+}
+
+/** In-memory for one protected operator turn. Streaming is observation-only.
+ * The approved native tool submits its final steps through the normal CLI. */
+export interface AgentLivePlan {
+  sessionId: string;
+  request: Omit<ComputerLivePlanRequest, "steps">;
+  inputSchema: Record<string, unknown>;
+  /** Binds a native, movement-only locator to the initial background window image. */
+  pointingImageDigest?: string;
+  /** Ordered unique button names already present in the protected request.
+   * Indices permit a read-only lookup only. A native tool must agree exactly. */
+  upcomingPoints?: { viewDigest: string; indices: number[] };
+  /** The projected controls in this protected request. A zero-based index
+   * identifies an explicit wait. Without one, only the approved native
+   * plan can select a disabled target for a parallel read-only lookup.
+   * firstIndex also binds a complete default-duration click, wait, click
+   * instruction. Only a matching approved pair may expand to those steps. */
+  upcomingWait?: { viewDigest: string; index?: number; firstIndex?: number };
+  prepare(signal: AbortSignal): {
+    push(delta: string): void;
+    /** A bounded hint may wake the matching read-only wait. No input authority. */
+    prepared?(frameSeq: number, afterInput: number): void;
+    /** The native tool returned both the in-flight view and the final receipt. */
+    observed(): void;
+  };
 }
 
 /** Implemented by each adapter in packages/agents and packages/engine. */
@@ -842,11 +903,24 @@ export interface AgentSession {
   /** Native session reference, known once the Agent has created or resumed it. */
   nativeRef(): NativeRef | null;
   /** Start a turn. Resolves once the Agent accepted the input; output arrives on events(). */
-  send(input: TurnInput): Promise<void>;
+  send(
+    input: TurnInput,
+    plan?: AgentLivePlan,
+    /** One in-memory receipt for an already committed operator action in Pi or Codex. */
+    openingReceipt?: () => Promise<AgentLiveObservation | undefined>,
+  ): Promise<void>;
   /** Live steering needs a matching turn.steerEcho before automated input can resume. */
   readonly expectsSteerEcho?: boolean;
   /** Inject input into the running turn (only when capabilities.steer). */
-  steer?(input: TurnInput, options?: { inputItemId: string }): Promise<void>;
+  steer?(
+    input: TurnInput,
+    options?: {
+      inputItemId: string;
+      /** Only signal a definitive refusal because the native turn ended.
+       * The promise must still reject. Timeouts and lost replies never qualify. */
+      onTurnUnavailable?: () => void;
+    },
+  ): Promise<void>;
   cancel(): Promise<void>;
   answer(requestId: string, answer: RequestAnswer): Promise<void>;
   /** Update permission mode on this session. Return false if applying it requires a native resume. */
@@ -916,6 +990,8 @@ export interface AgentProtocolLoginHandle {
 export type EnvRecord = Record<string, string | undefined>;
 
 export interface AgentAuthHooks {
+  /** The isolated native probe can identify the active principal independently of imported metadata. */
+  canVerifyProfileIdentity?: boolean;
   pinAccount?(target: {
     accountId: string;
     provider?: string | undefined;
@@ -936,12 +1012,14 @@ export interface AgentAuthHooks {
     env: EnvRecord;
     extraArgs?: string[];
   }): Promise<void>;
+  /** Return account_changed only when the native logout was never dispatched. */
   logout?(params: {
     provider?: string | null;
     accountId?: string | null;
+    expectedAccount?: AccountSummary;
     env: EnvRecord;
     extraArgs?: string[];
-  }): Promise<void>;
+  }): Promise<void | "account_changed">;
   readRateLimits?(
     env: EnvRecord,
     extraArgs?: string[],

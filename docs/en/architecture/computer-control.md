@@ -115,6 +115,8 @@ Mobile (`390×844` Phone, `820×1180` Tablet, and touch Web) uses `<GestureCurso
 
 ## Dual-mode architecture: Background vs. Live Co-Presence
 
+See [Live execution and benchmarks](../engineering/computer-live-performance.md) for speech revisions, streaming plans, concurrent inference and measurement boundaries.
+
 Ramulus Computer separates unattended desktop automation from real-time human co-presence through two explicit session modes under one Host authority:
 
 | Dimension | Background (`ramulus-computer`, default) | Live Co-Presence (`ramulus-computer-live`, opt-in) |

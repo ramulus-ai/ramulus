@@ -368,9 +368,15 @@
   --stage-rim: color-mix(in srgb, #ffffff calc(var(--stage-tl-curve) * 65%), transparent);
   --window-fill: linear-gradient(var(--glass-chrome), var(--glass-chrome)), var(--wallpaper);
   --stage-fill: color-mix(in srgb, var(--surface) var(--stage-opacity), transparent);
-  /* WebGL paints default-background cells with SGR attributes (dim, italic,
-     underline) as opaque rectangles. Use one solid color for the whole grid. */
+  /* Keep an opaque reference for xterm contrast, inverse video and WebGL. */
   --terminal-fill: var(--surface);
+  /* The stage already applies the transparency curve. Use the same tint
+     over a solid surface at zero and over the stage as it shows through. */
+  --terminal-glass: color-mix(
+    in srgb,
+    var(--terminal-fill) var(--reading-floor, 20%),
+    var(--terminal-base, var(--surface))
+  );
   /* Harmonious editorial OKLCH palette for context-window composition bars (ContextRing & ContextInspector). */
   --ctx-seg-instructions: color-mix(in oklab, var(--brand-accent) 76%, var(--surface));
   --ctx-seg-conversation: color-mix(in oklab, oklch(0.63 0.082 248) 86%, var(--surface));
@@ -1040,6 +1046,14 @@ html[data-native-translucency][data-appearance="dark"] {
   --glass-opacity: calc(100% - var(--tl-curve) * 84%);
   --stage-opacity: calc(100% - var(--stage-tl-curve) * 70%);
   --stage-border: color-mix(in oklab, #ffffff calc(8.5% + var(--stage-tl-curve) * 3.5%), transparent);
+}
+/* Use the stationary reading surface beneath the terminal, including
+   when the frame has no wallpaper. Keep the RGB stable across zero. */
+:root:is([data-native-translucency], [data-backdrop-active="true"], [data-backdrop="none"]):not(
+  [data-stage-glass="off"]
+) {
+  --terminal-fill: var(--inset);
+  --terminal-base: transparent;
 }
 /* Inline messages and editors share the reading tint. Only their backgrounds
    fade. Keep enough pigment for colored bubbles and a stronger base over photos. */
@@ -2984,16 +2998,21 @@ select.input.sm {
   }
 }
 
-/* Move a fixed mask across the label. The equal, opposite translation keeps
-   the highlighted glyphs in place, including the ellipsis on long commands. */
-.shine > [data-label] {
-  display: none;
+/* Keep one stationary text layer through theme pauses and visibility changes.
+   Counter-translating a second set of glyphs requires frame-perfect alignment. */
+@keyframes activity-pulse {
+  0%,
+  100% {
+    opacity: 0.74;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 @media (prefers-reduced-motion: no-preference) and (not (forced-colors: active)) and (
     not (prefers-reduced-transparency: reduce)
   ) {
   .shine {
-    position: relative;
     display: block;
     width: fit-content;
     max-width: 100%;
@@ -3001,26 +3020,8 @@ select.input.sm {
     text-overflow: ellipsis;
     white-space: nowrap;
     contain: style paint;
-    color: var(--secondary);
-  }
-  .shine > [data-label] {
-    display: block;
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    user-select: none;
-    /* Keep duplicate glyphs outside the clip while the highlight is disabled. */
-    transform: translateX(-100%);
-    mask-image: linear-gradient(105deg, transparent 15%, black 46% 54%, transparent 85%);
-    animation: var(--live-animation, shimmer calc(2 * var(--motion-activity)) linear infinite);
-  }
-  .shine > [data-label]::before {
-    content: attr(data-label);
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
     color: color-mix(in oklab, var(--text) 80%, var(--status-running));
-    animation: var(--live-animation, shimmer calc(2 * var(--motion-activity)) linear infinite reverse);
+    animation: var(--live-animation, activity-pulse calc(2 * var(--motion-activity)) ease-in-out infinite);
   }
 }
 

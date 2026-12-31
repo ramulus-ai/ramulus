@@ -1,6 +1,7 @@
 import {
   type Agent,
   accountBindingPreview,
+  type ExecutorBindingTarget,
   type ExecutorInfo,
   type HostPolicyProvider,
   isAllBuiltinSkillsEnabled,
@@ -17,9 +18,15 @@ import type { LibraryCatalogService } from "../library/catalog.ts";
 import type { CommandStore } from "../ports.ts";
 import type { DispatchCommand, DispatchWork } from "../scheduling/ports.ts";
 import type { AgentAccessService, AgentPrincipal } from "./access.ts";
-import { buildCarriedContextBundle, estimateTokens, extractPreviewLines } from "./context-bundle.ts";
+import { admitAccount, assertSwitchAllowed } from "./account-handoff.ts";
+import { conversationLease, poolLeaseReview, previewTarget } from "./account-target.ts";
 import { collectWorkspaceEnvContext } from "./env-context.ts";
-import { readComposerMemory, resolveExecutionWithRouting, resolveSuitePreview } from "./execution-defaults.ts";
+import {
+  readComposerMemory,
+  resolveAuthOverride,
+  resolveExecutionWithRouting,
+  resolveSuitePreview,
+} from "./execution-defaults.ts";
 import type { Executors } from "./executors.ts";
 import { launchPermission } from "./launch-permission.ts";
 import { findEffectiveBinding } from "./library-account.ts";
@@ -51,6 +58,27 @@ export function assertExecutorReady(info: ExecutorInfo): void {
   }
 }
 
+function sameTarget(a: ExecutorBindingTarget, b: ExecutorBindingTarget | undefined): boolean {
+  switch (a.kind) {
+    case "isolated_profile":
+      return b?.kind === a.kind && a.profileId === b.profileId;
+    case "host_credential":
+      return b?.kind === a.kind && a.credentialId === b.credentialId;
+    case "account_pool":
+      return b?.kind === a.kind && a.poolId === b.poolId;
+    case "native_account":
+      return (
+        b?.kind === a.kind &&
+        a.accountId === b.accountId &&
+        a.provider === b.provider &&
+        (a.organizationId ?? null) === (b.organizationId ?? null) &&
+        (a.workspaceAccountId ?? null) === (b.workspaceAccountId ?? null)
+      );
+    case "native_default":
+      return !b || b.kind === a.kind;
+  }
+}
+
 /** Validate the concrete launch target both at submission and at dispatch. */
 export function prepareWork({ repo, executors, runtime }: DispatchContext, command: DispatchCommand): DispatchWork {
   const agent = command.type === "agent.create" ? null : repo.agent(command.agentId);
@@ -65,8 +93,15 @@ export function prepareWork({ repo, executors, runtime }: DispatchContext, comma
 
   const info = executors.info(executor);
   if (!info) throw new CommandError("not_found", "Executor not found");
-  if (command.type === "agent.create" && command.expectedDefault && !command.authBindingOverride) {
-    const current = accountBindingPreview(findEffectiveBinding(repo, workspaceId, executor), {
+  const parent = command.type === "agent.create" && command.parentId ? repo.agent(command.parentId) : null;
+  const override =
+    command.type === "agent.create"
+      ? resolveAuthOverride(executor, command.authBindingOverride, parent)
+      : agent?.authBindingOverride;
+  if (agent) assertSwitchAllowed({ repo, executors, runtime }, agent);
+  if (command.type === "agent.create" && command.expectedDefault) {
+    const binding = findEffectiveBinding(repo, workspaceId, executor);
+    const current = accountBindingPreview(binding, {
       profile: (id) => repo.agentProfile(id),
       credential: (id) => repo.vaultCredential(id),
       pool: (id) => repo.accountPool(id),
@@ -74,6 +109,7 @@ export function prepareWork({ repo, executors, runtime }: DispatchContext, comma
     });
     const expected = command.expectedDefault;
     if (
+      (override && !sameTarget(override, binding?.target)) ||
       expected.bindingId !== current.bindingId ||
       expected.updatedAt !== current.updatedAt ||
       expected.targetRevision !== current.targetRevision ||
@@ -81,44 +117,59 @@ export function prepareWork({ repo, executors, runtime }: DispatchContext, comma
     )
       throw new CommandError("account_changed", "The default account changed. Review it before sending.");
   }
-  // A profile signs in independently of the native CLI. Only relax the native
-  // login check for the verified identity that will actually launch this work.
-  const parent = command.type === "agent.create" && command.parentId ? repo.agent(command.parentId) : null;
-  const override =
-    command.type === "agent.create"
-      ? command.authBindingOverride !== undefined
-        ? command.authBindingOverride
-        : parent?.executor === executor
-          ? parent.authBindingOverride
-          : null
-      : agent?.authBindingOverride;
-  const target =
-    override ??
-    (info.readiness.status === "needs-login" ? findEffectiveBinding(repo, workspaceId, executor)?.target : null);
-  const profile = target?.kind === "isolated_profile" ? repo.agentProfile(target.profileId) : null;
-  // Accepting the first message replaces the draft with a conversation. Check
-  // the reviewed target before committing that receipt, even for an unversioned record.
-  const reviewed = command.type === "agent.create" ? command.authBindingOverride : null;
-  if (reviewed && "expectedRevision" in reviewed && reviewed.expectedRevision !== undefined) {
+  if (command.type === "agent.create" && command.carriedContextConsent && !command.carriedContext)
+    throw new CommandError("invalid", "The review is only valid for a carried first message.");
+  if (override && "expectedRevision" in override && override.expectedRevision !== undefined) {
     const record =
-      reviewed.kind === "account_pool"
-        ? repo.accountPool(reviewed.poolId)
-        : reviewed.kind === "host_credential"
-          ? repo.vaultCredential(reviewed.credentialId)
-          : profile;
+      override.kind === "account_pool"
+        ? repo.accountPool(override.poolId)
+        : override.kind === "host_credential"
+          ? repo.vaultCredential(override.credentialId)
+          : repo.agentProfile(override.profileId);
     if (
       !record ||
       ("executor" in record && record.executor !== executor) ||
-      (record.configRevision ?? null) !== reviewed.expectedRevision
+      (record.configRevision ?? null) !== override.expectedRevision
     ) {
       throw new CommandError("account_changed", "The selected account changed. Review it before sending.");
     }
   }
-  if (target?.kind === "isolated_profile" && (!profile || profile.executor !== executor)) {
-    throw new CommandError("not_found", "Isolated account profile not found");
+  // Only a verified independent login can satisfy a missing shared login. Never
+  // advance a pool cursor, issue credentials or open a session during preview.
+  const selected = override ?? findEffectiveBinding(repo, workspaceId, executor)?.target;
+  if (selected?.kind === "account_pool" && agent) {
+    const lease = conversationLease(agent, selected.poolId);
+    const review =
+      lease &&
+      poolLeaseReview(repo, repo.accountPool(selected.poolId), lease, {
+        workspaceId,
+        projectId: workspace.projectId,
+      });
+    if (review)
+      throw new CommandError("account_changed", review.message, { poolId: selected.poolId, reasons: review.reason });
   }
-  const status = profile?.lastAccountSummary?.status;
-  if (info.readiness.status !== "needs-login" || (status !== "active" && status !== "available")) {
+  if (
+    info.readiness.status === "needs-login" ||
+    selected?.kind === "isolated_profile" ||
+    selected?.kind === "native_account"
+  ) {
+    previewTarget(
+      repo,
+      info,
+      {
+        executor,
+        workspaceId,
+        authBindingOverride: override,
+        poolLease: agent?.poolLease,
+        model:
+          command.type === "agent.create"
+            ? (command.model ?? (parent?.executor === executor ? parent.model : null))
+            : (agent?.model ?? null),
+      },
+      Date.now(),
+      agent ? { runtime, agent } : undefined,
+    );
+  } else {
     assertExecutorReady(info);
   }
   if (command.type === "agent.goal") runtime.assertGoalAvailable(command);
@@ -313,6 +364,7 @@ export function dispatchWork(
     createdAt: now,
     updatedAt: now,
   };
+  const { accountAdmission, bundle } = admitAccount(ctx, agent, command, now, callerPrincipal, turnMeta);
   repo.saveAgent(agent);
 
   const resolvedRosterSummary = suite
@@ -364,6 +416,7 @@ export function dispatchWork(
     ...(agent.graphLaunchMode ? { graphLaunchMode: agent.graphLaunchMode } : {}),
     ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
     activeInstructionSetId: settings.activeInstructionSetId,
+    instructionSets: settings.instructionSets,
     resolveRevision: (entryId, rev) => repo.libraryEntryRevision(entryId, rev),
     ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
     builtinSkillsPolicy: effectiveBuiltinSkills,
@@ -372,35 +425,7 @@ export function dispatchWork(
   });
   repo.saveLibraryAdoption(agent.id, resolved.adoption);
 
-  if (command.carriedContext) {
-    const srcAgent = repo.agent(command.carriedContext.sourceAgentId);
-    if (!srcAgent) throw new CommandError("not_found", "Source Agent not found");
-    const srcWs = repo.workspace(srcAgent.workspaceId);
-    if (!srcWs) throw new CommandError("not_found", "Source Agent workspace not found");
-    const sameModelTarget =
-      agent.executor === srcAgent.executor && (agent.model === null || agent.model === srcAgent.model);
-    const targetContextWindow = sameModelTarget
-      ? (srcAgent.lastContextUsage?.contextWindow ?? srcAgent.usage?.contextWindow ?? null)
-      : null;
-    let bundle = buildCarriedContextBundle({
-      agent: srcAgent,
-      workspace: srcWs,
-      turns: repo.turns(srcAgent.id),
-      items: runtime.items(srcAgent.id),
-      upToTurnId: command.carriedContext.upToTurnId ?? null,
-      preset: command.carriedContext.preset ?? "standard",
-      targetContextWindow,
-      now,
-    });
-    if (command.carriedContext.markdownOverride != null) {
-      const md = command.carriedContext.markdownOverride;
-      bundle = {
-        ...bundle,
-        markdown: md,
-        estimatedTokens: estimateTokens(md),
-        previewLines: extractPreviewLines(md),
-      };
-    }
+  if (bundle) {
     const turn0Id = newId("t");
     repo.saveTurn({
       id: turn0Id,
@@ -425,6 +450,7 @@ export function dispatchWork(
     });
   }
 
+  const meta = { ...turnMeta, accountAdmission };
   const turn = runtime.startTurn(
     agent.id,
     {
@@ -432,9 +458,7 @@ export function dispatchWork(
       mentions: command.mentions,
       ...(command.attachments?.length ? { attachments: command.attachments } : {}),
     },
-    initialGoal
-      ? { ...turnMeta, initialGoal: { action: { kind: "set", objective: initialGoal }, nativeId: null } }
-      : turnMeta,
+    initialGoal ? { ...meta, initialGoal: { action: { kind: "set", objective: initialGoal }, nativeId: null } } : meta,
   );
   return { agentId: agent.id, turnId: turn.id };
 }

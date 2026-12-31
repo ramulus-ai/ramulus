@@ -179,7 +179,6 @@ export function renderSkillMarkdown(skill: LibrarySkill): string {
 }
 
 function rewriteSkillFrontmatterName(rawSkillMd: string, newName: string): string {
-  const parsed = parseFrontmatter(rawSkillMd);
   if (!rawSkillMd.startsWith("---")) {
     return `---\nname: ${newName}\n---\n\n${rawSkillMd.trim()}\n`;
   }
@@ -197,7 +196,6 @@ function rewriteSkillFrontmatterName(rawSkillMd: string, newName: string): strin
     return line;
   });
   if (!replaced) nextLines.unshift(`name: ${newName}`);
-  void parsed;
   return `---\n${nextLines.join("\n")}\n---\n\n${body}`;
 }
 
@@ -216,14 +214,12 @@ export function copySkillDirFiltered(
   let fileCount = 0;
   let totalBytes = 0;
 
+  const ancestors = new Set<string>();
   const copyWalk = (curSrc: string, curDst: string) => {
+    if (ancestors.has(curSrc) || ancestors.size > 24) throw new Error("Recursive or excessively deep Skill directory");
+    ancestors.add(curSrc);
     mkdirSync(curDst, { recursive: true });
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(curSrc, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const entries = readdirSync(curSrc, { withFileTypes: true });
     for (const entry of entries) {
       if (shouldIgnoreSkillInstallEntry(entry.name)) continue;
       const srcPath = join(curSrc, entry.name);
@@ -248,7 +244,7 @@ export function copySkillDirFiltered(
           if (fileCount > maxFiles || totalBytes > maxBytes) {
             throw new Error(`Skill directory exceeds size limits (${maxFiles} files / ${maxBytes} bytes)`);
           }
-          writeFileSync(dstPath, readFileSync(targetReal));
+          writeFileSync(dstPath, readFileSync(targetReal), { mode: st.mode & 0o777 });
         }
         continue;
       }
@@ -260,9 +256,10 @@ export function copySkillDirFiltered(
         if (fileCount > maxFiles || totalBytes > maxBytes) {
           throw new Error(`Skill directory exceeds size limits (${maxFiles} files / ${maxBytes} bytes)`);
         }
-        writeFileSync(dstPath, readFileSync(srcPath));
+        writeFileSync(dstPath, readFileSync(srcPath), { mode: lst.mode & 0o777 });
       }
     }
+    ancestors.delete(curSrc);
   };
 
   copyWalk(rootReal, destDir);
@@ -279,8 +276,8 @@ export function walkSkillDirFiles(rootDir: string): SkillFileSummary[] {
     return [];
   }
 
-  const visit = (dir: string) => {
-    if (results.length >= MAX_SKILL_FILES) return;
+  const visit = (dir: string, depth = 0) => {
+    if (depth > 24 || results.length >= MAX_SKILL_FILES) return;
     let entries: Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -292,12 +289,12 @@ export function walkSkillDirFiles(rootDir: string): SkillFileSummary[] {
       const full = join(dir, entry.name);
       let st: ReturnType<typeof statSync>;
       try {
-        st = statSync(full);
+        st = lstatSync(full);
       } catch {
         continue;
       }
       if (st.isDirectory()) {
-        visit(full);
+        visit(full, depth + 1);
       } else if (st.isFile()) {
         const rel = relative(rootReal, full).split(sep).join("/");
         let binary = BINARY_EXTENSIONS.has(extname(full).toLowerCase());
@@ -329,7 +326,7 @@ export function walkSkillDirFiles(rootDir: string): SkillFileSummary[] {
   return results;
 }
 
-export function computeSkillDirDigest(rootDir: string): string {
+export function computeSkillDirDigest(rootDir: string, installedName?: string): string {
   const files = walkSkillDirFiles(rootDir);
   const hash = createHash("sha256");
   for (const f of files) {
@@ -337,7 +334,12 @@ export function computeSkillDirDigest(rootDir: string): string {
     hash.update(f.path);
     hash.update("\0");
     try {
-      hash.update(readFileSync(join(rootDir, f.path)));
+      const data = readFileSync(join(rootDir, f.path));
+      hash.update(
+        installedName && f.path === "SKILL.md"
+          ? rewriteSkillFrontmatterName(data.toString("utf8"), installedName)
+          : data,
+      );
     } catch {
       // skip unreadable file
     }
@@ -415,6 +417,13 @@ export function extractSkillMetadataFromDir(
   };
 }
 
+export interface InstalledSkillDirectory {
+  dirPath: string;
+  hasCode: boolean;
+  assetFiles: string[];
+  dirDigest: string;
+}
+
 export class SkillStoreService {
   readonly #rootDir: string;
 
@@ -463,14 +472,11 @@ export class SkillStoreService {
       this.#requireExistingDirectory(skill);
       const absLinked = resolve(skill.linkedDir);
       if (existsSync(absLinked)) {
-        try {
-          const st = lstatSync(targetDir);
-          if (st.isSymbolicLink() && resolve(dirname(targetDir), readlinkSync(targetDir)) === absLinked) {
+        const st = lstatSync(targetDir, { throwIfNoEntry: false });
+        if (st) {
+          if (st.isSymbolicLink() && resolve(dirname(targetDir), readlinkSync(targetDir)) === absLinked)
             return targetDir;
-          }
-          rmSync(targetDir, { recursive: true, force: true });
-        } catch {
-          // not existing
+          throw new Error("Existing Skill path does not match its linked source");
         }
         symlinkSync(absLinked, targetDir, process.platform === "win32" ? "junction" : "dir");
         return targetDir;
@@ -509,63 +515,60 @@ export class SkillStoreService {
     return { dirPath: targetDir, ...scanned };
   }
 
-  /** Installs a full directory into the Skill store (copied cleanly or symlinked if `link: true`). */
+  /** Keep the previous directory until the synchronous catalog transaction commits. */
   installDirectory(
     name: string,
     srcDir: string,
-    options: { link?: boolean; rewriteName?: string } = {},
-  ): { dirPath: string; hasCode: boolean; assetFiles: string[]; dirDigest: string } {
-    const slug = assertSafeSlug(name);
-    const absSrc = resolve(srcDir);
-    if (!existsSync(absSrc) || !statSync(absSrc).isDirectory()) {
-      throw new Error(`Skill source directory not found: ${srcDir}`);
-    }
+    options: {
+      link?: boolean;
+      rewriteName?: string;
+      validate?: (staging: string) => void;
+      commit?: (installed: InstalledSkillDirectory) => void;
+    } = {},
+  ): InstalledSkillDirectory {
+    const target = this.skillDirPath(name);
+    const source = realpathSync(srcDir);
+    if (!statSync(source).isDirectory() || source === target || source.startsWith(target + sep))
+      throw new Error("Invalid Skill source directory");
     mkdirSync(this.#rootDir, { recursive: true });
-    const targetDir = join(this.#rootDir, slug);
-
-    if (options.link) {
-      try {
-        const st = lstatSync(targetDir);
-        if (st.isSymbolicLink()) unlinkSync(targetDir);
-        else rmSync(targetDir, { recursive: true, force: true });
-      } catch {
-        // does not exist
-      }
-      symlinkSync(absSrc, targetDir, process.platform === "win32" ? "junction" : "dir");
-      const scanned = this.scanAssets(slug);
-      return { dirPath: targetDir, ...scanned, dirDigest: computeSkillDirDigest(targetDir) };
-    }
-
-    const staging = join(this.#rootDir, `.staging-${slug}-${randomUUID()}`);
+    const staging = join(this.#rootDir, `.staging-${randomUUID()}`);
+    const backup = join(this.#rootDir, `.old-${randomUUID()}`);
+    let moved = false;
+    let swapped = false;
     try {
-      copySkillDirFiltered(absSrc, staging);
-      if (options.rewriteName) {
-        const mdPath = join(staging, "SKILL.md");
-        if (existsSync(mdPath)) {
-          const rewritten = rewriteSkillFrontmatterName(readFileSync(mdPath, "utf8"), options.rewriteName);
-          writeFileSync(mdPath, rewritten, "utf8");
+      if (options.link) symlinkSync(source, staging, process.platform === "win32" ? "junction" : "dir");
+      else {
+        copySkillDirFiltered(source, staging);
+        if (options.rewriteName) {
+          const md = join(staging, "SKILL.md");
+          writeFileSync(md, rewriteSkillFrontmatterName(readFileSync(md, "utf8"), options.rewriteName), "utf8");
         }
       }
-      // Atomic swap
-      let backupOld: string | null = null;
-      if (existsSync(targetDir)) {
-        const lst = lstatSync(targetDir);
-        if (lst.isSymbolicLink()) {
-          unlinkSync(targetDir);
-        } else {
-          backupOld = join(this.#rootDir, `.old-${slug}-${randomUUID()}`);
-          renameSync(targetDir, backupOld);
+      if (!statSync(join(staging, "SKILL.md")).isFile()) throw new Error("Missing SKILL.md");
+      options.validate?.(staging);
+      if (lstatSync(target, { throwIfNoEntry: false })) {
+        renameSync(target, backup);
+        moved = true;
+      }
+      renameSync(staging, target);
+      swapped = true;
+      const installed = { dirPath: target, ...this.scanAssets(name), dirDigest: computeSkillDirDigest(target) };
+      options.commit?.(installed);
+      if (moved) {
+        try {
+          rmSync(backup, { recursive: true, force: true });
+        } catch {
+          // The catalog is committed. A retained backup must never roll back the new files.
         }
       }
-      renameSync(staging, targetDir);
-      if (backupOld) rmSync(backupOld, { recursive: true, force: true });
-    } catch (err) {
+      return installed;
+    } catch (error) {
+      if (swapped) renameSync(target, staging);
+      if (moved) renameSync(backup, target);
+      throw error;
+    } finally {
       rmSync(staging, { recursive: true, force: true });
-      throw err;
     }
-
-    const scanned = this.scanAssets(slug);
-    return { dirPath: targetDir, ...scanned, dirDigest: computeSkillDirDigest(targetDir) };
   }
 
   /** Hands over a native skill folder into Ramulus's Skill store (copies safely then removes original). */

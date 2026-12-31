@@ -1,4 +1,10 @@
-import { type StudioPictureWindow, type StudioTimeline, studioCoverPoints, studioPictureTimeline } from "@ramulus/core";
+import {
+  type StudioPictureWindow,
+  type StudioTimeline,
+  studioCoverPoints,
+  studioPictureTimeline,
+  studioTimelineEdit,
+} from "@ramulus/core";
 import { useEffect, useMemo, useState } from "react";
 import { useShell } from "../shell/context.ts";
 
@@ -14,11 +20,13 @@ export function usePictureWindows(
   timeline: StudioTimeline,
   supported: boolean,
   editing: boolean,
+  audition?: { timeline: StudioTimeline; origins: ReadonlyMap<string, string> },
 ) {
   const { host } = useShell();
+  const source = audition?.timeline ?? timeline;
   const points = useMemo(() => {
     if (!takeId) return "";
-    const times = new Set(studioCoverPoints(timeline, takeId));
+    const times = new Set(studioCoverPoints(source, takeId));
     // A trim or split can land inside a picture whose presentation timestamp
     // precedes the clip. Only trust that picture after the Host verifies its
     // duration. Keep cover boundaries first within the pictureWindows limit.
@@ -29,7 +37,7 @@ export function usePictureWindows(
       }
     }
     return [...times].sort((a, b) => a - b).join(",");
-  }, [timeline, takeId, supported]);
+  }, [timeline, source, takeId, supported]);
   const request = useMemo(
     () =>
       !points || !takeId
@@ -57,7 +65,15 @@ export function usePictureWindows(
           if (
             !windows ||
             windows.length !== input.points.length ||
-            windows.some((w, i) => w.ms !== input.points[i] || w.before > w.ms || w.after < w.ms)
+            windows.some(
+              (w, i) =>
+                w.ms !== input.points[i] ||
+                !Number.isFinite(w.before) ||
+                !Number.isFinite(w.after) ||
+                w.before < 0 ||
+                w.before > w.ms ||
+                w.after < w.ms,
+            )
           )
             throw Error("studio_invalid_media");
           if (!ac.signal.aborted) setResult({ request, windows });
@@ -75,11 +91,16 @@ export function usePictureWindows(
   const playback = useMemo(() => {
     if (!request) return timeline;
     try {
-      return studioPictureTimeline(timeline, request.takeId, windows ?? []);
+      const protectedSource = studioPictureTimeline(source, request.takeId, windows ?? []);
+      if (!audition) return protectedSource;
+      // A single held picture can straddle the removed word. Expand before
+      // cutting, then project that protection onto both surviving pieces.
+      const { effects } = studioTimelineEdit(protectedSource, timeline.clips, audition.origins);
+      return { ...timeline, effects };
     } catch {
       return undefined;
     }
-  }, [timeline, request, windows]);
+  }, [timeline, source, audition, request, windows]);
   return {
     playback,
     windows,

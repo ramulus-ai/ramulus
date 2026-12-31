@@ -61,6 +61,8 @@ import { LibraryCatalogService } from "../library/catalog.ts";
 import type { CommandStore } from "../ports.ts";
 import type { WorktreeService } from "../worktree.ts";
 import type { AgentAccessService, AgentPrincipal } from "./access.ts";
+import { type AccountAdmission, assertHandoffTarget, handoffAdmission } from "./account-handoff.ts";
+import { previewTarget } from "./account-target.ts";
 import { buildCarriedContextBundle, extractPreviewLines } from "./context-bundle.ts";
 import { buildAgentContextDetail } from "./context-detail.ts";
 import { collectWorkspaceEnvContext } from "./env-context.ts";
@@ -234,6 +236,7 @@ export interface OrchestrationServiceOptions {
     text: string,
     authorityId: string | null,
     origin?: "orchestration",
+    accountAdmission?: AccountAdmission,
   ) => Record<string, string>;
   wakeCompanion?: (companionId: string, promptText: string) => void;
   policyProvider?: HostPolicyProvider | undefined;
@@ -600,10 +603,12 @@ export class OrchestrationService {
         nextExecutor = policy.fallbackExecutor;
         switchedExecutor = true;
       } else {
-        const execInfo = this.executors.info(policy.fallbackExecutor);
-        if (execInfo && (execInfo.readiness.status === "ready" || execInfo.readiness.status === "partial")) {
+        try {
+          this.previewAssignment(asgn, policy.fallbackExecutor, null);
           nextExecutor = policy.fallbackExecutor;
           switchedExecutor = true;
+        } catch (error) {
+          if (!(error instanceof CommandError)) throw error;
         }
       }
     }
@@ -1054,6 +1059,25 @@ export class OrchestrationService {
     }
   }
 
+  private previewAssignment(assignment: Assignment, executor: string, model: string | null) {
+    const info = this.executors.info(executor);
+    if (!info) throw new CommandError("not_found", `Executor ${executor} not found`);
+    const parent = assignment.fromAgent.agentId !== "operator" ? this.repo.agent(assignment.fromAgent.agentId) : null;
+    const inheritedAuthBinding = parent?.executor === executor ? parent.authBindingOverride : undefined;
+    previewTarget(
+      this.repo,
+      info,
+      {
+        executor,
+        workspaceId: assignment.targetWorkspaceId,
+        authBindingOverride: inheritedAuthBinding,
+        model,
+      },
+      this.now(),
+    );
+    return { info, inheritedAuthBinding, fromAgent: parent };
+  }
+
   /** Dispatches a single local Assignment (creates target Agent, adoption, first turn). */
   private launchLocalAssignment(
     assignment: Assignment,
@@ -1065,22 +1089,16 @@ export class OrchestrationService {
     if (ws.archived) throw new CommandError("archived", "Delegation target workspace is archived");
     if (ws.unavailable) throw new CommandError("workspace_unavailable", ws.unavailable);
 
-    const info = this.executors.info(assignment.executor);
-    if (!info || (info.readiness.status !== "ready" && info.readiness.status !== "partial")) {
-      throw new CommandError("executor_not_ready", `Executor ${assignment.executor} is currently unavailable`);
-    }
-
+    const { info, inheritedAuthBinding, fromAgent } = this.previewAssignment(
+      assignment,
+      assignment.executor,
+      assignment.model,
+    );
     const suite = this.resolveSuite(assignment.suiteName);
     this.checkWorkspaceWriter(assignment, suite);
     const now = this.now();
-    const fromAgent =
-      assignment.fromAgent.agentId !== "operator" ? this.repo.agent(assignment.fromAgent.agentId) : null;
     const sameWsParent =
       assignment.scope === "same-workspace" && fromAgent?.workspaceId === ws.id ? assignment.fromAgent.agentId : null;
-    const inheritedAuthBinding =
-      fromAgent && fromAgent.executor === assignment.executor && fromAgent.authBindingOverride !== undefined
-        ? fromAgent.authBindingOverride
-        : undefined;
     const profile = assignment.profile ? this.libraryCatalog.getProfile(assignment.profile, suite?.name ?? null) : null;
     const childPermissionMode: Agent["permissionMode"] =
       profile?.access === "read-only" ? "read-only" : (assignment.permissionMode ?? "auto");
@@ -1166,6 +1184,7 @@ export class OrchestrationService {
       profileName: assignment.profile,
       ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
       activeInstructionSetId: settings.activeInstructionSetId,
+      instructionSets: settings.instructionSets,
       resolveRevision: (entryId, rev) => this.repo.libraryEntryRevision(entryId, rev),
       ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
       builtinSkillsPolicy: inheritedBuiltinSkills,
@@ -2418,11 +2437,7 @@ export class OrchestrationService {
     const hasExecutorChange = cmd.executor !== undefined && cmd.executor !== asgn.executor;
     const nextExecutor = cmd.executor ?? asgn.executor;
     if (hasExecutorChange && asgn.targetHostId === this.hostId) {
-      const execInfo = this.executors.info(nextExecutor);
-      if (!execInfo) throw new CommandError("not_found", `Executor ${nextExecutor} not found`);
-      if (execInfo.readiness.status !== "ready" && execInfo.readiness.status !== "partial") {
-        throw new CommandError("executor_unavailable", `${execInfo.name} is not ready (${execInfo.readiness.status})`);
-      }
+      this.previewAssignment(asgn, nextExecutor, cmd.model ?? null);
     }
     const nextModel =
       cmd.model !== undefined
@@ -2541,14 +2556,7 @@ export class OrchestrationService {
       const hasExecutorOverride = cmd.executor !== undefined && cmd.executor !== base.executor;
       const nextExecutor = cmd.executor ?? base.executor;
       if (hasExecutorOverride && base.targetHostId === this.hostId) {
-        const execInfo = this.executors.info(nextExecutor);
-        if (!execInfo) throw new CommandError("not_found", `Executor ${nextExecutor} not found`);
-        if (execInfo.readiness.status !== "ready" && execInfo.readiness.status !== "partial") {
-          throw new CommandError(
-            "executor_unavailable",
-            `${execInfo.name} is not ready (${execInfo.readiness.status})`,
-          );
-        }
+        this.previewAssignment(base, nextExecutor, cmd.model ?? null);
       }
       const nextModel =
         cmd.model !== undefined
@@ -3067,21 +3075,24 @@ export class OrchestrationService {
         latest.toAgent?.agentId !== toAgent.agentId
       )
         return;
-      const origin = this.repo.assignmentCompanionOrigin(latest);
+      const origin =
+        toAgent.hostId === this.hostId
+          ? this.repo.assignmentCompanionOrigin(latest)
+          : this.agentAccess.remoteCompanionOrigin(latest);
       if (!origin || (latest.fromCompanionId && latest.fromCompanionId !== origin.companionId)) return;
-      const source = this.repo.companionTurn(origin.turnId);
-      const pet = this.repo.companion(origin.companionId);
-      if (
-        !pet ||
-        pet.status !== "active" ||
-        source?.companionId !== pet.companionId ||
-        source.sourceKind === "internal_wake" ||
-        source.untrustedSource ||
-        source.grantCap === "readonly_triage"
-      )
-        return;
-      const defaults = this.repo.companionDefaults();
       if (toAgent.hostId === this.hostId) {
+        const source = this.repo.companionTurn(origin.turnId);
+        const pet = this.repo.companion(origin.companionId);
+        if (
+          !pet ||
+          pet.status !== "active" ||
+          source?.companionId !== pet.companionId ||
+          source.sourceKind === "internal_wake" ||
+          source.untrustedSource ||
+          source.grantCap === "readonly_triage"
+        )
+          return;
+        const defaults = this.repo.companionDefaults();
         const child = this.repo.agent(toAgent.agentId);
         const ws = this.repo.workspace(toAgent.workspaceId);
         if (
@@ -3096,25 +3107,6 @@ export class OrchestrationService {
           ) === "none"
         )
           return;
-      } else {
-        const peer = this.repo.peerHost(toAgent.hostId);
-        if (
-          !defaults?.allowCrossHostDelegation ||
-          !peer?.enabled ||
-          peer.dataEpoch !== toAgent.dataEpoch ||
-          peer.paired === false ||
-          peer.expiresAt <= this.now() ||
-          peer.connection === "unauthorized" ||
-          peer.connection === "disabled" ||
-          !peer.capabilities.includes("dispatch")
-        )
-          return;
-        const scope = peer.delegationWorkspaceIds?.length
-          ? peer.delegationWorkspaceIds
-          : peer.scope === "selected_workspaces"
-            ? peer.allowedWorkspaceIds
-            : null;
-        if (scope && !scope.includes(toAgent.workspaceId)) return;
       }
       // Only send references. Report prose and artifacts stay behind the
       // existing scoped report reader, out of the prompt preview and chat.
@@ -3131,7 +3123,7 @@ export class OrchestrationService {
         }),
       ].join("\n");
       try {
-        this.wakeCompanion?.(pet.companionId, prompt);
+        this.wakeCompanion?.(origin.companionId, prompt);
       } catch {
         // The report is already committed. An unavailable Main must not turn
         // its receipt into a failure and cause the child to resubmit.
@@ -3434,11 +3426,37 @@ export class OrchestrationService {
     return { questionId: q.id };
   }
 
+  private accountContext(authorityId: string | null) {
+    return {
+      repo: this.repo,
+      executors: this.executors,
+      runtime: this.runtime,
+      agentAccess: this.agentAccess,
+      canReadWorkspace: this.runtime.handoffVisibility(authorityId),
+    };
+  }
+
   /** Handles `agent.reply` to resolve an open CrossAgentQuestion, unblock assignment, and deliver answer to asking Agent. */
   replyQuestion(cmd: CommandOf<"agent.reply">, repliedBy: string, authorityId: string | null): Record<string, string> {
     const q = this.repo.crossQuestion(cmd.questionId);
     if (!q) throw new CommandError("not_found", "Cross-Agent question not found");
     if (q.status !== "open") throw new CommandError("invalid_state", "Question is already closed or answered");
+    const worker = this.repo.agent(q.fromAgent.agentId);
+    const caller = repliedBy.startsWith("agent:") ? this.agentAccess.principalForAgent(repliedBy.slice(6)) : null;
+    if (repliedBy.startsWith("agent:") && !caller)
+      throw new CommandError("handoff_blocked", "The reply author is unavailable.");
+    const local =
+      worker &&
+      !worker.archived &&
+      !isNativeSubagent(worker) &&
+      q.fromAgent.hostId === this.hostId &&
+      q.fromAgent.dataEpoch === this.dataEpoch &&
+      q.fromAgent.workspaceId === worker.workspaceId;
+    // Check before closing the question or unblocking its assignment. A
+    // supervisor answering for the addressee also contributes a source.
+    const accountProvenance = local
+      ? assertHandoffTarget(this.accountContext(authorityId), q.toAgent.agentId, worker, caller, { questionId: q.id })
+      : undefined;
     const now = this.now();
     const updated: CrossAgentQuestion = {
       ...q,
@@ -3486,16 +3504,7 @@ export class OrchestrationService {
       }
     }
     const result = { questionId: updated.id, status: "answered" };
-    const worker = this.repo.agent(q.fromAgent.agentId);
-    if (
-      !worker ||
-      worker.archived ||
-      isNativeSubagent(worker) ||
-      q.fromAgent.hostId !== this.hostId ||
-      q.fromAgent.dataEpoch !== this.dataEpoch ||
-      q.fromAgent.workspaceId !== worker.workspaceId
-    )
-      return result;
+    if (!local || !accountProvenance) return result;
     const assignment = q.assignmentId ? this.repo.assignment(q.assignmentId) : null;
     if (assignment && (assignment.toAgent?.agentId !== worker.id || assignment.status === "cancelled")) return result;
 
@@ -3510,7 +3519,8 @@ export class OrchestrationService {
           this.repo.openRequests(worker.id).length > 0));
     if (!active && !held) {
       try {
-        return { ...result, ...this.admitMessage(worker.id, text, authorityId) };
+        const admission = handoffAdmission(this.accountContext(authorityId), worker, accountProvenance);
+        return { ...result, ...this.admitMessage(worker.id, text, authorityId, undefined, admission) };
       } catch (error) {
         // The answer is durable even if the executor isn't ready or an old run still owns the slot.
         if (!(error instanceof CommandError)) throw error;
@@ -3521,6 +3531,7 @@ export class OrchestrationService {
       { text, mentions: [] },
       {
         authorityId,
+        accountProvenance,
         preferSteer: true,
         held: held || !active,
         ...(q.blocking ? { replyToQuestionId: q.id } : {}),
@@ -3618,15 +3629,40 @@ export class OrchestrationService {
       if (isNativeSubagent(target)) {
         throw new CommandError("unsupported", "Cannot hand off directly into a native subagent");
       }
+      if (target.workspaceId !== ws.id)
+        throw new CommandError("handoff_blocked", "The handoff destination has changed.");
+      const accountProvenance = assertHandoffTarget(
+        this.accountContext(authorityId),
+        fromAgentId,
+        target,
+        callerPrincipal,
+      );
       if (this.runtime.isActive(target.id)) {
-        const followUpId = this.runtime.enqueue(target.id, { text, mentions: [] }, { authorityId });
+        const followUpId = this.runtime.enqueue(target.id, { text, mentions: [] }, { authorityId, accountProvenance });
         return { agentId: target.id, followUpId, queued: "true" };
       }
-      return this.admitMessage(target.id, text, authorityId);
+      const admission =
+        accountProvenance && handoffAdmission(this.accountContext(authorityId), target, accountProvenance);
+      return this.admitMessage(target.id, text, authorityId, undefined, admission);
     }
     this.assertParentCanSpawn(fromAgent, callerPrincipal);
     const fallbackExecutor =
-      this.executors.list().find((e) => e.readiness.status === "ready" || e.readiness.status === "partial")?.id ?? null;
+      cmd.executor || fromAgent?.executor
+        ? null
+        : (this.executors.list().find((info) => {
+            try {
+              previewTarget(
+                this.repo,
+                info,
+                { executor: info.id, workspaceId: ws.id, model: cmd.model ?? null },
+                this.now(),
+              );
+              return true;
+            } catch (error) {
+              if (!(error instanceof CommandError)) throw error;
+              return false;
+            }
+          })?.id ?? null);
     if (!cmd.executor && !fromAgent?.executor && !fallbackExecutor) {
       throw new CommandError("executor_not_ready", "No available executor");
     }
@@ -3647,13 +3683,19 @@ export class OrchestrationService {
       executors: this.executors,
     });
     const execInfo = this.executors.info(execution.executor);
-    if (!execInfo || (execInfo.readiness.status !== "ready" && execInfo.readiness.status !== "partial")) {
-      throw new CommandError(
-        "executor_unavailable",
-        `${execInfo?.name ?? execution.executor} is not ready (${execInfo?.readiness.status ?? "missing"})`,
-      );
-    }
+    if (!execInfo) throw new CommandError("executor_unavailable", "Handoff executor not found");
     const now = this.now();
+    previewTarget(
+      this.repo,
+      execInfo,
+      {
+        executor: execution.executor,
+        workspaceId: ws.id,
+        authBindingOverride: execution.authBindingOverride,
+        model: execution.model,
+      },
+      now,
+    );
     const rawHandoffPerm: Agent["permissionMode"] =
       targetProfile?.access === "read-only"
         ? "read-only"
@@ -3700,6 +3742,15 @@ export class OrchestrationService {
       createdAt: now,
       updatedAt: now,
     };
+    const accountProvenance = assertHandoffTarget(
+      this.accountContext(authorityId),
+      fromAgentId,
+      agent,
+      callerPrincipal,
+      {
+        fresh: true,
+      },
+    );
     this.repo.saveAgent(agent);
 
     const resolved = resolveAgentAdoption({
@@ -3716,6 +3767,7 @@ export class OrchestrationService {
       suiteName: null,
       profileName: agent.profile ?? null,
       activeInstructionSetId: settings.activeInstructionSetId,
+      instructionSets: settings.instructionSets,
       resolveRevision: (entryId, rev) => this.repo.libraryEntryRevision(entryId, rev),
       ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
       builtinSkillsPolicy: inheritedBuiltinSkills,
@@ -3771,7 +3823,13 @@ export class OrchestrationService {
       }
     }
 
-    const turn = this.runtime.startTurn(agent.id, { text, mentions: [] });
+    const turn = this.runtime.startTurn(
+      agent.id,
+      { text, mentions: [] },
+      accountProvenance
+        ? { accountAdmission: handoffAdmission(this.accountContext(authorityId), agent, accountProvenance, true) }
+        : undefined,
+    );
     return { agentId: agent.id, turnId: turn.id };
   }
 
@@ -4157,12 +4215,19 @@ export class OrchestrationService {
   /** Syncs remote Assignment status from PeerHostManager SSE observer. */
   /** Mirrors a structured `AgentReport` emitted by a remote peer Agent onto its parent Assignment & thread. */
   onRemoteReport(peerHostId: string, remoteReport: AgentReport): void {
-    const matching =
-      this.repo.assignmentForTarget(peerHostId, remoteReport.agentId) ??
-      (remoteReport.assignmentId ? this.repo.assignment(remoteReport.assignmentId) : null);
-    if (!matching || matching.targetHostId !== peerHostId) return;
+    const matching = this.repo.assignmentForTarget(peerHostId, remoteReport.agentId);
+    if (
+      !matching ||
+      matching.status === "cancelled" ||
+      matching.targetHostId !== peerHostId ||
+      matching.toAgent?.dataEpoch !== this.repo.peerHost(peerHostId)?.dataEpoch ||
+      matching.toAgent?.workspaceId !== matching.targetWorkspaceId ||
+      (remoteReport.assignmentId && remoteReport.assignmentId !== matching.id) ||
+      (remoteReport.coordinationId && remoteReport.coordinationId !== matching.coordinationId)
+    )
+      return;
     const mirroredId = `rep-r-${peerHostId.slice(0, 8)}-${remoteReport.id}`;
-    const alreadyExists = Boolean(this.repo.report(mirroredId));
+    if (this.repo.report(mirroredId)) return;
     const mirrored: AgentReport = {
       ...remoteReport,
       id: mirroredId,
@@ -4180,7 +4245,7 @@ export class OrchestrationService {
     const now = this.now();
     this.repo.write(() => {
       this.repo.saveReport(mirrored);
-      if (!alreadyExists && matching.fromAgent.hostId === this.hostId && matching.fromAgent.agentId !== "operator") {
+      if (matching.fromAgent.hostId === this.hostId && matching.fromAgent.agentId !== "operator") {
         this.appendConversationItem(matching.fromAgent.agentId, {
           kind: "agent_report",
           reportId: mirrored.id,
@@ -4209,10 +4274,10 @@ export class OrchestrationService {
         updatedAt: now,
         completedAt: nextStatus === "completed" || nextStatus === "failed" ? (cur.completedAt ?? now) : null,
       };
-      if (!alreadyExists && matching.toAgent?.agentId === mirrored.agentId) this.parentWakes.mark(updated);
+      this.parentWakes.mark(updated);
       this.repo.saveAssignment(updated);
       this.upsertDelegationItem(updated);
-      if (!alreadyExists && matching.toAgent?.hostId === peerHostId) this.notifyCompanion(updated, mirrored);
+      this.notifyCompanion(updated, mirrored);
       if (nextStatus === "completed" || nextStatus === "failed" || nextStatus === "partial") {
         this.clearTimeoutTimer(updated.id);
       }
@@ -4230,7 +4295,12 @@ export class OrchestrationService {
 
   onRemoteAgentState(peerHostId: string, remoteAgentId: string, state: string, attention: string | null): void {
     const matching = this.repo.assignmentForTarget(peerHostId, remoteAgentId);
-    if (!matching || ["completed", "failed", "cancelled"].includes(matching.status)) return;
+    if (
+      !matching ||
+      matching.toAgent?.dataEpoch !== this.repo.peerHost(peerHostId)?.dataEpoch ||
+      ["completed", "failed", "cancelled"].includes(matching.status)
+    )
+      return;
     const nextStatus: Assignment["status"] | null =
       state === "idle" || state === "done"
         ? "completed"

@@ -1,12 +1,15 @@
 // Web/H5 entry: mounts either the same-origin Host Workbench OR the zero-install Remote Relay Workbench
 // when served from a Relay server (`<meta name="ramulus-web-mode" content="remote">`) or opened via `/invite#<payload>`.
 import {
+  cloudLoginKey,
   createCloudClient,
   createHostClient,
   createHostStore,
   inferDirectRouteKind,
+  loadStoredCloudSession,
   saveStoredCloudSession,
   scheduleBackgroundSuspend,
+  withCloudStorageWrite,
 } from "@ramulus/client";
 import { loadCatalog, resolveSavedLocale } from "@ramulus/i18n/runtime";
 import {
@@ -162,7 +165,8 @@ function handleCloudAuthLocationOnBoot(): boolean {
       return true;
     }
     const { pkce, code } = result;
-    const client = createCloudClient();
+    const priorLogin = cloudLoginKey(loadStoredCloudSession());
+    const client = createCloudClient(pkce.controlPlaneUrl ? { controlPlaneUrl: pkce.controlPlaneUrl } : {});
     void client
       .exchangeOAuthCode({
         code,
@@ -170,8 +174,13 @@ function handleCloudAuthLocationOnBoot(): boolean {
         redirectUri: pkce.redirectUri,
         deviceName: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 60) : "Ramulus Web",
       })
-      .then((session) => {
-        saveStoredCloudSession(session);
+      .then(async (session) => {
+        const installed = await withCloudStorageWrite("ramulus.cloud.login", () => {
+          if (priorLogin !== cloudLoginKey(loadStoredCloudSession())) return false;
+          saveStoredCloudSession({ ...session, controlPlaneUrl: client.controlPlaneUrl });
+          return true;
+        });
+        if (!installed) return;
         try {
           sessionStorage.setItem("ramulus.cloud.authSignedIn", "1");
         } catch {

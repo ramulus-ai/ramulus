@@ -42,7 +42,7 @@ export async function readVoiceStatus(
 
   const ctrl = new AbortController();
   const timeout = setTimeout(() => ctrl.abort(), timeoutMs);
-  const read = client
+  const read: Promise<CachedVoiceStatus | null> = client
     .getVoiceStatus(ctrl.signal)
     .then((status) => {
       // Settings or an invalidation may have superseded this probe.
@@ -52,7 +52,10 @@ export async function readVoiceStatus(
       statusCache.set(client, entry);
       return entry;
     })
-    .catch(() => statusCache.get(client) ?? null)
+    .catch(() => {
+      // A failed refresh cannot authorize a destination from an expired status.
+      return inFlightReads.get(client) === read ? null : (statusCache.get(client) ?? null);
+    })
     .finally(() => {
       clearTimeout(timeout);
       if (inFlightReads.get(client) === read) inFlightReads.delete(client);

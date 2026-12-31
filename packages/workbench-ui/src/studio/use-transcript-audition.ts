@@ -1,9 +1,10 @@
-import type { StudioClip, StudioTimeline } from "@ramulus/core";
+import { type StudioClip, type StudioTimeline, studioTimelineV2 } from "@ramulus/core";
 import { useCallback, useEffect, useState } from "react";
 import { createPlayhead, locate, type Playhead, segments } from "./timeline.ts";
 
 export type TranscriptAudition = {
   id: string;
+  clipId: string;
   timeline: StudioTimeline;
   startMs: number;
   endMs: number;
@@ -13,6 +14,7 @@ type Session = {
   base: StudioTimeline;
   selected: StudioClip;
   request: TranscriptAudition;
+  source?: { timeline: StudioTimeline; origins: ReadonlyMap<string, string> };
   spans: ReturnType<typeof segments>["spans"];
   index: number;
   clock: Playhead;
@@ -59,7 +61,16 @@ export function useTranscriptAudition(timeline: StudioTimeline, clip: StudioClip
     if (!at || spans[at.index]?.clip.take !== clip.take) return;
     const clock = createPlayhead();
     clock.seek(at.ms);
-    setSession({ base: timeline, selected: clip, request, spans, index: at.index, clock });
+    const session: Session = { base: timeline, selected: clip, request, spans, index: at.index, clock };
+    if (request.timeline !== timeline) {
+      // One suggestion can split only its own clip. Preserve that identity
+      // even when another occurrence of the same source precedes the edit.
+      const known = new Set(timeline.clips.map((c) => c.id));
+      const origins = new Map<string, string>();
+      for (const c of request.timeline.clips) if (!known.has(c.id)) origins.set(c.id, request.clipId);
+      session.source = { timeline: studioTimelineV2(timeline), origins };
+    }
+    setSession(session);
   };
   const player =
     active && span
@@ -67,7 +78,6 @@ export function useTranscriptAudition(timeline: StudioTimeline, clip: StudioClip
           clip: span.clip,
           index: active.index,
           outputStart: span.start,
-          timeline: active.request.timeline,
           trimTime: undefined,
           clock: active.clock,
           playing: true,
@@ -85,5 +95,16 @@ export function useTranscriptAudition(timeline: StudioTimeline, clip: StudioClip
       : undefined;
   const read =
     active && span ? () => span.start + (active.clock.read(span.clip) - span.clip.startMs) / span.clip.rate : undefined;
-  return { audition, stop, active: active?.request.id, player, read, total: active?.spans.at(-1)?.end };
+  // The editor must resolve picture protection for the audition's cuts.
+  // Never let player overrides replace the resulting playback timeline.
+  return {
+    audition,
+    stop,
+    active: active?.request.id,
+    timeline: active?.request.timeline,
+    source: active?.source,
+    player,
+    read,
+    total: active?.spans.at(-1)?.end,
+  };
 }

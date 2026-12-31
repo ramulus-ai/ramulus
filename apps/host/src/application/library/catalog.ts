@@ -11,6 +11,7 @@ import {
   type ExecutorId,
   estimateTokens,
   type HostCompanionDefaults,
+  instructionSetOrder,
   isBuiltinSkillEnabled,
   type LibraryEntry,
   type LibraryInstruction,
@@ -148,6 +149,7 @@ export function resolveCompanionLibraryAdoption(input: {
     const { resource, revision } = resolveEntryResource(repo, entry, {
       pinnedRevision: explicit?.pinnedRevision ?? 0,
     });
+    if (explicit?.pinnedRevision && revision !== explicit.pinnedRevision) continue;
     if (resource.kind === "instruction") {
       const baseText = resolveInstructionText(resource);
       const addendum = resource.executorAddenda?.[executor]?.trim();
@@ -358,7 +360,7 @@ export class LibraryCatalogService {
                   : "unassigned"
                 : target.pinnedRevision && revision !== target.pinnedRevision
                   ? "missing_pin"
-                  : resource.kind === "instruction" && (resource.setId ?? "default") !== settings.activeInstructionSetId
+                  : resource.kind === "instruction" && !instructionSetOrder(settings, executor).includes(resource)
                     ? "inactive_set"
                     : (resource.kind === "hook" && !libraryNativeHookEvent(executor, resource.event)) ||
                         (resource.kind === "profile" && resource.nativeSubagentEligible === false)
@@ -522,9 +524,10 @@ export class LibraryCatalogService {
       const target = account && !assigned.enabled ? resolveLibraryTarget(entry, workspaceId, executor) : assigned;
       if (!target.enabled) continue;
       const { resource, revision } = resolveEntryResource(this.#repo, entry, target);
+      if (target.pinnedRevision && target.pinnedRevision !== revision) continue;
       const identity = { entryId: entry.id, revision };
       if (resource.kind === "instruction") {
-        if ((resource.setId ?? "default") !== activeSetId) continue;
+        if (!instructionSetOrder(settings, parent).includes(resource)) continue;
         activeInstrs.push({
           entry,
           revision,
@@ -569,7 +572,8 @@ export class LibraryCatalogService {
       }
     }
 
-    activeInstrs.sort((a, b) => a.resource.order - b.resource.order);
+    const order = instructionSetOrder(settings, parent);
+    activeInstrs.sort((a, b) => order.compare(a.resource, b.resource));
     const mergedParts: string[] = [];
     for (const item of activeInstrs) {
       const baseText = resolveInstructionText(item.resource);

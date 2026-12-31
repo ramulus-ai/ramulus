@@ -16,7 +16,6 @@ import {
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import {
   type NativeHistoryTurn,
   type NativeSessionSummary,
@@ -29,6 +28,8 @@ import { normalizeCwdKey } from "../native-history.ts";
 import { readBoundedJsonlTurns, readJsonlHead } from "./bounded-jsonl.ts";
 import { linkDirIfPresent, linkFileIfPresent, linkInput, stageInputs } from "./isolation-links.ts";
 import { obj, parseLine, str } from "./json.ts";
+import { agentFilePath } from "./paths.ts";
+import { windowsEnv } from "./windows-launch.ts";
 
 /** Internal Host-to-adapter marker requesting `agy` API-key mode (`modelProvider: "gemini"`). Never leaked to child. */
 export const AGY_API_KEY_MODE_ENV = "RAMULUS_AGY_USE_API_KEY";
@@ -110,6 +111,12 @@ export interface ParsedAgyDirArgs {
   hasExplicitArgs: boolean;
 }
 
+// agy uses Go's os.UserHomeDir. A Windows shell may set HOME to a different directory.
+export function agyHome(env: NodeJS.ProcessEnv): string {
+  if (process.platform === "win32") return windowsEnv(env, "USERPROFILE") || windowsEnv(env, "HOME") || homedir();
+  return env.HOME || env.USERPROFILE || homedir();
+}
+
 export function parseAgyDirArgs(
   env: NodeJS.ProcessEnv,
   extraArgs: readonly string[] = [],
@@ -117,7 +124,7 @@ export function parseAgyDirArgs(
 ): ParsedAgyDirArgs {
   const { flags, trailing } = splitArgs(extraArgs);
   const retained: string[] = [];
-  const defaultGemini = join(env.HOME || env.USERPROFILE || homedir(), ".gemini");
+  const defaultGemini = join(agyHome(env), ".gemini");
   let geminiHome = defaultGemini;
   let explicitGemini = false;
   let appData = env.ANTIGRAVITY_APP_DATA_DIR?.trim() || "";
@@ -166,7 +173,7 @@ export function agyUsesFileStore(env: NodeJS.ProcessEnv, parsed: ParsedAgyDirArg
   return (
     env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "true" ||
     parsed.hasExplicitArgs ||
-    parsed.appDataPath !== resolve(env.HOME || env.USERPROFILE || homedir(), ".gemini", "antigravity-cli")
+    parsed.appDataPath !== resolve(agyHome(env), ".gemini", "antigravity-cli")
   );
 }
 
@@ -294,13 +301,14 @@ export const isolateAgyDiscovery: IsolateAcpDiscovery = async (directory, cwd, {
   } else if (purpose === "history") {
     await linkDirIfPresent(join(source, "brain"), join(target, "brain"));
   }
-  // macOS resolves the login Keychain through HOME. Keep it for native OAuth while
-  // isolating ACP state via the directory flags. A disposable home must never use Keychain.
-  const fileStore = agyUsesFileStore(env, parsed) || (process.platform === "darwin" && useApiKey);
+  // Preserve the login environment for native Keychain / Credential Manager lookups.
+  // The directory flags still isolate ACP writes. Profiles and API keys never use the OS login.
+  const nativeStore = process.platform === "darwin" || process.platform === "win32";
+  const fileStore = agyUsesFileStore(env, parsed) || (nativeStore && useApiKey);
   return {
     env: {
       ...sanitizeAgyChildEnv(env),
-      ...(process.platform === "darwin" && !fileStore ? {} : { HOME: directory, USERPROFILE: directory }),
+      ...(nativeStore && !fileStore ? {} : { HOME: directory, USERPROFILE: directory }),
       ANTIGRAVITY_APP_DATA_DIR: target,
       ...(fileStore ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" } : {}),
     },
@@ -1343,7 +1351,7 @@ export type AgyReadOnlySqliteRunner = (
   params?: readonly unknown[],
 ) => AsyncIterable<Record<string, unknown>> | Iterable<Record<string, unknown>>;
 
-function parseAgyWorkspaceUris(raw: unknown): string[] {
+export function parseAgyWorkspaceUris(raw: unknown, cwd = process.cwd()): string[] {
   if (typeof raw !== "string" || !raw.trim()) return [];
   const trimmed = raw.trim();
   const uris: string[] = [];
@@ -1361,24 +1369,12 @@ function parseAgyWorkspaceUris(raw: unknown): string[] {
   } else {
     uris.push(trimmed);
   }
-  const paths: string[] = [];
-  for (const uri of uris) {
-    if (uri.startsWith("file://")) {
-      try {
-        paths.push(fileURLToPath(uri));
-      } catch {
-        // Ignore malformed file URI
-      }
-    } else {
-      paths.push(uri);
-    }
-  }
-  return paths;
+  return uris.map((uri) => agentFilePath(uri, cwd)).filter(Boolean);
 }
 
-function extractAgyWorkspaceFromText(raw: string): string | null {
+function extractAgyWorkspaceFromText(raw: string, cwd: string): string | null {
   const match = /Active Workspaces:\s*\n\s*-\s*([^\n\r]+)/u.exec(raw);
-  const candidate = match?.[1]?.trim();
+  const candidate = agentFilePath(match?.[1] ?? "", cwd);
   return candidate && (candidate.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(candidate)) ? candidate : null;
 }
 
@@ -1444,7 +1440,7 @@ export async function discoverAgyDiskSessions(
           const id = typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
           if (!id || !SAFE_AGY_NATIVE_ID.test(id)) continue;
           const title = typeof row.title === "string" ? sanitizeNativeTitle(row.title) : null;
-          const cwds = parseAgyWorkspaceUris(row.workspace_uris);
+          const cwds = parseAgyWorkspaceUris(row.workspace_uris, cwd);
           if (title || cwds.length > 0) summaryMap.set(id, { title, cwds });
         }
       }
@@ -1530,11 +1526,11 @@ export async function discoverAgyDiskSessions(
             const cleaned = extractAgyUserRequest(rawContent).replace(/\s+/gu, " ").trim();
             if (cleaned) firstPrompt = cleaned;
           }
-          if (!inferredCwd) inferredCwd = extractAgyWorkspaceFromText(rawContent);
+          if (!inferredCwd) inferredCwd = extractAgyWorkspaceFromText(rawContent, cwd);
         } else if (!inferredCwd) {
           const rawContent = str(record.content);
           if (rawContent.includes("Active Workspaces:")) {
-            inferredCwd = extractAgyWorkspaceFromText(rawContent);
+            inferredCwd = extractAgyWorkspaceFromText(rawContent, cwd);
           }
         }
       }

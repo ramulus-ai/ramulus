@@ -36,6 +36,39 @@ export function normalizeMemoryPath(input: string): string | null {
   return `memory/${clean}.md`;
 }
 
+/** The monthly archive has no escaping or IDs. Only offer destructive actions
+ * when every section has the Host's source marker and the preamble is intact.
+ * Keep offsets into the original text so neighbouring Markdown stays byte-identical. */
+export function memoryArchiveEntries(content: string) {
+  const headings = [...content.matchAll(/^## ([^\r\n]+)\r?$/gm)];
+  const first = headings[0];
+  if (!first || !/^# Memory Archive \(\d{4}-\d{2}\)$/.test(content.slice(0, first.index).trim())) return [];
+  const entries: { start: number; end: number; title: string; body: string }[] = [];
+  for (const [index, heading] of headings.entries()) {
+    const start = heading.index;
+    const end = headings[index + 1]?.index ?? content.length;
+    const section = content.slice(start + heading[0].length, end);
+    const marker = /^\n_source: `memory\/[^/\r\n`]+\.md`(?: · [^\r\n]+)?_\r?\n\r?\n/.exec(section);
+    const title = heading[1]?.trim();
+    if (!marker || !title) return [];
+    const body = section.slice(marker[0].length).trim();
+    if (!body || /^(?:_source:|# Memory Archive \()/m.test(body)) return [];
+    entries.push({ start, end, title, body });
+  }
+  return entries;
+}
+
+// A fragment is part of the delete target itself. Older Hosts reject it as an
+// invalid path, so they cannot silently turn an entry deletion into a file deletion.
+export function memoryArchiveEntryTarget(relPath: string, index: number, version: string) {
+  return `${relPath}#entry-${index}@${version}`;
+}
+
+export function parseMemoryArchiveEntryTarget(target: string) {
+  const match = /^(memory\/\.archive\/\d{4}-\d{2}\.md)#entry-(\d+)@(sha256:[a-f0-9]{24})$/.exec(target);
+  return match?.[1] ? { relPath: match[1], index: Number(match[2]), version: match[3] } : null;
+}
+
 /** Normalizes any 3-tier memory file path (`MEMORY.md`, `memory/<topic>.md`, `memory/.archive/YYYY-MM.md`). */
 export function normalizeMemoryFilePath(input: string): string | null {
   const trimmed = input.trim().replace(/^\/+/, "");

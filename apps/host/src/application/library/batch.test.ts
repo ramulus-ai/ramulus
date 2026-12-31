@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Command, type CommandOf, type DeviceGrant, type LibraryEntry, Routes } from "@ramulus/core";
 import { expect, it, vi } from "vitest";
 import { allowsCommand } from "../../connections/scope.ts";
@@ -345,6 +345,47 @@ it("keeps metadata operator-only and rejects unauthorized scopes for an entire s
     expect(host.agentAccess.checkCommand(agent, remove)?.code).toBe("agent_scope_forbidden");
   }));
 
+it("counts shared Skill history once and leaves archives outside current history untouched", () =>
+  withSelection(async ({ host, get }) => {
+    const app = createApp(host);
+    const headers = { Authorization: `Bearer ${host.token}` };
+    const report = async () => {
+      const response = await app.request(Routes.librarySkillStorage, { headers });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      return response.json();
+    };
+    const root = join(dirname(host.skillStore.rootDir), "skill-history");
+    const digest = "a".repeat(64);
+    const detached = "b".repeat(64);
+    for (const name of [digest, detached]) {
+      const dir = join(root, name, "nested");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "demo.txt"), "demo");
+    }
+    host.repo.write(() => {
+      for (const revision of [1, 2])
+        host.repo.saveLibraryEntryRevision("one", revision, get("one").resource, { digest, count: 1 });
+      host.repo.saveLibraryEntryRevision("one", 3, get("one").resource, { digest: "c".repeat(64), count: 1 });
+    });
+    const expected = {
+      revisionReferences: 3,
+      referencedSnapshots: 2,
+      storedSnapshots: 2,
+      storedBytes: 8,
+      outsideHistorySnapshots: 1,
+      outsideHistoryBytes: 4,
+      missingSnapshots: 1,
+      complete: true,
+    };
+    expect(await report()).toEqual(expected);
+    expect(await report()).toEqual(expected);
+    if (process.platform !== "win32") {
+      symlinkSync(join(root, digest), join(root, detached, "link"));
+      expect(await report()).toEqual({ ...expected, complete: false, missingSnapshots: null });
+    }
+  }));
+
 it("does not turn an invalid or empty MCP selection into a check of every server", () =>
   withSelection(async ({ host }) => {
     const app = createApp(host);
@@ -370,4 +411,159 @@ it("does not turn an invalid or empty MCP selection into a check of every server
     expect(check.mock.calls[1]?.[0]).toEqual(["only"]);
     expect((await post("{}")).status).toBe(200);
     expect(check.mock.calls[2]?.[0]).toBeUndefined();
+  }));
+
+it("preserves pins and adoption revisions without scheduling sync for repeated reconciliation", () =>
+  withSelection(async ({ host, send, get, workspaceId, onLibraryChanged }) => {
+    const assign = {
+      type: "library.assign",
+      commandId: "assign-first",
+      entryId: "one",
+      workspaceId: null,
+      changes: [
+        { executor: "codex", enabled: true },
+        { executor: "claude", enabled: true },
+      ],
+      revision: 1,
+    } satisfies Command;
+    const accepted = await send(assign);
+    expect(accepted.result).toEqual({ updatedCount: "1" });
+    expect(await send(assign)).toEqual(accepted);
+    expect((await send({ ...assign, changes: assign.changes.slice(1) })).error?.code).toBe("command_conflict");
+    const original = get("one");
+    expect(original).toMatchObject({
+      revision: 2,
+      targets: [{ executor: "codex", pinnedRevision: 1 }, { executor: "claude" }],
+    });
+    const revisions = host.repo.listLibraryEntryRevisions("one");
+    onLibraryChanged.mockClear();
+    for (let i = 0; i < 6; i++) {
+      const executor = i % 2 === 0 ? "codex" : "claude";
+      const result = await send({
+        type: "library.target",
+        commandId: `repeat-target-${i}`,
+        entryId: "one",
+        target: { executor, workspaceId: i < 4 ? null : workspaceId },
+        enabled: true,
+        revision: 2,
+      });
+      expect(result.result).toEqual({ updatedCount: "0" });
+    }
+    expect((await send({ ...assign, commandId: "repeat-assign", revision: 2 })).result).toEqual({ updatedCount: "0" });
+    expect(
+      (
+        await send({
+          type: "library.setDisabled",
+          commandId: "repeat-resume",
+          entryId: "one",
+          disabled: false,
+          revision: 2,
+        })
+      ).result,
+    ).toEqual({ updatedCount: "0" });
+    expect(
+      (
+        await send({
+          type: "library.setDisabled",
+          commandId: "stale-pause",
+          entryId: "one",
+          disabled: true,
+          revision: 1,
+        })
+      ).error?.code,
+    ).toBe("library_changed");
+    expect(get("one")).toEqual(original);
+    expect(host.repo.listLibraryEntryRevisions("one")).toEqual(revisions);
+    expect(onLibraryChanged).not.toHaveBeenCalled();
+  }));
+
+it("tracks latest explicitly under a global pin until workspace inheritance is requested", () =>
+  withSelection(async ({ send, get, workspaceId }) => {
+    const latest = {
+      type: "library.target",
+      commandId: "workspace-latest",
+      entryId: "one",
+      target: { executor: "codex", workspaceId, pinnedRevision: 0 },
+      enabled: true,
+    } satisfies Command;
+    expect((await send(latest)).result).toEqual({ updatedCount: "1" });
+    expect((await send({ ...latest, commandId: "again-latest" })).result).toEqual({ updatedCount: "0" });
+    expect(get("one").targets).toEqual([{ workspaceId: null, executor: "codex", pinnedRevision: 1 }, latest.target]);
+    expect(
+      (
+        await send({
+          ...latest,
+          commandId: "inherit-latest",
+          target: { executor: "codex", workspaceId },
+          inherit: true,
+        })
+      ).result,
+    ).toEqual({ updatedCount: "1" });
+    expect(get("one").targets).toEqual([{ workspaceId: null, executor: "codex", pinnedRevision: 1 }]);
+  }));
+
+it("rejects global inheritance and contradictory pins at both protocol and Host boundaries", () =>
+  withSelection(async ({ host, send, workspaceId, onLibraryChanged }) => {
+    const original = host.repo.library();
+    const target = {
+      type: "library.target",
+      commandId: "invalid-global",
+      entryId: "one",
+      target: { executor: "codex", workspaceId: null },
+      enabled: true,
+      inherit: true,
+    } satisfies Command;
+    const invalid: Command[] = [
+      target,
+      {
+        ...target,
+        commandId: "invalid-disabled",
+        target: { executor: "codex", workspaceId, pinnedRevision: 0 },
+        enabled: false,
+        inherit: false,
+      },
+      { ...target, commandId: "invalid-inherit", target: { executor: "codex", workspaceId, pinnedRevision: 0 } },
+      {
+        type: "library.assign",
+        commandId: "invalid-assign",
+        entryId: "one",
+        workspaceId: null,
+        changes: [{ executor: "codex", enabled: false, inherit: true }],
+      },
+      {
+        type: "library.targetBatch",
+        commandId: "invalid-batch",
+        entryIds: ["one", "two"],
+        executor: "codex",
+        workspaceId: null,
+        enabled: true,
+        inherit: true,
+      },
+    ];
+    for (const cmd of invalid) {
+      expect(Command.safeParse(cmd).success).toBe(false);
+      expect((await send(cmd)).error?.code).toBe("invalid");
+    }
+    expect(
+      (
+        await send({
+          ...target,
+          commandId: "missing-executor",
+          inherit: false,
+          target: { executor: "typo-executor", workspaceId },
+        })
+      ).error?.code,
+    ).toBe("not_found");
+    expect(
+      (
+        await send({
+          type: "library.add",
+          commandId: "unknown-pin",
+          resource: { kind: "instruction", name: "other", text: "test", order: 1 },
+          targets: [{ workspaceId, executor: "codex", pinnedRevision: 2 }],
+        })
+      ).error?.code,
+    ).toBe("invalid_revision");
+    expect(host.repo.library()).toEqual(original);
+    expect(onLibraryChanged).not.toHaveBeenCalled();
   }));

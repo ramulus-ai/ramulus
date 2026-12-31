@@ -7,6 +7,7 @@ import {
   type Agent,
   type AgentAuthOverride,
   type AgentProfile,
+  type DeviceCapability,
   type ExecutorBinding,
   type ExecutorInfo,
   effectiveAccountBinding,
@@ -26,21 +27,29 @@ import type { ShellApi } from "../../shell/api.ts";
 import { rawExecutorKey } from "../../state/permissions.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import { handoffDescription } from "../AccountLabel.tsx";
+import { sha256Hex } from "../rich/image-processor.ts";
 import {
+  accountChoiceExecutor,
+  accountDraftScope,
   accountMenuItems,
+  accountRisk,
   accountRulePreview,
   choiceLabel,
   choiceQuota,
   credentialRisk,
   credentialSummary,
   defaultScopeLabel,
+  hasIndependentCredential,
+  isGateway,
   matchesNativeTarget,
   memberBlockReason,
   memberDetails,
   nativeAccountLabel,
   nativeTarget,
+  poolChargeWarning,
   poolChoicePreview,
   poolOption,
+  profileLoginIssue,
   sharedAccount,
   switchSharedLogin,
 } from "./account-choice.ts";
@@ -61,6 +70,7 @@ export interface ResolveAgentAuthInput {
   pools?: readonly AccountPool[];
   hostKey: string;
   canRun: boolean;
+  nativeSubject?: string | null | undefined;
   t: T;
 }
 
@@ -75,6 +85,13 @@ export interface ResolvedAgentAuth {
   loginProfileId: string | null;
   customCredential: HostCredential | null;
   billingNotice: string | null;
+  billingSummary: string;
+  sendDestination: string;
+  /** Only in memory. Recheck the reviewed destination when a resend confirmation closes. */
+  destinationKey: string;
+  nativeSelection: AccountSummary | null;
+  pinnedNative: boolean;
+  independentCredential: boolean;
   reviewRequired: boolean;
   handoffRequired: boolean;
   effectivePool: AccountPool | null;
@@ -103,16 +120,59 @@ export interface ResolvedAgentAuth {
   billingUrl: string | null;
 }
 
+async function accountDigest(value: unknown) {
+  return (await sha256Hex(new TextEncoder().encode(JSON.stringify(value)).buffer)).slice(0, 24);
+}
+
+// The Inspector and context menus resolve synchronously from the same immutable projection.
+const verifiedNative = new WeakMap<
+  AccountSummary,
+  { executor: string; pinned: boolean; identity: string; subject: string }
+>();
+function nativeIdentity(account: AccountSummary) {
+  return [account.provider, account.id, account.workspaceAccountId, account.organizationId];
+}
+
+/** Match the Host's opaque subject. A shared login has neither a profile reference nor a revision. */
+export async function nativeAccountSubject(executor: string, account: AccountSummary | null, pinned: boolean) {
+  if (!account?.stableIdentity || !account.id || account.source !== "native_store") return null;
+  const identity = nativeIdentity(account);
+  const subject = await accountDigest([
+    executor,
+    pinned ? `native:${JSON.stringify(identity)}` : "native_default",
+    null,
+    pinned ? null : await accountDigest(identity),
+  ]);
+  verifiedNative.set(account, { executor, pinned, identity: JSON.stringify(identity), subject });
+  return subject;
+}
+
+function nativeSelection(exec: ExecutorInfo | null | undefined, target: ExecutorBinding["target"] | undefined) {
+  if (exec?.auth?.state !== "authenticated") return null;
+  if (target?.kind === "native_account") {
+    const matches = exec?.auth?.accounts.filter(
+      (account) => account.source === "native_store" && matchesNativeTarget(target, account),
+    );
+    return matches?.length === 1 ? (matches[0] ?? null) : null;
+  }
+  if (target && target.kind !== "native_default") return null;
+  const active = sharedAccount(exec?.auth?.accounts);
+  return exec?.auth?.activeAccountId && active?.id !== exec.auth.activeAccountId ? null : active;
+}
+
 function destinationChanged(
   history: NonNullable<Agent["accountHistory"]>,
   destination: AgentProfile | HostCredential | null | undefined,
+  nativeSubject?: string | null,
 ) {
+  if (!destination) return !nativeSubject || history.subject !== nativeSubject;
   return (destination?.id ?? null) !== history.reference || (destination?.configRevision ?? null) !== history.revision;
 }
 
 export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAuth {
-  const { agent, workspace, exec, profiles, credentials, bindings, hostKey, canRun, t } = input;
+  const { agent, workspace, profiles, credentials, bindings, hostKey, canRun, t } = input;
   const pools = input.pools ?? EMPTY_ACCOUNT_POOLS;
+  const exec = input.exec ? accountChoiceExecutor(input.exec, bindings, pools) : input.exec;
   const execRawId = agent?.executor ? (rawExecutorKey(agent.executor) ?? "") : "";
   const override = agent?.authBindingOverride ?? null;
 
@@ -132,7 +192,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
             (exec.auth?.canPinAccount ? account.stableIdentity : account.stableIdentity !== false),
         )
       : EMPTY_AUTH_ACCOUNTS;
-  const activeNativeAccount = sharedAccount(nativeAccounts);
+  const activeNativeAccount = nativeSelection(exec, undefined);
 
   const rawWsId = workspace ? unscopeIdentifier(workspace.id) : null;
   const rawProjectId = workspace ? unscopeIdentifier(workspace.projectId) : null;
@@ -150,7 +210,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
     rawProjectId,
   );
 
-  let resolvedDefaultName = activeNativeAccount ? nativeAccountLabel(activeNativeAccount) : null;
+  let resolvedDefaultName = activeNativeAccount ? nativeAccountLabel(activeNativeAccount, nativeAccounts) : null;
   if (effBinding?.target.kind === "native_account") {
     resolvedDefaultName = choiceLabel(t, effBinding.target, exec, matchingProfiles, matchingCredentials, matchingPools);
   } else if (effBinding?.target.kind === "host_credential") {
@@ -182,6 +242,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
     workspace,
     model: agent?.model,
     native: activeNativeAccount,
+    nativeAccounts,
     conversation: agent,
   };
   const preview = effectivePool ? poolChoicePreview(effectivePool, context) : null;
@@ -209,26 +270,47 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
   const loginProfileId = loginProfile?.id ?? null;
   const isolatedProfile = override?.kind === "isolated_profile" ? (loginProfile ?? null) : null;
   const isolatedProfileName = isolatedProfile?.name ?? null;
-  const selected = reviewRequired ? null : preview?.selected;
+  const unresolvedPool = !reviewRequired && preview?.selected && !preview.predicted;
+  const selected = reviewRequired ? null : preview?.predicted;
   const target = selected?.member.target ?? rule;
   const customCredential =
     !reviewRequired && target?.kind === "host_credential"
       ? (matchingCredentials.find((credential) => credential.id === target.credentialId) ?? null)
       : null;
   const history = agent?.accountHistory;
+  const native = nativeSelection(exec, target);
+  const pinnedNative = target?.kind === "native_account";
+  const proof = native && verifiedNative.get(native);
+  const nativeSubject =
+    input.nativeSubject === undefined &&
+    native &&
+    proof?.executor === execRawId &&
+    proof.pinned === pinnedNative &&
+    proof.identity === JSON.stringify(nativeIdentity(native))
+      ? proof.subject
+      : input.nativeSubject;
+  const nativeRoute = !target || target.kind === "native_default" || pinnedNative;
+  const destination =
+    target?.kind === "isolated_profile"
+      ? matchingProfiles.find((profile) => profile.id === target.profileId)
+      : customCredential;
+  const samePool = effectivePool && history?.lease?.poolId === effectivePool.id;
+  const pending = agent?.accountTransfer;
   const handoffRequired = Boolean(
     history &&
-      !agent?.accountTransfer &&
       !reviewRequired &&
       exec?.accountRoutingVersion &&
-      rawExecutorKey(history.executor) === execRawId &&
-      (!effectivePool || history.lease?.poolId !== effectivePool.id) &&
-      destinationChanged(
-        history,
-        target?.kind === "isolated_profile"
-          ? matchingProfiles.find((profile) => profile.id === target.profileId)
-          : customCredential,
-      ),
+      (rawExecutorKey(history.executor) !== execRawId ||
+        (pending &&
+          (!pending.commandId ||
+            pending.from !== history.subject ||
+            pending.poolRevision !== (effectivePool?.configRevision ?? null) ||
+            pending.toRevision !== (destination?.configRevision ?? null))) ||
+        (nativeRoute && (pending || !samePool || history.lease?.targetKey === "native_default")
+          ? !native?.stableIdentity ||
+            !nativeSubject ||
+            (agent?.accountTransfer?.to ?? history.subject) !== nativeSubject
+          : !agent?.accountTransfer && !samePool && destinationChanged(history, destination))),
   );
   const activePoolMemberLabel = selected ? memberDetails(t, selected.member, context).label : null;
   const memberLabel =
@@ -287,6 +369,34 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
     if (agent?.accountTransfer && !reviewRequired) return t("accountChoice.pendingHandoff", { name });
     return name;
   };
+  const selectedLogin = destination && "lastAccountSummary" in destination ? destination.lastAccountSummary : native;
+  // A quota refresh can block the next assignment while the current turn is still billed.
+  const activeCharge =
+    (agent?.state === "running" || agent?.state === "waiting") &&
+    !invalidRule &&
+    !preview?.review &&
+    preview?.leased?.billing === "metered" &&
+    leasedTarget?.kind === "host_credential" &&
+    history?.reference === leasedTarget.credentialId &&
+    history.revision === preview.leased.revision &&
+    history.lease?.poolId === effectivePool?.id &&
+    history.lease?.memberId === preview.leased.member.id;
+  const nextCharge =
+    unresolvedPool && effectivePool && preview
+      ? poolChargeWarning(t, effectivePool, preview)
+      : customCredential
+        ? credentialRisk(t, customCredential)
+        : accountRisk(t, selectedLogin);
+  const billingNotice = activeCharge ? t("accountChoice.cost") : nextCharge;
+  const accountName = destination
+    ? "name" in destination
+      ? destination.name
+      : destination.label
+    : native && nativeAccountLabel(native, nativeAccounts);
+  const sendDestination =
+    activePoolMemberLabel && accountName && activePoolMemberLabel !== accountName
+      ? [activeLabel, accountName].join(" · ")
+      : activeLabel;
 
   return {
     inheritedTarget: effBinding?.target,
@@ -297,7 +407,32 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
     isolatedProfileName,
     loginProfileId,
     customCredential,
-    billingNotice: customCredential ? credentialRisk(t, customCredential) : null,
+    billingNotice,
+    sendDestination,
+    billingSummary:
+      billingNotice ??
+      t(selectedLogin?.authKind === "subscription_oauth" ? "accountAction.subscription" : "accountAction.costUnknown"),
+    destinationKey: JSON.stringify([
+      hostKey,
+      execRawId,
+      agent?.model,
+      rule,
+      effectivePool?.configRevision,
+      selected?.member.id,
+      target,
+      destination?.configRevision,
+      native && [nativeIdentity(native), native.stableIdentity],
+      selectedLogin?.authKind,
+      sendDestination,
+      billingNotice,
+      agent?.accountTransfer,
+      agent?.accountHistory?.subject,
+      agent?.accountHistory?.revision,
+    ]),
+    nativeSelection: nativeRoute ? native : null,
+    pinnedNative,
+    independentCredential:
+      !reviewRequired && !handoffRequired && hasIndependentCredential(exec, target, matchingCredentials, agent?.model),
     reviewRequired: reviewRequired || handoffRequired,
     handoffRequired,
     effectivePool,
@@ -310,7 +445,7 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
     activeNativeAccount,
     defaultDetail,
     invalidDefault,
-    defaultScope: defaultScopeLabel(t, effBinding?.scope),
+    defaultScope: defaultScopeLabel(t, effBinding?.inheritAuth ? undefined : effBinding?.scope),
     hasKnownDefaultAccount,
     activeLabel: describeDestination(activeLabel),
     menuSummary: describeDestination(menuSummary),
@@ -320,7 +455,15 @@ export function resolveAgentAuth(input: ResolveAgentAuthInput): ResolvedAgentAut
   };
 }
 
-export function resolveAgentAuthFromApi(api: ShellApi, agent: Agent, opts?: { canRun?: boolean }): ResolvedAgentAuth {
+export function hasAccountSwitchAccess(capabilities: readonly DeviceCapability[] | null | undefined) {
+  return !capabilities || (capabilities.includes("operate") && capabilities.includes("admin"));
+}
+
+export function resolveAgentAuthFromApi(
+  api: ShellApi,
+  agent: Agent,
+  opts?: { canRun?: boolean; nativeSubject?: string | null },
+): ResolvedAgentAuth {
   const rootState = api.host.getState();
   const workspace = rootState.workspaces.find((w) => w.id === agent.workspaceId);
   const source = workspace ? api.host.directory?.sourceForWorkspace(workspace.id) : undefined;
@@ -330,8 +473,7 @@ export function resolveAgentAuthFromApi(api: ShellApi, agent: Agent, opts?: { ca
       ? api.host.directory?.hostState?.(hostKey)
       : (api.host.directory?.hostState?.(hostKey) ?? rootState);
   const exec = rootState.executors.find((e) => e.id === agent.executor);
-  const canRun =
-    opts?.canRun ?? (!agent.nativeSubagent && (!source?.capabilities || source.capabilities.includes("operate")));
+  const canRun = (opts?.canRun ?? true) && !agent.nativeSubagent && hasAccountSwitchAccess(source?.capabilities);
 
   return resolveAgentAuth({
     agent,
@@ -341,6 +483,7 @@ export function resolveAgentAuthFromApi(api: ShellApi, agent: Agent, opts?: { ca
     credentials: hostState?.vaultCredentials ?? EMPTY_VAULT_CREDENTIALS,
     bindings: hostState?.executorBindings ?? EMPTY_EXECUTOR_BINDINGS,
     pools: hostState?.accountPools ?? EMPTY_ACCOUNT_POOLS,
+    nativeSubject: opts?.nativeSubject,
     hostKey,
     canRun,
     t: api.t,
@@ -360,15 +503,27 @@ export async function applyAgentAuthOverride(
   agent: Agent,
   nextOverride: AgentAuthOverride | null,
   displayLabel: string | null,
-  opts?: { onSwitched?: () => void },
+  opts?: { onSwitched?: (transferCommandId?: string) => void },
 ): Promise<boolean> {
-  const latest = api.host.getState().agents.find((x) => x.id === agent.id) ?? agent;
+  const latest = api.host.getState().agents.find((x) => x.id === agent.id);
+  if (!latest) return false;
   const auth = resolveAgentAuthFromApi(api, latest);
+  if (!auth.canSwitch || !auth.exec?.accountRoutingVersion || !auth.exec.accountLifecycle?.reviewedBindings)
+    return false;
+  const scope = accountDraftScope(api.host, latest.workspaceId);
   const history = latest.accountHistory;
   const rule = nextOverride ?? auth.inheritedTarget;
+  const invalidProfile = (state: ResolvedAgentAuth) =>
+    rule?.kind === "isolated_profile" &&
+    state.exec?.accountLifecycle?.pooledReadiness === true &&
+    !choiceLabel(api.t, rule, state.exec, state.matchingProfiles, state.matchingCredentials, state.matchingPools);
+  if (invalidProfile(auth)) {
+    api.overlays.toast(api.t("accountChoice.drift"), { kind: "err" });
+    return false;
+  }
   const pool = rule?.kind === "account_pool" && auth.matchingPools.find((item) => item.id === rule.poolId);
   const workspace = api.host.getState().workspaces.find((item) => item.id === latest.workspaceId);
-  const selected = pool
+  const plan = pool
     ? planAccountPool(pool, {
         now: Date.now(),
         model: latest.model,
@@ -377,8 +532,11 @@ export async function applyAgentAuthOverride(
         profile: (id) => auth.matchingProfiles.find((item) => item.id === id),
         credential: (id) => auth.matchingCredentials.find((item) => item.id === id),
         native: auth.activeNativeAccount,
-      }).selected
+      })
     : null;
+  // Changing rules with history requires a concrete transfer destination.
+  // A fresh conversation can still select the pool itself.
+  const selected = history ? plan?.predicted : plan?.selected;
   if (rule?.kind === "account_pool" && !selected) {
     api.overlays.toast(api.t("accountChoice.review"), { kind: "err" });
     return false;
@@ -390,46 +548,75 @@ export async function applyAgentAuthOverride(
       : target?.kind === "host_credential"
         ? auth.matchingCredentials.find((item) => item.id === target.credentialId)
         : null;
+  const nativeSubject =
+    history && !destination
+      ? await nativeAccountSubject(
+          auth.execRawId,
+          nativeSelection(auth.exec, target),
+          target?.kind === "native_account",
+        )
+      : null;
   const transfer =
     history &&
-    (destinationChanged(history, destination) || (!destination && target && target.kind !== "native_default"));
+    (rawExecutorKey(history.executor) !== auth.execRawId || destinationChanged(history, destination, nativeSubject));
   let transferConsent: import("@ramulus/core").CommandOf<"agent.configure">["transferConsent"];
   if (transfer) {
-    const organization =
+    const login = destination && ("lastAccountSummary" in destination ? destination.lastAccountSummary : destination);
+    const verified =
       destination &&
       ("lastAccountSummary" in destination
-        ? destination.lastAccountSummary?.organizationId
-        : destination.organizationId);
-    const source =
-      auth.matchingProfiles.find((item) => item.id === history.reference)?.lastAccountSummary?.organizationId ??
-      auth.matchingCredentials.find((item) => item.id === history.reference)?.organizationId;
-    if (!history.organization || !destination?.configRevision || !organization || (source && organization !== source)) {
+        ? destination.lastAccountSummary?.stableIdentity
+        : destination.kind !== "custom_gateway" && destination.provider !== "magpie");
+    const organization =
+      verified && login?.organizationId && (await accountDigest([login.provider, login.organizationId]));
+    if (
+      !history.organization ||
+      !destination?.configRevision ||
+      organization !== history.organization ||
+      rawExecutorKey(history.executor) !== auth.execRawId
+    ) {
       if (
         await api.overlays.confirm({
           title: api.t("accountChoice.org"),
           body: api.t("accountChoice.noTransfer"),
           ok: api.t("accountChoice.newChat"),
+          focusCancel: true,
         })
       )
-        api.actions.newAgent(latest.workspaceId);
+        api.actions.newAgent(latest.workspaceId, { blank: true });
       return false;
     }
     const destinationLabel = "name" in destination ? destination.name : destination.label;
     if (
       !(await api.overlays.confirm({
-        title: api.t("accountChoice.transfer"),
+        title: api.t("accountAction.prepareTitle"),
         body: handoffDescription(
-          api.t("accountChoice.transferBody", {
+          api.t("accountAction.prepareBody", {
             name: [displayLabel ?? auth.defaultDetail, selected && destinationLabel].filter(Boolean).join(" · "),
           }),
           "kind" in destination ? credentialSummary(api.t, destination) : undefined,
         ),
-        ok: api.t("accountChoice.allowOnce"),
+        ok: api.t("accountAction.prepare"),
         focusCancel: true,
       }))
     )
       return false;
     transferConsent = { from: history.subject, toReference: destination.id, toRevision: destination.configRevision };
+  }
+  const current = api.host.getState().agents.find((item) => item.id === latest.id);
+  const currentAuth = current && resolveAgentAuthFromApi(api, current);
+  if (
+    !current ||
+    !currentAuth?.canSwitch ||
+    !currentAuth.exec?.accountLifecycle?.reviewedBindings ||
+    invalidProfile(currentAuth) ||
+    accountDraftScope(api.host, current.workspaceId) !== scope ||
+    currentAuth.destinationKey !== auth.destinationKey ||
+    current.executor !== latest.executor ||
+    current.updatedAt !== latest.updatedAt
+  ) {
+    api.overlays.toast(api.t("accountChoice.drift"), { kind: "err" });
+    return false;
   }
   const r = await runCommand(api.host, "agent.configure", {
     agentId: latest.id,
@@ -452,13 +639,34 @@ export async function applyAgentAuthOverride(
         : api.t("conv.authSwitchDefaultToast"),
     { kind: "ok" },
   );
-  opts?.onSwitched?.();
+  opts?.onSwitched?.(transferConsent ? r.receipt?.commandId : undefined);
   return true;
+}
+
+function menuLocale() {
+  return (typeof document !== "undefined" && document.documentElement.lang) || "en";
+}
+
+function recordedRouteLabel(attempt: TurnAccountAttempt, auth: ResolvedAgentAuth | null, t: T) {
+  if (attempt.route === "native_default") return t("accountChoice.sharedLogin");
+
+  // A current login or a same-ID target of a different kind cannot identify a past dispatch.
+  const unchanged = (entry: AgentProfile | HostCredential) =>
+    Boolean(attempt.revision) && entry.id === attempt.reference && entry.configRevision === attempt.revision;
+  if (attempt.route === "isolated_profile") return auth?.matchingProfiles.find(unchanged)?.name;
+  if (attempt.route === "gateway" || attempt.route === "host_credential") {
+    const gateway = attempt.route === "gateway";
+    const credential = auth?.matchingCredentials.find((entry) => unchanged(entry) && isGateway(entry) === gateway);
+    if (!gateway) return credential?.label;
+    const route = credential && t("newAgent.authOverrideCred", { name: credential.label });
+    return [t("accountChoice.gateway"), route].filter(Boolean).join(" · ");
+  }
+  return undefined;
 }
 
 export function accountAttemptItems(
   attempts: readonly TurnAccountAttempt[],
-  auth: ResolvedAgentAuth,
+  auth: ResolvedAgentAuth | null,
   t: T,
   locale: string,
 ): MenuItem[] {
@@ -478,16 +686,9 @@ export function accountAttemptItems(
     native: "accountChoice.sharedLogin",
   } as const;
   return attempts.map((attempt) => {
-    const unchanged = (entry: AgentProfile | HostCredential) =>
-      entry.id === attempt.reference && (entry.configRevision ?? null) === attempt.revision;
-    const name =
-      auth.matchingProfiles.find(unchanged)?.name ??
-      auth.matchingCredentials.find(unchanged)?.label ??
-      (attempt.route === "gateway"
-        ? t("accountChoice.gateway")
-        : attempt.route === "native_default"
-          ? t("accountChoice.sharedLogin")
-          : t("accountChoice.hidden"));
+    const submitted = attempt.submitted !== false;
+    const route = submitted ? recordedRouteLabel(attempt, auth, t) : undefined;
+    const name = submitted ? (route ?? t("accountChoice.hidden")) : t("accountChoice.messageNotSent");
     const reason =
       attempt.reason === "rate_limited"
         ? t("accounts.statusRateLimited")
@@ -504,17 +705,54 @@ export function accountAttemptItems(
     return {
       label: `${name} · ${t(outcome[attempt.outcome])}`,
       sub: [
+        route ? t("accountChoice.hidden") : null,
         time,
-        t(scope[attempt.source]),
+        attempt.source === "native" && attempt.route === "native_default" ? null : t(scope[attempt.source]),
         reason,
-        attempt.billing === "metered" ? t("accountChoice.cost") : null,
-        attempt.route !== "native_account" ? t("accountChoice.hidden") : null,
+        submitted && attempt.billing === "metered" ? t("accountChoice.cost") : null,
       ]
         .filter(Boolean)
         .join(" · "),
       disabled: true,
     };
   });
+}
+
+/** Message menus refer to that exact turn. A paged window does not establish the latest turn. */
+export function accountHistoryMenuItem(
+  api: ShellApi,
+  agent: Agent,
+  auth: ResolvedAgentAuth,
+  turnId?: string,
+): MenuItem | null {
+  if (agent.nativeSubagent) return null;
+  const view = api.host.getState().conversations?.[agent.id];
+  if (!view || (!turnId && view.hasNewer)) return null;
+  const turn = turnId ? view.turns.find((item) => item.id === turnId) : view.turns.at(-1);
+  if (!turn?.accountAttempts?.length || turn.agentId !== agent.id) return null;
+  const source = api.host.directory?.sourceForWorkspace(agent.workspaceId);
+  const canNameRoute =
+    (!turn.executor || turn.executor === agent.executor) &&
+    (!api.host.directory ||
+      (source?.key === auth.hostKey && (!source.capabilities || source.capabilities.includes("admin"))));
+  const history = accountAttemptItems(turn.accountAttempts, canNameRoute ? auth : null, api.t, menuLocale());
+  return { label: api.t("accountChoice.history"), icon: "clock", sub: history.at(-1)?.label ?? "", submenu: history };
+}
+
+/** Reading a recorded route never grants access to the account picker. */
+export function agentAccountMenuItem(
+  api: ShellApi,
+  agent: Agent,
+  auth: ResolvedAgentAuth,
+  opts?: { onOpenAccounts: () => void },
+): MenuItem | null {
+  if (!auth.canSwitch) return accountHistoryMenuItem(api, agent, auth);
+  return {
+    label: api.t("newAgent.authOverride"),
+    icon: "key",
+    r: auth.menuSummary,
+    submenu: () => buildAgentAuthMenuItems(api, agent, auth, opts),
+  };
 }
 
 export function buildAgentAuthMenuItems(
@@ -524,7 +762,7 @@ export function buildAgentAuthMenuItems(
   opts?: {
     noAlternatesFallback?: boolean;
     forRecovery?: boolean;
-    onSwitched?: () => void;
+    onSwitched?: (transferCommandId?: string) => void;
     onOpenAccounts?: () => void;
   },
 ): MenuItem[] {
@@ -533,6 +771,8 @@ export function buildAgentAuthMenuItems(
   const curOverride = agent.authBindingOverride ?? null;
   const targetClient = api.host.directory?.clientForHost?.(auth.hostKey) ?? api.host.client;
   const forRecovery = Boolean(opts?.forRecovery);
+  const scope = accountDraftScope(api.host, agent.workspaceId);
+  const newBlank = () => api.actions.newAgent(agent.workspaceId, { blank: true });
 
   const hasAnyOption =
     auth.matchingPools.length > 0 ||
@@ -549,6 +789,7 @@ export function buildAgentAuthMenuItems(
         icon: "key",
         run: openAccounts,
       },
+      ...(agent.accountHistory ? [{ label: t("accountChoice.newChat"), icon: "plus" as const, run: newBlank }] : []),
     ];
   }
 
@@ -598,26 +839,32 @@ export function buildAgentAuthMenuItems(
   });
 
   // During rate-limit / auth recovery, highlight the single best healthy non-current alternate.
-  let recommendedKey: string | null = null;
+  const requireIndependent = auth.exec?.accountLifecycle?.pooledReadiness === true;
+  let recommended: AccountSummary | AgentProfile | undefined;
   if (forRecovery) {
+    const current = curOverride ?? auth.inheritedTarget;
     const bestNative = auth.exec?.auth?.canPinAccount
-      ? sortedNative.find((account) => !matchesNativeTarget(curOverride, account) && acctHealthRank(account) === 2)
+      ? sortedNative.find((account) => {
+          if (current?.kind === "native_account" && matchesNativeTarget(current, account)) return false;
+          if ((!current || current.kind === "native_default") && account.isActive) return false;
+          return acctHealthRank(account) === 2;
+        })
       : null;
     const bestProfile = sortedProfiles.find(
       (p) =>
-        !(curOverride?.kind === "isolated_profile" && curOverride.profileId === p.id) &&
+        !(current?.kind === "isolated_profile" && current.profileId === p.id) &&
+        !profileLoginIssue(t, p, requireIndependent, now) &&
         acctHealthRank(p.lastAccountSummary, p) === 2,
     );
-    if (bestNative) recommendedKey = `native:${bestNative.id}`;
-    else if (bestProfile) recommendedKey = `profile:${bestProfile.id}`;
+    recommended = bestNative ?? bestProfile;
   }
 
   const items: MenuItem[] = [];
-  const locale = (typeof document !== "undefined" && document.documentElement.lang) || "en";
+  const locale = menuLocale();
   const state = api.host.getState();
-  const attempts = state.conversations?.[agent.id]?.turns.at(-1)?.accountAttempts;
   const busy = ["running", "pending", "waiting", "unknown"].includes(agent.state);
-  const available = Boolean(auth.exec?.accountRoutingVersion && auth.canSwitch && !busy);
+  const supported = auth.exec?.accountRoutingVersion && auth.exec.accountLifecycle?.reviewedBindings === true;
+  const available = Boolean(supported && auth.canSwitch && !busy);
   const valid = !auth.reviewRequired;
   const workspace = state.workspaces.find((item) => item.id === agent.workspaceId);
   const context = {
@@ -628,14 +875,9 @@ export function buildAgentAuthMenuItems(
     native: auth.activeNativeAccount,
     nativeAccounts: auth.nativeAccounts,
   };
-  if (attempts?.length) {
-    const history = accountAttemptItems(attempts, auth, t, locale);
-    items.push(
-      { label: t("accountChoice.history"), sub: history.at(-1)?.label ?? "", submenu: history },
-      { sep: true },
-    );
-  }
-  if (!auth.exec?.accountRoutingVersion) items.push({ label: t("accountChoice.upgrade"), disabled: true });
+  const history = accountHistoryMenuItem(api, agent, auth);
+  if (history) items.push(history, { sep: true });
+  if (!supported) items.push({ label: t("accountChoice.upgrade"), disabled: true });
   else if (busy) items.push({ label: t("accountChoice.waitForTurn"), disabled: true });
 
   if (auth.effectivePool && auth.effectivePool.members.some((m) => m.enabled)) {
@@ -670,7 +912,7 @@ export function buildAgentAuthMenuItems(
           returning && plan.selected
             ? t("accountChoice.withdrawHandoff")
             : assigned && agent.accountTransfer && plan.selected
-              ? t("accountChoice.nextManual")
+              ? t("accountAction.history")
               : t("conv.poolMembersSection", { pool: activePool.name }),
           reason ?? detail,
           needsConsent &&
@@ -686,21 +928,35 @@ export function buildAgentAuthMenuItems(
         ...(assigned && !agent.accountTransfer ? { r: t("accountChoice.currentMember") } : {}),
         disabled: !available || !plan.selected,
         run: async () => {
+          if (!available || !plan.selected) return;
           if (
             needsConsent &&
             !(await api.overlays.confirm({
-              title: t("accountChoice.transfer"),
+              title: t("accountAction.prepareTitle"),
               body: handoffDescription(
-                t("accountChoice.transferBody", {
+                t("accountAction.prepareBody", {
                   name: credential && credential.label !== label ? [label, credential.label].join(" · ") : label,
                 }),
                 candidate?.billing === "metered" ? t("accountChoice.cost") : undefined,
               ),
-              ok: t("accountChoice.allowOnce"),
+              ok: t("accountAction.prepare"),
               focusCancel: true,
             }))
           )
             return;
+          const latest = api.host.getState().agents.find((item) => item.id === agent.id);
+          const current = latest && resolveAgentAuthFromApi(api, latest);
+          if (
+            !latest ||
+            accountDraftScope(api.host, latest.workspaceId) !== scope ||
+            latest.updatedAt !== agent.updatedAt ||
+            !current?.canSwitch ||
+            !current.exec?.accountLifecycle?.reviewedBindings ||
+            current.destinationKey !== auth.destinationKey
+          ) {
+            api.overlays.toast(t("accountChoice.drift"), { kind: "err" });
+            return;
+          }
           const r = await runCommand(api.host, "agent.switchAccount", {
             agentId: agent.id,
             poolId: activePool.id,
@@ -726,7 +982,7 @@ export function buildAgentAuthMenuItems(
               : t("conv.poolSwitchedToast", { member: label }),
             { kind: "ok" },
           );
-          opts?.onSwitched?.();
+          opts?.onSwitched?.(needsConsent ? r.receipt?.commandId : undefined);
         },
       });
     }
@@ -786,8 +1042,8 @@ export function buildAgentAuthMenuItems(
   if (sortedNative.length && (canPin || targetClient.agentAuth) && auth.execRawId) {
     items.push({ sep: true });
     for (const acct of sortedNative) {
-      const acctLabel = nativeAccountLabel(acct);
-      const isRec = recommendedKey === `native:${acct.id}`;
+      const acctLabel = nativeAccountLabel(acct, auth.nativeAccounts);
+      const isRec = recommended === acct;
       const status = accountStatus(acct, undefined, now);
       const statusTag = acctStatusTag(status);
       const subParts = [
@@ -804,10 +1060,12 @@ export function buildAgentAuthMenuItems(
         ...(canPin ? { checked: valid && matchesNativeTarget(curOverride, acct) } : {}),
         disabled: !available || (!canPin && acct.isActive) || status === "expired" || status === "invalid",
         run: async () => {
+          if (!available) return;
           if (canPin) {
             await applyAgentAuthOverride(api, agent, nativeTarget(acct), acctLabel, opts);
           } else if (auth.exec) {
-            await switchSharedLogin(api, auth.hostKey, auth.exec, auth.execRawId, acct, agent.workspaceId);
+            if (await switchSharedLogin(api, auth.hostKey, auth.exec, auth.execRawId, acct, agent.workspaceId))
+              opts?.onSwitched?.();
           }
         },
       });
@@ -817,9 +1075,8 @@ export function buildAgentAuthMenuItems(
   if (sortedProfiles.length > 0) {
     items.push({ sep: true });
     for (const p of sortedProfiles) {
-      const isRec = recommendedKey === `profile:${p.id}`;
-      const status = accountStatus(p.lastAccountSummary, p, now);
-      const statusTag = acctStatusTag(status);
+      const isRec = recommended === p;
+      const statusTag = profileLoginIssue(t, p, requireIndependent, now);
       const acctSub = p.lastAccountSummary?.email ?? p.lastAccountSummary?.displayName ?? null;
       const sub = [
         agent.accountTransfer && !agent.accountHistory?.lease && agent.accountHistory?.reference === p.id && !statusTag
@@ -839,7 +1096,7 @@ export function buildAgentAuthMenuItems(
         label,
         ...(sub ? { sub } : {}),
         checked: valid && curOverride?.kind === "isolated_profile" && curOverride.profileId === p.id,
-        disabled: !available || status === "expired" || status === "invalid",
+        disabled: !available || Boolean(statusTag),
         run: () => {
           void applyAgentAuthOverride(
             api,
@@ -891,7 +1148,11 @@ export function buildAgentAuthMenuItems(
 
   items.push({ sep: true });
   if (agent.accountHistory)
-    items.push({ label: t("accountChoice.newChat"), icon: "plus", run: () => api.actions.newAgent(agent.workspaceId) });
+    items.push({
+      label: t("accountChoice.newChat"),
+      icon: "plus",
+      run: newBlank,
+    });
   const current = items.find((item) => item.checked);
   if (current && !forRecovery) delete current.run;
   return accountMenuItems(t, openAccounts, items);

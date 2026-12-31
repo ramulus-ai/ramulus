@@ -126,7 +126,7 @@ export function watchComputerFrames(options: {
     // healthy. Request one sharp frame only if no paint follows an action.
     // A burst shares one deadline, and a stationary pointer never polls.
     afterInput() {
-      if (!options.refreshAfterInput || waiting || document.hidden || refreshTimer !== undefined) return;
+      if (!options.refreshAfterInput || waiting || idlePaused || document.hidden || refreshTimer !== undefined) return;
       refreshTimer = setTimeout(
         () => {
           refreshTimer = undefined;
@@ -147,8 +147,10 @@ export function watchComputerFrames(options: {
     setIdlePaused(paused: boolean) {
       if (idlePaused === paused) return;
       idlePaused = paused;
-      if (paused) resetPlaybackCheck();
-      else watchPlayback();
+      if (paused) {
+        cancelRefresh();
+        resetPlaybackCheck();
+      } else watchPlayback();
     },
     // Called on each real paint. Keep one timer off the hot frame path.
     painted() {

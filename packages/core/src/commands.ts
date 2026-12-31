@@ -37,8 +37,9 @@ import {
   LibraryResource,
   LibrarySkillHomeOrigin,
   LibraryTarget,
+  validLibraryTargetChange,
 } from "./library.ts";
-import { LibrarySettings } from "./library-ops.ts";
+import { InstructionComposition, LibrarySettings } from "./library-ops.ts";
 import {
   AgentAuthOverride,
   ContextCarryPreset,
@@ -112,6 +113,7 @@ export const Command = z
       homeOrigin: LibrarySkillHomeOrigin.optional(),
     }),
     cmd("library.update", {
+      restoreRevision: z.number().int().positive().optional(),
       entryId: Id,
       revision: z.number().int().positive(),
       resource: LibraryResource,
@@ -135,8 +137,12 @@ export const Command = z
       putBack: z.boolean().optional(),
     }),
     cmd("library.editBatch", { entries: LibraryBatchEntries, change: LibraryBatchChange }),
-    cmd("library.setDisabled", { entryId: Id, disabled: z.boolean() }),
-    cmd("library.setOffHere", { entryId: Id, offHere: z.boolean() }),
+    cmd("library.setDisabled", {
+      entryId: Id,
+      disabled: z.boolean(),
+      revision: z.number().int().positive().optional(),
+    }),
+    cmd("library.setOffHere", { entryId: Id, offHere: z.boolean(), revision: z.number().int().positive().optional() }),
     cmd("library.target", {
       entryId: Id,
       target: LibraryTarget,
@@ -165,7 +171,16 @@ export const Command = z
       /** Guard supplied revisions. Required for Hook entries that are enabled, including via inheritance. */
       revisions: z.record(Id, z.number().int().positive()).optional(),
     }),
-    cmd("library.switchInstructionSet", { setId: Id, version: z.string().regex(/^sha256:[0-9a-f]{64}$/) }),
+    cmd("library.importCommand", {
+      workspaceId: Id.nullable(),
+      version: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      name: z.string().min(1).max(194).optional(),
+    }),
+    cmd("library.switchInstructionSet", {
+      composition: InstructionComposition.optional(),
+      setId: Id,
+      version: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    }),
     cmd("library.settings.update", {
       expectedVersion: z.string().optional(),
       settings: LibrarySettings,
@@ -326,6 +341,10 @@ export const Command = z
     }),
     cmd("agent.create", {
       expectedDefault: AccountBindingPreview.optional(),
+      /** Only on a Host advertising accountLifecycle.carriedCreate. The review receipt
+       * fixes the next commandId, authority, exact draft, source cutoff and destination.
+       * It never grants consent for agent.send, schedules or an executor switch. */
+      carriedContextConsent: z.object({ reviewCommandId: Id }).strict().optional(),
       startAsGoal: z.boolean().optional(),
       workspaceId: Id,
       executor: ExecutorId,
@@ -356,6 +375,8 @@ export const Command = z
       computerLiveRunId: Id.optional(),
       /** Opt in to protected changes during this native Live turn. Older clients send explicit stills only. */
       computerLiveFollow: z.boolean().optional(),
+      /** Recognizer phase on a negotiated Standard Live run. Omitted for typed input. */
+      computerLiveSpeechPhase: z.enum(["preview", "final"]).optional(),
       /** Optional explicit peer Host IDs this Agent may dispatch cross-Host tasks to (operator only). */
       allowedPeerHostIds: z.array(Id).max(16).optional(),
       /** Optional coordination/assignment linkage when created through orchestration. */
@@ -500,10 +521,16 @@ export const Command = z
     }),
     cmd("agent.send", {
       agentId: Id,
+      /** Single-use review of this exact manual turn and pending transfer. */
+      accountTransferConsent: z.object({ reviewCommandId: Id }).strict().optional(),
+      /** Only the latest failed, unambiguous input may be explicitly resubmitted. */
+      resendOf: z.object({ turnId: Id, accountRevision: Id.nullable() }).strict().optional(),
       computerSessionId: Id.optional(),
       computerLiveRunId: Id.optional(),
       /** Opt in to protected changes during this native Live turn. Older clients send explicit stills only. */
       computerLiveFollow: z.boolean().optional(),
+      /** Recognizer phase on a negotiated Standard Live run. Omitted for typed input. */
+      computerLiveSpeechPhase: z.enum(["preview", "final"]).optional(),
       /** A transfer may steer only the original, still-running turn. */
       computerBackgroundTurnId: Id.optional(),
       computerBackgroundTargetId: z.string().min(1).max(160).optional(),
@@ -700,9 +727,16 @@ export const Command = z
       refs: z.array(CompanionMessageRef).max(32).optional(),
       matterId: Id.nullable().optional(),
       mode: z.enum(["queue", "steer"]).default("queue"),
+      /** Queue instead if this turn is no longer accepting follow-ups. */
+      expectedTurnId: Id.optional(),
     }),
     cmd("companion.turn.cancel", { companionId: Id, turnId: Id, withdrawMessage: z.boolean().optional() }),
-    cmd("companion.turn.retry", { companionId: Id, turnId: Id }),
+    cmd("companion.turn.retry", {
+      companionId: Id,
+      turnId: Id,
+      /** Explicit consent to repeat an unresolved action after this operator's status check. */
+      confirmedCheckId: z.string().min(8).optional(),
+    }),
     cmd("companion.turn.check", { companionId: Id, turnId: Id }),
     cmd("companion.permission.answer", {
       companionId: Id,
@@ -1054,6 +1088,17 @@ export const Command = z
     }),
   ])
   .superRefine((val, ctx) => {
+    if (
+      (val.type === "library.target" && !validLibraryTargetChange(val.target, val.enabled, val.inherit)) ||
+      (val.type === "library.targetBatch" && !validLibraryTargetChange(val, val.enabled, val.inherit)) ||
+      (val.type === "library.assign" &&
+        val.changes.some((item) => !validLibraryTargetChange(val, item.enabled, item.inherit)))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Only workspaces can inherit. Only enabled targets can select a revision.",
+      });
+    }
     if (val.type === "agent.create" || val.type === "agent.send" || val.type === "companion.send") {
       const hasText = val.text.trim().length > 0;
       const hasAttachments = (val.attachments?.length ?? 0) > 0;
@@ -1082,6 +1127,22 @@ export type CommandType = Command["type"];
 export type CommandOf<T extends CommandType> = Extract<Command, { type: T }>;
 /** Command payload without the envelope, as passed to the Client SDK. */
 export type CommandInput<T extends CommandType> = Omit<CommandOf<T>, "type" | "commandId">;
+
+/** Preserve the Host's stored binding format. Pass a schema-normalized command. */
+export function commandReceiptPayload(cmd: Command): string {
+  return JSON.stringify(cmd, (_key, value: unknown) =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : value,
+  );
+}
+
+/** Only the digest of this value travels on a recovery read. Keep DELETE bodies empty. */
+export function accountWriteReceiptPayload(method: string, path: string, revision: string | undefined, body: string) {
+  return JSON.stringify([method, path, revision, method === "DELETE" ? "" : body]);
+}
+
+export const RECEIPT_MATCH_HEADER = "x-ramulus-receipt-match";
 
 export const Receipt = z.object({
   commandId: z.string(),

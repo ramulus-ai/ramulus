@@ -4,6 +4,7 @@
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
+import type { FtsIssue, FtsTableName } from "./fts-integrity.ts";
 import {
   applySchemaAndMigrations,
   listAppliedMigrations,
@@ -2823,6 +2824,8 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
       "vault_credentials",
       "agent_profiles",
       "executor_bindings",
+      "account_pools",
+      "account_pool_member_health",
       "specs",
       "notifications",
       "user_preferences",
@@ -2880,8 +2883,6 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
   }
 }
 
-export type FtsTableName = "conv_fts" | "conv_fts_aux";
-
 const FTS_TABLE_DDL: Record<FtsTableName, string> = {
   conv_fts: `CREATE VIRTUAL TABLE IF NOT EXISTS conv_fts USING fts5(
     title,
@@ -2899,75 +2900,20 @@ const FTS_TABLE_DDL: Record<FtsTableName, string> = {
   );`,
 };
 
-const CONTENTLESS_FTS_META: Partial<
-  Record<FtsTableName, { docsTable: "conv_fts_docs"; flagCol: "has_primary" | "has_aux" }>
-> = {
-  conv_fts: { docsTable: "conv_fts_docs", flagCol: "has_primary" },
-  conv_fts_aux: { docsTable: "conv_fts_docs", flagCol: "has_aux" },
-};
-
-/**
- * Probes a derived FTS5 virtual table and repairs it cleanly WITHOUT blocking the main thread on
- * multi-minute synchronous FTS5 `'rebuild'` scans.
- * - For contentless History FTS5 tables (`conv_fts`, `conv_fts_aux`):
- *   validates B-tree integrity (`rank=0`, ~1 ms) plus metadata/docsize count & orphan-rowid drift.
- *   When corrupt or drifted, drops and recreates the empty virtual table (`~1 ms`) and sets
- *   `needsReindex: true` so the caller schedules non-blocking chunked re-indexing.
- * - Never touches authoritative primary tables.
- */
-export function repairFtsIndexIfCorrupt(
-  db: Database.Database,
-  table: FtsTableName,
-  options?: { fast?: boolean },
-): { status: "ok" | "rebuilt" | "recreated"; needsReindex?: boolean; error?: string } {
-  const meta = CONTENTLESS_FTS_META[table];
-  try {
-    if (meta) {
-      db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('integrity-check', 0)`);
-      const docsizeTable = `${table}_docsize`;
-      const drift = db
-        .prepare(
-          `SELECT
-             (SELECT count(*) FROM ${meta.docsTable} WHERE ${meta.flagCol} = 1) AS docsCount,
-             (SELECT count(*) FROM ${docsizeTable}) AS indexCount,
-             EXISTS(SELECT 1 FROM ${docsizeTable} d LEFT JOIN ${meta.docsTable} c ON c.rowid = d.id WHERE c.rowid IS NULL) AS hasOrphan`,
-        )
-        .get() as { docsCount: number; indexCount: number; hasOrphan: number };
-      if (drift.docsCount !== drift.indexCount || drift.hasOrphan !== 0) {
-        throw new Error(
-          `database disk image is malformed (${table} drift: docs=${drift.docsCount}, indexed=${drift.indexCount}, orphan=${drift.hasOrphan})`,
-        );
-      }
-      return { status: "ok" };
-    }
-    // `doc_fts` holds its own content (typically small): honor `fast` on startup to avoid synchronous re-tokenization.
-    db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('integrity-check', ${options?.fast ? 0 : 1})`);
-    return { status: "ok" };
-  } catch (probeErr) {
-    const reason = probeErr instanceof Error ? probeErr.message : String(probeErr);
-    if (meta) {
-      // Contentless FTS5 cannot run `'rebuild'`; drop & recreate instantaneously and let async chunked reindex repopulate.
-      const wasDriftOnly = reason.includes("drift:");
-      db.exec(`DROP TABLE IF EXISTS ${table}`);
-      db.exec(FTS_TABLE_DDL[table]);
-      try {
+/** Constructing the plan makes no writes. Only the indexer may apply a current plan. */
+export function prepareFtsRepair(db: Database.Database, issues: readonly FtsIssue[]) {
+  if (issues.length === 0) return null;
+  return {
+    detail: issues.map(({ table, reason }) => `${table}: ${reason}`).join(", "),
+    prepare() {
+      for (const { table, reason } of issues) {
+        if (reason === "drift") continue;
+        db.exec(`DROP TABLE IF EXISTS ${table}`);
+        db.exec(FTS_TABLE_DDL[table]);
         db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('automerge', 8)`);
-      } catch {
-        // Best-effort
       }
-      // Reset the index presence flag so counts stay consistent (`0 === 0`) immediately until async chunked reindex repopulates.
-      db.exec(`UPDATE ${meta.docsTable} SET ${meta.flagCol} = 0 WHERE ${meta.flagCol} = 1`);
-      return { status: wasDriftOnly ? "rebuilt" : "recreated", needsReindex: true, error: reason };
-    }
-    try {
-      db.exec(`INSERT INTO ${table}(${table}) VALUES('rebuild')`);
-      return { status: "rebuilt", error: reason };
-    } catch {
-      db.exec(`DROP TABLE IF EXISTS ${table}`);
-      db.exec(FTS_TABLE_DDL[table]);
-      return { status: "recreated", needsReindex: true, error: reason };
-    }
-  }
+    },
+  };
 }
 
 /** Runs a bounded incremental FTS5 B-tree segment merge + optional incremental_vacuum slice without freezing the event loop. */

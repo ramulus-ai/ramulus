@@ -307,6 +307,21 @@ it("A11 protects the complete held picture across cuts in both directions withou
   expect(studioCoverPoints(t, clip.take)).toEqual([304, 308]);
 });
 
+it.each([300, 1250])("keeps a held picture covered after a transcript cut with the cover at %i", (ms) => {
+  const source = { ...two, effects: [{ ...mask, parts: studioEffectRange(two, ms, ms + 20) }] };
+  const cut = studioTimelineEdit(source, [
+    { ...clip, endMs: 1000 },
+    { ...clip, id: "right", startMs: 1200 },
+  ]);
+  // Add a separate occurrence without copying the authored cover with it.
+  cut.clips.push({ ...clip, id: "replay" });
+  const windows = [ms, ms + 20].map((at) => ({ ms: at, before: 100, after: 1400 }));
+  const frames = StudioTimeline.parse(studioPictureTimeline(cut, clip.take, windows));
+  const covered = (t: number) => !!studioFrameAt(frames, t)?.clip.masks?.length;
+  expect([0, 100, 999, 1000, 1199, 1200, 6200].map(covered)).toEqual([false, true, true, true, true, false, false]);
+  expect(studioCoverPoints(cut, clip.take)).toEqual([ms, ms + 20]);
+});
+
 it("A09 keeps a copied left half independent even when it is adjacent to the original right half", () => {
   const a = { ...clip, endMs: 2500 };
   const b = { ...clip, id: "b", startMs: 2500 };

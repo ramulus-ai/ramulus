@@ -29,7 +29,7 @@ import {
   permissionModeAvailable,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { formatUserError } from "../errors.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
@@ -42,11 +42,12 @@ import { useHostResource } from "../model/use-host-resource.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
 import { useWorkspaceFiles, WorkspaceFileLookupContext, workspaceReferencePaths } from "../model/workspace-files.ts";
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
+import type { ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { panes } from "../state/layout.ts";
-import { answerScope, outboxStore } from "../state/outbox-store.ts";
+import { answerScope, outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { primaryChord, resolveShortcutEvent } from "../state/shortcuts.ts";
 import { composerOf, newId, useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
@@ -88,12 +89,20 @@ import { JumpToLatest } from "./JumpToLatest.tsx";
 import { agentKey, diffKey, goalKey, graphKey, wtDiffKey } from "./keys.ts";
 import { noteLabel } from "./labels.ts";
 import {
+  type AccountSendDetails,
+  type AccountSendReview,
+  checkAccountSendReceipt,
+  pendingDelivery,
+  reviewTurnForResend,
+  submitConfirmedResend,
+  turnInputForReview,
+} from "./model/account-resend.ts";
+import {
+  accountHistoryMenuItem,
+  agentAccountMenuItem,
   buildAgentAuthMenuItems,
-  EMPTY_ACCOUNT_POOLS,
-  EMPTY_AGENT_PROFILES,
-  EMPTY_EXECUTOR_BINDINGS,
-  EMPTY_VAULT_CREDENTIALS,
   resolveAgentAuth,
+  resolveAgentAuthFromApi,
 } from "./model/agent-auth.ts";
 import { formatSnippetForPrompt } from "./model/composer-snippet.ts";
 import {
@@ -116,11 +125,12 @@ import {
   pendingQuestions,
   recordOptimisticTurnStart,
 } from "./model/entries.ts";
-import { openWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from "./model/file-navigation.ts";
+import { openResolvedWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from "./model/file-navigation.ts";
 import { fileMentions } from "./model/mentions.ts";
 import { sameThreadTasks, threadTasks } from "./model/native-tasks.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
 import { deriveTurnBranches, getTurn1Siblings, recordTurn1Sibling } from "./model/turn-branches.ts";
+import { useConversationAccounts, useNativeSubject } from "./model/use-conversation-accounts.ts";
 import { PlanDock } from "./PlanDock.tsx";
 import { copyRichMarkdown } from "./rich-copy.ts";
 import {
@@ -140,6 +150,7 @@ import {
   ThreadSelectionBar,
   type ThreadSelectionQuote,
 } from "./ThreadSelectionBar.tsx";
+import { TurnNavigator } from "./TurnNavigator.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import {
   escapeFindAttr,
@@ -155,6 +166,7 @@ import { useObserveAgent } from "./use-observed-agents.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
 import {
   type ThreadReadingAnchor,
+  threadReadingInset,
   threadScrollScale,
   useThreadArrivals,
   useThreadScroll,
@@ -340,7 +352,7 @@ function collectLocalFindHits(
       }
       case "process": {
         for (const step of e.steps) {
-          if (step.k === "prose") {
+          if (step.k === "prose" || step.k === "note") {
             if (allowMsg && test(step.item, () => step.item.text)) {
               out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
             }
@@ -451,6 +463,71 @@ function collectLocalFindHits(
 
 function linkedDestination(api: ReturnType<typeof useShell>) {
   return api.ui.getState().dest === "companion" ? ("companion" as const) : ("workbench" as const);
+}
+
+export function confirmAccountSend(
+  api: Pick<ShellApi, "t"> & {
+    overlays: Pick<ShellApi["overlays"], "dialog">;
+    actions: Pick<ShellApi["actions"], "newAgent">;
+  },
+  workspaceId: string,
+  destination: string,
+  billing: string,
+  { through, skipContext, files, mentions }: AccountSendDetails,
+): Promise<boolean> {
+  const { t } = api;
+  return new Promise((resolve) => {
+    api.overlays.dialog(
+      (close) => (
+        <div className="dlg-confirm-body">
+          <div className="dlg-confirm-copy">
+            <div>{t("accountAction.sendTarget", { name: destination })}</div>
+            <div>{t("accountAction.sendBilling", { billing })}</div>
+            <div>
+              {skipContext
+                ? t("accountAction.sendSkipped")
+                : through > 0
+                  ? t("accountAction.sendThrough", { through })
+                  : t("accountAction.sendEmpty")}
+            </div>
+            <div>{t("accountAction.sendContents", { files, mentions })}</div>
+          </div>
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => {
+              close();
+              api.actions.newAgent(workspaceId, { blank: true });
+            }}
+          >
+            {t("accountChoice.newChat")}
+          </button>
+        </div>
+      ),
+      {
+        title: t("accountAction.sendTitle"),
+        cls: "confirm",
+        onClose: () => resolve(false),
+        foot: (close) => (
+          <>
+            <button type="button" className="btn ghost" data-dialog-autofocus onClick={close}>
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => {
+                resolve(true);
+                close();
+              }}
+            >
+              {t("accountAction.sendOnce")}
+            </button>
+          </>
+        ),
+      },
+    );
+  });
 }
 
 export const Conversation = memo(function Conversation({ agentId, paneId }: { agentId: string; paneId: string }) {
@@ -611,6 +688,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState<string | null>(null);
   const [retryingConv, setRetryingConv] = useState(false);
+  const [pendingRecovery, setPendingRecovery] = useState<{ turnId: string; commandId: string } | null>(null);
   const [recoveredAuthTurns, setRecoveredAuthTurns] = useState<Set<string>>(() => new Set());
   const [findScope, setFindScope] = useState<ConversationSearchScope>("all");
   const [findIdx, setFindIdx] = useState(0);
@@ -622,11 +700,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   } | null>(null);
   const [findSearching, setFindSearching] = useState(false);
   const [remoteFindFailed, setRemoteFindFailed] = useState(false);
-  const [pendingJump, setPendingJump] = useState<ConversationJumpRequest | null>(null);
+  const [pendingJump, setPendingJump] = useState<
+    (Pick<ConversationJumpRequest, "turnIndex" | "itemId" | "query"> & { fromRail?: "local" | "window" }) | null
+  >(null);
   const [transientJumpEntryId, setTransientJumpEntryId] = useState<string | null>(null);
+  const [jumpDockKey, setJumpDockKey] = useState(0);
   const [loadingNewer, setLoadingNewer] = useState(false);
   const [newerError, setNewerError] = useState<string | null>(null);
-  const [returningLatest, setReturningLatest] = useState(false);
+  const [latestRequest, setLatestRequest] = useState<{ agentId: string; intent: "open" | "return" } | null>(null);
+  const returningLatest = latestRequest?.agentId === agentId;
+  const openingLatest = returningLatest && latestRequest.intent === "open" && !!conv?.hasNewer;
   const [latestError, setLatestError] = useState<string | null>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const threadRef = useRef<ThreadViewHandle>(null);
@@ -669,6 +752,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setReconciledTurns(new Map());
     setReconciledItems(new Map());
     setRecoveredAuthTurns(new Set());
+    setPendingRecovery(null);
     setOlderError(null);
     setFindOpen(false);
     setFindQuery("");
@@ -683,7 +767,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setLoadingNewer(false);
     setNewerError(null);
     setLatestError(null);
-    setReturningLatest(false);
     autoOlderCursorRef.current = null;
     autoNewerCursorRef.current = null;
     lastAutoOlderAtRef.current = 0;
@@ -744,38 +827,80 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       const box = outboxStore.getState();
       const item = box.listForAgent(agentId).find((entry) => entry.id === itemId);
       if (!item || !liveRef.current || item.status === "sending" || item.status === "checking") return;
+      if (item.resendOf || item.accountTransferConsent) {
+        const receipt = await checkAccountSendReceipt(api.host, item, t("host.receiptNotFound"));
+        if (receipt?.status === "rejected") {
+          const code = receipt.error?.code;
+          api.overlays.toast(
+            code === "handoff_confirmation_required" || code === "account_changed"
+              ? t("accountAction.sendChanged")
+              : formatUserError(receipt.error ?? receipt.status, t),
+            { kind: "err" },
+          );
+        }
+        return;
+      }
       const scope = () => {
         const current = api.host.scopeForResource?.(agentId);
         return current ? cacheScopeKey(current) : undefined;
       };
+      // Only a fresh dispatch may bind to today's scope. An old unconfirmed
+      // item has no evidence of the original operator, even after a second check.
+      if (item.status === "unconfirmed" && !item.scopeKey) {
+        box.setMessageStatus(agentId, item.id, "unconfirmed", t("err.hostResourceMissing"));
+        return;
+      }
       const owner = item.scopeKey ?? scope();
       const available = () =>
         scope() === owner && (api.host.connectionForWorkspace?.(agentId) ?? api.host.getState().connection) === "live";
       if (!available()) return;
       const checking = item.status === "unconfirmed";
       box.setMessageStatus(agentId, item.id, checking ? "checking" : "sending", undefined, owner);
+      const current = () => box.listForAgent(agentId).find((entry) => entry.id === item.id);
+      let attempt = current();
+      if (!attempt) return;
+      const attachments = [...(item.attachments ?? []), ...(checking ? (item.uploadedAttachments ?? []) : [])];
       const input = {
         agentId,
         text: item.text,
         mentions: item.mentions,
+        ...(attachments.length ? { attachments } : {}),
         mode: item.mode ?? "queue",
       };
-      const unresolved = (error?: string) => box.setMessageStatus(agentId, item.id, "unconfirmed", error);
+      const unresolved = (error?: string) => {
+        if (current() === attempt) box.setMessageStatus(agentId, item.id, "unconfirmed", error);
+      };
       try {
         let receipt: Receipt | null;
         if (checking) {
-          receipt = (await api.host.recoverReceipt?.({ type: "agent.send", commandId: item.id, ...input })) ?? null;
+          receipt =
+            (await api.host.recoverReceipt?.(
+              { type: "agent.send", commandId: item.id, ...input },
+              undefined,
+              item.scopeKey ? (api.host.scopeForResource?.(agentId) ?? undefined) : undefined,
+            )) ?? null;
           if (!receipt) return unresolved(t("host.receiptNotFound"));
         } else {
-          const attachments: AttachmentRef[] = [...(item.attachments ?? [])];
+          const uploaded: AttachmentRef[] = [];
+          // Check every destination before looking up a file hash or sending any bytes.
+          const canUpload = () => {
+            const workspace = api.host.getState().agents.find((row) => row.id === agentId)?.workspaceId;
+            return (
+              current() === attempt &&
+              available() &&
+              workspace &&
+              item.pendingBlobs?.every((pb) => pb.workspaceId === workspace)
+            );
+          };
+          if (item.pendingBlobs?.length && !canUpload()) throw new Error(t("err.hostResourceMissing"));
           for (const pb of item.pendingBlobs ?? []) {
             const blob = await draftBlobStore.get(pb.blobKey);
-            if (!available()) throw new Error(t("err.hostResourceMissing"));
+            if (!canUpload()) throw new Error(t("err.hostResourceMissing"));
             if (!blob) throw new Error(t("composer.attach.missing"));
             let ref = pb.sha256
               ? await api.host.client.checkAttachmentByHash?.(pb.workspaceId, pb.sha256).catch(() => null)
               : null;
-            if (!available()) throw new Error(t("err.hostResourceMissing"));
+            if (!canUpload()) throw new Error(t("err.hostResourceMissing"));
             ref ??= await api.host.client.uploadAttachment?.(pb.workspaceId, {
               data: blob,
               name: pb.name,
@@ -787,9 +912,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               ...(pb.lqip != null ? { lqip: pb.lqip } : {}),
             });
             if (!ref) throw new Error(t("media.loadFailed"));
-            attachments.push(ref);
+            uploaded.push(ref);
           }
-          if (!available()) throw new Error(t("err.hostResourceMissing"));
+          if (current() !== attempt) return;
+          if (!available() || (uploaded.length && !canUpload())) throw new Error(t("err.hostResourceMissing"));
+          if (uploaded.length) {
+            const saved = box.recordUploads(attempt, uploaded);
+            if (!saved) return;
+            attempt = saved;
+            attachments.push(...uploaded);
+          }
           const result = await runCommand(
             api.host,
             "agent.send",
@@ -803,8 +935,19 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           if (!result.receipt) throw new Error(result.error ?? t("err.generic"));
           receipt = result.receipt;
         }
+        if (current() !== attempt) return;
         if (!available() || receipt.error?.code === "outcome_unknown") return unresolved();
         if (receipt.status !== "accepted") {
+          // Recovery only looks up the attempted ID. Never turn a recovered
+          // handoff or stale resend into an ordinary queue send.
+          if (
+            checking &&
+            (receipt.error?.code === "handoff_confirmation_required" || receipt.error?.code === "account_changed")
+          ) {
+            box.remove(agentId, item.id);
+            api.overlays.toast(t("accountAction.sendChanged"), { kind: "err" });
+            return;
+          }
           box.setMessageStatus(
             agentId,
             item.id,
@@ -818,10 +961,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         for (const pb of item.pendingBlobs ?? []) void draftBlobStore.remove(pb.blobKey);
         box.remove(agentId, item.id);
       } catch (error) {
-        box.setMessageStatus(agentId, item.id, checking ? "unconfirmed" : "failed", formatUserError(error, t));
+        if (current() === attempt)
+          box.setMessageStatus(agentId, item.id, checking ? "unconfirmed" : "failed", formatUserError(error, t));
       }
     },
-    [agentId, api.host, t],
+    [agentId, api.host, api.overlays, t],
   );
 
   const latestTurn = conv?.hasNewer ? undefined : conv?.turns.at(-1);
@@ -856,21 +1000,26 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   } = useMemo(() => {
     const cmd = submission?.command.type === "agent.send" ? submission.command : null;
     const origin = lastInFlightRef.current;
-    const submitted: OptimisticSend | null = cmd
-      ? {
-          commandId: cmd.commandId,
-          agentId,
-          text: cmd.text,
-          mentions: cmd.mentions,
-          ...(cmd.attachments ? { attachments: cmd.attachments } : {}),
-          startedAt: submission?.sentAt ?? Date.now(),
-        }
-      : null;
+    const submitted: OptimisticSend | null =
+      cmd && (!agent?.accountTransfer || cmd.accountTransferConsent)
+        ? {
+            commandId: cmd.commandId,
+            agentId,
+            text: cmd.text,
+            mentions: cmd.mentions,
+            ...(cmd.attachments ? { attachments: cmd.attachments } : {}),
+            startedAt: submission?.sentAt ?? Date.now(),
+          }
+        : null;
     const pending =
       handoff ??
       (firstPrompt
         ? { ...firstPrompt, baseTurnIndex: 0 }
-        : submitted && origin?.commandId === submitted.commandId && origin.baseTurnIndex !== -1
+        : submitted &&
+            origin &&
+            (origin.commandId === submitted.commandId ||
+              origin.commandId === cmd?.accountTransferConsent?.reviewCommandId) &&
+            origin.baseTurnIndex !== -1
           ? { ...submitted, turnId: null, baseTurnIndex: origin.baseTurnIndex }
           : null);
 
@@ -1000,6 +1149,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       effectiveTurnStartOverrides: nextTurnStartOverrides,
     };
   }, [
+    agent?.accountTransfer,
     agentId,
     conv,
     firstPrompt,
@@ -1278,9 +1428,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     beginPrependAnchor,
   } = useThreadScroll({
     agentId,
-    ready: convReady || activeOptimistic !== null,
+    paneId,
+    ready: !openingLatest && (convReady || activeOptimistic !== null),
     isCached: Boolean(conv?.cached),
     windowTurns: threadConv?.turns,
+    onReaderIntent: transientJumpEntryId && !findOpen ? () => setTransientJumpEntryId(null) : undefined,
     pendingSend: hasNewTurnOptimistic,
     offsetForAnchor: (anchor: ThreadReadingAnchor) => threadRef.current?.offsetForAnchor(anchor),
   });
@@ -1513,7 +1665,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     async (turnId: string) => {
       const view = api.host.getState().conversations[agentId];
       const turn = view?.turns.at(-1);
-      const input = view && originalInput(view.items, turnId);
+      const input = view && turnInputForReview(view.items, turnId);
       if (!input || turn?.id !== turnId || turn.status !== "failed") return;
       const draft = api.ui.getState().drafts[target];
       if (
@@ -1715,6 +1867,36 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setJumpRead(null);
   }, []);
 
+  const jumpFromRail = useCallback(
+    (turnIndex: number) => {
+      cancelWindowJump();
+      const current = api.host.getState().conversations[agentId];
+      const loaded = current?.turns.some((turn) => turn.index === turnIndex);
+      setPendingJump({ turnIndex, fromRail: loaded ? "local" : "window" });
+    },
+    [agentId, api.host, cancelWindowJump],
+  );
+
+  // When the entire thread or a short last turn fits, alignment can be
+  // clamped at the bottom without a scroll event. Keep following new replies.
+  const followVisibleTail = useCallback(
+    (entry: HTMLElement) => {
+      const el = scrollRef.current;
+      if (!el || !el.clientHeight || conv?.hasNewer) return false;
+      const maxTop = el.scrollHeight - el.clientHeight;
+      if (maxTop > 0) {
+        if (pendingJump?.turnIndex !== conv?.turns.at(-1)?.index) return false;
+        const viewport = el.getBoundingClientRect();
+        const top = (entry.getBoundingClientRect().top - viewport.top) / threadScrollScale(el, viewport.height);
+        const margin = Number.parseFloat(getComputedStyle(entry).scrollMarginTop) || 0;
+        if (top - threadReadingInset(el) - margin < maxTop - el.scrollTop) return false;
+      }
+      jumpToLatest();
+      return true;
+    },
+    [conv, jumpToLatest, pendingJump, scrollRef],
+  );
+
   const readAround = useCallback(
     (turn: number, retry = false) => {
       if (!live || !api.host.loadConversationAroundTurn || (!retry && aroundReqRef.current?.turn === turn)) return;
@@ -1755,25 +1937,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     lastFindTargetRef.current = null;
     findNavCompletedRef.current = false;
   }, [cancelWindowJump]);
-
-  // Cross-destination jumps (History / Command Palette -> open Agent tab at exact turn/item & optional query).
-  useEffect(() => {
-    const ingest = () => {
-      const req = consumeConversationJump(agentId);
-      if (!req) return;
-      detachForNavigation();
-      setPendingJump(req);
-      const q = req.query?.trim() ?? "";
-      if (q) {
-        setFindOpen(true);
-        setFindQuery(q);
-        setFindScope("all");
-        setFindIdx(0);
-      }
-    };
-    ingest();
-    return subscribeConversationJump(agentId, ingest);
-  }, [agentId, detachForNavigation]);
 
   const turnIndexById = useMemo(() => {
     const map = new Map<string, number>();
@@ -1848,7 +2011,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   // Execute pending cross-destination jump: load aroundTurn window if needed, then highlight and scroll precisely.
   useEffect(() => {
-    if (!pendingJump || !hasSnapshot) return;
+    if (!pendingJump || !hasSnapshot || hidden) return;
     const targetTurnIndex = pendingJump.turnIndex ?? null;
     if (targetTurnIndex != null) {
       const turnInConv = conv?.status === "ready" && conv.turns.some((turn) => turn.index === targetTurnIndex);
@@ -1881,10 +2044,20 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       detachForNavigation();
       const idToScroll = targetEntryId;
       const runScroll = () => {
-        threadRef.current?.scrollToEntry(idToScroll, { instant: true });
+        threadRef.current?.scrollToEntry(
+          idToScroll,
+          pendingJump.fromRail
+            ? { align: "start", instant: pendingJump.fromRail === "window", scrollTarget: followVisibleTail }
+            : { instant: true },
+        );
+        setPendingJump(null);
       };
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(runScroll);
-      else runScroll();
+      if (typeof requestAnimationFrame === "function") {
+        const frame = requestAnimationFrame(runScroll);
+        return () => cancelAnimationFrame(frame);
+      }
+      runScroll();
+      return;
     }
     setPendingJump(null);
   }, [
@@ -1895,7 +2068,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     detachForNavigation,
     entries,
     findHits,
+    followVisibleTail,
     hasSnapshot,
+    hidden,
     pendingJump,
     readAround,
   ]);
@@ -1975,7 +2150,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     findNavCompletedRef.current = true;
     detachForNavigation();
     threadRef.current?.scrollToEntry(activeFindHit.entryId, {
-      scrollToMatch: (entry) => scrollToFindMatch(scrollRef.current, entry, highlightNeedles),
+      scrollTarget: (entry) => scrollToFindMatch(scrollRef.current, entry, highlightNeedles),
     });
   }, [
     activeFindHit,
@@ -2034,7 +2209,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           detachForNavigation();
           threadRef.current?.scrollToEntry(activeFindEntryId, {
             instant: true,
-            scrollToMatch: (entry) => scrollToFindMatch(scroller, entry, highlightNeedles),
+            scrollTarget: (entry) => scrollToFindMatch(scroller, entry, highlightNeedles),
           });
         }
         wasVisible = visible();
@@ -2074,26 +2249,81 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentId, api.host, returningLatest, t],
   );
 
-  const handleReturnToLatest = useCallback(async () => {
-    if (returningLatest || !api.host.returnToLatestTurns) return;
-    cancelWindowJump();
-    setReturningLatest(true);
-    setNewerError(null);
-    setLatestError(null);
-    try {
-      await api.host.returnToLatestTurns(agentId);
-      const latest = api.host.getState().conversations[agentId];
-      if (latest?.status === "ready" && !latest.hasNewer) pinToLatest();
-      else if (latest?.error) setLatestError(formatUserError(latest.error, t));
-    } catch (err) {
-      setLatestError(formatUserError(err, t));
-    } finally {
-      setReturningLatest(false);
+  const handleReturnToLatest = useCallback(
+    async (intent: "open" | "return" = "return") => {
+      if (returningLatest || !api.host.returnToLatestTurns) return;
+      cancelWindowJump();
+      setPendingJump(null);
+      setTransientJumpEntryId(null);
+      const request = { agentId, intent };
+      setLatestRequest(request);
+      setNewerError(null);
+      setLatestError(null);
+      try {
+        await api.host.returnToLatestTurns(agentId);
+        const latest = api.host.getState().conversations[agentId];
+        if (latest?.status === "ready" && !latest.hasNewer) return;
+        if (latest?.error) setLatestError(formatUserError(latest.error, t));
+      } catch (err) {
+        setLatestError(formatUserError(err, t));
+      }
+      setLatestRequest((current) => (current === request ? null : current));
+    },
+    [agentId, api.host, cancelWindowJump, returningLatest, t],
+  );
+
+  const enterAtLatest = useCallback(() => {
+    // Discard the old button's exit animation together with its scroll
+    // position, including when a cached tail replaces a history window.
+    setJumpDockKey((key) => key + 1);
+    jumpToLatest("instant");
+  }, [jumpToLatest]);
+
+  // A cached tail can arrive before the network response. Align it once,
+  // leaving later scroll gestures alone when revalidation finishes.
+  useLayoutEffect(() => {
+    if (!returningLatest || !convReady || conv?.hasNewer) return;
+    if (latestRequest.intent === "open") enterAtLatest();
+    else pinToLatest();
+    setLatestRequest(null);
+  }, [conv?.hasNewer, convReady, enterAtLatest, latestRequest, pinToLatest, returningLatest]);
+
+  // A list selection opens the latest reply before the first visible paint.
+  // A plain tab reveal has no request and preserves the reader's place.
+  const openLatest = useCallback(() => {
+    if (hidden || peekConversationJump(agentId)?.latestInPane !== paneId) return;
+    consumeConversationJump(agentId);
+    if (findOpen) closeFind();
+    else cancelWindowJump();
+    setPendingJump(null);
+    setTransientJumpEntryId(null);
+    if (api.host.getState().conversations[agentId]?.hasNewer) {
+      if (liveRef.current) void handleReturnToLatest("open");
+      return;
     }
-  }, [agentId, api.host, cancelWindowJump, pinToLatest, returningLatest, t]);
+    enterAtLatest();
+  }, [agentId, api.host, cancelWindowJump, closeFind, enterAtLatest, findOpen, handleReturnToLatest, hidden, paneId]);
+  useLayoutEffect(openLatest, [openLatest]);
+
+  // A search result takes precedence over list defaults, including on a cold mount.
   useEffect(() => {
-    if (returningLatest && convReady && !conv?.hasNewer) pinToLatest();
-  }, [conv?.hasNewer, convReady, pinToLatest, returningLatest]);
+    const ingest = () => {
+      if (peekConversationJump(agentId)?.latestInPane) return openLatest();
+      const req = consumeConversationJump(agentId);
+      if (!req) return;
+      detachForNavigation();
+      setPendingJump(req);
+      const q = req.query?.trim() ?? "";
+      if (q) {
+        setFindOpen(true);
+        setFindQuery(q);
+        setFindScope("all");
+        setFindIdx(0);
+      }
+    };
+    ingest();
+    return subscribeConversationJump(agentId, ingest);
+  }, [agentId, detachForNavigation, openLatest]);
 
   useEffect(() => {
     if (!conv?.hasMore || conv.oldestTurnIndex !== autoOlderCursorRef.current) {
@@ -2226,7 +2456,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (Math.abs(e.deltaY) <= 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (e.ctrlKey || Math.abs(e.deltaY) <= 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       if (el.dataset.restoringAnchor === "true" || el.dataset.prependSettling === "true") return;
       // Scroll tracking already checks nested elements. Only repeat those
       // layout reads here when a gesture could actually request another page.
@@ -2257,11 +2487,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
     const onTouchStart = (e: TouchEvent) => {
       const touch = e.touches[0];
-      if (!touch || el.scrollTop > 4 || !autoPagingRef.current.canLoadOlder) {
+      if (!touch || e.touches.length !== 1 || el.scrollTop > 4 || !autoPagingRef.current.canLoadOlder) {
         pullStartY = null;
         pullStartX = null;
         pullArmed = false;
         pullReady = false;
+        resetPullVisual();
         return;
       }
       pullStartY = touch.clientY;
@@ -2304,8 +2535,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         if (nextReady) triggerHaptic(api.platform, api.ui, "selection");
       }
     };
-    const onTouchEnd = () => {
-      const shouldTrigger = pullArmed && pullReady && autoPagingRef.current.canLoadOlder;
+    const onTouchEnd = (event: TouchEvent) => {
+      const shouldTrigger = event.type === "touchend" && pullArmed && pullReady && autoPagingRef.current.canLoadOlder;
       pullStartY = null;
       pullStartX = null;
       pullArmed = false;
@@ -2357,12 +2588,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       const sRect = scroller.getBoundingClientRect();
       const scale = threadScrollScale(scroller, sRect.height);
       const currentTop = scroller.scrollTop;
-      const tops = anchors.map((el) => (el.getBoundingClientRect().top - sRect.top) / scale + currentTop);
+      const inset = threadReadingInset(scroller);
+      const tops = anchors.map((el) => (el.getBoundingClientRect().top - sRect.top) / scale + currentTop - inset);
       const target =
         action === "prev-turn"
           ? tops.findLast((top) => top < currentTop - 16)
           : tops.find((top) => top > currentTop + 24);
       if (target === undefined) return;
+      setTransientJumpEntryId(null);
       // Stop the live follow loop before giving the browser a scroll target.
       // Otherwise the next streamed line can cancel the shortcut mid-glide.
       const top = Math.max(0, target - 12);
@@ -2389,35 +2622,54 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     );
   }, [api, paneId]);
 
-  const hostKey = wsId ? (api.host.directory?.sourceForWorkspace(wsId)?.key ?? "local") : "local";
-  const hostProfiles = useVisibleHostTree(
-    (s) => api.host.directory?.hostState?.(hostKey)?.agentProfiles ?? s.agentProfiles ?? EMPTY_AGENT_PROFILES,
+  const hostKey = wsSource?.key ?? "local";
+  const needsAccounts = Boolean(
+    wsId &&
+      !isNativeSubagentEarly &&
+      (exec?.kind === "external" || agent?.authBindingOverride || agent?.accountHistory),
   );
-  const hostCredentials = useVisibleHostTree(
-    (s) => api.host.directory?.hostState?.(hostKey)?.vaultCredentials ?? s.vaultCredentials ?? EMPTY_VAULT_CREDENTIALS,
+  const accounts = useConversationAccounts(
+    api.host,
+    wsId,
+    hostKey,
+    !hidden && needsAccounts,
+    connection,
+    (Boolean(wsSource) || (!api.host.directory && !isRemoteWs)) && (!capabilities || capabilities.includes("admin")),
   );
-  const hostBindings = useVisibleHostTree(
-    (s) => api.host.directory?.hostState?.(hostKey)?.executorBindings ?? s.executorBindings ?? EMPTY_EXECUTOR_BINDINGS,
+  const { profiles: hostProfiles, credentials, bindings, pools } = accounts;
+  const authInput = useMemo(
+    () => ({
+      agent,
+      workspace: ws,
+      exec,
+      profiles: hostProfiles,
+      credentials,
+      bindings,
+      pools,
+      hostKey,
+      canRun: canRun && accounts.status === "ready",
+      t,
+    }),
+    [agent, ws, exec, hostProfiles, credentials, bindings, pools, hostKey, canRun, accounts.status, t],
   );
-  const hostPools = useVisibleHostTree(
-    (s) => api.host.directory?.hostState?.(hostKey)?.accountPools ?? s.accountPools ?? EMPTY_ACCOUNT_POOLS,
-  );
+  const previewAuth = useMemo(() => resolveAgentAuth(authInput), [authInput]);
+  const verifyNative = agent?.accountHistory && accounts.status === "ready" ? previewAuth.nativeSelection : null;
+  const nativeSubject = useNativeSubject(accounts.scope, previewAuth.execRawId, verifyNative, previewAuth.pinnedNative);
   const convAuth = useMemo(
-    () =>
-      resolveAgentAuth({
-        agent,
-        workspace: ws,
-        exec,
-        profiles: hostProfiles,
-        credentials: hostCredentials,
-        bindings: hostBindings,
-        pools: hostPools,
-        hostKey,
-        canRun,
-        t,
-      }),
-    [agent, canRun, exec, hostBindings, hostCredentials, hostKey, hostPools, hostProfiles, t, ws],
+    () => (nativeSubject ? resolveAgentAuth({ ...authInput, nativeSubject }) : previewAuth),
+    [authInput, nativeSubject, previewAuth],
   );
+  const accountStatus = verifyNative && nativeSubject === undefined ? "loading" : accounts.status;
+  const accountMessage =
+    !needsAccounts || accountStatus === "ready"
+      ? null
+      : accountStatus === "failed"
+        ? t("accountAction.loadFailed")
+        : accountStatus === "forbidden"
+          ? t("accountAction.noAccess")
+          : accountStatus === "offline"
+            ? t("accountAction.offline")
+            : t("accountAction.loading");
   const {
     isolatedProfileName,
     billingNotice,
@@ -2426,31 +2678,172 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     billingUrl: authBillingUrl,
   } = convAuth;
 
+  const convAuthRef = useRef(convAuth);
+  convAuthRef.current = convAuth;
+  const supported = !needsAccounts || exec?.accountLifecycle?.reviewedBindings === true;
+  const deliveryPending = useOutboxForAgent(agentId).some(pendingDelivery);
+  const canReviewSend = Boolean(
+    agent?.accountHistory &&
+      supported &&
+      !accountMessage &&
+      !hidden &&
+      !overlayCovered &&
+      canRun &&
+      live &&
+      !agent.archived &&
+      !ws?.archived &&
+      !ws?.unavailable &&
+      !unresolvedRun,
+  );
+  // A successful switch receipt can arrive before the agent projection carries that handoff.
+  const transferCommandId = agent?.accountTransfer?.commandId;
+  const awaitingRecovery = Boolean(
+    pendingRecovery && pendingRecovery.turnId === latestTurn?.id && pendingRecovery.commandId !== transferCommandId,
+  );
+  useEffect(() => {
+    if (pendingRecovery && pendingRecovery.commandId === transferCommandId) setPendingRecovery(null);
+  }, [pendingRecovery, transferCommandId]);
+  const resendAllowed = canReviewSend && !submission && !deliveryPending && !awaitingRecovery;
+  const reviewContext = useRef({ canReviewSend, nativeSubject, agentId });
+  reviewContext.current = { canReviewSend, nativeSubject, agentId };
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const destinationCurrent = useCallback(() => {
+    const context = reviewContext.current;
+    const state = api.host.getState();
+    const current = state.agents.find((row) => row.id === agentId);
+    if (
+      !mounted.current ||
+      !context.canReviewSend ||
+      context.agentId !== agentId ||
+      !current?.accountHistory ||
+      current.archived ||
+      current.workspaceId !== wsId ||
+      (api.host.connectionForWorkspace?.(wsId) ?? state.connection) !== "live" ||
+      api.host.directory?.sourceForWorkspace(wsId)?.reference !== wsSource?.reference ||
+      state.runs.some((run) => run.agentId === agentId && run.status === "unknown" && run.releasedAt === null) ||
+      convAuthRef.current.reviewRequired ||
+      convAuthRef.current.destinationKey !== convAuth.destinationKey
+    )
+      return false;
+    const latest = resolveAgentAuthFromApi(api, current, { nativeSubject: context.nativeSubject ?? null });
+    return (
+      latest.exec?.accountLifecycle?.reviewedBindings === true &&
+      !latest.reviewRequired &&
+      latest.destinationKey === convAuth.destinationKey
+    );
+  }, [agentId, api, convAuth.destinationKey, wsId, wsSource?.reference]);
+
+  const reviewAccountSend = useMemo<AccountSendReview | undefined>(
+    () =>
+      transferCommandId
+        ? {
+            transferCommandId,
+            isCurrent: destinationCurrent,
+            confirm: (details) =>
+              confirmAccountSend(api, wsId, convAuth.sendDestination, convAuth.billingSummary, details),
+          }
+        : undefined,
+    [api, convAuth.billingSummary, convAuth.sendDestination, destinationCurrent, transferCommandId, wsId],
+  );
+  const resendPending = useRef(false);
+  const lastResent = useRef<string | null>(null);
   const resendTurn = useCallback(
     async (turnId: string) => {
-      const view = api.host.getState().conversations[agentId];
-      const input = view && originalInput(view.items, turnId);
-      if (!input) return;
-      const res = await runCommand(api.host, "agent.send", {
-        agentId,
-        text: input.text,
-        mentions: input.mentions,
-        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-        mode: "queue",
-      });
-      if (res.error) {
-        api.overlays.toast(res.error, { kind: "err" });
-        await restoreInput(turnId);
+      if (resendPending.current || lastResent.current === turnId) return;
+      const read = () => {
+        const state = api.host.getState();
+        const current = state.agents.find((row) => row.id === agentId);
+        if (
+          !reviewContext.current.canReviewSend ||
+          api.ui.getState().submissions[target] ||
+          !current ||
+          current.workspaceId !== wsId ||
+          state.runs.some((run) => run.agentId === agentId && run.status === "unknown" && run.releasedAt === null)
+        )
+          return { status: "unconfirmed" as const };
+        return reviewTurnForResend(current, state.conversations[agentId], turnId);
+      };
+      if (!supported) {
+        api.overlays.toast(t("accountChoice.upgrade"), { kind: "info" });
         return;
       }
-      setRecoveredAuthTurns((prev) => {
-        if (!prev.has(turnId)) return prev;
-        const next = new Set(prev);
-        next.delete(turnId);
-        return next;
-      });
+      if (outboxStore.getState().listForAgent(agentId).some(pendingDelivery)) {
+        api.overlays.toast(t("accountAction.checkSend"), { kind: "info" });
+        return;
+      }
+      const check = read();
+      if (check.status !== "ready") {
+        api.overlays.toast(check.status === "review" ? t("accountAction.reviewInput") : t("recovery.stillUnknown"), {
+          kind: "info",
+        });
+        if (check.status === "review") inspectTurn(turnId, false);
+        return;
+      }
+      const auth = convAuthRef.current;
+      if (auth.reviewRequired || !destinationCurrent()) {
+        api.overlays.toast(t("accountChoice.drift"), { kind: "err" });
+        return;
+      }
+      const owner = answerScope(api.host, agentId);
+      const { input, resendOf } = check;
+      const original = JSON.stringify(check);
+      const unchanged = () =>
+        owner === answerScope(api.host, agentId) && destinationCurrent() && JSON.stringify(read()) === original;
+      resendPending.current = true;
+      try {
+        const confirmed = await api.overlays.confirm({
+          title: t("accountAction.reviewResend"),
+          body: [
+            auth.sendDestination,
+            auth.billingSummary,
+            t("accountAction.resendContents", { mentions: input.mentions.length, files: input.attachments.length }),
+            reviewAccountSend && t("accountAction.history"),
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          ok: t("flow.resendLastMessage"),
+          focusCancel: true,
+        });
+        if (!confirmed) return;
+        if (!unchanged()) {
+          api.overlays.toast(t("accountAction.sendChanged"), { kind: "err" });
+          return;
+        }
+        const result = await submitConfirmedResend(
+          api.host,
+          agentId,
+          input,
+          resendOf,
+          reviewAccountSend && { ...reviewAccountSend, isCurrent: unchanged },
+        );
+        if (result === "cancelled") return;
+        if (result === "changed") {
+          api.overlays.toast(t("accountAction.sendChanged"), { kind: "err" });
+          return;
+        }
+        if (!result || result.error) {
+          api.overlays.toast(result?.error ?? t("accountAction.checkSend"), { kind: "err" });
+          return;
+        }
+        lastResent.current = turnId;
+        setRecoveredAuthTurns((prev) => {
+          if (!prev.has(turnId)) return prev;
+          const next = new Set(prev);
+          next.delete(turnId);
+          return next;
+        });
+      } finally {
+        resendPending.current = false;
+      }
     },
-    [agentId, api, restoreInput],
+    [agentId, api, destinationCurrent, inspectTurn, reviewAccountSend, supported, t, target, wsId],
   );
 
   const { checkpointsByTurn, markReverted } = useTurnCheckpoints(
@@ -2521,60 +2914,67 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     else api.ui.getState().set(() => ({ settings: "system" }));
   }, [api]);
 
-  const convAuthRef = useRef(convAuth);
-  convAuthRef.current = convAuth;
   const openConvAuthMenu = useCallback(
-    (anchor: HTMLElement, opts?: { resendTurnId?: string }) => {
+    (anchor: HTMLElement, recoveryTurnId?: string) => {
       const curAgent = agentRef.current;
       const curAuth = convAuthRef.current;
       if (!curAgent || !curAuth.execRawId) return;
-      const resendTurnId = opts?.resendTurnId;
+      if (accountMessage) {
+        api.overlays.toast(accountMessage, { kind: "info" });
+        return;
+      }
       const items = buildAgentAuthMenuItems(api, curAgent, curAuth, {
-        noAlternatesFallback: Boolean(resendTurnId),
-        forRecovery: Boolean(resendTurnId),
+        noAlternatesFallback: Boolean(recoveryTurnId),
+        forRecovery: Boolean(recoveryTurnId),
         onOpenAccounts: openAccountsSettings,
-        ...(resendTurnId
+        ...(recoveryTurnId
           ? {
-              onSwitched: () => {
-                setRecoveredAuthTurns((prev) => new Set(prev).add(resendTurnId));
-                void resendTurn(resendTurnId);
+              onSwitched: (commandId) => {
+                setPendingRecovery(commandId ? { turnId: recoveryTurnId, commandId } : null);
+                setRecoveredAuthTurns((prev) => new Set(prev).add(recoveryTurnId));
               },
             }
           : {}),
       });
       api.overlays.menu(anchor, items, { align: "start", cls: "wide" });
     },
-    [api, openAccountsSettings, resendTurn],
+    [api, openAccountsSettings, accountMessage],
   );
+
+  const openAccountPicker = canSwitchConvAuth && supported && live && !accountMessage ? openConvAuthMenu : undefined;
 
   const openAuthSwitcherForRetry = useCallback(
     (anchor: HTMLElement, turnId: string) => {
-      openConvAuthMenu(anchor, { resendTurnId: turnId });
+      openConvAuthMenu(anchor, turnId);
     },
     [openConvAuthMenu],
   );
 
   const isolatedProfileId = convAuth.loginProfileId;
+  const reauthAvailable =
+    !accountMessage &&
+    supported &&
+    exec?.accountLifecycle?.targetedLogin === true &&
+    !convAuth.customCredential &&
+    !convAuth.reviewRequired &&
+    (!effectivePool || Boolean(isolatedProfileId));
   const reauthAndRetry = useCallback(
     (turnId: string) => {
       const curExec = execRef.current;
-      if (!curExec) return;
+      if (!curExec || !reauthAvailable) return;
       void import("../settings/agents/AuthWizard.tsx").then((m) =>
         m.openAuthWizard(api, {
           executor: curExec,
           hostKey,
           profileId: isolatedProfileId,
-          donePrimaryLabel: t("auth.returnAndResend"),
-          onDonePrimary: () => {
-            void resendTurn(turnId);
-          },
           onSuccess: () => {
+            setPendingRecovery(null);
             setRecoveredAuthTurns((prev) => new Set(prev).add(turnId));
           },
         }),
       );
     },
-    [api, hostKey, isolatedProfileId, resendTurn, t],
+    [api, hostKey, isolatedProfileId, reauthAvailable],
   );
 
   const resetNativeSession = useCallback(async () => {
@@ -2988,17 +3388,64 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     api.go("library");
   }, [api]);
 
-  // Stable action bundle: intentionally excludes `conv`, `open`, `reqErr`, `busyReq`, `checkingTurn`,
-  // and volatile `agent` fields so streaming deltas and state/attention flips never re-render historical entries.
+  const accountRecovery = useMemo(() => {
+    if (!latestTurn || !recoveredAuthTurns.has(latestTurn.id)) return;
+    if (awaitingRecovery) {
+      return { turnId: latestTurn.id, ready: false, description: accountMessage ?? t("accountAction.loading") };
+    }
+    const check = reviewTurnForResend(agent, conv, latestTurn.id);
+    const blocked =
+      accountMessage ??
+      (deliveryPending
+        ? t("accountAction.checkSend")
+        : !supported
+          ? t("accountChoice.upgrade")
+          : !agent?.accountHistory
+            ? t("accountAction.noHistory")
+            : convAuth.reviewRequired
+              ? t("accountChoice.drift")
+              : check.status === "unconfirmed"
+                ? t("recovery.stillUnknown")
+                : check.status === "review"
+                  ? t("accountAction.reviewInput")
+                  : null);
+    return {
+      turnId: latestTurn.id,
+      ready: !blocked && resendAllowed && !unresolvedRun,
+      description: [
+        !accountMessage && convAuth.activeLabel,
+        !accountMessage && convAuth.billingSummary,
+        agent?.accountTransfer && t("accountAction.history"),
+        blocked ?? t("accountAction.notSent"),
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    };
+  }, [
+    accountMessage,
+    agent,
+    conv,
+    convAuth,
+    awaitingRecovery,
+    deliveryPending,
+    latestTurn,
+    recoveredAuthTurns,
+    resendAllowed,
+    supported,
+    t,
+    unresolvedRun,
+  ]);
+  // Keep the action bundle stable while streaming deltas arrive.
   const actions: ThreadActions | null = useMemo(
     () =>
       threadAgent
         ? {
             agent: threadAgent,
+            paneId,
             knownFiles,
             workspaces: workspaceCandidates,
             openFile: (path, line, opts) => {
-              openWorkspaceFile(api, {
+              openResolvedWorkspaceFile(api, {
                 workspaceId: opts?.workspaceId ?? wsId,
                 path,
                 line,
@@ -3008,8 +3455,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 paneId,
               });
             },
-            openDiff: (path, targetWsId) =>
-              api.openTab(diffKey(targetWsId ?? wsId, "unstaged", path), {
+            openDiff: (path, targetWsId, area = "unstaged") =>
+              api.openTab(diffKey(targetWsId ?? wsId, area, path), {
                 dest: linkedDestination(api),
                 beside: { paneId },
               }),
@@ -3152,13 +3599,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             openRunReview,
             checkTurn,
             restoreInput,
-            reauthAndRetry,
-            resendTurn,
+            ...(reauthAvailable && { reauthAndRetry }),
+            ...(resendAllowed && { resendTurn }),
+            accountRecovery,
             editAndResend,
             switchBranch,
             openAccountsSettings,
             openAgentsSettings,
             openSystemSettings,
+            ...(openAccountPicker && { openAccountPicker }),
             openAuthSwitcherForRetry,
             openModelPicker,
             openLibrary,
@@ -3258,11 +3707,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
               );
             },
-            onLink: (href) => {
+            onLink: (href, targetWs = wsId) => {
               openWorkspaceFileLink(api, {
                 href,
-                activeWorkspaceId: wsId,
-                activeWorkspacePath: agentIdentityWsPath,
+                activeWorkspaceId: targetWs,
+                activeWorkspacePath:
+                  targetWs === wsId ? agentIdentityWsPath : workspaceCandidates?.find((w) => w.id === targetWs)?.path,
                 paneId,
               });
             },
@@ -3403,6 +3853,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       onCompact,
       openAccountsSettings,
       openAgentsSettings,
+      openAccountPicker,
       openAuthSwitcherForRetry,
       openLibrary,
       openModelPicker,
@@ -3411,7 +3862,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       openRunReview,
       paneId,
       reauthAndRetry,
+      reauthAvailable,
+      accountRecovery,
       reconcileUnknown,
+      resendAllowed,
       resendTurn,
       resetNativeSession,
       restoreInput,
@@ -3632,7 +4086,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentEffort, agentExecutor, agentFast, agentModel, agentPerm, observed],
   );
 
-  const handoffRequired = !agent?.nativeSubagent && convAuth.handoffRequired;
+  const transferBlocked =
+    agent?.accountTransfer &&
+    (!supported ||
+      !agent.accountHistory ||
+      !reviewAccountSend ||
+      agent.accountTransfer.toRevision === undefined ||
+      accountMessage);
+  const handoffRequired = !agent?.nativeSubagent && !accountMessage && convAuth.reviewRequired;
   const blocked = useMemo(
     () =>
       ws?.archived
@@ -3673,11 +4134,18 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               }
             : !canRun
               ? { text: t("host.readOnly") }
-              : handoffRequired
-                ? { text: t("accountChoice.drift"), allowEditing: true }
-                : null,
+              : transferBlocked
+                ? {
+                    text: !supported ? t("accountChoice.upgrade") : (accountMessage ?? t("accountChoice.drift")),
+                    allowEditing: true,
+                  }
+                : handoffRequired || (accountMessage && accountStatus !== "forbidden" && accountStatus !== "offline")
+                  ? { text: accountMessage ?? t("accountChoice.drift"), allowEditing: true }
+                  : null,
     [
       agentArchived,
+      accountMessage,
+      accountStatus,
       api,
       canRun,
       handoffRequired,
@@ -3686,7 +4154,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       localCtrl.canStart,
       localCtrl.startNow,
       localCtrl.starting,
+      supported,
       t,
+      transferBlocked,
       ws,
     ],
   );
@@ -4059,6 +4529,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         run: () => openFind(),
       };
 
+      const accountItem = msgTurnId
+        ? accountHistoryMenuItem(api, cur, convAuth, msgTurnId)
+        : agentAccountMenuItem(api, cur, convAuth, { onOpenAccounts: openAccountsSettings });
+
       const buildConversationItems = (includeFind: boolean, inSubmenu = false): MenuItem[] => [
         ...(includeFind ? [findItem] : []),
         ...(!inSubmenu ? [...agentCopyItems(api, cur), { sep: true as const }] : []),
@@ -4085,17 +4559,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 icon: "bolt" as const,
                 submenu: () => buildQuickCommandItems(),
               },
-              ...(canSwitchConvAuth
-                ? [
-                    {
-                      label: t("newAgent.authOverride"),
-                      icon: "key" as const,
-                      r: convAuth.menuSummary,
-                      submenu: () =>
-                        buildAgentAuthMenuItems(api, cur, convAuth, { onOpenAccounts: openAccountsSettings }),
-                    },
-                  ]
-                : []),
+              ...(accountItem ? [accountItem] : []),
             ]
           : []),
         {
@@ -4219,6 +4683,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           }
         }
         items.push(
+          ...(accountItem ? [accountItem] : []),
           {
             label: t("msg.forkHere"),
             icon: "fork",
@@ -4251,7 +4716,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       api,
       canSplitDown,
       canSplitRight,
-      canSwitchConvAuth,
       convAuth,
       copyContextUpToTurn,
       exec,
@@ -4311,7 +4775,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           startedAt: sub?.sentAt ?? Date.now(),
           turnId,
           baseTurnIndex:
-            origin?.commandId === cmd.commandId
+            origin &&
+            (origin.commandId === cmd.commandId || origin.commandId === cmd.accountTransferConsent?.reviewCommandId)
               ? origin.baseTurnIndex === -1
                 ? 0
                 : origin.baseTurnIndex
@@ -4753,23 +5218,67 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // The composer also treats pending input and optimistic sends as busy.
   // Only show continuous execution cues for confirmed, connected work.
   const executing = !hidden && live && agent.state === "running" && !needsAttentionJump;
-  const jumpVisible = showJump && convReady && entries.length > 0 && !conv?.hasNewer;
+  const jumpVisible = showJump && convReady && entries.length > 0 && !conv?.hasNewer && !returningLatest;
+  const loadingThread = openingLatest || (!historyNotice && (!conv || conv.status === "loading") && !entries.length);
+  let turnNavigator = null;
+  if (convReady && connection !== "unauthorized") {
+    const scope = api.host.scopeForResource?.(agentId);
+    const navigatorKey = JSON.stringify([scope ? cacheScopeKey(scope) : host?.id, agentId]);
+    // Keep the target selected during the highlight even when scrolling is clamped at the end.
+    const jumpItem = transientJumpEntryId && conv.items.find((item) => item.id === transientJumpEntryId);
+    const navigationTurn =
+      (pendingJump?.fromRail && !jumpRead?.error ? pendingJump.turnIndex : null) ??
+      (jumpItem ? turnIndexById.get(jumpItem.turnId) : undefined) ??
+      readTurnIndex;
+    turnNavigator = (
+      <TurnNavigator
+        key={navigatorKey}
+        hidden={tier !== "wide" || hidden || findOpen || overlayCovered || openingLatest}
+        viewportRef={scrollRef}
+        agentId={agentId}
+        scope={navigatorKey}
+        conversation={conv}
+        reading={navigationTurn}
+        live={live}
+        onJump={jumpFromRail}
+      />
+    );
+  }
   const showThreadHost = !mobile && isSplitMultiHost && Boolean(wsSource);
-  const nearComposer = !isNativeSubagent && Boolean(billingNotice || agent.accountTransfer || convAuth.reviewRequired);
-  const accountButton =
-    nearComposer || convAuth.hasExplicitOverride || effectivePool ? (
-      <button
-        type="button"
-        className={`profile-warn-pill conv-auth-pill${nearComposer ? " conv-account-notice" : ""}`}
-        data-testid={effectivePool ? "conv-pool-pill" : undefined}
-        aria-label={[t("conv.authSwitcherAria"), convAuth.activeLabel, billingNotice].filter(Boolean).join(" · ")}
-        title={[convAuth.activeLabel, billingNotice, t("conv.authSwitchTitle")].filter(Boolean).join(" · ")}
-        onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
-      >
-        <AccountLabel auth={convAuth} pending={Boolean(agent.accountTransfer)} />
-        {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
-      </button>
-    ) : null;
+  const nearComposer =
+    !isNativeSubagent && Boolean(accountMessage || billingNotice || agent.accountTransfer || convAuth.reviewRequired);
+  const accountButton = accountMessage ? (
+    <button
+      type="button"
+      className="profile-warn-pill conv-auth-pill conv-account-notice"
+      disabled={accountStatus !== "failed"}
+      aria-busy={accountStatus === "loading"}
+      onClick={accounts.retry}
+    >
+      <Icon name={accountStatus === "failed" ? "reset" : "info"} cls="xs" />
+      <span aria-live="polite">
+        {[
+          accountMessage,
+          accountStatus === "offline" && !convAuth.reviewRequired && convAuth.activeLabel,
+          billingNotice,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      </span>
+    </button>
+  ) : nearComposer || convAuth.hasExplicitOverride || effectivePool ? (
+    <button
+      type="button"
+      className={`profile-warn-pill conv-auth-pill${nearComposer ? " conv-account-notice" : ""}`}
+      data-testid={effectivePool ? "conv-pool-pill" : undefined}
+      aria-label={[t("conv.authSwitcherAria"), convAuth.activeLabel, billingNotice].filter(Boolean).join(" · ")}
+      title={[convAuth.activeLabel, billingNotice, t("conv.authSwitchTitle")].filter(Boolean).join(" · ")}
+      onClick={(ev) => (canSwitchConvAuth ? openConvAuthMenu(ev.currentTarget) : openAccountsSettings())}
+    >
+      <AccountLabel auth={convAuth} pending={Boolean(agent.accountTransfer)} />
+      {canSwitchConvAuth ? <Icon name="down" cls="xs" /> : null}
+    </button>
+  ) : null;
   const readNoticeClass = findOpen ? "conv-findbar-status" : "thread-cache-banner";
   const readNotice = jumpRead ? (
     <div className={readNoticeClass} role="status" aria-label={jumpRead.error ? undefined : t("conv.loading")}>
@@ -5010,14 +5519,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             ref={colRef}
             data-ready={convReady ? "true" : undefined}
             data-reveal={revealFromLoad ? "fade" : undefined}
-            data-loading={
-              !historyNotice && (!conv || conv.status === "loading") && !entries.length ? "true" : undefined
-            }
+            data-loading={loadingThread ? "true" : undefined}
             data-empty-conv={
               !historyNotice && conv && conv.status !== "loading" && !entries.length ? "true" : undefined
             }
           >
-            {conv?.hasMore && convReady ? (
+            {conv?.hasMore && convReady && !openingLatest ? (
               <div
                 ref={olderBarRef}
                 className="thread-older-bar"
@@ -5215,7 +5722,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 </span>
               </div>
             ) : null}
-            {!historyNotice && (!conv || conv.status === "loading") && !entries.length ? (
+            {loadingThread ? (
               <ThreadLoading />
             ) : !historyNotice && !entries.length ? (
               <EmptyState
@@ -5246,7 +5753,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             {historyRecovery}
           </div>
         </div>
-        {conv?.hasNewer && convReady ? (
+        {turnNavigator}
+        {conv?.hasNewer && convReady && !openingLatest ? (
           <div className="conv-history-bar" role="status">
             <div className="conv-history-pill">
               <Icon name="history" cls="xs" />
@@ -5321,12 +5829,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           </div>
         ) : null}
         <JumpToLatest
-          key={agentId}
+          key={`${agentId}:${jumpDockKey}`}
           visible={jumpVisible}
           unseen={unseenReplies}
           executing={executing}
           attention={needsAttentionJump}
-          onJump={jumpToLatest}
+          onJump={() => {
+            setTransientJumpEntryId(null);
+            jumpToLatest();
+          }}
         />
         <ThreadSelectionBar
           containerRef={stageRef}
@@ -5423,6 +5934,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           isolatedProfileName={isolatedProfileName}
           accountNotice={nearComposer && accountButton}
           accountProfile={hostProfiles.find((p) => p.id === isolatedProfileId)}
+          independentCredential={accountStatus === "ready" && convAuth.independentCredential}
           onCompact={onCompact}
           nativeGoal={agent.nativeGoal ?? null}
           agentState={agent.state}
@@ -5445,6 +5957,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           autoResumeBar={autoResumeBar}
           blocked={blocked}
           prepareSend={prepareSend}
+          reviewAccountSend={reviewAccountSend}
           onSent={onSent}
           {...(canStop && { onStop: stop })}
           onConfigure={onConfigure}

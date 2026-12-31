@@ -12,6 +12,7 @@ import { openAgentDraftWithContext } from "../workbench/actions.tsx";
 import { Conversation } from "../workbench/Conversation.tsx";
 import { useAgentLabel } from "../workbench/labels.ts";
 import { sendVisualContextToAgent } from "../workbench/visual-context.ts";
+import { ComputerViewerSession } from "./computer-viewer-context.ts";
 
 export interface ComputerCoPilotDrawerProps {
   open: boolean;
@@ -100,7 +101,7 @@ export function ComputerCoPilotDrawer({
       {
         kind: "computer",
         sessionId,
-        title: targetLabel ?? sessionId ?? "Computer",
+        title: targetLabel ?? sessionId ?? t("computer.title"),
         targetId,
         geometryEpoch,
       },
@@ -137,7 +138,7 @@ export function ComputerCoPilotDrawer({
     <div className="comp-copilot-inner" data-computer-swipe-lock="true">
       <header className="comp-copilot-head">
         <div className="comp-copilot-title-wrap">
-          <Icon name="sparkles" cls="xs comp-copilot-spark" />
+          {activeAgent && candidateAgents.length > 1 ? null : <Icon name="sparkles" cls="xs comp-copilot-spark" />}
           {candidateAgents.length > 1 && activeAgent ? (
             <button
               type="button"
@@ -158,7 +159,8 @@ export function ComputerCoPilotDrawer({
             <button
               type="button"
               className="ibtn sm"
-              data-tip={t("computer.copilot.insertContext")}
+              data-tip={[t("computer.copilot.insertContext"), targetLabel].filter(Boolean).join(" · ")}
+              aria-description={targetLabel ?? undefined}
               aria-label={t("computer.copilot.insertContext")}
               onClick={() => void insertScreenContext()}
             >
@@ -185,17 +187,11 @@ export function ComputerCoPilotDrawer({
         </div>
       </header>
 
-      {sessionId && targetLabel ? (
-        <div className="comp-copilot-ctx-bar">
-          <Icon name="monitor" cls="xs" />
-          <span className="ell">{targetLabel}</span>
-          <span className="mono comp-copilot-ctx-id">{sessionId}</span>
-        </div>
-      ) : null}
-
       <div className="comp-copilot-body">
         {activeAgent ? (
-          <Conversation agentId={activeAgent.id} paneId="computer-copilot" />
+          <ComputerViewerSession value={sessionId}>
+            <Conversation agentId={activeAgent.id} paneId="computer-copilot" />
+          </ComputerViewerSession>
         ) : (
           <div className="comp-copilot-empty">
             <EmptyState

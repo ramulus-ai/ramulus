@@ -8,18 +8,12 @@ import { Icon } from "../icons.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
 import { computerSessionTitle } from "../workbench/model/runtime-sessions.ts";
-import { computerSessionOwnerKey, hostCanControlComputer } from "./host-helpers.ts";
+import { computerControlOwnerKey } from "./host-helpers.ts";
 
 type Session = ComputerSession | BrowserSession;
 
 export function canEndComputerSession(host: HostStore, session: ComputerSession) {
-  if (session.state === "closed") return false;
-  const key = computerSessionOwnerKey(host, session);
-  if (!key) return false;
-  const state = host.getState();
-  const owner = state.hostSources?.find((source) => source.key === key);
-  if (!owner) return key === "local" && !host.directory && state.connection === "live";
-  return owner.enabled && owner.connection === "live" && hostCanControlComputer(owner);
+  return computerControlOwnerKey(host, session) !== null;
 }
 
 type ClosePhase = "confirming" | "sending" | "unknown";

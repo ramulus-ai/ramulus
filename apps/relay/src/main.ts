@@ -66,8 +66,12 @@ if (
 const peerRelayUdpHost = process.env.RAMULUS_RELAY_PEER_UDP_HOST?.trim() || host;
 const pushGateway = createPushGatewayOptionsFromEnv(process.env);
 
+const fairIngress = process.env.RAMULUS_RELAY_FAIR_INGRESS === "1";
+const ingressMbps = Number(process.env.RAMULUS_RELAY_INGRESS_MBPS?.trim() || 0);
+if (fairIngress && (!Number.isFinite(ingressMbps) || ingressMbps < 0)) throw new Error("Invalid Relay ingress rate");
 const relay = createRelayServer({
   routes,
+  ...(fairIngress ? { fairIngress, ingressMbps } : {}),
   ...(masterSecret ? { provisioning: { masterSecret, enrollmentKey } } : {}),
   ...(webDist ? { webDist } : {}),
   ...(publicWebAppUrl ? { publicWebAppUrl } : {}),

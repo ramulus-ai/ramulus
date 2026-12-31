@@ -1,4 +1,4 @@
-import { createCloudClient, newCommandId } from "@ramulus/client";
+import { cloudLoginKey, createCloudClient, loadStoredCloudSession, newCommandId } from "@ramulus/client";
 import type { ClientSettingOperation, SettingsMessage, SettingsReply } from "@ramulus/core";
 import { openExternalUrl } from "../platform-io.ts";
 import { groupTitles, previewPreferences } from "../settings/preference-import.ts";
@@ -35,8 +35,7 @@ const saved: SettingsReply = { result: "applied", persistence: "saved" };
 export function createClientSettingsHandler(api: ShellApi) {
   const refs = new Map<string, string>();
   function currentOwner() {
-    const { session, hostStatus } = getCloudAccountSnapshot();
-    return session ? JSON.stringify([hostStatus?.controlPlaneUrl, session.user.id, session.sessionId]) : null;
+    return cloudLoginKey(loadStoredCloudSession());
   }
   function ref(owner: string, kind: string, id: string) {
     const key = JSON.stringify([owner, kind, id]);
@@ -255,7 +254,7 @@ export function createClientSettingsHandler(api: ShellApi) {
       };
     }
     if (!snapshot.session) return { result: "human_only", followUp: "account.ramulus" };
-    const origin = snapshot.hostStatus?.controlPlaneUrl;
+    const origin = snapshot.session.controlPlaneUrl;
     const cloud = createCloudClient({
       ...(origin ? { controlPlaneUrl: origin } : {}),
       ...(nights ? { distribution: "nightly" as const } : {}),
@@ -264,8 +263,8 @@ export function createClientSettingsHandler(api: ShellApi) {
     if (!session || session.user.id !== snapshot.session.user.id || session.sessionId !== snapshot.session.sessionId)
       return { result: "human_only", followUp: "account.ramulus" };
     const token = session.accessToken;
-    const owner = JSON.stringify([origin, session.user.id, session.sessionId]);
-    if (currentOwner() !== owner) return conflict;
+    const owner = cloudLoginKey(snapshot.session);
+    if (!owner || currentOwner() !== owner) return conflict;
     switch (op.kind) {
       case "cloud-sync":
       case "cloud-run":

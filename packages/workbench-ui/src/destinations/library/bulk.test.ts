@@ -5,9 +5,11 @@ import {
   bulkCandidates,
   changeSelection,
   entryChunks,
+  groupedRows,
   needsHookApproval,
   portableLibraryItem,
   selectRange,
+  skillHeadings,
 } from "./bulk.ts";
 
 const skill = (id: string, options: Partial<LibraryEntry> = {}): LibraryEntry => ({
@@ -21,6 +23,18 @@ const skill = (id: string, options: Partial<LibraryEntry> = {}): LibraryEntry =>
 const agent = { name: "Codex", id: "codex", logo: "codex", installed: true };
 const here = { workspaceId: "ws", executor: "codex" };
 const global = { workspaceId: null, executor: "codex" };
+
+it("keeps meaningful group headings across filters and skips a repeated single name", () => {
+  const own = skill("daily", { group: "daily" });
+  const item = skill("review", { group: "guides" });
+  const sibling = skill("guides", { group: "guides" });
+  const rows = [own, item, sibling];
+  const headings = skillHeadings(rows);
+  expect(groupedRows(rows, true, headings).ungrouped).toEqual([own]);
+  expect(groupedRows([sibling], true, headings).grouped).toEqual([["guides", [sibling]]]);
+  expect(groupedRows(rows, false, headings).ordered).toEqual(rows);
+  expect(skillHeadings([item])).toEqual(new Set(["guides"]));
+});
 
 it("selects only matches, preserving hidden picks through invert and deselect", () => {
   const selected = new Set(["hidden", "b"]);

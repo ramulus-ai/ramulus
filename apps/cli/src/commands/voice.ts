@@ -2,6 +2,9 @@
 
 import type { HostClient } from "@ramulus/client";
 import {
+  CLOUD_STT_PRESETS,
+  CloudSttPresetId,
+  CloudSttTestRequest,
   DEFAULT_VOICE_TERMS,
   LocalSttModelId,
   LocalTtsModelId,
@@ -16,6 +19,9 @@ import { CliError, EXIT_AUTH, EXIT_NOT_FOUND, EXIT_USAGE } from "../framework/en
 import type { CommandRegistry } from "../framework/registry.ts";
 import { cliText } from "../i18n.ts";
 import { checked, invalid, management, switches, values } from "./manage.ts";
+
+const CLOUD_STT_PRESET_CHOICES = CLOUD_STT_PRESETS.map((preset) => preset.id).join("|");
+const CLOUD_STT_MODEL_CHOICES = CLOUD_STT_PRESETS.flatMap((preset) => preset.suggestedModels).join("|");
 
 function formatTerm(term: {
   term: string;
@@ -146,14 +152,77 @@ export function registerVoiceCommands(registry: CommandRegistry): void {
         const { status } = await loadTerms(target);
         return {
           data: status,
-          renderText: () =>
-            [
+          renderText: () => {
+            const lines = [
               "Voice",
               `  Provider: ${status.config.sttProvider}`,
               `  Model:    ${status.config.activeModelId ?? "none"}`,
               `  Language: ${status.config.language}`,
               `  Terms:    ${termsOf(status).length}`,
-            ].join("\n"),
+            ];
+            if (status.cloudStt) {
+              const cloudState = status.cloudStt.ready
+                ? "ready"
+                : status.cloudStt.configured
+                  ? "incomplete"
+                  : "not configured";
+              lines.push(
+                `  Cloud:    ${cloudState} (${status.cloudStt.effectivePreset} · ${status.cloudStt.effectiveModel || "unset"})`,
+              );
+              if (status.cloudStt.apiKeyHint) {
+                lines.push(`  API Key:  ${status.cloudStt.apiKeyHint}`);
+              }
+            }
+            return lines.join("\n");
+          },
+        };
+      } finally {
+        target.close();
+      }
+    },
+  });
+
+  registry.register({
+    family: "voice",
+    subcommand: "cloud test",
+    flags: [
+      {
+        name: "preset",
+        type: "string",
+        description: `Realtime Cloud STT preset (${CLOUD_STT_PRESET_CHOICES})`,
+      },
+      { name: "base-url", type: "string", description: "Base URL override" },
+      { name: "model", type: "string", description: `Realtime model ID (${CLOUD_STT_MODEL_CHOICES})` },
+      { name: "api-key", type: "string", description: "Unsaved API key override (never logged)" },
+      { name: "app-id", type: "string", description: "Optional App ID override" },
+    ],
+    summary: "Test Cloud STT connectivity using a 400 ms silent probe",
+    usage: `ramulus voice cloud test [--preset <${CLOUD_STT_PRESET_CHOICES}>] [--base-url <url>] [--model <id>] [--api-key <key>]`,
+    operatorOnly: true,
+    handler: async ({ parsed, env }) => {
+      requireOperatorMode(env);
+      const presetRaw = flagStr(parsed, "preset");
+      const preset = presetRaw ? checked(CloudSttPresetId, presetRaw) : undefined;
+      const baseUrl = flagStr(parsed, "base-url");
+      const model = flagStr(parsed, "model");
+      const apiKey = flagStr(parsed, "api-key");
+      const appId = flagStr(parsed, "app-id");
+      const payload = checked(CloudSttTestRequest, {
+        ...(preset ? { preset } : {}),
+        ...(baseUrl ? { baseUrl } : {}),
+        ...(model ? { model } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        ...(appId ? { appId } : {}),
+      });
+      const target = await resolveSingleTarget(parsed, env);
+      try {
+        const result = await requireHostMethod(target.client, "testCloudStt")(payload);
+        return {
+          data: result,
+          renderText: () =>
+            result.ok
+              ? `Cloud STT OK (${result.preset} · ${result.model}, ${result.latencyMs} ms)`
+              : `Cloud STT failed (${result.preset}${result.code ? ` · ${result.code}` : ""}): ${result.message}`,
         };
       } finally {
         target.close();

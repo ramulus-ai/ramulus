@@ -31,7 +31,12 @@ import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
 import { agentCopyItems, agentNativeCopyItem, entityCopyItems, entityUri } from "../model/entity-copy.ts";
 import { readComposerMemory } from "../model/host-composer-memory.ts";
-import { findWorktreeParent, resolveLatestCoordinationId, resolveParentAgentId } from "../model/tree.ts";
+import {
+  findWorktreeParent,
+  resolveLatestCoordinationId,
+  resolveParentAgentId,
+  subagentOrderKey,
+} from "../model/tree.ts";
 import { copyClientText } from "../platform-io.ts";
 import {
   DRAFT_PREFIX,
@@ -48,6 +53,7 @@ import { NATIVE_EXECUTOR_NAMES } from "../state/executor-names.ts";
 import { allKeys, findPane, focusedPane, panes } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { composerOf, defaultBrowserTab, newId } from "../state/ui-store.ts";
+import { workbenchView } from "../state/workbench-view.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "./AgentPicker.tsx";
@@ -65,11 +71,14 @@ import {
   wtDiffKey,
 } from "./keys.ts";
 import { openLinkProjectDialog } from "./LinkProjectDialog.tsx";
-import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
+import { agentAccountMenuItem, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
+import { sidebarAgentWorktrees } from "./model/agent-ownership.ts";
+import { requestConversationJump } from "./model/conversation-jump.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
-import { agentContainerKey, promoteIdInOrder } from "./model/sidebar-order.ts";
-import { displayTerminalTitle, getTerminalRuntime } from "./model/terminal.ts";
+import { promoteIdInOrder } from "./model/sidebar-order.ts";
+import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
 import { browserLocation } from "./model/web-links.ts";
+import { newTeamTab } from "./teams/sessions.ts";
 
 // Per-entity in-flight guards prevent duplicate menu/shortcut mutations on high-RTT remote links.
 const inFlightAgentStop = new Set<string>();
@@ -100,6 +109,17 @@ export function currentWs(api: ShellApi, paneId?: string): string | null {
   const personal = new Set(s.projects.filter((p) => p.personal).map((p) => p.id));
   const work = usable.filter((w) => !personal.has(w.projectId));
   return work.find((w) => w.primary)?.id ?? work[0]?.id ?? usable[0]?.id ?? s.workspaces[0]?.id ?? null;
+}
+
+/** Opening a session from a list starts at the latest reply. Tab focus keeps the reader's place. */
+export function openListedTab(api: ShellApi, key: string, options?: { paneId?: string; forceWorkspace?: boolean }) {
+  const enter =
+    key.startsWith("agent:") &&
+    (api.activeKey() !== key || (getShellFormTier(api) === "mobile" && api.ui.getState().mobileView === "hub"));
+  api.openTab(key, { dest: "workbench", ...options });
+  // openTab resolves workspace and split routing synchronously. Only the
+  // destination pane should consume this request if both show the same chat.
+  if (enter) requestConversationJump({ agentId: key.slice(6), latestInPane: api.group().focus });
 }
 
 /**
@@ -133,12 +153,12 @@ export function switchWorkspace(api: ShellApi, workspaceId: string): void {
     const focused = focusedPane(storedGroup);
     const focusedKey = focused.tabs[focused.act] ?? null;
     if (isUsableTabForTarget(focusedKey)) {
-      api.openTab(focusedKey, { dest: "workbench", forceWorkspace: true });
+      openListedTab(api, focusedKey, { forceWorkspace: true });
       return;
     }
     const ownTab = allKeys(storedGroup).find(isUsableTabForTarget);
     if (ownTab) {
-      api.openTab(ownTab, { dest: "workbench", forceWorkspace: true });
+      openListedTab(api, ownTab, { forceWorkspace: true });
       return;
     }
   }
@@ -147,7 +167,7 @@ export function switchWorkspace(api: ShellApi, workspaceId: string): void {
     .filter((a) => a.workspaceId === workspaceId && !a.archived && !a.parentId)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)[0];
   if (primaryAgent) {
-    api.openTab(agentKey(primaryAgent.id), { dest: "workbench", forceWorkspace: true });
+    openListedTab(api, agentKey(primaryAgent.id), { forceWorkspace: true });
     return;
   }
 
@@ -168,6 +188,10 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
   return {
     newAgent(ws, opts) {
       const explicitPaneId = opts?.paneId;
+      if (ws === undefined && api.ui.getState().dest === "workbench") {
+        const pane = explicitPaneId ? findPane(api.group(), explicitPaneId) : undefined;
+        if (newTeamTab(api, pane ? (pane.tabs[pane.act] ?? null) : api.activeKey(), explicitPaneId)) return;
+      }
       const target = ws ?? currentWs(api, explicitPaneId);
       if (!target) {
         api.actions.addWorkspace();
@@ -198,6 +222,19 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
         stayInMountedGroup && targetPane
           ? { dest: "workbench" as const, paneId: targetPane.id }
           : { dest: "workbench" as const, forceWorkspace: true };
+      if (opts?.blank) {
+        // Handoff recovery must not focus another draft or consume its workspace stash.
+        const key = draftKey(target);
+        uiState.set((s) => ({
+          comp: {
+            ...s.comp,
+            [key]: { ...composerOf(s, key), workspaceId: target, accountChoice: null, reviewedDefault: null },
+          },
+        }));
+        api.openTab(key, openOpts);
+        focusOpenedDraft(key);
+        return;
+      }
       const isNonEmptyNewDraft = (key: string) =>
         key.startsWith(DRAFT_PREFIX) &&
         ((uiState.drafts[key] ?? "").trim().length > 0 ||
@@ -610,17 +647,20 @@ async function exportAgentConversation(api: ShellApi, agent: Agent, format: Chat
   const t = api.t;
   try {
     let hostState = api.host.getState();
-    let conv = hostState.conversations[agent.id];
-    if (!conv || conv.status !== "ready") {
+    let loaded = hostState.conversations[agent.id];
+    if (!loaded || loaded.status !== "ready") {
       await api.host.loadConversation(agent.id);
       hostState = api.host.getState();
-      conv = hostState.conversations[agent.id];
+      loaded = hostState.conversations[agent.id];
     }
-    if (!conv || conv.status !== "ready") {
-      const msg = conv?.error ?? t("error.generic");
+    if (!loaded || loaded.status !== "ready") {
+      const msg = loaded?.error ?? t("error.generic");
       api.overlays.toast(t("chat.exportFailed", { message: msg }), { kind: "err" });
       return false;
     }
+    const { exportConversation, readConversationForExport } = await import("./export-chat.ts");
+    const locale = resolveLocalePreference(api.ui.getState().prefs.locale);
+    const conv = await readConversationForExport(api.host.client, agent.id, loaded, locale);
     const latestAgent = hostState.agents.find((x) => x.id === agent.id) ?? agent;
     const ws = hostState.workspaces.find((w) => w.id === latestAgent.workspaceId);
     const genuiDocs = new Map<string, GenuiSurfaceDocument>();
@@ -651,18 +691,18 @@ async function exportAgentConversation(api: ShellApi, agent: Agent, format: Chat
         );
       }
     }
-    const { exportConversation } = await import("./export-chat.ts");
     const { file } = await exportConversation(format, {
       agent: latestAgent,
       workspaceName: ws?.name ?? null,
       turns: conv.turns,
       items: conv.items,
-      locale: resolveLocalePreference(api.ui.getState().prefs.locale),
+      locale,
       ...(genuiDocs.size > 0 ? { genuiDocs } : {}),
     });
     api.overlays.toast(t("chat.exportDone", { file }), { kind: "ok" });
     return true;
   } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return false;
     api.overlays.toast(t("chat.exportFailed", { message: formatUserError(err, t) }), { kind: "err" });
     return false;
   }
@@ -1224,6 +1264,7 @@ export function agentMenuItems(
       if (inFlightAgentPin.has(a.id)) return;
       inFlightAgentPin.add(a.id);
       const nextPinned = !a.pinned;
+      const view = workbenchView(api.ui.getState());
       void runCommand(api.host, "agent.pin", { agentId: a.id, pinned: nextPinned })
         .then((r) => {
           if (r.error) {
@@ -1231,12 +1272,14 @@ export function agentMenuItems(
             return;
           }
           if (nextPinned) {
-            const allAgents = api.host.getState().agents;
-            const hasParentInTree = Boolean(a.parentId && allAgents.some((x) => x.id === a.parentId));
-            const container = agentContainerKey(a.workspaceId, a.parentId, hasParentInTree);
-            const projectKey = ws && !hasParentInTree && `p:${ws.projectId}`;
+            const { agents, workspaces } = api.host.getState();
+            const ck =
+              a.parentId && agents.some((x) => x.id === a.parentId)
+                ? subagentOrderKey(view, a.parentId)
+                : view === "threads" && ws
+                  ? `p:${ws.projectId}`
+                  : `w:${sidebarAgentWorktrees(agents, workspaces).get(a.id) ?? a.workspaceId}`;
             api.ui.getState().set((s) => {
-              const ck = projectKey && s.prefs.sidebarOrder.agents[projectKey] ? projectKey : container;
               const promoted = promoteIdInOrder(s.prefs.sidebarOrder.agents[ck], a.id);
               if (!promoted) return {};
               return {
@@ -1345,15 +1388,8 @@ export function agentMenuItems(
       }
     : null;
 
-  const agentAuth = !isSubagent ? resolveAgentAuthFromApi(api, a) : null;
-  const authItem: MenuItem | null = agentAuth?.canSwitch
-    ? {
-        label: t("newAgent.authOverride"),
-        icon: "key",
-        r: agentAuth.menuSummary,
-        submenu: () => buildAgentAuthMenuItems(api, a, agentAuth),
-      }
-    : null;
+  const authItem =
+    isDetailedSurface && !isSubagent ? agentAccountMenuItem(api, a, resolveAgentAuthFromApi(api, a)) : null;
 
   const stopItem: MenuItem | null =
     !isSidebar && !isSubagent && isActiveAgentState(a.state)
@@ -1448,7 +1484,7 @@ export function agentMenuItems(
     { sep: true },
     forkItem,
     ...collaborateEntry,
-    ...(isDetailedSurface && authItem ? [authItem] : []),
+    ...(authItem ? [authItem] : []),
     ...(isDetailedSurface && autoResumeItem ? [autoResumeItem] : []),
     ...bringToCompanionEntry,
     { sep: true },
@@ -1923,6 +1959,15 @@ export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: rea
     { sep: true },
     ...entityCopyItems(api, { kind: "project", projectId: p.id }),
     { sep: true },
+    ...(!p.personal && workbenchView(api.ui.getState()) === "worktrees"
+      ? [
+          {
+            label: t("wt.disc.menu"),
+            icon: "branch" as const,
+            run: () => api.openSettings("general", "set.wtDisc.section"),
+          },
+        ]
+      : []),
     ...(!p.personal &&
     (Boolean(p.groupKey) || (api.host.getState().hostSources?.filter((s) => s.enabled).length ?? 0) > 1)
       ? [
@@ -1982,8 +2027,7 @@ function resolveTerminalRecord(
 } {
   const tab = api.ui.getState().terms[localId];
   const hostTerms = api.host.getState().terminals ?? [];
-  const hostTerm =
-    hostTerms.find((x) => x.id === (tab?.terminalId ?? localId)) ?? hostTerms.find((x) => x.id === localId);
+  const hostTerm = hostTerms.find((x) => x.id === (tab ? tab.terminalId : localId));
   const terminalId = tab?.terminalId ?? hostTerm?.id ?? null;
   const workspaceId = tab?.workspaceId ?? hostTerm?.workspaceId ?? null;
   return { tab, hostTerm, terminalId, workspaceId };
@@ -2026,7 +2070,7 @@ export function renameTerminal(api: ShellApi, localId: string) {
   });
 }
 
-function splitNewTerminal(api: ShellApi, workspaceId?: string | null) {
+function splitNewTerminal(api: ShellApi, workspaceId?: string | null, paneId?: string) {
   const target = workspaceId ?? currentWs(api);
   if (!target) {
     api.actions.addWorkspace();
@@ -2041,34 +2085,43 @@ function splitNewTerminal(api: ShellApi, workspaceId?: string | null) {
   api.ui
     .getState()
     .set((s) => ({ terms: { ...s.terms, [id]: { workspaceId: target, title: null, terminalId: null } } }));
-  api.openTab(`term:${id}`, { dest: "workbench", split: "right" });
+  api.openTab(`term:${id}`, { dest: "workbench", split: "right", ...(paneId ? { paneId } : {}) });
 }
 
-export function restartTerminalTab(api: ShellApi, localId: string) {
-  const { tab, terminalId } = resolveTerminalRecord(api, localId);
+const restartingTerminals = new WeakMap<ShellApi["ui"], Set<string>>();
+
+export async function restartTerminalTab(api: ShellApi, localId: string) {
+  const { terminalId, hostTerm, tab } = resolveTerminalRecord(api, localId);
   if (terminalId && api.host.client.restartTerminal) {
-    void api.host.client
-      .restartTerminal(terminalId)
-      .then(() => {
-        if (tab) {
-          api.ui.getState().set((s) => {
-            const cur = s.terms[localId];
-            return cur
-              ? { terms: { ...s.terms, [localId]: { ...cur, oscTitle: null, generation: (cur.generation ?? 0) + 1 } } }
-              : {};
-          });
-        }
-      })
-      .catch((err) => {
-        api.overlays.toast(formatUserError(err, api.t), { kind: "err" });
-      });
+    const pending = restartingTerminals.get(api.ui) ?? new Set<string>();
+    if (pending.has(terminalId)) return;
+    restartingTerminals.set(api.ui, pending);
+    pending.add(terminalId);
+    try {
+      const info = await api.host.client.restartTerminal(terminalId);
+      notifyTerminalRestart(api.ui, terminalId, info.generation);
+      if (tab?.oscTitle && api.ui.getState().terms[localId] === tab) {
+        api.ui.getState().set((s) => ({ terms: { ...s.terms, [localId]: { ...tab, oscTitle: null } } }));
+      }
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, api.t), { kind: "err" });
+    } finally {
+      pending.delete(terminalId);
+    }
     return;
   }
   if (terminalId) {
     void api.host.client.closeTerminal(terminalId).catch(() => {});
   }
   api.ui.getState().set((s) => {
-    const cur = s.terms[localId];
+    const cur =
+      s.terms[localId] ??
+      (hostTerm && {
+        workspaceId: hostTerm.workspaceId,
+        title: hostTerm.title,
+        customTitle: hostTerm.customTitle ?? null,
+        generation: 0,
+      });
     return cur
       ? {
           terms: {
@@ -2163,7 +2216,7 @@ export function terminalMenuItems(
   const t = api.t;
   const surface = opts?.surface ?? "canvas";
   const { tab, hostTerm, terminalId, workspaceId } = resolveTerminalRecord(api, localId);
-  const runtime = getTerminalRuntime(localId);
+  const runtime = getTerminalRuntime(localId, opts?.paneId);
   const ws = workspaceId ? api.host.getState().workspaces.find((w) => w.id === workspaceId) : undefined;
   const ctrl = runtime.controller;
   const running = ctrl ? runtime.status.kind === "running" : Boolean(hostTerm?.running);
@@ -2221,14 +2274,14 @@ export function terminalMenuItems(
           label: t("term.splitNew"),
           icon: splitCap.allowRow ? "splitR" : "splitD",
           disabled: !workspaceId || !!ws?.unavailable,
-          run: () => splitNewTerminal(api, workspaceId),
+          run: () => splitNewTerminal(api, workspaceId, opts?.paneId),
         }
       : null;
   const restartItem: MenuItem = {
     label: t("term.restartSession"),
     icon: "play",
     disabled: !tab && !hostTerm,
-    run: () => (ctrl ? ctrl.restart() : restartTerminalTab(api, localId)),
+    run: () => (ctrl ? ctrl.restart() : void restartTerminalTab(api, localId)),
   };
   const killItem: MenuItem = {
     label: t("sessions.endSession"),

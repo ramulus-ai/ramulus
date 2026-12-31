@@ -1,6 +1,12 @@
 // <Workbench store platform />: the shared Workbench mounted by Desktop, Mobile and Web/H5.
 
-import { consumePendingOAuthPkce, createCloudClient, type HostStore, loadStoredCloudSession } from "@ramulus/client";
+import {
+  cloudLoginKey,
+  consumePendingOAuthPkce,
+  createCloudClient,
+  type HostStore,
+  loadStoredCloudSession,
+} from "@ramulus/client";
 import {
   type CompanionMessageRef,
   companionPreviewText,
@@ -28,7 +34,7 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { resolveCompanionFromList, toCompanionRef } from "./companion/companion-ref.ts";
-import { openCompanionViewTab } from "./companion/keys.ts";
+import { openCompanionNotification, openCompanionViewTab } from "./companion/keys.ts";
 import { findDeepLinkAgent, openCompanionMessageRef } from "./companion/open-ref.ts";
 import { pairCodeFromLocation, reconnectPairedHost } from "./connection-helpers.ts";
 import { companionDestination } from "./destinations/companion.tsx";
@@ -40,6 +46,7 @@ import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
 import { I18nProvider, useResolvedLocale, useT } from "./i18n.tsx";
 import { useStableAgents } from "./model/agent-projection.ts";
+import { cloudDistribution } from "./model/cloud-scope.ts";
 import { isVirtualFileRoot } from "./model/file-reference.ts";
 import { purgeGitHubAvatars } from "./model/github-avatar.ts";
 import { quickEntryCatalog, quickEntryCompanions, quickEntryConfig, quickEntryWorkspace } from "./model/quick-entry.ts";
@@ -48,6 +55,7 @@ import { useSettingsControl } from "./model/settings-control.ts";
 import {
   bindLocalHostToCloudOnce,
   broadcastCloudAuthUpdated,
+  publishCloudLogin,
   refreshCloudDirectoryAndHeal,
   useCloudDirectoryRouteHealing,
 } from "./model/use-cloud-account.ts";
@@ -127,6 +135,7 @@ import { clearFileSessions } from "./workbench/model/file-sessions.ts";
 import { ImageLightboxProvider } from "./workbench/rich/ImageLightbox.tsx";
 import { MediaPreviewProvider } from "./workbench/rich/MediaPreviewOverlay.tsx";
 import { mediaUrlPool } from "./workbench/rich/media-pool.ts";
+import { useTeamDevices } from "./workbench/teams/sessions.ts";
 import { isWindowInactive, subscribeWindowInactive } from "./workbench/use-now.ts";
 
 export interface WorkbenchProps {
@@ -542,6 +551,8 @@ type DeepLinkDetail = {
   hostId?: string;
   agentId?: string;
   companionId?: string;
+  matterId?: string;
+  matterSlug?: string;
   scheduleId?: string;
   notificationId?: string;
   cloudAuthCode?: string;
@@ -557,7 +568,7 @@ export function normalizeDeepLink(detail: DeepLinkDetail): DeepLinkDetail {
     detail.agentId ||
     detail.companionId ||
     detail.scheduleId ||
-    detail.hostId ||
+    (detail.hostId && !detail.notificationId) ||
     detail.pairCode ||
     !detail.url
   ) {
@@ -565,6 +576,21 @@ export function normalizeDeepLink(detail: DeepLinkDetail): DeepLinkDetail {
   }
   const parsed = parseRamulusUri(detail.url);
   if (!parsed) return detail;
+  // A notification can carry the Companion only in its matter link. Plain
+  // matter links still go through the regular navigator to the Matters page.
+  if (
+    detail.notificationId &&
+    (parsed.kind === "matter" || parsed.kind === "companion") &&
+    parsed.companionId &&
+    (!detail.hostId || !parsed.hostId || detail.hostId === parsed.hostId)
+  ) {
+    return {
+      ...detail,
+      companionId: parsed.companionId,
+      ...(parsed.hostId ? { hostId: parsed.hostId } : {}),
+    };
+  }
+  if (detail.hostId) return detail;
   switch (parsed.kind) {
     case "pair":
       return { ...detail, pairCode: parsed.code };
@@ -698,6 +724,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   const notifications = useHostTree((s) => s.notifications);
   const host = useHostTree((s) => s.host);
   useSettingsControl(api);
+  useTeamDevices(api);
   const localePref = useUi((s) => s.prefs.locale);
   const locale = useResolvedLocale(localePref);
   const notifPrefs = useUi((s) => s.prefs.notifications);
@@ -1045,7 +1072,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   // Sync portable preferences with Host, run independent Layer 1 Cloud Host route self-healing,
   // run optional Layer 2 Zero-Knowledge E2EE Cloud Sync, and dispatch notifications.
   usePreferencesSync(store, ui, platform);
-  useCloudDirectoryRouteHealing(store, isRemoteOnlyPlatform(platform), platform.distribution === "nightly");
+  useCloudDirectoryRouteHealing(store, isRemoteOnlyPlatform(platform), cloudDistribution(platform));
   useCloudE2eeSync(store, ui, platform);
   useAgentNotifications(
     platform,
@@ -1054,16 +1081,13 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
       const matched = findDeepLinkAgent(store, agentId, hostId);
       api.openTab(`agent:${matched?.id ?? agentId}`, { dest: "workbench" });
     },
-    (companion) => {
-      const matched =
-        "dataEpoch" in companion
-          ? companion
-          : companion.companionId && findDeepLinkCompanion(store, companion.companionId, companion.hostId);
+    (target) => {
+      const matched = target.companionId && findDeepLinkCompanion(store, target.companionId, target.hostId);
       if (!matched) {
         api.go("companion");
         return;
       }
-      openCompanionViewTab(api, "talk", { companionId: matched.companionId });
+      openCompanionNotification(api, matched, target);
     },
     (scheduleId) => {
       if (scheduleId) {
@@ -1093,6 +1117,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
     // then would hide the preview, as it would for an explicitly opened archived workspace.
     if (s.dest === "workbench") {
       const currentTab = activeKey(api.group(s, "workbench"));
+      if (currentTab?.startsWith("team:")) return;
       if (currentTab && !currentTab.startsWith(DRAFT_PREFIX)) {
         const currentTabWs = destinations.workbench.tabs?.wsOf?.(currentTab, store.getState(), s) ?? null;
         if (isVirtualFileRoot(currentTabWs) || (matched?.archived && currentTabWs === matched.id)) return;
@@ -1281,7 +1306,11 @@ function Root({
           });
           return;
         }
-        const cloud = createCloudClient(platform.distribution === "nightly" ? { distribution: "nightly" } : undefined);
+        const priorLogin = cloudLoginKey(loadStoredCloudSession());
+        const cloud = createCloudClient({
+          ...(platform.distribution === "nightly" && { distribution: "nightly" as const }),
+          ...(pkce.controlPlaneUrl && { controlPlaneUrl: pkce.controlPlaneUrl }),
+        });
         const deviceLabel =
           platform.kind === "desktop"
             ? "Ramulus Desktop"
@@ -1296,10 +1325,12 @@ function Root({
             deviceName: deviceLabel,
           })
           .then(async (session) => {
-            broadcastCloudAuthUpdated({ session });
-            if (!isRemoteOnlyPlatform(platform) && store.client.bindCloudAccount) {
+            if (!(await publishCloudLogin(priorLogin, { ...session, controlPlaneUrl: cloud.controlPlaneUrl }))) return;
+            const signedIn = cloudLoginKey(loadStoredCloudSession());
+            let bound = false;
+            if (!isRemoteOnlyPlatform(platform) && store.client.localCloudAccess && store.client.bindCloudAccount) {
               try {
-                await bindLocalHostToCloudOnce(store.client, session, cloud.controlPlaneUrl);
+                bound = Boolean(await bindLocalHostToCloudOnce(store.client, session, cloud.controlPlaneUrl));
               } catch {
                 // User can retry binding explicitly in Account settings
               }
@@ -1309,13 +1340,14 @@ function Root({
               alsoProbeVault: true,
               ...(platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
             });
+            if (!signedIn || signedIn !== cloudLoginKey(loadStoredCloudSession())) return;
             api.overlays.toast(tRef.current("cloudAccount.signedInToast", { name: session.user.displayName }), {
               kind: "ok",
             });
             if (!wasOnboarding) {
               api.openSettings(isRemoteOnlyPlatform(platform) ? "host" : "account");
             }
-            if (!isRemoteOnlyPlatform(platform)) {
+            if (bound) {
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             }
           })
@@ -1385,7 +1417,7 @@ function Root({
             ? null
             : resolveCompanionFromList(companions, null, st.primaryCompanionId));
         if (matched) {
-          openCompanionViewTab(api, "talk", { companionId: matched.companionId });
+          openCompanionNotification(api, matched, detail);
           void platform.notifications?.dismissByTag?.(`ramulus:companion:${matched.companionId}`).catch(() => {});
         } else {
           api.go("companion");
@@ -1665,7 +1697,8 @@ function Root({
         const stored = loadStoredCloudSession();
         if (stored) {
           void bindLocalHostToCloudOnce(store.client, stored)
-            .then(() => {
+            .then((bound) => {
+              if (!bound) return;
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             })
             .catch(() => {});
@@ -1705,7 +1738,8 @@ function Root({
         const stored = loadStoredCloudSession();
         if (stored && !isRemoteOnlyPlatform(platform) && store.client.bindCloudAccount) {
           void bindLocalHostToCloudOnce(store.client, stored)
-            .then(() => {
+            .then((bound) => {
+              if (!bound) return;
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             })
             .catch(() => {});
@@ -2045,7 +2079,7 @@ function OutboxAnswerDrainer({ desktop }: { desktop: boolean }) {
   return null;
 }
 
-import { checkWindowOwners, flushWindow, restoreWindow } from "./state/window-transfer.ts";
+import { checkWindowOwners, deferWindowRestore, flushWindow, restoreWindow } from "./state/window-transfer.ts";
 import { collectWindowBlobKeys } from "./windows.ts";
 
 function WindowRecovery({ retry, open, locked }: { retry: () => void; open: () => void; locked: boolean }) {
@@ -2260,9 +2294,24 @@ export function Workbench({
 }
 
 /** Mounts the Workbench into an element; returns an unmount function. */
-export function mountWorkbench(el: Element, props: WorkbenchProps, wrap?: (node: ReactNode) => ReactNode): () => void {
+export function mountWorkbench(
+  el: Element,
+  { initialHostBindings, ...props }: WorkbenchProps & { initialHostBindings?: Promise<void> },
+  wrap?: (node: ReactNode) => ReactNode,
+): () => void {
   const root = createRoot(el);
   const node = <Workbench {...props} />;
-  root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
-  return () => root.unmount();
+  const render = () => root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
+  // Desktop starts its directory before mounting. Keep the launch screen until the first
+  // ownership check can distinguish a missing Host from one that is still loading.
+  const windows = props.platform.desktop?.windows;
+  const cancel =
+    windows && props.manageStore === false
+      ? deferWindowRestore(windows.identity.id, props.store, initialHostBindings, render)
+      : undefined;
+  if (!cancel) render();
+  return () => {
+    cancel?.();
+    root.unmount();
+  };
 }

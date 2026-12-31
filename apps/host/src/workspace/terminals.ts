@@ -760,6 +760,7 @@ export class Terminals {
       exitCode: null,
       cols: Math.max(2, options.cols),
       rows: Math.max(2, options.rows),
+      generation: 0,
       cursor: 0,
       createdAt: ts,
       updatedAt: ts,
@@ -931,7 +932,14 @@ export class Terminals {
           this.clearBackpressure(term);
           term.scrollback.reset();
           term.holderPid = snapshot.pid;
-          term.info = { ...snapshot.info, cursor: Math.max(term.scrollback.cursor, snapshot.cursor) };
+          // Older Holders echo the original info without advancing the generation.
+          term.info = {
+            ...snapshot.info,
+            generation: Math.max(snapshot.info.generation ?? 0, (term.info.generation ?? 0) + 1),
+            cursor: snapshot.cursor,
+            oscTitle: null,
+            activity: null,
+          };
           const snap = this.snapshotInfo(term);
           this.emitChange({ kind: "upserted", terminal: snap });
           return snap;
@@ -961,6 +969,13 @@ export class Terminals {
     this.clearBackpressure(term);
     term.scrollback.reset();
     await this.spawnPtyInto(term, term.cwd, cols, rows, nextCmd);
+    term.info = {
+      ...term.info,
+      generation: (term.info.generation ?? 0) + 1,
+      oscTitle: null,
+      activity: null,
+      cursor: 0,
+    };
     const snap = this.snapshotInfo(term);
     this.emitChange({ kind: "upserted", terminal: snap });
     return snap;
@@ -1151,15 +1166,16 @@ export class Terminals {
   }
 
   /** Replays query-sanitized scrollback (+ mode rehydration on full attach), then streams live output. */
-  attach(id: string, l: Listener, options: { since?: number } = {}): () => void {
+  attach(id: string, l: Listener, options: { since?: number; replayChunkChars?: number } = {}): () => void {
     const t = this.terms.get(id);
     if (!t) throw new Error("terminal not found");
     this.flushPendingOutput(t);
-    const replay = t.scrollback.readReplay(options.since);
-    const combined = replay.rehydratePrefix ? `${replay.rehydratePrefix}${replay.data}` : replay.data;
-    if (combined) l({ type: "data", data: combined, cursor: replay.cursor });
+    const cursor = t.scrollback.cursor;
+    for (const chunk of t.scrollback.replayChunks(options.replayChunkChars ?? Infinity, options.since)) {
+      l({ type: "data", ...chunk });
+    }
     if (t.info.running) t.listeners.add(l);
-    else l({ type: "exit", exitCode: t.info.exitCode, cursor: replay.cursor });
+    else l({ type: "exit", exitCode: t.info.exitCode, cursor });
     return () => t.listeners.delete(l);
   }
 

@@ -1,12 +1,14 @@
 // CLI runner shared by the entry point and in-process callers.
 
+import { readBindingConflict } from "@ramulus/client/errors";
+import { bindingConflictText, loadCatalog, translateLoaded } from "@ramulus/i18n/runtime";
 import { commandGroups } from "./command-groups.ts";
 import { flagBool, parseArgv } from "./framework/args.ts";
 import { EXIT_OK, formatErrorEnvelope, formatSuccessEnvelope } from "./framework/envelope.ts";
 import { getObservedHostIdentity, withTrackedHostClients } from "./framework/host-identity.ts";
 import { outputMode, receiptSummary } from "./framework/output.ts";
 import { CommandRegistry } from "./framework/registry.ts";
-import { cliName } from "./i18n.ts";
+import { cliLocale, cliName } from "./i18n.ts";
 
 export function createCliRegistry(): CommandRegistry {
   return new CommandRegistry(commandGroups);
@@ -92,6 +94,17 @@ export async function runCli(
     } catch (err) {
       const cmdLabel = selected ?? (parsed.positionals.slice(0, 2).join(" ") || cliName(env));
       const { exitCode, envelope } = formatErrorEnvelope(cmdLabel, err);
+      const conflict = /^executors bindings (set|remove)$/.test(cmdLabel) && readBindingConflict(err);
+      if (conflict && !json && !quiet) {
+        const locale = cliLocale(env);
+        const loaded = await loadCatalog(locale).catch(() => undefined);
+        if (loaded) {
+          const { title, lines } = bindingConflictText((key, values) => translateLoaded(locale, key, values), conflict);
+          const hint = translateLoaded(locale, "accountAction.conflict.cliAgain");
+          emitErr([`[command_conflict] ${title}`, ...lines, hint, ""].join("\n"));
+          return { exitCode, stdout: outChunks.join(""), stderr: errChunks.join("") };
+        }
+      }
       if (json) {
         emitOut(`${JSON.stringify(envelope, null, 2)}\n`);
       } else {

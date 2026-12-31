@@ -1,4 +1,6 @@
+import { newCommandId } from "@ramulus/client";
 import {
+  type CommandOf,
   type LibraryEntry,
   type LibraryProfile,
   type LibrarySkill,
@@ -95,6 +97,40 @@ export function entryChunks<T>(rows: readonly T[], size = batchLimit) {
   return parts;
 }
 
+/** Only advance reviewed revisions for fully confirmed writes of our own. */
+export async function writeTargetBatch(
+  perform: (
+    cmd: CommandOf<"library.targetBatch">,
+    accepted: (result: Record<string, string> | null) => void,
+  ) => Promise<boolean>,
+  batch: LibraryEntry[],
+  executor: string,
+  workspaceId: string | null,
+  action: AssignmentAction,
+  counts: ConfirmedCounts,
+  revisions?: Map<string, number>,
+) {
+  return perform(
+    {
+      type: "library.targetBatch",
+      commandId: newCommandId(),
+      entryIds: batch.map((e) => e.id),
+      ...(revisions
+        ? { revisions: Object.fromEntries(batch.map((e) => [e.id, revisions.get(e.id) ?? e.revision])) }
+        : {}),
+      workspaceId,
+      executor,
+      enabled: action === "enable",
+      ...(action === "inherit" ? { inherit: true } : {}),
+    },
+    (receipt) => {
+      if (revisions && Number(receipt?.updatedCount) === batch.length)
+        for (const e of batch) revisions.set(e.id, (revisions.get(e.id) ?? e.revision) + 1);
+      countReceipt(counts, batch.length, receipt?.updatedCount);
+    },
+  );
+}
+
 export function assignmentPlan(
   rows: readonly LibraryEntry[],
   agent: LibraryAgent,
@@ -159,7 +195,20 @@ export function groupCoverage(
   return { full, partial, adjustable, shared };
 }
 
-export function groupedRows(entries: readonly LibraryEntry[], groupSkills: boolean) {
+// A local folder named after its only skill would duplicate the title on
+// every row. Keep real groups intact when a filter leaves just one match.
+export function skillHeadings(entries: readonly LibraryEntry[]) {
+  const seen = new Set<string>();
+  const headings = new Set<string>();
+  for (const { resource, group } of entries) {
+    if (resource.kind !== "skill" || !group) continue;
+    if (seen.has(group) || group !== resource.name) headings.add(group);
+    seen.add(group);
+  }
+  return headings;
+}
+
+export function groupedRows(entries: readonly LibraryEntry[], groupSkills: boolean, headings?: ReadonlySet<string>) {
   const groups = new Map<string, LibraryEntry[]>(),
     ungrouped: LibraryEntry[] = [],
     inactive: LibraryEntry[] = [];
@@ -168,7 +217,7 @@ export function groupedRows(entries: readonly LibraryEntry[], groupSkills: boole
       inactive.push(entry);
       continue;
     }
-    if (!groupSkills || !entry.group || entry.resource.kind !== "skill") {
+    if (!groupSkills || !entry.group || entry.resource.kind !== "skill" || (headings && !headings.has(entry.group))) {
       ungrouped.push(entry);
       continue;
     }

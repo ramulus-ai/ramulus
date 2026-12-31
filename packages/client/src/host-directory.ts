@@ -13,13 +13,13 @@ import {
   type CachedHostTree,
   type CarriedContextBundle,
   type CloudBindingStatus,
-  type CloudBindRequest,
   type CloudDeviceFlowPollResult,
   type CloudDeviceFlowStart,
   type CloudHostDirectoryEntry,
   type CloudProvidersDiscovery,
-  type CloudUnbindRequest,
+  type Command,
   type CommandInput,
+  type CommandOf,
   type CommandType,
   type CompanionArtifact,
   type CompanionDelegation,
@@ -36,6 +36,7 @@ import {
   type CompanionTriggerRun,
   type CompanionTurn,
   type CompanionWorkerSession,
+  type ComposioOAuthInput,
   type CompositeProject,
   type ComputerSession,
   type ConversationSearchResponse,
@@ -110,6 +111,7 @@ import {
 } from "@ramulus/core";
 import type { BrowserClient } from "./browser-client.ts";
 import type { ComputerClient } from "./computer-client.ts";
+import { projectRows } from "./conversation-rows.ts";
 import {
   aggregateHistoryFacets,
   aggregateHistoryStatus,
@@ -129,6 +131,7 @@ import {
   type CompanionClient,
   type CompanionDelegationTarget,
   type ContextBundleQueryOptions,
+  captureAssetCreation,
   type GenuiReadOptions,
   type HistoryClient,
   type HistorySearchQuery,
@@ -136,12 +139,16 @@ import {
   type HostClient,
   HostRequestError,
   newCommandId,
+  recoverAssetCreation,
+  trackLibraryImport,
 } from "./host-client.ts";
 import type { LinkQualitySummary, LowBandwidthMode } from "./link-quality.ts";
 import {
   type CachedCompanionHotMemoryRecord,
+  type CacheScope,
   type CompanionLocalDraft,
   type CompanionOutboxItem,
+  cacheScopeKey,
   createClientCacheStorage,
   detectStreamProfile,
   inferDirectRouteKind,
@@ -206,6 +213,8 @@ export interface HostSourceSummary {
   host: Host | null;
   name: string | null;
   alias?: string | undefined;
+  /** Displayed from the active Cloud partition, never a device-owned alias. */
+  cloudAlias?: boolean;
   publicKey?: string | undefined;
   routeEndpoints?: readonly { kind: RouteKind; origin: string }[] | undefined;
   local: boolean;
@@ -254,8 +263,13 @@ export interface HostDirectory {
   /** Prefer the Host key or the exact scoped source of a saved tab on startup and resume. */
   setPriorityHostKey?(key: string | null): void;
   setAlias(key: string, alias: string | null): Promise<void>;
+  /** An empty signed-in partition hides device aliases. Only null returns to device-local edits. */
+  setCloudAliases?(
+    aliases: Readonly<Record<string, string>> | null,
+    edit?: (key: string, alias: string | null) => void,
+  ): void;
   /** Auto-heals stale LAN/Tailscale/Relay routes for already-paired Hosts whose Ed25519 identity matches the Cloud Host Directory. */
-  reconcileCloudHostRoutes?(cloudHosts: readonly CloudHostDirectoryEntry[]): Promise<number>;
+  reconcileCloudHostRoutes?(cloudHosts: readonly CloudHostDirectoryEntry[], current?: () => boolean): Promise<number>;
   recheck(key?: string, options?: { reason?: "periodic" | "network" | "manual" }): Promise<void>;
   /** Suspends active SSE streams and timers while backgrounded (e.g. mobile OS background grace expiry). */
   suspend?(): void;
@@ -273,12 +287,19 @@ export interface HostDirectory {
     commandId?: string,
     reference?: string,
   ): Promise<Receipt>;
-  recoverOn(key: string, reference: string, commandId: string): Promise<Receipt | null>;
+  recoverOn(
+    key: string,
+    reference: string,
+    commandId: string,
+    submission?: CommandOf<"agent.create" | "agent.send">,
+  ): Promise<Receipt | null>;
   executors(key: string): ExecutorInfo[];
   clientForHost?(key: string): HostClient | undefined;
   /** Returns a Host-scoped ComputerClient (targeting `key` for status/targets/displays/openSession while preserving scoped session IDs). */
   computerForHost?(key: string): ComputerClient | undefined;
   hostState?(key: string): HostState | undefined;
+  /** Load the selected Host's account group and surface its own authorization or read error. */
+  ensureHostAccounts?(key: string): Promise<void>;
   refreshExecutors?(key?: string): Promise<void>;
   refreshExecutor?(
     key: string,
@@ -428,35 +449,10 @@ function scopeCompanionConversation(
   previous?: CompanionConversationState,
   projected?: CompanionConversationState,
 ): CompanionConversationState {
-  if (projected && previous?.messages === value.messages) return { ...value, messages: projected.messages };
-
-  const previousMessages = previous?.messages;
-  const projectedMessages = projected?.messages;
-  if (previous && projected && previousMessages && projectedMessages) {
-    if (previousMessages.length === value.messages.length) {
-      let changedAt = value.messages.length - 1;
-      while (changedAt >= 0 && previousMessages[changedAt] === value.messages[changedAt]) changedAt--;
-      if (changedAt < 0) return { ...value, messages: projectedMessages };
-      const messages = projectedMessages.slice();
-      for (let i = changedAt; i < value.messages.length; i++) {
-        const message = value.messages[i];
-        if (message) messages[i] = scopeCompanionValue(message, scopeId);
-      }
-      return { ...value, messages };
-    }
-
-    // Only patch an appended tail when the prior tail remains in place. A prepend or
-    // reorder must rebuild because positional identity is no longer aligned.
-    if (
-      previousMessages.length + 1 === value.messages.length &&
-      previousMessages.at(-1) === value.messages[previousMessages.length - 1]
-    ) {
-      const message = value.messages.at(-1);
-      if (message) return { ...value, messages: [...projectedMessages, scopeCompanionValue(message, scopeId)] };
-    }
-  }
-
-  return { ...value, messages: scopeCompanionList(value.messages, scopeId) };
+  const messages = projectRows(value.messages, previous?.messages, projected?.messages, (message) =>
+    scopeCompanionValue(message, scopeId),
+  );
+  return { ...value, messages };
 }
 
 function projectCompanionRecords<T extends object>(
@@ -602,6 +598,7 @@ const resourceKeys = new Set([
   "executor",
   "targetExecutor",
   "mainExecutor",
+  "workerExecutor",
   "matterExecutor",
   "entryId",
   "scheduleId",
@@ -700,6 +697,8 @@ function mapResourceFields(
         (key === "spec" ||
           key === "target" ||
           key === "patch" ||
+          key === "mainExec" ||
+          key === "workerExec" ||
           key === "behavior" ||
           key === "nativeRef" ||
           key === "carriedContext" ||
@@ -730,6 +729,7 @@ export function createHostDirectoryStore(
     initialHosts?: HostRows;
     saveBindings?: (rows: HostRows) => Promise<void>;
     saveBinding?: (key: string, row?: HostRows[number]) => Promise<void>;
+    reconcileCloudClaims?: (hosts: readonly CloudHostDirectoryEntry[], current: () => boolean) => Promise<void>;
     saveTree?: (binding: RemoteHostBinding, cached: CachedHostTree | undefined) => void;
     remoteOnly?: boolean;
     beforeRemoteCommand?: (review: RemoteCommandReview) => void | Promise<void>;
@@ -742,12 +742,17 @@ export function createHostDirectoryStore(
   const cache = createClientCacheStorage();
   const resources = createResourceCache();
   const entries = new Map<string, Entry>();
+  let cloudAliases: Map<string, string> | null = null;
+  let editCloudAlias: ((key: string, alias: string | null) => void) | undefined;
+  const displayAlias = (entry: Entry) =>
+    entry.binding && (cloudAliases ? cloudAliases.get(entry.key) : entry.binding.alias);
   const wsFilesInvalidatedListeners = new Set<WorkspaceFilesInvalidatedListener>();
 
   function forwardResourceInvalidation(entry: Entry, prefixOrTag: string, invOpts?: ResourceInvalidationOptions) {
-    if (prefixOrTag === "usageSummary:") {
+    if (prefixOrTag === "usageSummary:" || prefixOrTag === "vault:status") {
       const scope = sourceId(entry.store.getState(), entry.binding) ?? entry.key;
-      resources.invalidate(`usageSummary:${scope}:`, invOpts);
+      const prefix = prefixOrTag === "vault:status" ? "vault:status:" : prefixOrTag;
+      resources.invalidate(`${prefix}${scope}:`, invOpts);
       return;
     }
     if (prefixOrTag === "accountQuotas:") {
@@ -826,6 +831,13 @@ export function createHostDirectoryStore(
     const isPrimary = activePrimaryEntry() === entry;
     resources.invalidateWhere(
       (key, tags) => {
+        if (
+          src &&
+          (key.startsWith(`accountQuotas:${src}:`) ||
+            key.startsWith(`vault:status:${src}:`) ||
+            key.startsWith(`usageSummary:${src}:`))
+        )
+          return true;
         if (matchesToken(key)) return true;
         for (const tag of tags) {
           if (matchesToken(tag)) return true;
@@ -916,6 +928,7 @@ export function createHostDirectoryStore(
   const memoCompositeProjects = createMemo<CompositeProject[]>();
   const memoAgents = createMemo<HostState["agents"]>();
   const memoLibrary = createMemo<HostState["library"]>();
+  const memoLibraryIndex = createMemo<NonNullable<HostState["libraryIndex"]>>();
   const memoSchedules = createMemo<HostState["schedules"]>();
   const memoRuns = createMemo<HostState["runs"]>();
   const memoAssignments = createMemo<Assignment[]>();
@@ -1377,6 +1390,50 @@ export function createHostDirectoryStore(
     }
   }
 
+  function scopeConversation(
+    conversation: ConversationState,
+    previous: ConversationState | undefined,
+    projected: ConversationState | undefined,
+    { source, turnCache, itemCache }: Pick<EntryProjection, "source" | "turnCache" | "itemCache">,
+  ): ConversationState {
+    if (projected && previous === conversation) return projected;
+    const id = (value: string) => scoped(source, value);
+    const projectTurn = (turn: Turn): Turn => {
+      const hit = turnCache.get(turn);
+      if (hit) return hit;
+      const next: Turn = {
+        ...turn,
+        agentId: id(turn.agentId),
+        ...(turn.executor ? { executor: id(turn.executor) } : {}),
+        ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
+        ...(turn.usage
+          ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
+          : {}),
+      };
+      turnCache.set(turn, next);
+      return next;
+    };
+
+    const projectItem = (item: Item): Item => {
+      const hit = itemCache.get(item);
+      if (hit) return hit;
+      const next = scopeItemWithSource(item, source);
+      itemCache.set(item, next);
+      return next;
+    };
+
+    const next = {
+      ...conversation,
+      turns:
+        previous?.turns === conversation.turns && projected ? projected.turns : conversation.turns.map(projectTurn),
+      items: projectRows(conversation.items, previous?.items, projected?.items, projectItem),
+    };
+    if (previous && projected && conversationLayout(previous) === conversationLayout(conversation)) {
+      retainConversationLayout(next, projected);
+    }
+    return next;
+  }
+
   function project(entry: Entry): HostState {
     const raw = entry.store.getState();
     const source = sourceId(raw, entry.binding);
@@ -1443,30 +1500,6 @@ export function createHostDirectoryStore(
       return next;
     };
 
-    const projectTurn = (turn: Turn): Turn => {
-      const hit = turnCache.get(turn);
-      if (hit) return hit;
-      const next: Turn = {
-        ...turn,
-        agentId: id(turn.agentId),
-        ...(turn.executor ? { executor: id(turn.executor) } : {}),
-        ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
-        ...(turn.usage
-          ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
-          : {}),
-      };
-      turnCache.set(turn, next);
-      return next;
-    };
-
-    const projectItem = (item: Item): Item => {
-      const hit = itemCache.get(item);
-      if (hit) return hit;
-      const next = scopeItemWithSource(item, source);
-      itemCache.set(item, next);
-      return next;
-    };
-
     const schedule = (row: Schedule): Schedule => ({
       ...row,
       id: id(row.id),
@@ -1481,26 +1514,6 @@ export function createHostDirectoryStore(
             : { ...row.target, executor: id(row.target.executor) },
     });
 
-    const projectItemsIncremental = (
-      items: readonly Item[],
-      priorRawItems: readonly Item[] | undefined,
-      priorProjItems: readonly Item[] | undefined,
-    ): Item[] => {
-      if (priorProjItems && priorRawItems === items) return priorProjItems as Item[];
-      if (priorProjItems && priorRawItems && priorRawItems.length === items.length) {
-        let changedAt = items.length - 1;
-        while (changedAt >= 0 && items[changedAt] === priorRawItems[changedAt]) changedAt--;
-        if (changedAt < 0) return priorProjItems as Item[];
-        const copy = priorProjItems.slice();
-        for (let i = changedAt; i < items.length; i++) {
-          const item = items[i];
-          if (item) copy[i] = projectItem(item);
-        }
-        return copy;
-      }
-      return items.map(projectItem);
-    };
-
     const projectedConversations: HostState["conversations"] =
       cached && old?.conversations === raw.conversations
         ? cached.conversations
@@ -1509,21 +1522,7 @@ export function createHostDirectoryStore(
               const scopedId = id(agentId);
               const priorProj = cached?.conversations[scopedId];
               const priorRaw = old?.conversations[agentId];
-              if (priorProj && priorRaw === conversation) {
-                return [scopedId, priorProj];
-              }
-              const projected = {
-                ...conversation,
-                turns:
-                  priorProj && priorRaw?.turns === conversation.turns
-                    ? priorProj.turns
-                    : conversation.turns.map(projectTurn),
-                items: projectItemsIncremental(conversation.items, priorRaw?.items, priorProj?.items),
-              };
-              if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
-                retainConversationLayout(projected, priorProj);
-              }
-              return [scopedId, projected];
+              return [scopedId, scopeConversation(conversation, priorRaw, priorProj, { source, itemCache, turnCache })];
             }),
           );
 
@@ -1836,6 +1835,8 @@ export function createHostDirectoryStore(
         host,
         entry.enabled,
         entry.binding,
+        cloudAliases !== null,
+        displayAlias(entry),
         path,
         directState,
         directDiagnostics?.state,
@@ -1872,7 +1873,7 @@ export function createHostDirectoryStore(
         local: !entry.binding,
         enabled: entry.enabled,
         name: raw.host?.name ?? entry.binding?.name ?? null,
-        ...(entry.binding?.alias ? { alias: entry.binding.alias } : {}),
+        ...(displayAlias(entry) ? { alias: displayAlias(entry), ...(cloudAliases && { cloudAlias: true }) } : {}),
         ...(entry.binding?.publicKey ? { publicKey: entry.binding.publicKey } : {}),
         ...(entry.binding
           ? {
@@ -2312,6 +2313,7 @@ export function createHostDirectoryStore(
       agents,
       ...(archivedAgentTotal !== undefined ? { archivedAgentTotal } : {}),
       library,
+      libraryIndex: memoLibraryIndex([library], () => library.map(({ id, revision }) => ({ id, revision }))),
       conversations,
       schedules,
       runs,
@@ -2418,7 +2420,13 @@ export function createHostDirectoryStore(
 
   function entryHasCompanionCap(entry: Entry): boolean {
     if (!entry.binding) return true;
-    return entry.binding.grant.capabilities.includes("operate");
+    const { grant } = entry.binding;
+    return (
+      !grant.revokedAt &&
+      grant.expiresAt > Date.now() &&
+      grant.capabilities.includes("read") &&
+      grant.capabilities.includes("operate")
+    );
   }
 
   function isEntryRelayAuthorized(entry: Entry): boolean {
@@ -2434,6 +2442,34 @@ export function createHostDirectoryStore(
       if (entryRealHostId(candidate) === hostId) return candidate;
     }
     return undefined;
+  }
+
+  function relayCurrent(source: Entry, target: Entry, d: CompanionDelegation): boolean {
+    if (
+      !running ||
+      disposed ||
+      entries.get(source.key) !== source ||
+      entries.get(target.key) !== target ||
+      !isEntryRelayAuthorized(source) ||
+      !isEntryRelayAuthorized(target) ||
+      entryRealHostId(source) !== d.fromCompanion.hostId ||
+      entryRealDataEpoch(source) !== d.fromCompanion.dataEpoch ||
+      entryRealHostId(target) !== d.toCompanion.hostId ||
+      entryRealDataEpoch(target) !== d.toCompanion.dataEpoch
+    )
+      return false;
+    const observed = sourceDelegations.get(d.delegationId);
+    const origin = observed?.delegation;
+    return (
+      observed?.entry === source &&
+      !!origin &&
+      origin.fromCompanion.hostId === d.fromCompanion.hostId &&
+      origin.fromCompanion.dataEpoch === d.fromCompanion.dataEpoch &&
+      origin.fromCompanion.companionId === d.fromCompanion.companionId &&
+      origin.toCompanion.hostId === d.toCompanion.hostId &&
+      origin.toCompanion.dataEpoch === d.toCompanion.dataEpoch &&
+      origin.toCompanion.companionId === d.toCompanion.companionId
+    );
   }
 
   function runRelayTask(opKey: string, fn: () => Promise<void>) {
@@ -2493,18 +2529,9 @@ export function createHostDirectoryStore(
     const src = sourceDelegations.get(delegationId);
     const tgt = targetDelegations.get(delegationId);
     if (!src || !tgt || src.entry === tgt.entry) return;
-    if (!isEntryRelayAuthorized(src.entry) || !isEntryRelayAuthorized(tgt.entry)) return;
+    if (!relayCurrent(src.entry, tgt.entry, tgt.delegation) || src.delegation.cancelRequested) return;
     const fromDel = src.delegation;
     const toDel = tgt.delegation;
-    const sourceHostId = entryRealHostId(src.entry);
-    const targetHostId = entryRealHostId(tgt.entry);
-    if (!sourceHostId || !targetHostId) return;
-    if (fromDel.fromCompanion.hostId !== sourceHostId || fromDel.toCompanion.hostId !== targetHostId) return;
-    if (toDel.fromCompanion.hostId !== sourceHostId || toDel.toCompanion.hostId !== targetHostId) return;
-    const sourceEpoch = entryRealDataEpoch(src.entry);
-    const targetEpoch = entryRealDataEpoch(tgt.entry);
-    if (sourceEpoch && fromDel.fromCompanion.dataEpoch && sourceEpoch !== fromDel.fromCompanion.dataEpoch) return;
-    if (targetEpoch && fromDel.toCompanion.dataEpoch && targetEpoch !== fromDel.toCompanion.dataEpoch) return;
 
     if (
       fromDel.status === "running" &&
@@ -2570,11 +2597,11 @@ export function createHostDirectoryStore(
     if (observerHostId === d.fromCompanion.hostId) {
       const targetEntry = findLiveEntryByHostId(d.toCompanion.hostId);
       if (!targetEntry || targetEntry === observerEntry) return;
-      if (!isEntryRelayAuthorized(observerEntry) || !isEntryRelayAuthorized(targetEntry)) return;
-      const targetEpoch = entryRealDataEpoch(targetEntry);
-      if (targetEpoch && d.toCompanion.dataEpoch && targetEpoch !== d.toCompanion.dataEpoch) return;
+      if (!relayCurrent(observerEntry, targetEntry, d)) return;
+      const current = sourceDelegations.get(d.delegationId)?.delegation;
+      if (current?.version !== d.version || current.cancelRequested !== d.cancelRequested) return;
 
-      if (d.status === "pending_delivery" && !relayedAcceptIds.has(d.delegationId)) {
+      if (d.status === "pending_delivery" && !d.cancelRequested && !relayedAcceptIds.has(d.delegationId)) {
         runRelayTask(`accept:${d.delegationId}`, async () => {
           const attachments: Array<{
             name: string;
@@ -2600,6 +2627,15 @@ export function createHostDirectoryStore(
               });
             }
           }
+          // Attachments can outlive the request or a grant. Never forward a stale snapshot.
+          const latest = sourceDelegations.get(d.delegationId)?.delegation;
+          if (
+            !relayCurrent(observerEntry, targetEntry, d) ||
+            latest?.status !== "pending_delivery" ||
+            latest.cancelRequested ||
+            latest.version !== d.version
+          )
+            return;
           const receipt = await targetEntry.store.client.command(
             "companion.delegate.relayAccept",
             {
@@ -2624,11 +2660,24 @@ export function createHostDirectoryStore(
         d.status !== "failed"
       ) {
         runRelayTask(`cancel:${d.delegationId}`, async () => {
-          const receipt = await targetEntry.store.client.command(
+          let receipt = await targetEntry.store.client.command(
             "companion.delegate.cancel",
             { companionId: d.toCompanion.companionId, delegationId: d.delegationId },
             `relay-cancel-${d.delegationId}`,
           );
+          // Older targets reject a cancel before acceptance. Their relayAccept
+          // already understands cancelled envelopes. Never retry an unknown outcome.
+          if (
+            receipt.status === "rejected" &&
+            receipt.error?.code === "not_found" &&
+            relayCurrent(observerEntry, targetEntry, d)
+          ) {
+            receipt = await targetEntry.store.client.command(
+              "companion.delegate.relayAccept",
+              { delegation: { ...d, status: "cancelled", attachments: [], resultArtifacts: [] } },
+              `relay-tombstone-${d.delegationId}`,
+            );
+          }
           if (receipt.status === "accepted") {
             relayedCancelIds.add(d.delegationId);
             trimRelaySet(relayedCancelIds);
@@ -2666,6 +2715,12 @@ export function createHostDirectoryStore(
       ) {
         const ver = d.version;
         runRelayTask(`result:${d.delegationId}:${ver}`, async () => {
+          if (!sourceDelegations.has(d.delegationId)) await fetchRelayDelegationsForEntry(sourceEntry);
+          if (
+            !relayCurrent(sourceEntry, observerEntry, d) ||
+            sourceDelegations.get(d.delegationId)?.delegation.cancelRequested
+          )
+            return;
           const resultArtifacts: Array<{
             name: string;
             mime: string;
@@ -2688,6 +2743,12 @@ export function createHostDirectoryStore(
               });
             }
           }
+          if (
+            !relayCurrent(sourceEntry, observerEntry, d) ||
+            sourceDelegations.get(d.delegationId)?.delegation.cancelRequested ||
+            targetDelegations.get(d.delegationId)?.delegation.version !== ver
+          )
+            return;
           const receipt = await sourceEntry.store.client.command(
             "companion.delegate.relayDeliverResult",
             {
@@ -2848,63 +2909,7 @@ export function createHostDirectoryStore(
           continue;
         }
         if (priorProj && priorRaw === conversation) continue;
-        const turns =
-          priorProj && priorRaw?.turns === conversation.turns
-            ? priorProj.turns
-            : conversation.turns.map((turn) => {
-                const hit = prev.turnCache.get(turn);
-                if (hit) return hit;
-                const nextTurn: Turn = {
-                  ...turn,
-                  agentId: id(turn.agentId),
-                  ...(turn.executor ? { executor: id(turn.executor) } : {}),
-                  ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
-                  ...(turn.usage
-                    ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
-                    : {}),
-                };
-                prev.turnCache.set(turn, nextTurn);
-                return nextTurn;
-              });
-        let items: Item[];
-        if (priorProj && priorRaw?.items === conversation.items) {
-          items = priorProj.items;
-        } else if (priorProj && priorRaw && priorRaw.items.length === conversation.items.length) {
-          // Delta snapshots usually replace one tail item. Find the changed suffix
-          // from the end so a 50k-item conversation does not scan its whole prefix
-          // before projecting the single new object.
-          let changedAt = conversation.items.length - 1;
-          while (changedAt >= 0 && conversation.items[changedAt] === priorRaw.items[changedAt]) changedAt--;
-          if (changedAt < 0) {
-            items = priorProj.items;
-          } else {
-            const copy = priorProj.items.slice();
-            for (let i = changedAt; i < conversation.items.length; i++) {
-              const rawItem = conversation.items[i];
-              if (!rawItem) continue;
-              let hit = prev.itemCache.get(rawItem);
-              if (!hit) {
-                hit = scopeItemWithSource(rawItem, source);
-                prev.itemCache.set(rawItem, hit);
-              }
-              copy[i] = hit;
-            }
-            items = copy;
-          }
-        } else {
-          items = conversation.items.map((rawItem) => {
-            let hit = prev.itemCache.get(rawItem);
-            if (!hit) {
-              hit = scopeItemWithSource(rawItem, source);
-              prev.itemCache.set(rawItem, hit);
-            }
-            return hit;
-          });
-        }
-        const projectedConv: ConversationState = { ...conversation, turns, items };
-        if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
-          retainConversationLayout(projectedConv, priorProj);
-        }
+        const projectedConv = scopeConversation(conversation, priorRaw, priorProj, prev);
         if (!nextProjConvs) nextProjConvs = { ...prev.projected.conversations };
         nextProjConvs[scopedId] = projectedConv;
         if (!nextStateConvs) nextStateConvs = { ...state.conversations };
@@ -3385,6 +3390,21 @@ export function createHostDirectoryStore(
     return { entry: libraryOwner([id]), value: id };
   }
 
+  function composioConnection(input?: ComposioOAuthInput) {
+    const owner = input?.companionId?.includes("~") ? route(input.companionId) : null;
+    const target = owner?.entry ?? activePrimaryEntry();
+    if (!target || target.store.getState().connection !== "live")
+      throw new HostRequestError(503, "host_disconnected", "The selected Host is disconnected");
+    // Status and both connect endpoints require the local operator. Never send a key to a paired device
+    // route or substitute the primary Host for a Companion owned by another Host.
+    if (target.binding) throw new HostRequestError(403, "forbidden", "This operation requires the local operator");
+    const assignment = {
+      ...(owner && { companionId: owner.value }),
+      ...(input?.targets?.length && { targets: localTargets(target, input.targets) }),
+    };
+    return { target, assignment };
+  }
+
   function scopeLibraryItems<T extends { entryId: string }>(entry: Entry, items: T[]) {
     const source = sourceId(entry.store.getState(), entry.binding);
     return source ? items.map((item) => ({ ...item, entryId: scoped(source, item.entryId) })) : items;
@@ -3449,8 +3469,8 @@ export function createHostDirectoryStore(
     }
   }
 
-  async function send<T extends CommandType>(entry: Entry, type: T, input: CommandInput<T>, commandId?: string) {
-    assertConnected(entry);
+  // A recovery digest must use exactly the local identifiers and mention text sent on the wire.
+  function prepareCommand<T extends CommandType>(entry: Entry, type: T, input: CommandInput<T>) {
     const entryHostId = entry.binding?.hostId ?? entry.store.getState().host?.id;
     const topTargetHostId =
       typeof (input as Record<string, unknown>).targetHostId === "string"
@@ -3466,7 +3486,6 @@ export function createHostDirectoryStore(
         field === "executor"
       )
         return ref;
-      if ((field === "mainExecutor" || field === "matterExecutor") && !ref.includes("~")) return ref;
       if (!ref.includes("~")) return ref;
       const containerTargetHost =
         typeof container.targetHostId === "string"
@@ -3572,11 +3591,14 @@ export function createHostDirectoryStore(
         if ((m?.kind !== "agent" && m?.kind !== "worktree") || !m.ref || !m.ref.includes("~")) return m;
         try {
           const res = resolve(m.ref);
+          if ((type === "agent.send" || type === "agent.create") && res.entry !== entry)
+            throw new HostRequestError(400, "cross_host_resource", "Mention belongs to a different Host");
           if (textHolder && typeof textHolder.text === "string" && textHolder.text.includes(`@${m.ref}`)) {
             textHolder.text = textHolder.text.replaceAll(`@${m.ref}`, `@${res.value}`);
           }
           return { ...m, ref: res.value };
-        } catch {
+        } catch (error) {
+          if (type === "agent.send" || type === "agent.create") throw error;
           return m;
         }
       });
@@ -3590,6 +3612,56 @@ export function createHostDirectoryStore(
         return Array.isArray(rec.mentions) ? { ...rec, mentions: unscopeMentions(rec.mentions) } : node;
       });
     }
+    return { mapped, entryHostId, isCrossHostDelegation, topTargetHostId };
+  }
+
+  async function recoverScopedReceipt(command: Command, signal?: AbortSignal, original?: CacheScope) {
+    const entry = owner(command);
+    assertConnected(entry);
+    const reference = sourceId(entry.store.getState(), entry.binding);
+    const strict = command.type === "agent.send" || command.type === "agent.create";
+    const scope = entry.store.scopeForResource?.();
+    const resource =
+      command.type === "agent.send"
+        ? command.agentId
+        : command.type === "agent.create"
+          ? command.workspaceId
+          : undefined;
+    if (strict && !original && !resource?.startsWith(`${reference}~`))
+      throw new HostRequestError(404, "host_resource_missing", "Original submission scope is required");
+    if ((strict && !reference) || (original && (!scope || cacheScopeKey(scope) !== cacheScopeKey(original))))
+      throw new HostRequestError(404, "host_resource_missing", "Original Host or device authorization was not found");
+    if (!reference) return null;
+    const receipt = await recoverFromEntry(entry, command, signal);
+    if (
+      signal?.aborted ||
+      entries.get(entry.key) !== entry ||
+      !entry.enabled ||
+      sourceId(entry.store.getState(), entry.binding) !== reference ||
+      entry.store.getState().connection === "unauthorized"
+    ) {
+      if (strict)
+        throw new HostRequestError(404, "host_resource_missing", "Original Host or device authorization was not found");
+      return null;
+    }
+    if (receipt) await recoverAssetCreation(client, receipt, entry.binding?.hostId ?? entry.store.getState().host?.id);
+    return receipt ? scopeReceipt(receipt, reference) : null;
+  }
+
+  async function recoverFromEntry(entry: Entry, command: Command, signal?: AbortSignal) {
+    if (command.type !== "agent.send" && command.type !== "agent.create")
+      return entry.store.client.getReceipt?.(command.commandId, signal);
+    const { type, commandId, ...input } = command;
+    const { mapped } = prepareCommand(entry, type, input);
+    const local = { ...mapped, type, commandId } as CommandOf<"agent.send" | "agent.create">;
+    if (!entry.store.recoverReceipt)
+      throw new HostRequestError(409, "outcome_unknown", "Unable to verify the original submission");
+    return entry.store.recoverReceipt(local, signal, entry.store.scopeForResource?.() ?? undefined);
+  }
+
+  async function send<T extends CommandType>(entry: Entry, type: T, input: CommandInput<T>, commandId?: string) {
+    assertConnected(entry);
+    const { mapped, entryHostId, isCrossHostDelegation, topTargetHostId } = prepareCommand(entry, type, input);
     const source = sourceId(entry.store.getState(), entry.binding);
     const findDelegationInEntry = (target: Entry, delegationId: string): CompanionDelegation | undefined =>
       Object.values(target.store.getState().companionDelegations ?? {})
@@ -3599,7 +3671,10 @@ export function createHostDirectoryStore(
       type === "companion.delegate.reply"
         ? findDelegationInEntry(entry, (mapped as CommandInput<"companion.delegate.reply">).delegationId)
         : undefined;
-    const receipt = await entry.store.command(type, mapped as CommandInput<T>, commandId);
+    const requestId = commandId ?? newCommandId();
+    const asset = captureAssetCreation(client, type, entryHostId, mapped, requestId);
+    const receipt = await entry.store.command(type, mapped as CommandInput<T>, requestId);
+    if (asset) await asset(receipt);
     if (type === "companion.delegate.reply" && receipt.status === "accepted") {
       const replyInput = mapped as CommandInput<"companion.delegate.reply">;
       const postReplyDelegation = findDelegationInEntry(entry, replyInput.delegationId);
@@ -3607,6 +3682,9 @@ export function createHostDirectoryStore(
       if (
         matched &&
         matched.transportMode === "client_relay" &&
+        !matched.cancelRequested &&
+        (matched.status === "needs_input" || matched.status === "running") &&
+        !sourceDelegations.get(matched.delegationId)?.delegation.cancelRequested &&
         entryRealHostId(entry) === matched.fromCompanion.hostId
       ) {
         const replyVersion =
@@ -3615,17 +3693,18 @@ export function createHostDirectoryStore(
           postReplyDelegation.version > (preReplyDelegation?.version ?? 0)
             ? postReplyDelegation.version
             : (preReplyDelegation?.version ?? matched.version) + 1;
-        sourceDelegations.set(matched.delegationId, {
-          entry,
-          delegation: {
-            ...matched,
-            status: "running",
-            version: replyVersion,
-            needsInputPrompt: replyInput.text,
-          },
+        recordObservedRelayDelegation(entry, {
+          ...matched,
+          status: "running",
+          version: replyVersion,
+          needsInputPrompt: replyInput.text,
         });
         const targetEntry = findLiveEntryByHostId(matched.toCompanion.hostId);
-        if (targetEntry && isEntryRelayAuthorized(entry) && isEntryRelayAuthorized(targetEntry)) {
+        if (
+          targetEntry &&
+          sourceDelegations.get(matched.delegationId)?.delegation.version === replyVersion &&
+          relayCurrent(entry, targetEntry, matched)
+        ) {
           dispatchRelayReply(
             matched.delegationId,
             targetEntry,
@@ -3797,6 +3876,19 @@ export function createHostDirectoryStore(
   }
 
   const directory: HostDirectory = {
+    setCloudAliases(aliases, edit) {
+      editCloudAlias = edit;
+      const pairs = aliases && Object.entries(aliases);
+      if (!pairs && !cloudAliases) return;
+      if (
+        pairs &&
+        cloudAliases?.size === pairs.length &&
+        pairs.every(([key, alias]) => cloudAliases?.get(key) === alias)
+      )
+        return;
+      cloudAliases = pairs && new Map(pairs);
+      publish();
+    },
     replaceBindings(rows) {
       return changeBindings(async () => {
         let mutated = false;
@@ -3984,13 +4076,19 @@ export function createHostDirectoryStore(
     setPriorityHostKey(key) {
       priorityHostKey = key;
     },
-    setAlias(key, alias) {
+    async setAlias(key, alias) {
+      const nextAlias = alias?.trim().slice(0, 120) || undefined;
+      if (cloudAliases) {
+        if (!entries.get(key)?.binding) return;
+        // Never persist a signed-in user's edit in the shared device registry.
+        if (!editCloudAlias) throw new HostRequestError(409, "cloud_session_changed", "Check the current Cloud login");
+        editCloudAlias(key, nextAlias ?? null);
+        return;
+      }
       return changeBindings(async () => {
+        if (cloudAliases) throw new HostRequestError(409, "cloud_session_changed", "Check the current Cloud login");
         const entry = entries.get(key);
-        if (!entry?.binding) return;
-        const trimmed = alias?.trim() ?? "";
-        const nextAlias = trimmed.length > 0 ? trimmed.slice(0, 120) : undefined;
-        if (entry.binding.alias === nextAlias) return;
+        if (!entry?.binding || entry.binding.alias === nextAlias) return;
         const { alias: _prevAlias, ...restBinding } = entry.binding;
         const binding: RemoteHostBinding = nextAlias !== undefined ? { ...restBinding, alias: nextAlias } : restBinding;
         await persist(key, { binding, enabled: entry.enabled, ...(entry.cached && { cached: entry.cached }) });
@@ -3998,10 +4096,16 @@ export function createHostDirectoryStore(
         publish();
       });
     },
-    async reconcileCloudHostRoutes(cloudHosts) {
+    async reconcileCloudHostRoutes(cloudHosts, current) {
       let updatedCount = 0;
       await changeBindings(async () => {
-        if (!cloudHosts.length) return;
+        if (!cloudHosts.length || current?.() === false) return;
+        // A final registry write can fail even when the routes are already
+        // healthy. Leave failed cleanup for the next authenticated refresh.
+        if (current && options.reconcileCloudClaims) {
+          await options.reconcileCloudClaims(cloudHosts, current).catch(() => {});
+          if (!current()) return;
+        }
         const byHostId = new Map(cloudHosts.map((h) => [h.hostId, h]));
         const toRecheck: string[] = [];
         for (const [key, entry] of entries) {
@@ -4056,6 +4160,7 @@ export function createHostDirectoryStore(
           const mode = entry.binding.mode;
           if (mode !== "auto" && !freshRoutes.some((r) => r.kind === mode)) continue;
           if (JSON.stringify(entry.binding.routes) === JSON.stringify(freshRoutes)) continue;
+          if (current?.() === false) break;
           const nextBinding: RemoteHostBinding = { ...entry.binding, routes: freshRoutes };
           await persist(key, {
             binding: nextBinding,
@@ -4170,20 +4275,33 @@ export function createHostDirectoryStore(
       }
       return send(entry, type, input, commandId);
     },
-    async recoverOn(key, reference, commandId) {
+    async recoverOn(key, reference, commandId, submission) {
       const entry = entries.get(key);
       if (!entry || sourceId(entry.store.getState(), entry.binding) !== reference) {
         throw new HostRequestError(404, "host_resource_missing", "Original Host or device authorization was not found");
       }
       assertConnected(entry);
-      const receipt = await entry.store.client.getReceipt?.(commandId);
+      if (submission && submission.commandId !== commandId)
+        throw new HostRequestError(409, "command_conflict", "The original submission does not match");
+      const receipt = submission
+        ? await recoverFromEntry(entry, submission)
+        : await entry.store.client.getReceipt?.(commandId);
       if (
         entries.get(key) !== entry ||
         !entry.enabled ||
         sourceId(entry.store.getState(), entry.binding) !== reference ||
         entry.store.getState().connection === "unauthorized"
-      )
+      ) {
+        if (submission)
+          throw new HostRequestError(
+            404,
+            "host_resource_missing",
+            "Original Host or device authorization was not found",
+          );
         return null;
+      }
+      if (receipt)
+        await recoverAssetCreation(client, receipt, entry.binding?.hostId ?? entry.store.getState().host?.id);
       return receipt ? scopeReceipt(receipt, reference) : null;
     },
     executors: (key) => {
@@ -4192,6 +4310,39 @@ export function createHostDirectoryStore(
     },
     clientForHost: (key) => entries.get(key)?.store.client,
     hostState: (key) => entries.get(key)?.store.getState(),
+    async ensureHostAccounts(key) {
+      const entry = entries.get(key);
+      if (!entry) throw new HostRequestError(404, "host_resource_missing", "Owning Host was not found");
+      const current = () => {
+        if (disposed || entries.get(key) !== entry)
+          throw new HostRequestError(
+            404,
+            "host_resource_missing",
+            "Original Host or device authorization was not found",
+          );
+        assertConnected(entry);
+        const state = entry.store.getState();
+        const grant = entry.binding?.grant;
+        // A read-only device receives redacted empty lists from the deferred endpoint.
+        if (
+          state.connection === "unauthorized" ||
+          (grant &&
+            (grant.revokedAt !== null || grant.expiresAt <= Date.now() || !grant.capabilities.includes("admin")))
+        )
+          throw new HostRequestError(403, "forbidden", "Account access is unavailable for this authorization");
+        if (state.connection !== "live" || !state.host)
+          throw new HostRequestError(503, "host_disconnected", "The selected Host is disconnected");
+        return state;
+      };
+      const before = current();
+      if (before.accountsHydrated) return;
+      await entry.store.ensureDeferredSnapshot?.(undefined, ["accounts"]);
+      const after = current();
+      if (before.host?.id !== after.host?.id || before.host?.dataEpoch !== after.host?.dataEpoch)
+        throw new HostRequestError(404, "host_resource_missing", "The original Host data is no longer available");
+      if (!after.accountsHydrated)
+        throw new HostRequestError(503, "snapshot_unavailable", "The account group could not be loaded");
+    },
     async refreshExecutors(key) {
       const chosen = key ? [entries.get(key)] : [...entries.values()];
       await Promise.all(
@@ -4565,6 +4716,11 @@ export function createHostDirectoryStore(
         const res = await target.sendLiveInstruction(rawId, input, signal);
         return src ? { ...res, sessionId: scoped(src, res.sessionId) } : res;
       },
+      async executeLivePlan(sessionId, request, signal) {
+        const { target, rawId } = unwrapForEntry(sessionId);
+        if (!target.executeLivePlan) throw new HostRequestError(501, "unsupported", "Live plans are unavailable.");
+        return target.executeLivePlan(rawId, request, signal);
+      },
       async stopLiveLoop(sessionId, signal) {
         const { target, rawId, src } = unwrapForEntry(sessionId);
         if (!target.stopLiveLoop) {
@@ -4923,6 +5079,11 @@ export function createHostDirectoryStore(
         throw new HostRequestError(501, "unsupported", "Live text is unavailable.");
       const res = await resolved.computer.sendLiveInstruction(resolved.sessionId, input, signal);
       return resolved.source ? { ...res, sessionId: scoped(resolved.source, res.sessionId) } : res;
+    },
+    async executeLivePlan(sessionId, request, signal) {
+      const { computer, sessionId: rawId } = resolveComputerSession(sessionId);
+      if (!computer.executeLivePlan) throw new HostRequestError(501, "unsupported", "Live plans are unavailable.");
+      return computer.executeLivePlan(rawId, request, signal);
     },
     async stopLiveLoop(sessionId, signal) {
       const resolved = resolveComputerSession(sessionId);
@@ -5420,7 +5581,7 @@ export function createHostDirectoryStore(
         entry.store.getState().host?.id ?? entry.binding?.hostId ?? entry.key;
 
       const entryHostName = (entry: Entry): string =>
-        entry.binding?.alias ?? entry.store.getState().host?.name ?? entry.binding?.name ?? entry.key;
+        displayAlias(entry) ?? entry.store.getState().host?.name ?? entry.binding?.name ?? entry.key;
 
       const isEntryLive = (entry: Entry): boolean => {
         if (!entry.enabled) return false;
@@ -6229,7 +6390,7 @@ export function createHostDirectoryStore(
             const st = entry.store.getState();
             const hostId = entryRealHostId(entry);
             if (!hostId) continue;
-            const hostName = entry.binding?.alias ?? st.host?.name ?? entry.binding?.name ?? entry.key;
+            const hostName = displayAlias(entry) ?? st.host?.name ?? entry.binding?.name ?? entry.key;
             const dataEpoch = entryRealDataEpoch(entry) ?? "";
             const isLocalToOrigin = hostId === originRealHostId;
             const relayEligible = isEntryRelayAuthorized(entry) && originAllowsRelay;
@@ -6687,7 +6848,7 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getCloudAccountProviders(signal);
     },
-    async bindCloudAccount(input: CloudBindRequest, signal): Promise<CloudBindingStatus> {
+    async bindCloudAccount(input, signal): Promise<CloudBindingStatus> {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.bindCloudAccount) {
@@ -6699,7 +6860,7 @@ export function createHostDirectoryStore(
       }
       return target.store.client.bindCloudAccount(input, signal);
     },
-    async unbindCloudAccount(input?: CloudUnbindRequest, signal?: AbortSignal): Promise<CloudBindingStatus> {
+    async unbindCloudAccount(input, signal): Promise<CloudBindingStatus> {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.unbindCloudAccount) {
@@ -6723,7 +6884,7 @@ export function createHostDirectoryStore(
       }
       return target.store.client.refreshCloudAccount(signal);
     },
-    async listCloudAccountHosts(signal): Promise<CloudHostDirectoryEntry[]> {
+    async listCloudAccountHosts(signal, expected): Promise<CloudHostDirectoryEntry[]> {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.listCloudAccountHosts) {
@@ -6733,7 +6894,7 @@ export function createHostDirectoryStore(
           "Ramulus Cloud Account is unavailable on this Host",
         );
       }
-      return target.store.client.listCloudAccountHosts(signal);
+      return target.store.client.listCloudAccountHosts(signal, expected);
     },
     async startCloudDeviceAuth(signal): Promise<CloudDeviceFlowStart> {
       const target = activePrimaryEntry();
@@ -7073,6 +7234,18 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryNativeSyncRun(signal);
     },
+    async librarySkillRevisionExport(entryId, revision, parent, signal) {
+      const { entry: target, value } = routeLibraryEntry(entryId);
+      if (!target.store.client.librarySkillRevisionExport)
+        throw new HostRequestError(404, "export_unavailable", "Skill export unavailable");
+      return target.store.client.librarySkillRevisionExport(value, revision, parent, signal);
+    },
+    async libraryProjectSkillComparison(problemId, signal) {
+      const target = activePrimaryEntry();
+      if (!target?.store.client.libraryProjectSkillComparison)
+        throw new HostRequestError(404, "comparison_unavailable", "Project comparison unavailable");
+      return target.store.client.libraryProjectSkillComparison(problemId, signal);
+    },
     async libraryNativeSyncResolve(problemId, action, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -7112,26 +7285,30 @@ export function createHostDirectoryStore(
     async libraryNativeImport(executor, kind, name, signal, options) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
-      if (!target.store.client.libraryNativeImport) {
+      const execute = target.store.client.libraryNativeImport;
+      if (!execute) {
         throw new HostRequestError(
           404,
           "native_inventory_unavailable",
           "Host native inventory import is unavailable on this Host",
         );
       }
-      return target.store.client.libraryNativeImport(executor, kind, name, signal, options);
+      return trackLibraryImport(client, target.store.getState().host?.id, () =>
+        execute(executor, kind, name, signal, options),
+      );
     },
     async libraryNativeImportBatch(items, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
-      if (!target.store.client.libraryNativeImportBatch) {
+      const execute = target.store.client.libraryNativeImportBatch;
+      if (!execute) {
         throw new HostRequestError(
           404,
           "native_inventory_unavailable",
           "Host native batch import is unavailable on this Host",
         );
       }
-      return target.store.client.libraryNativeImportBatch(items, signal);
+      return trackLibraryImport(client, target.store.getState().host?.id, () => execute(items, signal));
     },
     async libraryNativeHandOver(items, signal) {
       const target = activePrimaryEntry();
@@ -7229,12 +7406,20 @@ export function createHostDirectoryStore(
         signal,
       );
     },
-    async libraryInstructionSetPreview(setId, signal) {
+    async libraryCommandDiscovery(workspaceId, signal) {
+      const target = activePrimaryEntry();
+      const ws = workspaceId?.includes("~") ? resolve(workspaceId) : null;
+      if (!target?.store.client.libraryCommandDiscovery || (ws && ws.entry !== target))
+        throw new HostRequestError(404, "unsupported", "Command discovery unavailable");
+      assertConnected(target);
+      return target.store.client.libraryCommandDiscovery(ws?.value ?? workspaceId, signal);
+    },
+    async libraryInstructionSetPreview(setId, signal, composition) {
       const target = activePrimaryEntry();
       if (!target?.store.client.libraryInstructionSetPreview)
         throw new HostRequestError(404, "unsupported", "Instruction set preview unavailable");
       assertConnected(target);
-      return target.store.client.libraryInstructionSetPreview(setId, signal);
+      return target.store.client.libraryInstructionSetPreview(setId, signal, composition);
     },
     async libraryMcpCheck(entryIds, signal) {
       const target = entryIds?.length ? libraryOwner(entryIds) : activePrimaryEntry();
@@ -7259,34 +7444,27 @@ export function createHostDirectoryStore(
       return target.store.client.libraryMcpMarketPage(query, signal, options);
     },
     async libraryComposioStatus(options) {
-      const target = activePrimaryEntry();
+      const { companionId, ...request } = options ?? {};
+      const target = companionId == null ? activePrimaryEntry() : composioConnection({ companionId }).target;
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryComposioStatus) {
         throw new HostRequestError(404, "composio_unavailable", "Composio connectors are unavailable on this Host");
       }
-      return target.store.client.libraryComposioStatus(options);
+      return target.store.client.libraryComposioStatus(options && request);
     },
     async libraryComposioConnectOAuth(input, signal) {
-      const target = activePrimaryEntry();
-      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      const { target, assignment } = composioConnection(input);
       if (!target.store.client.libraryComposioConnectOAuth) {
         throw new HostRequestError(404, "composio_unavailable", "Composio OAuth is unavailable on this Host");
       }
-      return target.store.client.libraryComposioConnectOAuth(
-        input?.targets?.length ? { ...input, targets: localTargets(target, input.targets) } : input,
-        signal,
-      );
+      return target.store.client.libraryComposioConnectOAuth(input && { ...input, ...assignment }, signal);
     },
     async libraryComposioConnectApiKey(input, signal) {
-      const target = activePrimaryEntry();
-      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      const { target, assignment } = composioConnection(input);
       if (!target.store.client.libraryComposioConnectApiKey) {
         throw new HostRequestError(404, "composio_unavailable", "Composio API key setup is unavailable on this Host");
       }
-      return target.store.client.libraryComposioConnectApiKey(
-        input?.targets?.length ? { ...input, targets: localTargets(target, input.targets) } : input,
-        signal,
-      );
+      return target.store.client.libraryComposioConnectApiKey({ ...input, ...assignment }, signal);
     },
     async libraryComposioDisconnect(input, signal) {
       const target = activePrimaryEntry();
@@ -7297,20 +7475,22 @@ export function createHostDirectoryStore(
       return target.store.client.libraryComposioDisconnect(input, signal);
     },
     async libraryComposioAppConnect(input, signal) {
-      const target = activePrimaryEntry();
+      const { companionId, ...request } = input;
+      const target = companionId == null ? activePrimaryEntry() : composioConnection({ companionId }).target;
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryComposioAppConnect) {
         throw new HostRequestError(404, "composio_unavailable", "Composio app connect is unavailable on this Host");
       }
-      return target.store.client.libraryComposioAppConnect(input, signal);
+      return target.store.client.libraryComposioAppConnect(request, signal);
     },
     async libraryComposioAppRefresh(input, signal) {
-      const target = activePrimaryEntry();
+      const { companionId, ...request } = input ?? {};
+      const target = companionId == null ? activePrimaryEntry() : composioConnection({ companionId }).target;
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryComposioAppRefresh) {
         throw new HostRequestError(404, "composio_unavailable", "Composio refresh is unavailable on this Host");
       }
-      return target.store.client.libraryComposioAppRefresh(input, signal);
+      return target.store.client.libraryComposioAppRefresh(input && request, signal);
     },
     async libraryMcpRouterStatus(signal) {
       const target = activePrimaryEntry();
@@ -7393,13 +7573,13 @@ export function createHostDirectoryStore(
     async librarySkillsInstall(input, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
-      if (!target.store.client.librarySkillsInstall) {
+      const execute = target.store.client.librarySkillsInstall;
+      if (!execute) {
         throw new HostRequestError(404, "skills_install_unavailable", "Skill installation is unavailable on this Host");
       }
 
-      if (!input.targets?.length) return target.store.client.librarySkillsInstall(input, signal);
-      const targets = localTargets(target, input.targets);
-      return target.store.client.librarySkillsInstall({ ...input, targets }, signal);
+      const request = input.targets?.length ? { ...input, targets: localTargets(target, input.targets) } : input;
+      return trackLibraryImport(client, target.store.getState().host?.id, () => execute(request, signal));
     },
     async librarySkillsUpdates(signal) {
       const target = activePrimaryEntry();
@@ -7414,7 +7594,9 @@ export function createHostDirectoryStore(
       if (!target.store.client.librarySkillsUpdate) {
         throw new HostRequestError(404, "skills_update_unavailable", "Skill updates are unavailable on this Host");
       }
-      return target.store.client.librarySkillsUpdate(value, opts);
+      const result = await target.store.client.librarySkillsUpdate(value, opts);
+      if (!result.entryId) return result;
+      return { ...result, ...scopeLibraryItems(target, [{ entryId: result.entryId }])[0] };
     },
     async librarySkillsRemoveGone(signal) {
       const target = activePrimaryEntry();
@@ -7463,6 +7645,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjects(signal);
     },
     async libraryProjectSync(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectSync)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectSync(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectSync) {
@@ -7471,6 +7659,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjectSync(workspaceId, signal);
     },
     async libraryProjectExport(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectExport)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectExport(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectExport) {
@@ -7478,7 +7672,20 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryProjectExport(workspaceId, signal);
     },
+    async libraryProjectReview(workspaceId, input, signal) {
+      const scoped = workspaceId.includes("~") ? resolve(workspaceId) : null;
+      const target = scoped?.entry ?? activePrimaryEntry();
+      if (!target?.store.client.libraryProjectReview)
+        throw new HostRequestError(404, "project_sync_unavailable", "Project review unavailable");
+      return target.store.client.libraryProjectReview(scoped?.value ?? workspaceId, input, signal);
+    },
     async libraryProjectApply(workspaceId, bundle, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectApply)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectApply(scoped.value, bundle, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectApply) {
@@ -7545,6 +7752,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryPluginsProbe(source, options);
     },
     async libraryPluginsInstall(input, signal) {
+      if (input.workspaceId?.includes("~")) {
+        const scoped = resolve(input.workspaceId);
+        if (!scoped.entry.store.client.libraryPluginsInstall)
+          throw new HostRequestError(404, "plugins_unavailable", "Plugins unavailable");
+        return scoped.entry.store.client.libraryPluginsInstall({ ...input, workspaceId: scoped.value }, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryPluginsInstall) {
@@ -7666,11 +7879,13 @@ export function createHostDirectoryStore(
       if (!target?.store.client.listHostExtensions) return [];
       return target.store.client.listHostExtensions(signal);
     },
+    recoverSubmission: recoverScopedReceipt,
     async getReceipt(commandId, signal) {
       const target = activePrimaryEntry();
       if (!target) return null;
       const receipt = await target.store.client.getReceipt?.(commandId, signal);
       if (!receipt) return null;
+      await recoverAssetCreation(client, receipt, target.binding?.hostId ?? target.store.getState().host?.id);
       return scopeReceipt(receipt, sourceId(target.store.getState(), target.binding));
     },
     async listDirectories(path, opts) {
@@ -8415,6 +8630,14 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getVoiceStatus(signal);
     },
+    async discardVoicePreview(session, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.discardVoicePreview) {
+        throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
+      }
+      return target.store.client.discardVoicePreview(session, signal);
+    },
     async updateVoiceConfig(patch, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -8422,6 +8645,14 @@ export function createHostDirectoryStore(
         throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
       }
       return target.store.client.updateVoiceConfig(patch, signal);
+    },
+    async testCloudStt(input, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.testCloudStt) {
+        throw new HostRequestError(404, "voice_unavailable", "Cloud STT testing is unavailable on this Host");
+      }
+      return target.store.client.testCloudStt(input, signal);
     },
     async installVoiceRuntime(mirror, signal, opts) {
       const target = activePrimaryEntry();
@@ -8497,6 +8728,14 @@ export function createHostDirectoryStore(
         throw new HostRequestError(404, "usage_unavailable", "Account quotas are unavailable on this Host");
       }
       return target.store.client.getUsageQuotas(signal, refresh);
+    },
+    async recheckUsageQuota(request, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.recheckUsageQuota) {
+        throw new HostRequestError(404, "usage_unavailable", "Quota rechecks are unavailable on this Host");
+      }
+      return target.store.client.recheckUsageQuota(request, signal);
     },
     async updateUsageBudget(config, signal) {
       const target = activePrimaryEntry();
@@ -8752,9 +8991,9 @@ export function createHostDirectoryStore(
       const result = await entry.store.client.studioCamera(value, project, take, blob, offset, signal);
       return { ...result, projects: result.projects.map((p) => ({ ...p, workspaceId: id })) };
     },
-    async readFile(id, path, signal) {
+    async readFile(id, path, signal, opts) {
       const { entry, value } = route(id);
-      return entry.store.client.readFile(value, path, signal);
+      return entry.store.client.readFile(value, path, signal, opts);
     },
     async writeFile(id, path, text, writeOptions) {
       const { entry, value } = route(id);
@@ -9063,6 +9302,9 @@ export function createHostDirectoryStore(
     cache,
     resources,
     ...(local.store.mediaScheduler ? { mediaScheduler: local.store.mediaScheduler } : {}),
+    rememberAccountReadings(key, audience, quotas) {
+      entries.get(key)?.store.rememberAccountReadings?.(key, audience, quotas);
+    },
     scopeForResource(id) {
       try {
         const entry = id ? resolve(id).entry : primaryEntry();
@@ -9542,22 +9784,7 @@ export function createHostDirectoryStore(
       }
       return send(owner(input), type, input, id);
     },
-    async recoverReceipt(command, signal) {
-      const entry = owner(command);
-      assertConnected(entry);
-      const reference = sourceId(entry.store.getState(), entry.binding);
-      if (!reference) return null;
-      const receipt = await entry.store.client.getReceipt?.(command.commandId, signal);
-      if (
-        signal?.aborted ||
-        entries.get(entry.key) !== entry ||
-        !entry.enabled ||
-        sourceId(entry.store.getState(), entry.binding) !== reference ||
-        entry.store.getState().connection === "unauthorized"
-      )
-        return null;
-      return receipt ? scopeReceipt(receipt, reference) : null;
-    },
+    recoverReceipt: recoverScopedReceipt,
     connectionForWorkspace: (id) => {
       if (!id) {
         const target = activePrimaryEntry();

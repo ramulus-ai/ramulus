@@ -6,6 +6,8 @@ Desktop ships license and copyright notices in `Resources/legal/` (`resources/le
 
 Native media and attachment I/O (`src/main/file-io.ts`) exposes trusted-renderer-only `saveFile`, `copyFile`, `copyImage`, and `revealPath` bridges: saving defaults to atomic deduplicated writes into OS Downloads (with an actionable Reveal toast) and supports **Save as…** via native dialogs, copying local files and attachments writes OS file pasteboard references (`text/uri-list` → macOS `NSFilenamesPboardType` / Windows `CF_HDROP`) plus composite PNG bitmaps for images, local workspace files bypass HTTP/renderer memory via verified `realpath` containment, remote direct Hosts stream strictly from allowlisted `/media-stream/` tickets, and **Reveal in file manager** works for registered local workspace files, Companion workspace files, and session-saved downloads while blocking symlink escapes and untrusted paths.
 
+The trusted Workbench can request `openHtmlFile` for a saved `.html` or `.htm` file on the local Host. The main process verifies the Host identity, resolves the workspace or Host filesystem root and checks the canonical file path before handing it to the browser. Drafts and remote content use a sandboxed copy in private temporary storage. The general `openExternal` bridge still accepts only HTTP and HTTPS URLs.
+
 Local file copies and signed download streams accept up to 4 GiB. A stream can run longer than two minutes while data continues to arrive. The app removes the temporary file if the transfer stalls for two minutes, returns a partial response or ends before the declared length. Inline IPC payloads remain limited to 100 MiB.
 
 The embedded browser keeps a weak reference to the selected node in the owned guest's isolated world. The capture dock reads live bounds there, and the Desktop clipboard bridge writes captured text directly from the trusted Workbench renderer without transferring focus.
@@ -43,6 +45,8 @@ The [AI account center](../../docs/en/product/ai-account-center.md) uses the tru
 
 Diagnostics export masks email addresses, common token assignments and recognized JSON fields for account identity, prompts, messages, attachments, file contents and tool output. It drops any partial first line when reading a log tail. Review the archive before sharing it. Third-party logs may contain private information in other formats.
 
+When the local Host health check fails, the archive records `doctor_unavailable`. The exporter also removes raw text from legacy runtime log lines for late rate limit, billing and authentication errors.
+
 **Settings → Appearance → Ambient backdrop** offers Mica on Windows 11 22H2 and later. Windows draws it from the desktop wallpaper and can substitute a solid color. Switching to another backdrop or setting both translucency controls to zero restores the opaque window background and releases Mica. Linux uses the built-in backdrops and local photos independently of the window manager. Solid remains the default on both platforms.
 
 On Windows and Linux the Workbench shares its header with the window controls. Linux follows the desktop's button placement. Press and release `Alt` on its own to open the native application menu. Windows also has a menu button on the left. Hover over or click a category to see its commands and shortcuts in the Workbench theme. At phone widths the button opens the native menu. Drag an empty part of the header to move the window. At phone widths, drag the space beside the window buttons above the navigation controls.
@@ -57,7 +61,7 @@ Desktop attempts to register `CommandOrControl+Shift+Space` for Live. If availab
 
 macOS Desktop packages the pinned Sherpa and ONNX Runtime libraries alongside the voice bridge. The local packaging check loads the bridge with the signed executable before launch. Speech models remain in the managed voice directory.
 
-The capsule places the target menu on the left and keeps the microphone and Stop button on the right. Send appears when you type a request. The microphone becomes a waveform while listening. Click the prompt to type, press Enter to send or Esc to dismiss. Select the shared target in the menu to return to its viewer, or choose Move to Background. Typing keeps Stop in place. Captions follow the newest lines and an unconfirmed stop retains a retry action.
+The capsule places the target menu on the left and keeps the microphone and Stop button on the right. Send appears when you type a request. A slashed microphone means input is off. Cancel a pending microphone request with the cross. During capture the button shows the measured waveform when available and a solid microphone control otherwise. The person and sparkle icons distinguish your speech from replies. Muting the microphone keeps Live running. Click the prompt to type, press Enter to send or Esc to dismiss. Select the shared target in the menu to return to its viewer, or choose Move to Background. Typing keeps Stop in place. Captions follow the newest lines and an unconfirmed stop retains a retry action.
 
 The capsule starts at the top center of the work area. It tries to avoid a local shared window, preferring the top corners before the bottom edge. Replies expand below the input and keep the two most recent lines visible. Click the chevron to open the target menu and dock the capsule at the top or bottom of the current display. Tools and captions expand toward the center. Drag the space to the left of the chevron or the caption itself to move the capsule freely. On release, the bar uses its position on that display to choose the expansion direction. New captions keep the bar anchored. The capsule and its menu follow the active palette and the light or dark **Translucency** setting. Their tint keeps controls legible over other windows. Zero translucency and Reduce Transparency use solid fills.
 
@@ -83,6 +87,8 @@ For a different port, set `RAMULUS_HOST_URL` to the matching loopback HTTP origi
 
 The local Host service owns Desktop and CLI pairing records. Desktop reads the shared connections on startup and revalidates them when the window returns to focus. New pairings connect immediately. Replacing a pairing preserves its connection switch, alias, and an available preferred route.
 
+Upgrade Desktop and its local Host together before changing the Cloud account. The Host owns renewal after Desktop delegates the login. If the binding changed or the previous renewal is uncertain, check the local account and sign in again. Existing device aliases stay in the shared registry. To sync one, sign in to the intended account and enter it again. Keep the registry across restarts or rollback. Choose **Connect** to check the original grant. End a confirmed unissued pairing before starting another. Expired or revoked access requires a new invitation.
+
 Managed Host listens on loopback by default. Set `RAMULUS_HOST_LISTEN=0.0.0.0` with an IPv4 local origin, or `RAMULUS_HOST_LISTEN=::` with an IPv6 local origin, to listen on local network interfaces. Configure advertised HTTPS LAN or Tailscale origins separately on the Host.
 
 The account menu and Settings › General control full screen for the current window. Each Workbench follows its own native enter and leave events, including changes initiated from the system menu.
@@ -92,6 +98,8 @@ An installed build must provide the Node-compatible Host entry through `RAMULUS_
 The packaged CLI keeps its `cli/main.mjs` entry together with its `cli/chunks/` modules under Desktop resources. The Host-managed shim points to the entry.
 
 Hiding or minimizing a window pauses its animations immediately. Desktop keeps an idle Host event stream open for five seconds. If the open conversation is running, each update extends its stream for another two minutes. Heartbeats alone cannot keep it open. System sleep suspends observation immediately. The SDK handles route discovery and changes in estimated network quality. Desktop refreshes the Host directory on interface changes and checks quiet connections after their heartbeat window.
+
+In Quick Entry, use the microphone to dictate into the draft. While recording, press `Enter` or select the check mark to insert the transcript. `Esc` cancels. If Auto needs an external service, confirm the service before the recording is sent. Retry reuses the recording. Check the transcript before opening the draft.
 
 In Quick Entry, use the top row to choose a project and an existing workspace or Git worktree. The picker starts at the active checkout. Switching projects selects its main checkout when available. Search by workspace name, branch or compact path. Choose an Agent and model for the draft, or switch to Companion mode to choose a Companion by name and Host. Press `Tab` in the message field to switch modes. Models with adjustable reasoning or Fast settings open those controls first. Choose the model name to browse the catalog. Type in an open list to filter, use the arrow keys to move and press `Enter` to select. `Esc` clears a search before closing the picker. From the message field, `Enter` opens the draft in the Workbench for review. Use `Shift+Enter` for a new line.
 
@@ -109,7 +117,7 @@ Terminal views share the original process. Interact with a terminal to claim inp
 
 Explicitly quitting Desktop restores open windows on the next launch by default. In the command palette, choose to restore all windows, restore just the last workbench or start with an empty window. Closing a window individually keeps it in recent history. Closing the last content window respects the tray preference and tray availability. These operations leave the independent Host running.
 
-The first workbench keeps the previous single window’s storage keys. Other windows have separate storage. If the original Host, data epoch or access grant no longer matches a protected draft, Desktop locks that window. Restore the original connection and select **Check result**, or open a new window to work with the new connection. Keep the original local data until you have recovered pending work.
+The first workbench keeps the previous single window’s storage keys. Other windows have separate storage. While Desktop identifies the Host for a protected draft, the launch screen can stay visible for up to five seconds. If the Host, data epoch or access grant differs or cannot be verified, the window stays locked. It reopens automatically when the original connection is recognized. You can also select **Check result** after reconnecting or open a new window to work with another connection. Keep the original local data until you have recovered pending work.
 
 ## Video Studio
 

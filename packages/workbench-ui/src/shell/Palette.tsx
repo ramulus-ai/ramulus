@@ -728,6 +728,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     const settingPages = visibleSettingPages(virtualKbd, {
       remoteOnly: isRemoteOnly,
       hasSystemPermissions,
+      nightly: api.platform.distribution === "nightly",
     }).map<PaletteItem>((pDef) => ({
       group: "palette.groupSettings",
       label: `${t("set.title")} › ${t(pDef.label)}`,

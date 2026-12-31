@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "node src/dev.ts",
     "start": "node src/main.ts",
+    "teams": "node src/team-service/main.ts",
+    "team-runner": "node src/teams/runner-main.ts",
     "typecheck": "tsrs -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run --exclude 'src/{host,wave5-host,cli-e2e,worktree-orchestration,runtime-fork,runtime-recovery,server-weaknet}.test.ts' --exclude 'src/storage/migrations.test.ts' --exclude 'src/connections/connectivity.test.ts' --exclude 'src/computer/{computer,media-broker}.test.ts' --exclude 'src/browser/browser.test.ts' --exclude 'src/application/history/history.test.ts' --exclude 'src/application/library/native-sync/service.test.ts' --exclude 'src/application/companion/concurrency-recovery-regression.test.ts'",
@@ -30,6 +32,7 @@
     "better-sqlite3": "catalog:",
     "fflate": "catalog:",
     "hono": "catalog:",
+    "jose": "catalog:",
     "mammoth": "catalog:",
     "msedge-tts": "catalog:",
     "node-pty": "catalog:",

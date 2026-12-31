@@ -83,7 +83,6 @@ import {
   type Receipt,
   type RouteKind,
   Routes,
-  resolveLibraryTarget,
   resolvePerformanceFlags,
   type Schedule,
   type SlashCommand,
@@ -98,14 +97,17 @@ import {
   type StreamProfile,
   type TerminalInfo,
   type Turn,
+  type UsageExecutorQuota,
   type UserPreferencesDocument,
   type WorkRun,
   type Workspace,
   type WorkspaceChanges,
   type WorktreeOperation,
 } from "@ramulus/core";
+import { recordRowEdits, withRow } from "./conversation-rows.ts";
 import { formatClientErrorMessage, HostProtocolDecodeError } from "./errors.ts";
 import {
+  CommandOutcomeUnknownError,
   type ConditionalBody,
   createSilentReconnectGraceTracker,
   type HostClient,
@@ -139,6 +141,7 @@ import {
 import { clientPerfEnd, clientPerfStart } from "./perf-instrumentation.ts";
 import { isTransientHostReadError } from "./remote-host.ts";
 import { createResourceCache, type ResourceCache, type ResourceInvalidationOptions } from "./resource-cache.ts";
+import { resourceCursor } from "./resource-cursor.ts";
 import {
   createSharedSseSession,
   SharedSseCatchupError,
@@ -146,6 +149,12 @@ import {
   type SharedSseSession,
   scopedStreamKey,
 } from "./shared-sse.ts";
+import {
+  type AccountReadings,
+  applyQuotaEvent,
+  invalidateQuotaScope,
+  summarizeAccountReadings,
+} from "./usage-reads.ts";
 import {
   createWorkspaceFileIndex,
   type WorkspaceFileIndex,
@@ -265,6 +274,8 @@ export interface HostState {
   agents: Agent[];
   archivedAgentTotal?: number;
   library: LibraryEntry[];
+  /** Index aligned with library. Lets a scoped reader select IDs before accessing record contents. */
+  libraryIndex?: readonly Pick<LibraryEntry, "id" | "revision">[];
   librarySettings?: LibrarySettings;
   userPreferences?: UserPreferencesDocument | null;
   userPreferencesByHost?: Readonly<Record<string, UserPreferencesDocument | null>>;
@@ -317,6 +328,8 @@ export interface HostState {
   computerSettings?: ComputerSettings;
   vaultCredentials?: HostCredential[];
   agentProfiles?: AgentProfile[];
+  /** Presentation only, discarded as soon as the live Host replaces the cached tree. */
+  offlineAccountReadings?: AccountReadings | undefined;
   executorBindings?: ExecutorBinding[];
   accountPools?: AccountPool[];
   agentSoftware?: AgentSoftwareStatus[];
@@ -328,6 +341,8 @@ export interface HostState {
   notifications?: NotificationRecord[];
   /** True once secondary heavy slices (`library`, `reports`, `runs`, `specs`, etc.) are hydrated. */
   deferredSlicesHydrated?: boolean;
+  /** This Host's account group has loaded, including a confirmed empty result, independently of other groups. */
+  accountsHydrated?: boolean;
   /** Compact pending approval/question previews keyed by agentId for zero-N+1 Mobile Hub actions. */
   pendingPreviews?: Readonly<Record<string, AgentPendingPreview>>;
   conversations: Readonly<Record<string, ConversationState>>;
@@ -373,6 +388,8 @@ export interface HostStore {
   readonly directory?: HostDirectory;
   readonly cache?: ClientCacheStorage;
   readonly resources: ResourceCache;
+  /** Remember the current, authorized account page without retaining the response or any account handles. */
+  rememberAccountReadings?(hostKey: string, audience: string, quotas: readonly UsageExecutorQuota[]): void;
   readonly mediaScheduler?: MediaFetchScheduler;
   /** Resolve the exact cache scope `(hostId, dataEpoch, grantId)` owning a workspace/agent/attachment ID. */
   scopeForResource?(resourceId?: string): CacheScope | null;
@@ -382,7 +399,8 @@ export interface HostStore {
   isLocalResource?(resourceId?: string): boolean;
   /** Returns the active route kind (`"lan" | "tailscale" | "relay"`) for the Host owning `resourceId`, or `null` on loopback. */
   routeKindForResource?(resourceId?: string): RouteKind | null;
-  recoverReceipt?(command: Command, signal?: AbortSignal): Promise<Receipt | null>;
+  /** For a restored local submission provide the saved scope after checking its key. */
+  recoverReceipt?(command: Command, signal?: AbortSignal, original?: CacheScope): Promise<Receipt | null>;
   connectionForWorkspace?(id: string): ConnectionStatus;
   executorsForWorkspace?(id: string): ExecutorInfo[];
   isLocalWorkspace?(id: string): boolean;
@@ -633,6 +651,7 @@ const initial: HostState = {
   agentProfiles: [],
   executorBindings: [],
   accountPools: [],
+  accountsHydrated: false,
   agentSoftware: [],
   agentSoftwareLogs: {},
   mcpOAuthEvent: null,
@@ -745,22 +764,20 @@ function upsertSortedTurn(turns: readonly Turn[], turn: Turn, i: number): { turn
 function upsertSortedItem(items: readonly Item[], turns: readonly Turn[], item: Item, existingIdx: number): Item[] {
   const prev = items[existingIdx];
   if (prev) {
+    if (prev.turnId === item.turnId && prev.order === item.order) return withRow(items, existingIdx, item);
     const next = items.slice();
     next[existingIdx] = item;
-    if (prev.turnId === item.turnId && prev.order === item.order) {
-      return next;
-    }
     return sortItems(next, turns);
   }
   const last = items[items.length - 1];
   if (!last) return [item];
   if (last.turnId === item.turnId) {
-    if (last.order <= item.order) return [...items, item];
+    if (last.order <= item.order) return withRow(items, items.length, item);
   } else {
     const lastRank = turnRankLookup(turns, last.turnId);
     const nextRank = turnRankLookup(turns, item.turnId);
     if (lastRank < nextRank || (lastRank === nextRank && last.order <= item.order)) {
-      return [...items, item];
+      return withRow(items, items.length, item);
     }
   }
   return sortItems([...items, item], turns);
@@ -914,8 +931,7 @@ function projectConversation(c: ConversationState, event: ConversationEvent): Co
   if (!item) return c;
   const next = updateStreamingItem(item, event);
   if (!next) return c;
-  const items = c.items.slice();
-  items[i] = next;
+  const items = withRow(c.items, i, next);
   return markConversationChange(retainConversationLayout({ ...c, items }, c), {
     kind: "stream",
     itemId: event.itemId,
@@ -1007,12 +1023,10 @@ function upsertSortedCompanionMessages(
     if (msg) {
       const last = existing[existing.length - 1];
       if (!last || msg.seq > last.seq) {
-        return [...existing, msg];
+        return withRow(existing, existing.length, msg);
       }
       if (last.messageId === msg.messageId && last.seq === msg.seq) {
-        const next = existing.slice();
-        next[next.length - 1] = msg;
-        return next;
+        return withRow(existing, existing.length - 1, msg);
       }
     }
   }
@@ -1030,8 +1044,10 @@ function projectCompanionMessage(
 ): CompanionConversationState {
   if (current.status !== "ready" || (current.seq !== undefined && event.seq <= current.seq)) return current;
   let messages: CompanionPublicMessage[];
-  if (event.type === "companion.message.removed") {
-    messages = current.messages.filter((m) => m.messageId !== event.messageId);
+  if (event.type === "companion.message.removed" || (current.matterId && event.message.matterId !== current.matterId)) {
+    // Like an incremental HTTP read, an upsert moved out of the active matter is a removal.
+    const id = event.type === "companion.message.removed" ? event.messageId : event.message.messageId;
+    messages = current.messages.filter((m) => m.messageId !== id);
     if (messages.length === current.messages.length) return current;
   } else {
     const msg = event.message;
@@ -2435,7 +2451,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
         for (const item of payload.entries) revisions.set(item.entryId, item.revision);
       } else if ("entryIds" in payload) {
         for (const id of payload.entryIds) revisions.set(id, payload.revisions?.[id]);
-      } else revisions.set(payload.entryId, undefined);
+      } else revisions.set(payload.entryId, payload.revision);
       return {
         commandId,
         treeChanged: true,
@@ -2457,13 +2473,8 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
             let next: LibraryEntry;
             if ("entryIds" in payload) {
               const target = { workspaceId: payload.workspaceId, executor: payload.executor };
-              const same =
-                resolveLibraryTarget({ targets: entry.targets }, target.workspaceId, target.executor).enabled ===
-                payload.enabled;
-              next =
-                !payload.inherit && same
-                  ? entry
-                  : { ...entry, targets: changeLibraryTarget(entry.targets, target, payload.enabled, payload.inherit) };
+              const targets = changeLibraryTarget(entry.targets, target, payload.enabled, payload.inherit);
+              next = targets === entry.targets ? entry : { ...entry, targets };
             } else if ("change" in payload) {
               next = editLibraryEntry(entry, payload.change);
             } else {
@@ -2490,7 +2501,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
         apply(s) {
           const idx = s.library.findIndex((entry) => entry.id === payload.entryId);
           const entry = s.library[idx];
-          if (!entry) return s;
+          if (!entry || (payload.revision !== undefined && payload.revision !== entry.revision)) return s;
           const targets =
             "changes" in payload
               ? payload.changes.reduce(
@@ -2504,6 +2515,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
                   entry.targets,
                 )
               : changeLibraryTarget(entry.targets, payload.target, payload.enabled, payload.inherit);
+          if (targets === entry.targets) return s;
           const library = s.library.slice();
           library[idx] = { ...entry, targets };
           return { ...s, library };
@@ -2882,14 +2894,25 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     string,
     {
       controller: AbortController;
+      matterId: string | null;
+      limit: number;
       done: Promise<void>;
       updates: CompanionMessageEvent[];
       coverThrough?: number;
     }
   >();
-  const companionLoadingOlder = new Map<string, { controller: AbortController; done: Promise<void> }>();
-  const companionLoadingNewer = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  type CompanionPageRead = {
+    controller: AbortController;
+    done: Promise<void>;
+    matterId: string | null;
+    cursor: number;
+    limit: number;
+    updates: Map<string, CompanionMessageEvent>;
+  };
+  const companionLoadingOlder = new Map<string, CompanionPageRead>();
+  const companionLoadingNewer = new Map<string, CompanionPageRead>();
   const companionDetailReads = new Map<string, { draftChanged: boolean }>();
+  const companionConfigReads = new Map<string, AbortController>();
   const companionMemoryReads = new Map<string, Promise<CompanionMemoryOverview | null>>();
   // A Talk view, inspector and turn details can all mount on the same frame.
   // Share overlapping reads and overlay the durable events observed while each GET is in flight.
@@ -2901,10 +2924,43 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       updates: Map<string, CompanionTurn>;
     }
   >();
-  const companionWorkerReads = new Map<
-    string,
-    { done: Promise<CompanionWorkerSession[]>; updates: Map<string, CompanionWorkerSession> }
-  >();
+  type ListReads<T> = Map<string, { done: Promise<T[]>; updates: Map<string, T> }>;
+  const companionWorkerReads: ListReads<CompanionWorkerSession> = new Map();
+  const companionMatterReads: ListReads<CompanionMatter> = new Map();
+  const companionDelegationReads: ListReads<CompanionDelegation> = new Map();
+
+  // A snapshot can complete after a newer durable event. Share the in-flight
+  // read and keep only events that arrived during this specific request.
+  function loadCompanionList<T extends { updatedAt: number }>(
+    reads: ListReads<T>,
+    companionId: string,
+    load: () => Promise<T[]>,
+    key: (row: T) => string,
+    publish: (rows: T[]) => void,
+  ): Promise<T[]> {
+    if (disposed) return Promise.resolve([]);
+    const pending = reads.get(companionId);
+    if (pending) return pending.done;
+    const updates = new Map<string, T>();
+    const done = load()
+      .then((rows) => {
+        if (disposed || reads.get(companionId)?.updates !== updates) return rows;
+        const merged =
+          updates.size === 0
+            ? rows
+            : [...updates.values(), ...rows.filter((row) => !updates.has(key(row)))].sort(
+                (a, b) => b.updatedAt - a.updatedAt,
+              );
+        publish(merged);
+        return merged;
+      })
+      .finally(() => {
+        if (reads.get(companionId)?.updates === updates) reads.delete(companionId);
+      });
+    reads.set(companionId, { done, updates });
+    return done;
+  }
+
   const companionPermissionReads = new Map<
     string,
     {
@@ -3056,7 +3112,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     };
   };
+  let accountReadings: AccountReadings | undefined;
+  // This proof belongs only to the live response, never to a restored offline tree.
+  let readingsCursor: number | undefined;
   let lastSavedTreeRef: {
+    accountReadings: AccountReadings | undefined;
     host: Host | null;
     executors: ExecutorInfo[];
     projects: Project[];
@@ -3118,12 +3178,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     for (const overlay of optimisticOverlays.values()) {
       projected = overlay.apply(projected);
     }
-    return projected;
+    return indexLibrary(projected);
   };
 
   const currentScope = (): CacheScope | null =>
     state.host?.id
-      ? { hostId: state.host.id, dataEpoch: state.host.dataEpoch ?? "", grantId: options.grantId ?? null }
+      ? {
+          hostId: state.host.id,
+          dataEpoch: state.host.dataEpoch ?? "",
+          grantId: options.grantId ?? client.observedIdentity?.().grantId ?? null,
+        }
       : scopeHint;
 
   const invalidateResource = (prefixOrTag: string, invOptions?: ResourceInvalidationOptions) => {
@@ -3308,9 +3372,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     republishNow(opts);
   };
 
+  const indexLibrary = (next: HostState) =>
+    next.library === state.library
+      ? next
+      : { ...next, libraryIndex: next.library.map(({ id, revision }) => ({ id, revision })) };
+
   const set = (next: HostState, opts?: PublishOpts) => {
     if (next === state) return;
-    state = next;
+    state = indexLibrary(next);
     republish(opts);
   };
 
@@ -3324,7 +3393,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       set(next, opts);
       return;
     }
-    state = next;
+    state = indexLibrary(next);
     mergePendingPublish(opts);
     schedulePendingPublish();
   };
@@ -3384,6 +3453,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const { host, executors, projects, workspaces, agents } = state;
     if (
       lastSavedTreeRef &&
+      lastSavedTreeRef.accountReadings === accountReadings &&
       lastSavedTreeRef.host === host &&
       lastSavedTreeRef.executors === executors &&
       lastSavedTreeRef.projects === projects &&
@@ -3409,6 +3479,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         agents: state.agents,
       };
       lastSavedTreeRef = {
+        accountReadings,
         snapshotMeta: persistedSnapshotMeta,
         host: state.host,
         executors: state.executors,
@@ -3434,6 +3505,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           observedAt: Date.now(),
           grantId: options.grantId ?? "local",
           tree: snapshotTree,
+          ...(accountReadings && { accountReadings }),
         },
         snapExtra ?? {},
       );
@@ -3553,7 +3625,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       let itemsCopy: Item[] | null = null;
       let changedItemId: string | null = null;
       let changedTurnId: string | null = null;
-      let changedIndex = -1;
+      const changedIndices: number[] = [];
       let changedItemIds: string[] | null = null;
       // Most streams update only the last few items. Extend the batch index backwards on demand.
       const idxById = deltas.length > 1 ? new Map<string, number>() : null;
@@ -3585,18 +3657,22 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           itemsCopy[idx] = updatedItem;
           if (changedItemId !== null && changedItemId !== d.itemId) {
             changedItemIds ??= [changedItemId];
-            if (!changedItemIds.includes(d.itemId)) changedItemIds.push(d.itemId);
+            if (!changedItemIds.includes(d.itemId)) {
+              changedItemIds.push(d.itemId);
+              changedIndices.push(idx);
+            }
           }
           if (changedItemId === null) {
             changedItemId = d.itemId;
             changedTurnId = item.turnId;
-            changedIndex = idx;
+            changedIndices.push(idx);
           }
         }
       }
       if (desynced) scheduleDesyncResync(agentId);
       if (itemsCopy) {
         nextConvs ??= { ...state.conversations };
+        recordRowEdits(conv.items, itemsCopy, changedIndices);
         const nextConversation = retainConversationLayout({ ...conv, items: itemsCopy }, conv);
         nextConvs[agentId] = changedItemIds
           ? markConversationChange(nextConversation, { kind: "refresh", itemIds: changedItemIds })
@@ -3604,7 +3680,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               kind: "stream",
               ...(changedItemId ? { itemId: changedItemId } : {}),
               ...(changedTurnId ? { turnId: changedTurnId } : {}),
-              ...(changedIndex >= 0 ? { itemIndex: changedIndex } : {}),
+              ...(changedIndices[0] !== undefined ? { itemIndex: changedIndices[0] } : {}),
             });
         convLastAccess.set(agentId, Date.now());
         touched.push(agentId);
@@ -4585,6 +4661,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     if (typeof globalThis.window !== "undefined" && typeof globalThis.window.addEventListener === "function") {
       const onOnline = () => {
         resetAllCatchUpRetries();
+        if (state.connection === "live") flushQueuedCompanionOutbox();
         catchUpVisibleConversations();
         watchActiveTails();
         if (lastSentFocusKey === null && !isBrowserOffline()) syncFocus();
@@ -4807,6 +4884,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     companionDetailReads.clear();
+    for (const read of companionConfigReads.values()) read.abort();
+    companionConfigReads.clear();
     companionMemoryReads.clear();
     for (const timer of awaitingCompanionEcho.values()) clearTimeout(timer);
     awaitingCompanionEcho.clear();
@@ -4814,6 +4893,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     uploads.clear();
     companionTurnReads.clear();
     companionWorkerReads.clear();
+    companionMatterReads.clear();
+    companionDelegationReads.clear();
     companionPermissionReads.clear();
     for (const r of companionLoading.values()) r.controller.abort();
     companionLoading.clear();
@@ -4859,6 +4940,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     clearPendingPublish();
     cancelPendingTreePersist();
     lastSavedTreeRef = null;
+    accountReadings = undefined;
     persistedSnapshotMeta = null;
     cancelDeferredReads();
     executorMutationSeq = 0;
@@ -4898,6 +4980,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       cancelPendingTreePersist();
       persistedSnapshotMeta = null;
       lastSavedTreeRef = null;
+      accountReadings = undefined;
       client.clearConditionalCaches?.();
       cancelConversationReads();
       cancelCompanionReads();
@@ -4917,10 +5000,31 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           ...Object.keys(state.companionMemoryUpdates ?? {}),
         ]),
       ];
-      if (touched.length > 0 || touchedCompanions.length > 0 || Object.keys(state.changesByWorkspace).length > 0) {
+      const clearAccounts =
+        hydratedGroups.delete("accounts") ||
+        Boolean(state.offlineAccountReadings) ||
+        state.vaultCredentials?.length ||
+        state.agentProfiles?.length ||
+        state.executorBindings?.length ||
+        state.accountPools?.length;
+      if (
+        clearAccounts ||
+        touched.length > 0 ||
+        touchedCompanions.length > 0 ||
+        Object.keys(state.changesByWorkspace).length > 0
+      ) {
         set(
           {
             ...state,
+            ...(clearAccounts && {
+              vaultCredentials: [],
+              agentProfiles: [],
+              offlineAccountReadings: undefined,
+              executorBindings: [],
+              accountPools: [],
+              accountsHydrated: false,
+              deferredSlicesHydrated: false,
+            }),
             conversations: {},
             companionConversations: {},
             companionOutbox: {},
@@ -5262,21 +5366,42 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
       case "vault.updated":
         invalidateResource("vault:status");
-        invalidateResource("accountQuotas:");
         invalidateResource("slashCommands");
         break;
       case "executors.updated":
       case "profiles.updated":
       case "pools.updated":
-        invalidateResource("accountQuotas:");
         invalidateResource("slashCommands");
         break;
       case "library.upserted":
-      case "library.removed":
-      case "bindings.updated":
-        if (e.type === "library.removed" || (e.type === "library.upserted" && e.entry.resource.kind === "skill")) {
+      case "library.removed": {
+        const id = e.type === "library.upserted" ? e.entry.id : e.entryId;
+        const before = prev.library.find((entry) => entry.id === id);
+        const after = e.type === "library.upserted" ? e.entry : undefined;
+        // A removal can arrive before the deferred Library snapshot tells us the entry kind.
+        const kind = (after ?? before)?.resource.kind;
+        if (!kind || kind === "profile") invalidateResource("library:profiles");
+        if (!kind || kind === "suite") invalidateResource("library:suites");
+        if (!kind || kind === "skill") {
           invalidateResource("library:skills");
+          // The Host overlays active Skills by name. Changing a managed Skill's targets
+          // can change its revision, but cannot change which built-ins are visible.
+          if (
+            !before ||
+            !after ||
+            before.resource.name !== after.resource.name ||
+            !!(before.disabled || before.offHere) !== !!(after.disabled || after.offHere) ||
+            (before.resource.kind === "skill" && before.resource.source === "builtin") ||
+            (after.resource.kind === "skill" && after.resource.source === "builtin")
+          ) {
+            invalidateResource("library:builtinSkills");
+          }
         }
+        invalidateResource("slashCommands");
+        invalidateResource("agentContextDetail:");
+        break;
+      }
+      case "bindings.updated":
         invalidateResource("slashCommands");
         invalidateResource("agentContextDetail:");
         break;
@@ -5301,7 +5426,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   const persistCompanionMessagesSnapshot = (companionId: string, conv: CompanionConversationState) => {
     const scope = currentScope();
-    if (!scope || conv.status !== "ready" || conv.hasNewer) return;
+    // The persisted tail and its cursors describe all matters for this Companion.
+    if (!scope || conv.status !== "ready" || conv.hasNewer || conv.matterId) return;
     void cache.putCompanionMessages?.(scope, {
       companionId,
       messages: conv.messages,
@@ -5395,40 +5521,81 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     );
   };
 
-  let flushingCompanionOutbox = false;
   const inFlightCompanionOutboxIds = new Set<string>();
-  async function flushQueuedCompanionOutbox() {
-    if (flushingCompanionOutbox || disposed || state.connection !== "live" || isBrowserOffline()) return;
-    const scope = currentScope();
-    if (!scope) return;
-    flushingCompanionOutbox = true;
+  let outboxScan: Promise<void> | undefined;
+
+  function reserveSend({ companionId, commandId }: CompanionOutboxItem) {
+    const previous = sendTails.get(companionId);
+    const tail = new Promise<void>((resolve) => {
+      releaseSend.set(commandId, () => {
+        releaseSend.delete(commandId);
+        if (sendTails.get(companionId) === tail) sendTails.delete(companionId);
+        resolve();
+      });
+    });
+    sendTails.set(companionId, tail);
+    return previous;
+  }
+
+  function canRecoverOutbox(scope: CacheScope) {
+    const active = currentScope();
+    return (
+      !disposed &&
+      state.connection === "live" &&
+      !isBrowserOffline() &&
+      active !== null &&
+      cacheScopeKey(active) === cacheScopeKey(scope) &&
+      options.isCurrentCacheScope?.() !== false
+    );
+  }
+
+  function needsRecovery(item: CompanionOutboxItem) {
+    return (
+      !releaseSend.has(item.commandId) &&
+      !inFlightCompanionOutboxIds.has(item.commandId) &&
+      (item.status === "queued_offline" ||
+        item.status === "sending" ||
+        (item.status === "unconfirmed" && !item.reconciledAt))
+    );
+  }
+
+  async function recoverOutboxItem(scope: CacheScope, item: CompanionOutboxItem) {
+    const previous = reserveSend(item);
     try {
-      const items = (await cache.getCompanionOutbox?.(scope)) ?? [];
-      // Reconcile unconfirmed and crash-interrupted `sending` items read-only via GET /api/receipts/:id
-      // (NEVER silently re-send `unconfirmed` or orphaned `sending` items!).
-      for (const item of items) {
-        if (disposed || state.connection !== "live") break;
-        const needsUnconfirmedReconcile = item.status === "unconfirmed" && !item.reconciledAt;
-        const needsCrashedSendingReconcile =
-          item.status === "sending" && !inFlightCompanionOutboxIds.has(item.commandId);
-        if (needsUnconfirmedReconcile || needsCrashedSendingReconcile) {
-          try {
-            const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
-            if (reconciled) setCompanionOutboxInState(reconciled.companionId, reconciled);
-          } catch {
-            /* keep unconfirmed/sending until receipt lookup succeeds */
-          }
-        }
+      if (previous) await previous;
+      if (!canRecoverOutbox(scope)) return;
+      if (item.status === "queued_offline") {
+        // A queued row may have been dismissed or settled while waiting for an earlier send.
+        const current = cache.getCompanionOutboxItem ? await cache.getCompanionOutboxItem(scope, item.commandId) : item;
+        if (current?.status === "queued_offline" && current.companionId === item.companionId && canRecoverOutbox(scope))
+          await executeOutboxItem(scope, current);
+      } else {
+        // An interrupted POST may already have committed. Only query its original receipt.
+        const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
+        if (reconciled && canRecoverOutbox(scope)) setCompanionOutboxInState(reconciled.companionId, reconciled);
       }
-      // Auto-send ONLY items in `queued_offline`.
-      for (const item of items) {
-        if (disposed || state.connection !== "live" || isBrowserOffline()) break;
-        if (item.status !== "queued_offline") continue;
-        await executeOutboxItem(scope, item);
-      }
+    } catch {
+      // Keep the durable row for the next recovery.
     } finally {
-      flushingCompanionOutbox = false;
+      releaseSend.get(item.commandId)?.();
     }
+  }
+
+  function flushQueuedCompanionOutbox() {
+    const scope = currentScope();
+    if (!scope || outboxScan || disposed || isBrowserOffline()) return;
+    // Reserve positions in cache order before new sends join their respective conversations.
+    // Do not hold up other Companions while a slow command or user review finishes.
+    outboxScan = cache
+      .getCompanionOutbox?.(scope)
+      .then((items) => {
+        if (!canRecoverOutbox(scope)) return;
+        for (const item of items) if (needsRecovery(item)) void recoverOutboxItem(scope, item);
+      })
+      .catch(() => {})
+      .finally(() => {
+        outboxScan = undefined;
+      });
   }
 
   async function executeOutboxItem(scope: CacheScope, item: CompanionOutboxItem): Promise<CompanionOutboxItem> {
@@ -5633,7 +5800,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (!warmTail && state.connection !== "live") continue;
       companionRecovery.add(companionId);
       const opts = { silent: true, warmTail, ...(conv.matterId !== undefined ? { matterId: conv.matterId } : {}) };
-      const read = loadCompanionMessages(companionId, opts);
+      // Recovery must not supersede an explicit selection or its requested page size.
+      const read = companionLoading.get(companionId)?.done ?? loadCompanionMessages(companionId, opts);
       void read
         .catch(() => {})
         .finally(() => {
@@ -5807,9 +5975,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       // A foreground probe can finish behind the active SSE stream. Reject the whole
       // response, including its cache validator. A reset or a new epoch may start lower.
       if (sameTree && !isResync && snap.seq < state.seq) return;
+      const skippedEvents = sameTree && state.host != null && (isResync || state.seq !== snap.seq);
       cacheReadGeneration++;
       cancelDeferredReads();
       if (!sameTree || !snap.deferredSlices) hydratedGroups.clear();
+      // A cursor gap may have skipped account changes. A slim resync cannot confirm the old group.
+      else if (skippedEvents) hydratedGroups.delete("accounts");
       if (!sameTree || !snap.deferredSlices || options.isCurrentCacheScope?.() === false) setupById.clear();
       if (!snap.deferredSlices) for (const group of SNAPSHOT_GROUPS) hydratedGroups.add(group);
       if (!sameTree || isResync) for (const group of SNAPSHOT_GROUPS) deferredMutationSeq[group] = 0;
@@ -5834,8 +6005,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       } else {
         persistedSnapshotMeta = null;
       }
-      // A replacement snapshot can absorb spec events across a cursor gap. Refresh displayed specs.
-      if (sameTree && state.host && (isResync || state.seq !== snap.seq)) invalidateResource("spec:");
+      // A replacement tree does not carry the independent HTTP projections. A skipped
+      // account change can leave their keys unchanged even when the login is different.
+      if (!sameTree || skippedEvents) accountReadings = undefined;
+      if (skippedEvents) {
+        invalidateQuotaScope(client, snap.seq);
+        invalidateResource("spec:");
+        invalidateResource("accountQuotas:", { hard: true });
+        invalidateResource("vault:status", { hard: true });
+        invalidateResource("usageSummary:", { hard: true });
+      }
       if (!sameTree || isResync) {
         cancelConversationReads();
       }
@@ -5918,7 +6097,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         workspaces: snap.workspaces,
         agents: snap.agents,
         ...(snap.archivedAgentTotal !== undefined ? { archivedAgentTotal: snap.archivedAgentTotal } : {}),
-        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : snap.library,
+        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : (snap.library ?? []),
         librarySettings: snap.librarySettings ?? DEFAULT_LIBRARY_SETTINGS,
         userPreferences: snap.userPreferences ?? null,
         permissionSettings: snap.permissionSettings,
@@ -5943,11 +6122,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         browserSessions: snap.browserSessions ?? [],
         computerSettings: snap.computerSettings ?? DEFAULT_COMPUTER_SETTINGS,
         vaultCredentials: keepAccounts ? (state.vaultCredentials ?? []) : (snap.vaultCredentials ?? []),
+        offlineAccountReadings: undefined,
         agentProfiles: keepAccounts ? (state.agentProfiles ?? []) : (snap.agentProfiles ?? []),
         executorBindings: keepAccounts ? (state.executorBindings ?? []) : (snap.executorBindings ?? []),
         accountPools: keepAccounts ? (state.accountPools ?? []) : (snap.accountPools ?? []),
         specs: keepActivity ? (state.specs ?? []) : (snap.specs ?? []),
         notifications: mergedNotifications,
+        accountsHydrated: hydratedGroups.has("accounts"),
         deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
         pendingPreviews: snap.pendingPreviews ?? {},
       });
@@ -6090,7 +6271,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           snapshot.host.instanceId === host.instanceId
         )
           persistedSnapshotMeta = { snapshot, etag, snapshotPath };
-        if (!state.host) set({ ...state, ...tree.tree });
+        if (
+          state.host &&
+          (state.host.id !== host.id ||
+            state.host.dataEpoch !== host.dataEpoch ||
+            state.host.instanceId !== host.instanceId ||
+            state.connection === "live")
+        )
+          return;
+        if (!state.host || tree.accountReadings) {
+          set({ ...state, ...(!state.host && tree.tree), offlineAccountReadings: tree.accountReadings });
+        }
       };
       if (syncRec) hydrateTree(syncRec);
       else {
@@ -6173,6 +6364,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             graceTracker.markConnected();
             const needsPostReconnectRefresh = state.connection === "reconnecting" || resumedWithoutSnapshot;
             resumedWithoutSnapshot = false;
+            // Subscribers may send immediately when they see the live connection.
+            flushQueuedCompanionOutbox();
             set({
               ...state,
               connection: "live",
@@ -6181,7 +6374,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               disconnectNoticeVisible: false,
             });
             settleAttemptWaiters();
-            void flushQueuedCompanionOutbox();
             revalidateObservedCompanionMessages();
             if (signal.aborted || (!needsPostReconnectRefresh && !dirtyConversations.size)) return;
             if (needsPostReconnectRefresh) {
@@ -6273,6 +6465,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               else if (e.type === "turn.usage.updated") flushDeltaBuffer(e.usage.agentId);
               else if (e.type === "project.deleted" || e.type === "workspace.deleted") flushDeltaBuffer();
               if (e.seq <= state.seq) continue;
+              // Shared SSE followers receive events without calling this client's observe().
+              const quotaInvalidation = applyQuotaEvent(client, e);
               // A filtered body advances the cursor explicitly or leaves a gap
               // before the next visible event. Contiguous notifications and
               // read markers alone do not warrant another conversation GET.
@@ -6287,11 +6481,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 const companionId = e.type === "companion.message.upserted" ? e.message.companionId : e.companionId;
                 if (companionObserved(companionId)) lastConversationProgressAt = lastEventAt;
                 companionLoading.get(companionId)?.updates.push(e);
+                const messageId = e.type === "companion.message.upserted" ? e.message.messageId : e.messageId;
+                companionLoadingOlder.get(companionId)?.updates.set(messageId, e);
+                companionLoadingNewer.get(companionId)?.updates.set(messageId, e);
               } else if (e.type === "companion.turn.upserted") {
                 if (companionObserved(e.turn.companionId)) lastConversationProgressAt = lastEventAt;
                 companionTurnReads.get(e.turn.companionId)?.updates.set(e.turn.turnId, e.turn);
               } else if (e.type === "companion.worker.upserted") {
                 companionWorkerReads.get(e.worker.companionId)?.updates.set(e.worker.workerId, e.worker);
+              } else if (e.type === "companion.matter.upserted") {
+                companionMatterReads.get(e.matter.companionId)?.updates.set(e.matter.matterId, e.matter);
               } else if (e.type === "companion.permission.upserted") {
                 companionPermissionReads
                   .get(e.permission.companionId)
@@ -6301,6 +6500,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               }
               const prevState = state;
               const next = applyEvent(state, e);
+              if (e.type === "companion.delegation.upserted") {
+                // Mirror only the local endpoint projections selected by applyEvent.
+                for (const [id, read] of companionDelegationReads) {
+                  if (next.companionDelegations?.[id] !== state.companionDelegations?.[id]) {
+                    read.updates.set(e.delegation.delegationId, e.delegation);
+                  }
+                }
+              }
               if (e.type === "executors.updated") executorMutationSeq = e.seq;
               if (next.library !== state.library) deferredMutationSeq.library = e.seq;
               if (
@@ -6522,9 +6729,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               ) {
                 if (e.type === "companion.removed") {
                   cancelCompanionReads(e.companionId);
+                  companionConfigReads.get(e.companionId)?.abort();
+                  companionConfigReads.delete(e.companionId);
                   companionMemoryReads.delete(e.companionId);
                   companionTurnReads.delete(e.companionId);
                   companionWorkerReads.delete(e.companionId);
+                  companionMatterReads.delete(e.companionId);
+                  // Removing an endpoint also drops its delegations from its peers.
+                  companionDelegationReads.clear();
                   companionPermissionReads.delete(e.companionId);
                 }
                 const scope = currentScope();
@@ -6545,6 +6757,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 e.type === "agent.upserted"
               ) {
                 scheduleTreePersist(false);
+              }
+              if (quotaInvalidation) {
+                // A refresh can finish over HTTP before the same observation arrives over SSE.
+                // Always clear on login or configuration changes, regardless of the cursor.
+                const covered =
+                  quotaInvalidation.observedSeq !== undefined &&
+                  readingsCursor !== undefined &&
+                  readingsCursor >= quotaInvalidation.observedSeq;
+                if (accountReadings && !covered) {
+                  accountReadings = undefined;
+                  scheduleTreePersist(true);
+                }
+                invalidateResource("accountQuotas:", quotaInvalidation);
               }
               applyEventInvalidations(e, next, prevState);
             } else if (e.type === "companion.phase") {
@@ -7419,8 +7644,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               expected = current;
               continue;
             }
-            const items = conv.items.slice();
-            items[idx] = full;
+            const items = withRow(conv.items, idx, full);
             set(
               { ...state, conversations: { ...state.conversations, [agentId]: { ...conv, items } } },
               { convIds: [agentId], treeChanged: false },
@@ -7516,11 +7740,20 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const forceTail = loadOptions?.forceTail ?? false;
     const matterId = loadOptions?.matterId;
     const limit = loadOptions?.limit ?? 50;
-    if (!forceTail) {
-      const pending = companionLoading.get(companionId);
-      if (pending) return pending.done;
-    } else {
+    const pending = companionLoading.get(companionId);
+    if (!forceTail && pending && pending.matterId === (matterId ?? null) && pending.limit === limit) {
+      return pending.done;
+    }
+    const previous = state.companionConversations?.[companionId];
+    const switching =
+      (previous && (previous.matterId ?? null) !== (matterId ?? null)) ||
+      (pending && pending.matterId !== (matterId ?? null));
+    if (forceTail || switching) {
       cancelCompanionReads(companionId);
+      companionScrollAnchors.delete(companionId);
+    } else if (pending) {
+      pending.controller.abort();
+      companionLoading.delete(companionId);
     }
     const silent = loadOptions?.silent ?? false;
     const controller = new AbortController();
@@ -7536,9 +7769,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         options.isCurrentCacheScope?.() === false ||
         cached.companionId !== companionId ||
         cached.scope !== cacheScopeKey(active) ||
-        state.companionConversations?.[companionId]?.status === "ready"
+        (state.companionConversations?.[companionId]?.status === "ready" &&
+          (state.companionConversations[companionId]?.matterId ?? null) === (matterId ?? null))
       )
-        return;
+        return false;
+      // A filtered first paint may reuse matching rows but never the all-matters sync cursor.
+      const messages = matterId ? cached.messages.filter((m) => m.matterId === matterId) : cached.messages;
+      if (matterId && !messages.length) return false;
       set(
         {
           ...state,
@@ -7546,52 +7783,24 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             ...(state.companionConversations ?? {}),
             [companionId]: {
               status: "ready",
-              messages: cached.messages,
+              messages,
               hasMore: cached.hasMore,
               hasNewer: false,
-              oldestSeq: cached.oldestSeq,
-              newestSeq: cached.newestSeq,
+              oldestSeq: messages[0]?.seq ?? null,
+              newestSeq: messages.at(-1)?.seq ?? null,
               loadingOlder: false,
               loadingNewer: false,
               cached: true,
               error: null,
-              ...(cached.hostSeq !== undefined ? { seq: cached.hostSeq } : {}),
+              ...(!matterId && cached.hostSeq !== undefined ? { seq: cached.hostSeq } : {}),
               ...(matterId !== undefined ? { matterId } : {}),
             },
           },
         },
         { companionIds: [companionId], treeChanged: false },
       );
+      return true;
     };
-    if (!forceTail && state.companionConversations?.[companionId]?.status !== "ready") {
-      const memCached = scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
-      if (memCached) {
-        hydrateTail(memCached);
-      } else if (!silent) {
-        set(
-          {
-            ...state,
-            companionConversations: {
-              ...(state.companionConversations ?? {}),
-              [companionId]: {
-                status: "loading",
-                messages: [],
-                hasMore: false,
-                hasNewer: false,
-                oldestSeq: null,
-                newestSeq: null,
-                loadingOlder: false,
-                loadingNewer: false,
-                cached: false,
-                error: null,
-                ...(matterId !== undefined ? { matterId } : {}),
-              },
-            },
-          },
-          { companionIds: [companionId], treeChanged: false },
-        );
-      }
-    }
 
     const done = Promise.resolve().then(async () => {
       if (signal.aborted) return;
@@ -7678,14 +7887,18 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             expediteTailRecovery();
           }
         }
-        const cur = state.companionConversations?.[companionId];
+        const current = state.companionConversations?.[companionId];
+        const cur = (current?.matterId ?? null) === (matterId ?? null) ? current : undefined;
+        const paging = {
+          loadingOlder: companionLoadingOlder.has(companionId),
+          loadingNewer: companionLoadingNewer.has(companionId),
+        };
         if (page.unchanged && cur?.status === "ready") {
           next = {
             ...cur,
             cached: false,
             error: null,
-            loadingOlder: false,
-            loadingNewer: false,
+            ...paging,
             seq: page.seq ?? cur.seq ?? state.seq,
           };
         } else if (page.incremental && cur?.status === "ready" && !cur.hasNewer && !forceTail) {
@@ -7696,10 +7909,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             ...cur,
             status: "ready",
             messages: merged,
-            oldestSeq: merged[0]?.seq ?? cur.oldestSeq,
-            newestSeq: merged.at(-1)?.seq ?? cur.newestSeq,
-            loadingOlder: false,
-            loadingNewer: false,
+            oldestSeq: merged[0]?.seq ?? null,
+            newestSeq: merged.at(-1)?.seq ?? null,
+            ...paging,
             cached: false,
             error: null,
             seq: page.seq ?? state.seq,
@@ -7713,7 +7925,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
           const freshFirstMsg = freshMessages[0];
           const curLastMsg = cur?.status === "ready" ? cur.messages.at(-1) : undefined;
-          if (!forceTail && cur?.status === "ready" && !cur.hasNewer && curLastMsg && freshFirstMsg) {
+          if (!forceTail && !switching && cur?.status === "ready" && !cur.hasNewer && curLastMsg && freshFirstMsg) {
             const freshOldest = freshFirstMsg.seq;
             const curNewest = curLastMsg.seq;
             if (curNewest >= freshOldest - 1) {
@@ -7733,8 +7945,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             hasNewer: page.hasNewer,
             oldestSeq,
             newestSeq: page.newestSeq ?? merged.at(-1)?.seq ?? null,
-            loadingOlder: false,
-            loadingNewer: false,
+            ...paging,
             cached: false,
             error: null,
             seq: page.seq ?? state.seq,
@@ -7843,152 +8054,150 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
       }
     });
-    companionLoading.set(companionId, { controller, done, updates: [] });
+    // Register before publishing so a synchronous subscriber can join or replace this read.
+    companionLoading.set(companionId, { controller, done, matterId: matterId ?? null, limit, updates: [] });
+    if (switching || (!forceTail && previous?.status !== "ready")) {
+      const memCached = !forceTail && scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
+      const hydrated = memCached && hydrateTail(memCached);
+      if (!hydrated && (!silent || switching)) {
+        set(
+          {
+            ...state,
+            companionConversations: {
+              ...(state.companionConversations ?? {}),
+              [companionId]: {
+                status: "loading",
+                messages: [],
+                hasMore: false,
+                hasNewer: false,
+                oldestSeq: null,
+                newestSeq: null,
+                loadingOlder: false,
+                loadingNewer: false,
+                cached: false,
+                error: null,
+                ...(matterId !== undefined ? { matterId } : {}),
+              },
+            },
+          },
+          { companionIds: [companionId], treeChanged: false },
+        );
+      }
+    } else if (forceTail && previous && (previous.loadingOlder || previous.loadingNewer)) {
+      set(
+        {
+          ...state,
+          companionConversations: {
+            ...state.companionConversations,
+            [companionId]: { ...previous, loadingOlder: false, loadingNewer: false },
+          },
+        },
+        { companionIds: [companionId], treeChanged: false },
+      );
+    }
     return done;
   }
 
   function loadOlderCompanionMessages(companionId: string, limit = 50): Promise<void> {
-    const existing = companionLoadingOlder.get(companionId);
-    if (existing) return existing.done;
-    const cur = state.companionConversations?.[companionId];
-    const companionClient = client.companion;
-    if (!cur || cur.status !== "ready" || !cur.hasMore || cur.oldestSeq == null || !companionClient) {
-      return Promise.resolve();
-    }
-    const controller = new AbortController();
-    const beforeSeq = cur.oldestSeq;
-    set(
-      {
-        ...state,
-        companionConversations: {
-          ...(state.companionConversations ?? {}),
-          [companionId]: { ...cur, loadingOlder: true },
-        },
-      },
-      { companionIds: [companionId], treeChanged: false },
-    );
-    const done = (async () => {
-      try {
-        const older = await companionClient.messages(companionId, {
-          beforeSeq,
-          limit,
-          ...(cur.matterId ? { matterId: cur.matterId } : {}),
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        const latest = state.companionConversations?.[companionId];
-        if (!latest || latest.status !== "ready") return;
-        const merged = upsertSortedCompanionMessages(older.messages, latest.messages);
-        const updated: CompanionConversationState = {
-          ...latest,
-          messages: merged,
-          hasMore: older.hasMore,
-          oldestSeq: older.oldestSeq ?? merged[0]?.seq ?? null,
-          newestSeq: latest.newestSeq ?? merged.at(-1)?.seq ?? null,
-          loadingOlder: false,
-        };
-        set(
-          { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: updated } },
-          { companionIds: [companionId], treeChanged: false },
-        );
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
-          invalidate(err.message);
-          return;
-        }
-        const latest = state.companionConversations?.[companionId];
-        if (latest?.status === "ready") {
-          set(
-            {
-              ...state,
-              companionConversations: {
-                ...(state.companionConversations ?? {}),
-                [companionId]: { ...latest, loadingOlder: false },
-              },
-            },
-            { companionIds: [companionId], treeChanged: false },
-          );
-        }
-      } finally {
-        if (companionLoadingOlder.get(companionId)?.controller === controller)
-          companionLoadingOlder.delete(companionId);
-      }
-    })();
-    companionLoadingOlder.set(companionId, { controller, done });
-    return done;
+    return loadCompanionPage(companionId, "older", limit);
   }
 
   function loadNewerCompanionMessages(companionId: string, limit = 50): Promise<void> {
-    const existing = companionLoadingNewer.get(companionId);
-    if (existing) return existing.done;
+    return loadCompanionPage(companionId, "newer", limit);
+  }
+
+  function loadCompanionPage(companionId: string, direction: "older" | "newer", limit: number): Promise<void> {
     const cur = state.companionConversations?.[companionId];
     const companionClient = client.companion;
-    if (!cur || cur.status !== "ready" || !cur.hasNewer || cur.newestSeq == null || !companionClient) {
+    const older = direction === "older";
+    const boundary = older ? "oldestSeq" : "newestSeq";
+    const cursor = cur?.[boundary];
+    if (!companionClient || cur?.status !== "ready" || cursor == null || !(older ? cur.hasMore : cur.hasNewer)) {
       return Promise.resolve();
     }
+    const matterId = cur.matterId ?? null;
+    const reads = older ? companionLoadingOlder : companionLoadingNewer;
+    const existing = reads.get(companionId);
+    if (existing && existing.matterId === matterId && existing.cursor === cursor && existing.limit === limit) {
+      return existing.done;
+    }
+    existing?.controller.abort();
     const controller = new AbortController();
-    const afterSeq = cur.newestSeq;
-    set(
-      {
-        ...state,
-        companionConversations: {
-          ...(state.companionConversations ?? {}),
-          [companionId]: { ...cur, loadingNewer: true },
-        },
-      },
-      { companionIds: [companionId], treeChanged: false },
-    );
-    const done = (async () => {
+    const loadingKey = older ? "loadingOlder" : "loadingNewer";
+    const updates = new Map<string, CompanionMessageEvent>();
+    const publish = (conversation: CompanionConversationState) => {
+      set(
+        { ...state, companionConversations: { ...state.companionConversations, [companionId]: conversation } },
+        { companionIds: [companionId], treeChanged: false },
+      );
+    };
+    const currentWindow = () => {
+      const latest = state.companionConversations?.[companionId];
+      if (
+        reads.get(companionId)?.controller !== controller ||
+        controller.signal.aborted ||
+        latest?.status !== "ready" ||
+        (latest.matterId ?? null) !== matterId
+      )
+        return;
+      return latest;
+    };
+    const done = Promise.resolve().then(async () => {
       try {
-        const newer = await companionClient.messages(companionId, {
-          afterSeq,
+        if (controller.signal.aborted) return;
+        const page = await companionClient.messages(companionId, {
+          ...(older ? { beforeSeq: cursor } : { afterSeq: cursor }),
           limit,
-          ...(cur.matterId ? { matterId: cur.matterId } : {}),
+          ...(matterId ? { matterId } : {}),
           signal: controller.signal,
         });
-        if (controller.signal.aborted) return;
-        const latest = state.companionConversations?.[companionId];
-        if (!latest || latest.status !== "ready") return;
-        const merged = upsertSortedCompanionMessages(latest.messages, newer.messages);
+        const latest = currentWindow();
+        if (!latest) return;
+        // A concurrent refresh may have replaced this boundary. Never splice across a gap.
+        if (latest[boundary] !== cursor) {
+          publish({ ...latest, [loadingKey]: false });
+          return;
+        }
+        // An event for a row beyond the visible window may not change either
+        // boundary. Apply it to that row before joining a late page.
+        const incoming = updates.size
+          ? page.messages.flatMap((message) => {
+              const event = updates.get(message.messageId);
+              if (!event || (page.seq !== undefined && event.seq <= page.seq)) return [message];
+              if (event.type === "companion.message.removed" || (matterId && event.message.matterId !== matterId)) {
+                return [];
+              }
+              return [event.message];
+            })
+          : page.messages;
+        const merged = older
+          ? upsertSortedCompanionMessages(incoming, latest.messages)
+          : upsertSortedCompanionMessages(latest.messages, incoming);
         const updated: CompanionConversationState = {
           ...latest,
           messages: merged,
-          hasNewer: newer.hasNewer,
-          oldestSeq: latest.oldestSeq ?? merged[0]?.seq ?? null,
-          newestSeq: newer.newestSeq ?? merged.at(-1)?.seq ?? null,
-          loadingNewer: false,
+          hasMore: older ? page.hasMore : latest.hasMore,
+          hasNewer: older ? latest.hasNewer : page.hasNewer,
+          oldestSeq: (older ? page.oldestSeq : latest.oldestSeq) ?? merged[0]?.seq ?? null,
+          newestSeq: (older ? latest.newestSeq : page.newestSeq) ?? merged.at(-1)?.seq ?? null,
+          [loadingKey]: false,
         };
-        if (!updated.hasNewer) persistCompanionMessagesSnapshot(companionId, updated);
-        set(
-          { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: updated } },
-          { companionIds: [companionId], treeChanged: false },
-        );
+        if (!older && !updated.hasNewer) persistCompanionMessagesSnapshot(companionId, updated);
+        publish(updated);
       } catch (err) {
-        if (controller.signal.aborted) return;
+        const latest = currentWindow();
+        if (!latest) return;
         if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
           invalidate(err.message);
           return;
         }
-        const latest = state.companionConversations?.[companionId];
-        if (latest?.status === "ready") {
-          set(
-            {
-              ...state,
-              companionConversations: {
-                ...(state.companionConversations ?? {}),
-                [companionId]: { ...latest, loadingNewer: false },
-              },
-            },
-            { companionIds: [companionId], treeChanged: false },
-          );
-        }
+        publish({ ...latest, [loadingKey]: false });
       } finally {
-        if (companionLoadingNewer.get(companionId)?.controller === controller)
-          companionLoadingNewer.delete(companionId);
+        if (reads.get(companionId)?.controller === controller) reads.delete(companionId);
       }
-    })();
-    companionLoadingNewer.set(companionId, { controller, done });
+    });
+    reads.set(companionId, { controller, done, matterId, cursor, limit, updates });
+    publish({ ...cur, [loadingKey]: true });
     return done;
   }
 
@@ -8126,8 +8335,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (!match) return;
       // Keep both cursors intact. The Host's terminal event still wins when it arrives.
       const { conv, index } = match;
-      const items = conv.items.slice();
-      items[index] = item;
+      const items = withRow(conv.items, index, item);
       const preview = state.pendingPreviews?.[agentId];
       const clearPreview = preview?.kind === "question" && preview.requestId === requestId;
       set(
@@ -8309,6 +8517,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                   accountPools: slices.accountPools ?? state.accountPools ?? [],
                 }
               : {}),
+            accountsHydrated: hydratedGroups.has("accounts"),
             deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
           },
           { treeChanged: true },
@@ -8592,17 +8801,18 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       reconciledAt: null,
       canExplicitRetry: false,
     };
-    const previous = sendTails.get(companionId);
-    const tail = new Promise<void>((resolve) => {
-      releaseSend.set(commandId, () => {
-        releaseSend.delete(commandId);
-        if (sendTails.get(companionId) === tail) sendTails.delete(companionId);
-        resolve();
-      });
-    });
-    sendTails.set(companionId, tail);
+    const pending = state.companionOutbox?.[companionId];
+    const existing = pending?.find((row) => row.commandId === commandId);
+    if (existing) return existing;
     if (upload) uploads.set(commandId, upload);
-    if (upload || previous || offline) setCompanionOutboxInState(companionId, baseItem);
+    if (!offline && !outboxScan && pending?.some(needsRecovery)) flushQueuedCompanionOutbox();
+    const scan = outboxScan;
+    if (scan) {
+      setCompanionOutboxInState(companionId, baseItem);
+      await scan;
+    }
+    const previous = reserveSend(baseItem);
+    if (!scan && (upload || previous || offline)) setCompanionOutboxInState(companionId, baseItem);
     try {
       if (upload) {
         try {
@@ -8628,7 +8838,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         const queued = { ...baseItem, status: "queued_offline" as const };
         setCompanionOutboxInState(companionId, queued);
         await cache.putCompanionOutboxItem?.(scope, queued);
-        return queued;
+        // An online event can arrive before the offline write becomes visible to a scan.
+        if (!canRecoverOutbox(scope)) return queued;
       }
       return await executeOutboxItem(scope, baseItem);
     } finally {
@@ -8642,7 +8853,15 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     cache,
     resources,
     mediaScheduler,
-    scopeForResource: () => currentScope(),
+    rememberAccountReadings(_hostKey, audience, quotas) {
+      if (!treeCacheKey || disposed || state.connection !== "live" || options.isCurrentCacheScope?.() === false) return;
+      const next = summarizeAccountReadings(audience, quotas, state.agentProfiles ?? []);
+      readingsCursor = resourceCursor(quotas);
+      if (JSON.stringify(next) === JSON.stringify(accountReadings)) return;
+      accountReadings = next;
+      scheduleTreePersist();
+    },
+    scopeForResource: () => (disposed || options.isCurrentCacheScope?.() === false ? null : currentScope()),
     mediaSchedulerForResource: () => mediaScheduler,
     // A loopback Host (127.0.0.1 / localhost / ::1) remains a local loopback Host even during
     // transient CPU/RTT spikes; decoupling from `currentProfile` prevents upload/media fallback
@@ -8652,9 +8871,25 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     connectionForWorkspace: () => publishedState.connection,
     lastActivityAt: () => lastEventAt,
     activeConversationProgressAt,
-    ...(client.getReceipt && {
-      recoverReceipt: (command: Command, signal?: AbortSignal) =>
-        client.getReceipt?.(command.commandId, signal) ?? Promise.resolve(null),
+    ...((client.getReceipt || client.recoverSubmission) && {
+      async recoverReceipt(command: Command, signal?: AbortSignal, original?: CacheScope) {
+        if (command.type === "agent.send" || command.type === "agent.create") {
+          if (!client.recoverSubmission) throw new CommandOutcomeUnknownError(command.commandId, null);
+          const before = currentScope();
+          const key = before && cacheScopeKey(before);
+          if (original && key !== cacheScopeKey(original))
+            throw new CommandOutcomeUnknownError(command.commandId, null);
+          // A caller that has no saved scope must rely on the SDK's fixed device
+          // binding. Never substitute a newly observed timeline for the original.
+          const receipt = await client.recoverSubmission(command, signal, original);
+          const after = currentScope();
+          if (signal?.aborted || state.connection === "unauthorized" || key !== (after && cacheScopeKey(after)))
+            throw new CommandOutcomeUnknownError(command.commandId, null);
+          return receipt;
+        }
+        if (!client.getReceipt) throw new CommandOutcomeUnknownError(command.commandId, null);
+        return client.getReceipt(command.commandId, signal);
+      },
     }),
     getState: () => publishedState,
     subscribe(l) {
@@ -8735,24 +8970,43 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     loadOlderCompanionMessages,
     loadNewerCompanionMessages,
     async loadCompanionConfig(companionId) {
-      if (!client.companion) return null;
-      const cfg = await client.companion.get(companionId);
-      set(
-        { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
-        { companionIds: [companionId], treeChanged: false },
-      );
-      return cfg;
+      if (disposed || !client.companion) return null;
+      const before = state.companionConfigs?.[companionId];
+      const read = new AbortController();
+      companionConfigReads.get(companionId)?.abort();
+      companionConfigReads.set(companionId, read);
+      try {
+        const cfg = await client.companion.get(companionId, read.signal);
+        // A retry or a configuration event may have overtaken this snapshot.
+        if (read.signal.aborted || disposed) return null;
+        const current = state.companionConfigs?.[companionId];
+        if (current !== before) return current ?? null;
+        set(
+          { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
+          { companionIds: [companionId], treeChanged: false },
+        );
+        return cfg;
+      } finally {
+        if (companionConfigReads.get(companionId) === read) companionConfigReads.delete(companionId);
+      }
     },
     async loadCompanionMatters(companionId) {
-      if (!client.companion) return [];
-      const matters = await client.companion.matters(companionId);
-      const scope = currentScope();
-      if (scope) void cache.putCompanionMatters?.(scope, companionId, matters);
-      set(
-        { ...state, companionMatters: { ...(state.companionMatters ?? {}), [companionId]: matters } },
-        { companionIds: [companionId], treeChanged: false },
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionMatterReads,
+        companionId,
+        () => api.matters(companionId),
+        (row) => row.matterId,
+        (matters) => {
+          const scope = currentScope();
+          if (scope) void cache.putCompanionMatters?.(scope, companionId, matters);
+          set(
+            { ...state, companionMatters: { ...state.companionMatters, [companionId]: matters } },
+            { companionIds: [companionId], treeChanged: false },
+          );
+        },
       );
-      return matters;
     },
     loadCompanionHotMemory(companionId) {
       const api = client.companion;
@@ -8814,40 +9068,36 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return done;
     },
     async loadCompanionDelegations(companionId) {
-      if (!client.companion) return [];
-      const delegations = await client.companion.delegations(companionId);
-      set(
-        { ...state, companionDelegations: { ...(state.companionDelegations ?? {}), [companionId]: delegations } },
-        { companionIds: [companionId], treeChanged: false },
-      );
-      return delegations;
-    },
-    async loadCompanionWorkers(companionId) {
-      if (!client.companion) return [];
-      const pending = companionWorkerReads.get(companionId);
-      if (pending) return pending.done;
-      const updates = new Map<string, CompanionWorkerSession>();
-      const done = client.companion
-        .workers(companionId)
-        .then((rows) => {
-          if (disposed || companionWorkerReads.get(companionId)?.updates !== updates) return rows;
-          const workers =
-            updates.size === 0
-              ? rows
-              : [...updates.values(), ...rows.filter((row) => !updates.has(row.workerId))].sort(
-                  (a, b) => b.updatedAt - a.updatedAt,
-                );
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionDelegationReads,
+        companionId,
+        () => api.delegations(companionId),
+        (row) => row.delegationId,
+        (delegations) => {
           set(
-            { ...state, companionWorkers: { ...(state.companionWorkers ?? {}), [companionId]: workers } },
+            { ...state, companionDelegations: { ...state.companionDelegations, [companionId]: delegations } },
             { companionIds: [companionId], treeChanged: false },
           );
-          return workers;
-        })
-        .finally(() => {
-          if (companionWorkerReads.get(companionId)?.updates === updates) companionWorkerReads.delete(companionId);
-        });
-      companionWorkerReads.set(companionId, { done, updates });
-      return done;
+        },
+      );
+    },
+    async loadCompanionWorkers(companionId) {
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionWorkerReads,
+        companionId,
+        () => api.workers(companionId),
+        (row) => row.workerId,
+        (workers) => {
+          set(
+            { ...state, companionWorkers: { ...state.companionWorkers, [companionId]: workers } },
+            { companionIds: [companionId], treeChanged: false },
+          );
+        },
+      );
     },
     async loadCompanionTurns(companionId, limit) {
       if (!client.companion) return [];
@@ -9013,7 +9263,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         throw new HostRequestError(404, "outbox_item_not_found", `Outbox item not found: ${commandId}`);
       }
       if (item.status === "accepted") return item;
-      if (item.status === "unconfirmed" || (item.status === "sending" && !inFlightCompanionOutboxIds.has(commandId))) {
+      if (releaseSend.has(commandId) || inFlightCompanionOutboxIds.has(commandId)) return item;
+      if (item.status === "unconfirmed" || item.status === "sending") {
         // Must reconcile via GET /api/receipts/:id before permitting explicit user-confirmed retry.
         const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, commandId);
         if (!reconciled) {
@@ -9142,6 +9393,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         return;
       }
       if (state.connection === "live") {
+        if (Object.values(state.companionOutbox ?? {}).some((rows) => rows.some(needsRecovery)))
+          flushQueuedCompanionOutbox();
         if (
           Date.now() - lastEventAt >
           (client.getRouteKind?.() === "relay" ? RELAY_STALE_IDLE_MS : RECHECK_STALE_IDLE_MS)
@@ -9266,6 +9519,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     },
     async command(type, input, commandId) {
       const cid = commandId ?? newCommandId();
+      const original = type === "agent.create" || type === "agent.send" ? currentScope() : null;
+      const ownsSubmission = () => {
+        if (!original) return true;
+        const scope = currentScope();
+        const observed = client.observedIdentity?.();
+        return Boolean(
+          scope &&
+            cacheScopeKey(scope) === cacheScopeKey(original) &&
+            (!observed?.hostId || observed.hostId === original.hostId) &&
+            (!observed?.dataEpoch || !original.dataEpoch || observed.dataEpoch === original.dataEpoch) &&
+            (!observed?.grantId || observed.grantId === original.grantId),
+        );
+      };
       const question =
         type === "agent.answer" ? trackQuestionAnswer(input as unknown as CommandInput<"agent.answer">) : null;
       const unreadAgent =
@@ -9291,7 +9557,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       const releaseInteractive = enterInteractiveTraffic();
       let receipt: Receipt | undefined;
       try {
+        // A different request can observe a new timeline before the Store receives its snapshot.
+        if (!ownsSubmission())
+          throw new HostRequestError(409, "host_resource_missing", "The original submission scope has changed");
         receipt = await client.command(type, input, cid);
+        if (!ownsSubmission()) throw new CommandOutcomeUnknownError(cid, null);
         if (
           unreadAgent &&
           receipt.status === "accepted" &&

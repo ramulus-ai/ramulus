@@ -65,6 +65,39 @@ function makeTurn(index: number, overrides: Partial<Turn> = {}): Turn {
 }
 
 describe("buildCarriedContextBundle & formatCarriedContextEnvelope", () => {
+  it.each([false, true])("omits a pre-switch title on a later carry (override=%s)", (override) => {
+    const agent = makeAgent({ title: "OLD_PROMPT", accountContextStart: 2 });
+    const params = {
+      agent,
+      workspace: makeWorkspace(),
+      turns: [makeTurn(1), makeTurn(2)],
+      items: ["OLD_PROMPT", "CURRENT_MESSAGE"].map(
+        (text, index): Item => ({
+          id: `msg-${index}`,
+          agentId: agent.id,
+          turnId: `t-${index + 1}`,
+          order: 0,
+          createdAt: NOW,
+          kind: "user_message",
+          text,
+          mentions: [],
+        }),
+      ),
+      ...(override && {
+        sourceAgentOverride: { id: "a-parent", title: "OLD_FILE.txt", executor: agent.executor, model: agent.model },
+      }),
+    };
+    const bundle = buildCarriedContextBundle(params);
+    expect(bundle.sourceTitle).toBe(bundle.sourceAgentId);
+    expect(bundle.turnCount).toBe(1);
+    expect(JSON.stringify(bundle)).not.toMatch(/OLD_PROMPT|OLD_FILE/);
+    const envelope = formatCarriedContextEnvelope(bundle, "Continue");
+    expect(envelope).toContain("CURRENT_MESSAGE");
+    expect(envelope).not.toMatch(/OLD_PROMPT|OLD_FILE/);
+    const original = buildCarriedContextBundle({ ...params, agent: makeAgent({ title: agent.title }) });
+    expect(original.sourceTitle).toBe(override ? "OLD_FILE.txt" : "OLD_PROMPT");
+  });
+
   it("handles empty 0-turn conversations and ignores synthetic turn 0", () => {
     const agent = makeAgent();
     const ws = makeWorkspace();

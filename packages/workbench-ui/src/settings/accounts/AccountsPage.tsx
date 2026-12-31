@@ -1,18 +1,21 @@
 // Unified Accounts, Providers, Local Services Discovery, Model Gateways / SecretVault & Isolated Multi-Account Profiles page.
 
 import { readComposerMemory } from "../../model/host-composer-memory.ts";
-import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import "../agents/agent-store.css";
 import { type HostClient, HostRequestError } from "@ramulus/client";
 import {
+  type AccountSummary,
   type AgentAuthOverride,
   type AgentProfile,
+  type AuthSessionView,
   type CredentialUsageRef,
   type DiscoveredAccountCandidate,
   type DiscoveredLocalService,
   detectProviderFromApiKey,
+  displayedLogin,
   type ExecutorBinding,
   type ExecutorInfo,
+  effectiveAccountBinding,
   getProviderCatalogEntry,
   getProviderLinks,
   type HostCredential,
@@ -21,7 +24,12 @@ import {
   isExecutorCompatibleWithProvider,
   PROVIDER_CATALOG,
   type ProviderCategory,
+  sameLoginIdentity,
+  supportsTargetedLogin,
+  uniqueActiveAccount,
+  unscopeIdentifier,
   type VaultStatus,
+  type Workspace,
 } from "@ramulus/core";
 import { formatList } from "@ramulus/i18n/runtime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -34,12 +42,11 @@ import { openExternalUrl } from "../../platform-io.ts";
 import { draftKey, type ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
 import { findExecutorByRawKey, resolvePreferredModelConfig } from "../../state/composer-memory.ts";
-import { composerOf } from "../../state/ui-store.ts";
+import { composerOf, useUi } from "../../state/ui-store.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { formDialog } from "../../ui/form-dialog.tsx";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import { RemoteDirBrowser } from "../../ui/RemoteDirBrowser.tsx";
-import { useDelayedPending } from "../../ui/use-delayed-pending.ts";
 import {
   WizardFooter,
   WizardHead,
@@ -50,24 +57,24 @@ import {
   WizardToggleRow,
 } from "../../ui/Wizard.tsx";
 import { currentWs, writeClipboardText } from "../../workbench/actions.tsx";
-import { accountDraftScope, nativeTarget, switchSharedLogin } from "../../workbench/model/account-choice.ts";
+import { accountChoiceExecutor, accountDraftScope, choiceLabel } from "../../workbench/model/account-choice.ts";
 import { openAuthWizard } from "../agents/AuthWizard.tsx";
+import { statusChip } from "../agents/readiness.ts";
 import { canManageAgentAuth } from "../agents/use-agent-software.ts";
 import { useWebStepUpStatus } from "../agents/use-step-up.ts";
 import { HostPicker, PageHead, SetSection } from "../controls.tsx";
 import { StepUpInlinePanel } from "../host/StepUpInlinePanel.tsx";
-import { AccountCenter } from "./AccountCenter.tsx";
+import { AccountCenter, type AccountSections } from "./AccountCenter.tsx";
 import { AccountPoolsSection } from "./AccountPoolsSection.tsx";
 import { AccountQuotaList } from "./AccountQuotaList.tsx";
 import { accountSearchProps } from "./account-center.ts";
-import {
-  accountQuotaResource,
-  accountStatus,
-  quotaNativeAccount,
-  quotaProfile,
-  quotaSummary,
-} from "./account-quotas.ts";
+import { accountQuotaResource, accountStatus, accountVaultResource, quotaSummary } from "./account-quotas.ts";
+import { bindingActions } from "./binding-actions.ts";
+import { changeReviewedLogin, loginScopeLabel } from "./change-login.ts";
+import { LoginActionNotices } from "./LoginActionNotices.tsx";
 import { openDiscoverAccountsWizard, openImportCredentialWizard } from "./ProfileImportWizards.tsx";
+import { completedProfileTarget, executorSignIn, profileNeedsCheck, reviewSignIn } from "./sign-in.ts";
+import { useGatewayQuotaRecheck } from "./use-gateway-quota-recheck.ts";
 
 const MAX_INLINE_MODELS = 18;
 
@@ -154,7 +161,8 @@ function modelsForCredential(
   return out;
 }
 
-function formatUsageRefLabel(ref: CredentialUsageRef, _t: T, executors: readonly ExecutorInfo[]): string {
+function formatUsageRefLabel(ref: CredentialUsageRef, t: T, executors: readonly ExecutorInfo[]): string {
+  if (ref.dependency && ref.dependency !== "pool") return t(`accounts.vaultDependency.${ref.dependency}`);
   if (ref.kind === "executor") {
     const exec = executors.find((e) => rawExecId(e.id) === ref.id);
     return exec?.name ?? ref.label;
@@ -298,11 +306,14 @@ export function openAddCredentialDialog(
             try {
               const res = await vault.verify(created.id);
               if (res.status === "invalid") {
-                await vault.remove(created.id, { force: true }).catch(() => {});
+                if (created.referenceVersion)
+                  await vault.remove(created.id, { referenceVersion: created.referenceVersion }).catch(() => {});
                 throw new Error(t("accounts.vaultVerifyFailedKeepOpen", { message: res.message }));
               }
               if (res.models.length > 0) verifiedModels = res.models;
             } catch (verifyErr) {
+              if (verifyErr instanceof HostRequestError && verifyErr.status === 409)
+                throw new Error(t("accounts.vaultUnconfirmed"));
               if (
                 verifyErr instanceof Error &&
                 verifyErr.message.includes(t("accounts.vaultVerifyFailedKeepOpen", { message: "" }).slice(0, 6))
@@ -321,6 +332,138 @@ export function openAddCredentialDialog(
     { title: t("accounts.vaultWizardTitle"), cls: "wiz", sticky: true },
   );
   return true;
+}
+
+function ordinaryWorkspace(workspace: Pick<Workspace, "archived" | "role">) {
+  return !workspace.archived && workspace.role !== "companion";
+}
+
+// Resolve drafts against the combined tree. Binding scopes keep their Host-local IDs
+// and include temporarily unavailable workspaces so users can still manage them.
+export function accountChatWorkspace(
+  workspaces: readonly Pick<Workspace, "id" | "archived" | "role" | "unavailable">[],
+  current: string | null,
+  hostKey: string,
+  sourceForWorkspace?: (id: string) => { key: string } | undefined,
+) {
+  let fallback: string | undefined;
+  for (const workspace of workspaces) {
+    if (!ordinaryWorkspace(workspace) || workspace.unavailable) continue;
+    if (sourceForWorkspace && sourceForWorkspace(workspace.id)?.key !== hostKey) continue;
+    if (workspace.id === current) return workspace.id;
+    fallback ??= workspace.id;
+  }
+  return fallback;
+}
+
+// Keep this choice on the overlay stack while the normal registration wizard runs.
+// Its Done action can unmount Settings. Only a separate, explicit choice starts a draft.
+function AccountWorkspaceChoice({
+  api,
+  hostKey,
+  client,
+  local,
+  resolve,
+  onSelect,
+  close,
+}: {
+  api: ShellApi;
+  hostKey: string;
+  client: HostClient;
+  local: boolean;
+  resolve: (elevated: boolean) => string | null;
+  onSelect: (id: string, elevated: boolean) => boolean;
+  close: () => void;
+}) {
+  const t = useT();
+  const tree = useHostTree();
+  const pending = useUi((s) => s.workspaceRegistration);
+  const source = tree.hostSources?.find((item) => item.key === hostKey);
+  const { elevated } = useWebStepUpStatus(client, api.platform.kind, local);
+  const [selected, setSelected] = useState<string | null>(null);
+  const label = resolve(elevated);
+  const directory = api.host.directory;
+  const options = label
+    ? tree.workspaces.filter(
+        (item) => ordinaryWorkspace(item) && (!directory || directory.sourceForWorkspace(item.id)?.key === hostKey),
+      )
+    : [];
+  const projects = tree.projects.filter(
+    (item) => !item.personal && (!directory || directory.sourceForProject(item.id)?.key === hostKey),
+  );
+  const reference =
+    source?.reference ?? (!directory && tree.host ? JSON.stringify([tree.host.id, tree.host.dataEpoch]) : null);
+  const canRegister =
+    reference !== null &&
+    (!source?.capabilities || source.capabilities.includes("admin")) &&
+    (!source?.authorization || source.authorization.scope === "full") &&
+    (!pending || (pending.host === hostKey && pending.reference === reference));
+  const chosen = options.find((item) => item.id === selected && !item.unavailable);
+  const hostName = source?.alias || source?.name || source?.host?.name || tree.host?.name || hostKey;
+  return (
+    <div className="wiz-form">
+      <WizardStep stepKey="workspace">
+        {label ? (
+          <>
+            <WizardHead title={label} sub={hostName} />
+            {!options.some((item) => !item.unavailable) && (
+              <p className="notice" role="status">
+                {t(options.length ? "draft.target.allUnavailable" : "draft.noWorkspace")}
+              </p>
+            )}
+            {options.length > 0 && (
+              <WizardOptionGroup label={t("draft.target.wsTitle")}>
+                {options.map((item) => (
+                  <WizardOptionCard
+                    key={item.id}
+                    icon="folder"
+                    title={item.name}
+                    description={item.path}
+                    badge={item.unavailable ? t("draft.target.unavailableTag") : undefined}
+                    disabled={Boolean(item.unavailable)}
+                    selected={chosen?.id === item.id}
+                    onSelect={() => setSelected(item.id)}
+                  />
+                ))}
+              </WizardOptionGroup>
+            )}
+            {canRegister ? (
+              <button
+                type="button"
+                className="btn sm"
+                aria-haspopup="dialog"
+                onClick={() => {
+                  if (resolve(elevated)) {
+                    api.actions.addWorkspace(projects.length === 1 ? projects[0]?.id : null, {
+                      accountSource: { key: hostKey, reference },
+                    });
+                  }
+                }}
+              >
+                <Icon name="plus" cls="sm" />
+                {t("draft.target.addWorkspace")}
+              </button>
+            ) : (
+              <p className="notice">{t(pending ? "host.registrationUnknown" : "create.ws.hostNoAdmin")}</p>
+            )}
+          </>
+        ) : (
+          <p role="alert" className="notice err">
+            {t("accountChoice.drift")}
+          </p>
+        )}
+      </WizardStep>
+      <WizardFooter
+        onCancel={close}
+        primaryType="button"
+        primaryLabel={t("accounts.quotaActionChat")}
+        primaryDisabled={!chosen}
+        onPrimary={() => {
+          if (chosen && onSelect(chosen.id, elevated)) close();
+        }}
+      />
+    </div>
+  );
 }
 
 export function AccountsPage({
@@ -352,6 +495,10 @@ export function AccountsPage({
   const profiles = hostState.agentProfiles ?? [];
   const bindings = hostState.executorBindings ?? [];
   const accountPools = hostState.accountPools ?? [];
+  const choiceExecutors = useMemo(
+    () => executors.map((executor) => accountChoiceExecutor(executor, bindings, accountPools)),
+    [executors, bindings, accountPools],
+  );
   const connected = !unavailableHost && (activeSource ? activeSource.connection === "live" : defaultConnected);
   useEnsureExecutorSetup(effectiveKey, connected);
   const hostKind = activeSource ? (activeSource.local ? "local" : "remote") : defaultHostKind;
@@ -369,17 +516,15 @@ export function AccountsPage({
     webStepUp.status !== null &&
     !webStepUp.elevated;
   const projects = hostState.projects ?? [];
-  const workspaces = useMemo(
-    () => (hostState.workspaces ?? []).filter((w) => !w.archived && w.role !== "companion"),
-    [hostState.workspaces],
-  );
-  const quotaResource = accountQuotaResource(activeSource);
+  const workspaces = useMemo(() => (hostState.workspaces ?? []).filter(ordinaryWorkspace), [hostState.workspaces]);
+  const quotaResource = accountQuotaResource(activeSource, api.host);
   const canReadQuotas = !activeSource?.capabilities || activeSource.capabilities.includes("read");
   const getQuotas = targetClient.getUsageQuotas;
+  const upstream = useGatewayQuotaRecheck(targetClient, activeSource, effectiveKey, connected && canReadQuotas);
   const forceQuotaRefresh = useRef<string | null>(null);
   const quotas = useHostResource(
     api.host,
-    getQuotas && canReadQuotas ? quotaResource.key : null,
+    !unavailableHost && getQuotas && canReadQuotas ? quotaResource.key : null,
     async (signal) => {
       if (!getQuotas) return null;
       try {
@@ -387,12 +532,47 @@ export function AccountsPage({
         forceQuotaRefresh.current = null;
         return await getQuotas(signal, force);
       } catch (err) {
-        if (err instanceof HostRequestError && (err.status === 401 || err.status === 403)) return null;
+        signal.throwIfAborted();
+        if (err instanceof HostRequestError && (err.status === 401 || err.status === 403)) {
+          const prefix = `usageSummary:${activeSource?.reference ?? effectiveKey}:${quotaResource.key}:`;
+          api.host.resources.invalidate(prefix, { hard: true });
+          return null;
+        }
         throw err;
       }
     },
     { ...quotaResource, enabled: connected && canReadQuotas && Boolean(getQuotas) },
   );
+
+  // An explicit null cache entry records a refused read. An absent entry
+  // means the request has not settled and permits the normal summary fallback.
+  const quotaReadDenied = !canReadQuotas || api.host.resources.peek(quotaResource.key)?.data === null;
+  const displayedQuotas = quotaReadDenied ? null : (quotas.data ?? []);
+
+  // The tree already binds Host, data epoch and grant. Also match the live access tier on a cold reopen.
+  const access = activeSource?.authorization;
+  const audience =
+    activeSource && !activeSource.local
+      ? access && access.expiresAt > Date.now()
+        ? [access.scope, access.workspaces, access.expiresAt, ...(activeSource.capabilities ?? [])].join(":")
+        : null
+      : "local";
+  const offlineReadings =
+    !connected &&
+    !unavailableHost &&
+    canReadQuotas &&
+    audience &&
+    hostState.offlineAccountReadings?.audience === audience
+      ? hostState.offlineAccountReadings.rows
+      : undefined;
+
+  useEffect(() => {
+    if (!audience || !connected || !canReadQuotas || !getQuotas) return;
+    const entry = api.host.resources.peek(quotaResource.key);
+    // A removed or replaced projection must not be published from an earlier render.
+    if (!entry || entry.stale || entry.data !== quotas.data) return;
+    api.host.rememberAccountReadings?.(effectiveKey, audience, quotas.data ?? []);
+  }, [api.host, audience, canReadQuotas, connected, effectiveKey, getQuotas, quotaResource.key, quotas.data]);
 
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const recheckQuotas = () => {
@@ -400,8 +580,6 @@ export function AccountsPage({
     forceQuotaRefresh.current = quotaResource.key;
     void quotas.refresh();
   };
-  const advanced = useRef<HTMLDivElement>(null);
-  const [profileSearch, setProfileSearch] = useState("");
   const [revealProfile, setRevealProfile] = useState<{ scope: string; id: string } | null>(null);
   const [probingProfileId, setProbingProfileId] = useState<string | null>(null);
   const probeProfile = async (profile: AgentProfile, checkQuota = false) => {
@@ -410,10 +588,17 @@ export function AccountsPage({
     try {
       const result = await targetClient.profiles.probe(profile.id);
       const name = profile.name;
-      if (result.state === "authenticated" && checkQuota) {
+      if (
+        result.state === "authenticated" &&
+        result.account &&
+        profile.lastAccountSummary &&
+        !sameLoginIdentity(profile.lastAccountSummary, result.account)
+      ) {
+        api.overlays.toast(t("accounts.profileUnconfirmed"), { kind: "info" });
+      } else if (result.state === "authenticated" && result.account && checkQuota && !quotaReadDenied) {
         const summary = quotaSummary(t, locale, result.account?.rateLimits);
         if (summary.remaining === null) api.overlays.toast(summary.text, { kind: "info" });
-      } else if (result.state === "authenticated") {
+      } else if (result.state === "authenticated" && result.account) {
         const account = result.account?.email ?? result.account?.displayName ?? name;
         api.overlays.toast(t("accounts.profileProbeAuthed", { name, account }), { kind: "ok" });
       } else {
@@ -434,7 +619,6 @@ export function AccountsPage({
   const [verifiedModelsById, setVerifiedModelsById] = useState<Record<string, string[]>>({});
   const [bindingBusyKey, setBindingBusyKey] = useState<string | null>(null);
   const [authActionBusy, setAuthActionBusy] = useState<string | null>(null);
-  const [retryingOverview, setRetryingOverview] = useState(false);
   const [discoveredCandidates, setDiscoveredCandidates] = useState<DiscoveredAccountCandidate[]>([]);
   const [discoveringAccounts, setDiscoveringAccounts] = useState(false);
 
@@ -449,18 +633,30 @@ export function AccountsPage({
     setHighlightedCredId(null);
     setOpenDrawer(null);
     setVerifiedModelsById({});
-    setRetryingOverview(false);
     setDiscoveredCandidates([]);
   }, [effectiveKey]);
 
   const targetProfilesClient = targetClient.profiles;
+  const latestProfiles = useRef(targetProfilesClient);
+  useEffect(() => {
+    latestProfiles.current = connected && canAuth ? targetProfilesClient : undefined;
+    return () => {
+      latestProfiles.current = undefined;
+    };
+  }, [connected, canAuth, targetProfilesClient]);
+  const discoveryKey = `${quotaResource.key}:profileDiscovery`;
   const runAccountDiscovery = useCallback(
     async (opts?: { openWizardOnResult?: boolean; signal?: AbortSignal }) => {
       if (!connected || !canAuth || !targetProfilesClient) return;
       setDiscoveringAccounts(true);
       try {
-        const res = await targetProfilesClient.discover(opts?.signal);
-        if (opts?.signal?.aborted) return;
+        const res = await api.host.resources.read(discoveryKey, (signal) => targetProfilesClient.discover(signal), {
+          staleTimeMs: 30_000,
+          gcTimeMs: 30_000,
+          force: !opts?.signal,
+          ...(opts?.signal && { signal: opts.signal }),
+        });
+        if (opts?.signal?.aborted || latestProfiles.current !== targetProfilesClient) return;
         setDiscoveredCandidates(res.candidates);
         if (opts?.openWizardOnResult) {
           if (res.candidates.length === 0) {
@@ -483,7 +679,7 @@ export function AccountsPage({
         if (!opts?.signal?.aborted) setDiscoveringAccounts(false);
       }
     },
-    [api, canAuth, connected, t, targetProfilesClient],
+    [api, canAuth, connected, discoveryKey, t, targetProfilesClient],
   );
 
   // Silent file-only local multi-account scan when Accounts page opens (never prompts OS Keychain).
@@ -516,16 +712,16 @@ export function AccountsPage({
   }, []);
 
   const targetVault = targetClient.vault;
+  const vaultResource = accountVaultResource(activeSource, api.host);
   const vaultRes = useHostResource<VaultStatus>(
     api.host,
-    connected && canAuth && targetVault ? `vault:status:${effectiveKey}` : null,
+    connected && canAuth && targetVault ? vaultResource.key : null,
     (signal) => {
       if (!targetVault) return Promise.reject(new Error("Vault unavailable"));
       return targetVault.status(signal);
     },
     {
-      staleTimeMs: 15_000,
-      tags: ["vault:status"],
+      ...vaultResource,
       enabled: Boolean(connected && canAuth && targetVault),
     },
   );
@@ -540,7 +736,48 @@ export function AccountsPage({
   );
 
   const localServices = vaultStatus?.localServices ?? [];
-  const secLevel = vaultStatus?.securityLevel;
+  const vaultBlocked = vaultStatus?.state === "recovery" || vaultStatus?.state === "fault";
+  const secLevel = vaultBlocked ? undefined : vaultStatus?.securityLevel;
+  const [showAffected, setShowAffected] = useState(false);
+  const [checkingVault, setCheckingVault] = useState(false);
+  const latestVault = useRef(targetVault);
+  useEffect(() => {
+    latestVault.current = targetVault;
+    setShowAffected(false);
+    setCheckingVault(false);
+    return () => {
+      latestVault.current = undefined;
+    };
+  }, [targetVault]);
+  const recoverVault = async (action: "recheck" | "restore") => {
+    if (checkingVault || !canAuth || !connected || !targetVault?.recover) return;
+    setCheckingVault(true);
+    try {
+      if (
+        action === "restore" &&
+        !(await api.overlays.confirm({
+          title: t("accounts.vaultRestore"),
+          body: t("accounts.vaultRestoreHint"),
+          ok: t("accounts.vaultRestore"),
+          danger: true,
+        }))
+      )
+        return;
+      if (latestVault.current !== targetVault) return;
+      const next = await targetVault.recover(action);
+      if (latestVault.current !== targetVault) return;
+      if (next.state === "ready" || next.state === "empty")
+        api.overlays.toast(t("accounts.vaultRecovered"), { kind: "ok" });
+      else api.overlays.toast(t("accounts.vaultProtectedHint"), { kind: "err" });
+    } catch (error) {
+      if (latestVault.current === targetVault) api.overlays.toast(formatUserError(error, t), { kind: "err" });
+    } finally {
+      if (latestVault.current === targetVault) {
+        setCheckingVault(false);
+        loadVaultStatus();
+      }
+    }
+  };
 
   const localServiceByUrl = useMemo(() => {
     const map = new Map<string, DiscoveredLocalService>();
@@ -595,7 +832,8 @@ export function AccountsPage({
           cred={cred}
           hint={customHint}
           onSave={async (patch) => {
-            await vault.update(cred.id, patch);
+            if (!cred.referenceVersion) throw new Error(t("accounts.vaultReviewRequired"));
+            await vault.update(cred.id, { ...patch, expectedRevision: cred.configRevision ?? null });
             if (patch.secrets || patch.baseUrl !== undefined) {
               try {
                 const res = await vault.verify(cred.id);
@@ -632,7 +870,8 @@ export function AccountsPage({
               try {
                 const res = await vault.verify(created.id);
                 if (res.status === "invalid") {
-                  await vault.remove(created.id, { force: true }).catch(() => {});
+                  if (created.referenceVersion)
+                    await vault.remove(created.id, { referenceVersion: created.referenceVersion }).catch(() => {});
                   throw new Error(t("accounts.vaultVerifyFailedKeepOpen", { message: res.message }));
                 }
                 if (res.models.length > 0) {
@@ -640,6 +879,8 @@ export function AccountsPage({
                   setVerifiedModelsById((prev) => ({ ...prev, [created.id]: res.models }));
                 }
               } catch (verifyErr) {
+                if (verifyErr instanceof HostRequestError && verifyErr.status === 409)
+                  throw new Error(t("accounts.vaultUnconfirmed"));
                 if (
                   verifyErr instanceof Error &&
                   verifyErr.message.includes(t("accounts.vaultVerifyFailedKeepOpen", { message: "" }).slice(0, 6))
@@ -752,6 +993,13 @@ export function AccountsPage({
     void runAccountDiscovery({ openWizardOnResult: true });
   };
 
+  const requireTargetedLogin = (executor: ExecutorInfo | undefined) => {
+    if (!connected || !canAuth) return false;
+    if (supportsTargetedLogin(executor)) return true;
+    api.overlays.toast(t("accounts.profileAction.hostUpdate"), { kind: "info" });
+    return false;
+  };
+
   const openImportWizard = () => {
     if (!targetClient.profiles) return;
     openImportCredentialWizard(api, {
@@ -762,45 +1010,17 @@ export function AccountsPage({
     });
   };
 
-  const needle = profileSearch.trim().toLocaleLowerCase(locale);
-  const visibleProfiles = !needle
-    ? profiles
-    : profiles.filter((p) =>
-        [
-          p.name,
-          p.executor,
-          executors.find((e) => rawExecId(e.id) === p.executor)?.name,
-          p.lastAccountSummary?.email,
-          p.lastAccountSummary?.displayName,
-        ].some((value) => value?.toLocaleLowerCase(locale).includes(needle)),
-      );
-  const chatWorkspace = () => {
-    const ws = currentWs(api);
-    if (!api.host.directory) return ws;
-    const matches = (id: string) => api.host.directory?.sourceForWorkspace(id)?.key === effectiveKey;
-    if (ws && matches(ws)) return ws;
-    return api.host.getState().workspaces.find((w) => !w.archived && !w.unavailable && matches(w.id))?.id;
-  };
-  const canOpenChat = !!chatWorkspace();
-  const startChat = (executor: ExecutorInfo, target: AgentAuthOverride) => {
-    const ws = chatWorkspace();
-    if (!ws || !executor.accountRoutingVersion || unavailableHost) {
-      api.overlays.toast(
-        t(
-          !ws
-            ? "draft.noWorkspaceBody"
-            : !executor.accountRoutingVersion
-              ? "accountChoice.upgrade"
-              : "host.disconnected",
-        ),
-        { kind: "err" },
-      );
-      return;
-    }
+  const chatWorkspace = () =>
+    accountChatWorkspace(
+      api.host.getState().workspaces,
+      currentWs(api),
+      effectiveKey,
+      api.host.directory?.sourceForWorkspace,
+    );
+  const chatWorkspaceId = chatWorkspace();
+  const canOpenChat = !!chatWorkspaceId;
+  const openChat = (ws: string, exec: ExecutorInfo, target: AgentAuthOverride) => {
     const key = draftKey(ws);
-    const exec =
-      findExecutorByRawKey(api.host.executorsForWorkspace?.(ws) ?? api.host.getState().executors, executor.id) ??
-      executor;
     const preferred = resolvePreferredModelConfig({ prefs: readComposerMemory(api, ws), exec, workspaceId: ws });
     api.ui.getState().set((s) => ({
       settings: null,
@@ -826,17 +1046,105 @@ export function AccountsPage({
     }));
     api.openTab(key, { dest: "workbench" });
   };
-  const startProfileChat = (executor: ExecutorInfo, profile: AgentProfile) => {
-    const latest = (api.host.directory?.hostState?.(effectiveKey) ?? api.host.getState()).agentProfiles?.find(
-      (item) => item.id === profile.id && item.executor === profile.executor,
+  const startChat = (executor: ExecutorInfo, target: AgentAuthOverride, chooseWorkspace?: boolean) => {
+    const { host } = api;
+    const { directory } = host;
+    const raw = rawExecId(executor.id);
+    // Menus and workspace registration can outlive this render and even the Settings page.
+    // Recheck the original authority and revision without silently adopting a replacement.
+    const resolve = (elevated: boolean) => {
+      const root = host.getState();
+      const source = root.hostSources?.find((item) => item.key === effectiveKey);
+      const state = directory ? directory.hostState?.(effectiveKey) : root;
+      const client = directory ? directory.clientForHost?.(effectiveKey) : host.client;
+      if (
+        !canAuth ||
+        client !== targetClient ||
+        !state?.host ||
+        state.connection !== "live" ||
+        state.host.id !== hostState.host?.id ||
+        state.host.dataEpoch !== hostState.host?.dataEpoch ||
+        (directory && (!source?.enabled || source.connection !== "live" || !source.reference)) ||
+        (source?.authorization && source.authorization.expiresAt <= Date.now()) ||
+        accountQuotaResource(source, host).key !== quotaResource.key ||
+        !canManageAgentAuth(api.platform.kind, hostKind, client.baseUrl, source, elevated)
+      )
+        return null;
+      const current = findExecutorByRawKey(state.executors, raw);
+      if (
+        !current?.accountRoutingVersion ||
+        current.readiness.status === "not-installed" ||
+        (executor.accountLifecycle?.reviewedBindings && !current.accountLifecycle?.reviewedBindings) ||
+        (target.kind === "host_credential" && current.kind !== "external")
+      )
+        return null;
+      const label = choiceLabel(
+        t,
+        target,
+        current,
+        (state.agentProfiles ?? []).filter((item) => item.executor === raw && !item.importRecovery),
+        (state.vaultCredentials ?? []).filter((item) =>
+          isExecutorCompatibleWithProvider(raw, item.provider, item.kind),
+        ),
+        [],
+      );
+      return label ? `${label} · ${current.name}` : null;
+    };
+    const select = (id: string, elevated: boolean) => {
+      const tree = host.getState();
+      const ws = accountChatWorkspace(tree.workspaces, id, effectiveKey, directory?.sourceForWorkspace);
+      const exec = findExecutorByRawKey(host.executorsForWorkspace?.(id) ?? tree.executors, raw);
+      if (ws !== id || !exec || !resolve(elevated)) {
+        api.overlays.toast(t("accountChoice.drift"), { kind: "err" });
+        return false;
+      }
+      openChat(id, exec, target);
+      return true;
+    };
+    const ws = chatWorkspace();
+    if (!executor.accountRoutingVersion) {
+      api.overlays.toast(t("accountChoice.upgrade"), { kind: "err" });
+      return;
+    }
+    if (ws && !chooseWorkspace) {
+      select(ws, webStepUp.elevated);
+      return;
+    }
+    if (!resolve(webStepUp.elevated)) {
+      api.overlays.toast(t("accountChoice.drift"), { kind: "err" });
+      return;
+    }
+    api.overlays.dialog(
+      (close) => (
+        <AccountWorkspaceChoice
+          api={api}
+          hostKey={effectiveKey}
+          client={targetClient}
+          local={local}
+          resolve={resolve}
+          onSelect={select}
+          close={close}
+        />
+      ),
+      { title: t("draft.target.wsTitle"), cls: "wiz" },
     );
-    startChat(executor, {
-      kind: "isolated_profile",
-      profileId: profile.id,
-      expectedRevision: (latest ?? profile).configRevision ?? null,
-    });
+  };
+  const startProfileChat = (executor: ExecutorInfo, profile: AgentProfile, session: AuthSessionView) => {
+    const state = api.host.directory ? api.host.directory.hostState?.(effectiveKey) : api.host.getState();
+    const latest = state?.agentProfiles?.find((item) => item.id === profile.id && item.executor === profile.executor);
+    const target = completedProfileTarget(session, latest);
+    if (!target) {
+      api.overlays.toast(t("accountChoice.drift"), { kind: "err" });
+      return;
+    }
+    startChat(executor, target);
   };
   const signInProfile = (executor: ExecutorInfo, profile: AgentProfile) => {
+    if (profileNeedsCheck(profile)) {
+      void probeProfile(profile);
+      return;
+    }
+    if (!requireTargetedLogin(executor)) return;
     openAuthWizard(api, {
       executor,
       hostKey: effectiveKey,
@@ -844,9 +1152,12 @@ export function AccountsPage({
       profileId: profile.id,
       profileName: profile.name,
       profileMode: profile.mode,
+      settingsLogin: reviewSignIn(defaultBindingByExec.get(rawExecId(executor.id)), profile),
       onSuccess: () => void quotas.refresh(),
       onSuccessClose: () => setRevealProfile({ scope: quotaResource.key, id: profile.id }),
-      ...(canOpenChat ? { onDonePrimary: () => startProfileChat(executor, profile) } : {}),
+      ...(canOpenChat
+        ? { onDonePrimary: (session: AuthSessionView) => startProfileChat(executor, profile, session) }
+        : {}),
     });
   };
   const openAddProfileWizard = (initialExecutor?: string) => {
@@ -868,8 +1179,8 @@ export function AccountsPage({
           targetClient={targetClient}
           pickFolder={local ? api.platform.pickFolder : undefined}
           onCreate={async (input) => {
+            if (!requireTargetedLogin(executors.find((item) => rawExecId(item.id) === input.executor))) return;
             const created = await profilesClient.create(input);
-            setProfileSearch("");
             close();
             const exec = executors.find((e) => rawExecId(e.id) === created.executor);
             if (exec && canAuth) {
@@ -902,8 +1213,23 @@ export function AccountsPage({
 
   const removeCred = async (cred: HostCredential) => {
     if (!targetClient.vault) return;
-    if (showReferences("host_credential", cred.id)) return;
-    const blockingRefs = cred.usedBy.filter((u) => u.kind !== "builtin_engine");
+    if (!cred.referenceVersion) {
+      api.overlays.toast(t("accounts.vaultReviewRequired"), { kind: "err" });
+      return;
+    }
+    const blockingRefs = cred.usedBy.filter((u) => u.kind !== "builtin_engine" || u.dependency);
+    if (blockingRefs.some((u) => u.dependency || u.kind === "mcp")) {
+      api.overlays.toast(
+        t("accounts.vaultReleaseFirst", {
+          items: formatList(
+            blockingRefs.map((u) => formatUsageRefLabel(u, t, executors)),
+            locale,
+          ),
+        }),
+        { kind: "err" },
+      );
+      return;
+    }
     const ok = await api.overlays.confirm({
       title: `${t("common.delete")} ${cred.label}`,
       body: blockingRefs.length
@@ -917,9 +1243,9 @@ export function AccountsPage({
       ok: t("common.delete"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || latestVault.current !== targetClient.vault) return;
     try {
-      await targetClient.vault.remove(cred.id);
+      await targetClient.vault.remove(cred.id, { referenceVersion: cred.referenceVersion });
       api.overlays.toast(t("common.delete"), { kind: "ok" });
       setOpenDrawer((cur) => (cur?.credId === cred.id ? null : cur));
       setJustAdopted((cur) => (cur?.credentialId === cred.id ? null : cur));
@@ -941,9 +1267,9 @@ export function AccountsPage({
           ok: t("accounts.vaultForceDeleteOk"),
           danger: true,
         });
-        if (!forceOk) return;
+        if (!forceOk || latestVault.current !== targetClient.vault) return;
         try {
-          await targetClient.vault.remove(cred.id, { force: true });
+          await targetClient.vault.remove(cred.id, { force: true, referenceVersion: cred.referenceVersion });
           api.overlays.toast(t("common.delete"), { kind: "ok" });
           setOpenDrawer((cur) => (cur?.credId === cred.id ? null : cur));
           setJustAdopted((cur) => (cur?.credentialId === cred.id ? null : cur));
@@ -957,1212 +1283,311 @@ export function AccountsPage({
     }
   };
 
-  const showReferences = (kind: "host_credential" | "isolated_profile", id: string) => {
+  const showProfileReferences = async (id: string) => {
+    const refs = await targetProfilesClient?.references?.(id);
+    if (latestProfiles.current !== targetProfilesClient) return true;
+    if (refs && !refs.blocked) return false;
     const matches = (target?: ExecutorBinding["target"] | null) =>
-      target?.kind === kind && (target.kind === "host_credential" ? target.credentialId : target.profileId) === id;
-    const references = [
-      ...accountPools.filter((pool) => pool.members.some(({ target }) => matches(target))).map((pool) => pool.name),
-      ...bindings.filter(({ target }) => matches(target)).map((binding) => binding.executor),
-      ...hostState.agents.filter((agent) => matches(agent.authBindingOverride)).map((agent) => agent.title),
-    ];
-    if (!references.length) return false;
-    api.overlays.toast(`${t("accountChoice.referenced")} ${formatList(references.slice(0, 5), locale)}`, {
-      kind: "err",
+      target?.kind === "isolated_profile" && target.profileId === id;
+    const references = refs
+      ? [
+          ...refs.memberships.map(({ poolId }) => accountPools.find((pool) => pool.id === poolId)?.name ?? poolId),
+          ...refs.bindings.map(({ executor, scope }) => {
+            if (scope.kind === "project")
+              return projects.find((project) => project.id === scope.projectId)?.name ?? scope.projectId;
+            if (scope.kind === "workspace")
+              return (
+                hostState.workspaces.find((workspace) => workspace.id === scope.workspaceId)?.name ?? scope.workspaceId
+              );
+            return executor;
+          }),
+          ...refs.visibleSessions.map(
+            ({ agentId }) => hostState.agents.find((agent) => agent.id === agentId)?.title ?? agentId,
+          ),
+        ]
+      : [
+          ...accountPools.filter((pool) => pool.members.some(({ target }) => matches(target))).map((pool) => pool.name),
+          ...bindings.filter(({ target }) => matches(target)).map((binding) => binding.executor),
+          ...hostState.agents.filter((agent) => matches(agent.authBindingOverride)).map((agent) => agent.title),
+        ];
+    if (!references.length && !refs?.blocked) return false;
+    await api.overlays.confirm({
+      title: t("accountChoice.referenced"),
+      body: formatList(references, locale),
+      ok: t("common.close"),
     });
     return true;
   };
-  const scopeRevision = (
-    executor: string,
-    scope: { kind: "project"; projectId: string } | { kind: "workspace"; workspaceId: string },
-  ) =>
-    bindings.find(
-      (binding) =>
-        binding.executor === executor &&
-        (scope.kind === "project"
-          ? binding.scope.kind === "project" && binding.scope.projectId === scope.projectId
-          : binding.scope.kind === "workspace" && binding.scope.workspaceId === scope.workspaceId),
-    )?.updatedAt ?? null;
-  const toggleCredentialAgentBinding = async (cred: HostCredential, exec: ExecutorInfo, isBound: boolean) => {
-    if (!targetClient.bindings) return;
-    const execRaw = rawExecId(exec.id);
-    const busyKey = `${cred.id}:${execRaw}`;
-    if (bindingBusyKey) return;
+  const defaults = bindingActions({
+    api,
+    targetClient,
+    executors,
+    bindings,
+    profiles,
+    credentials,
+    pools: accountPools,
+    projects,
+    // Existing archived scopes still need an identifiable removal confirmation.
+    workspaces: hostState.workspaces ?? [],
+  });
+  const changeBinding = async (busyKey: string, ...args: Parameters<typeof defaults.change>) => {
+    if (!canAuth || !connected || bindingBusyKey) return;
     setBindingBusyKey(busyKey);
     try {
-      const existing = defaultBindingByExec.get(execRaw);
-      const hasExtraOverrides = Boolean(existing?.customBinary || Object.keys(existing?.envOverrides ?? {}).length > 0);
-      if (isBound) {
-        if (existing) {
-          if (hasExtraOverrides) {
-            await targetClient.bindings.upsert({
-              executor: execRaw,
-              expectedRevision: existing.updatedAt,
-              scope: { kind: "executor_default" },
-              target: { kind: "native_default" },
-              envOverrides: existing.envOverrides,
-              customBinary: existing.customBinary,
-            });
-          } else {
-            await targetClient.bindings.remove(existing.id, existing.updatedAt);
-          }
-        }
-        api.overlays.toast(t("accounts.vaultAssignSavedOff", { agent: exec.name }), { kind: "ok" });
-      } else {
-        await targetClient.bindings.upsert({
-          executor: execRaw,
-          expectedRevision: existing?.updatedAt ?? null,
-          scope: { kind: "executor_default" },
-          target: { kind: "host_credential", credentialId: cred.id },
-          ...(existing?.envOverrides ? { envOverrides: existing.envOverrides } : {}),
-          ...(existing?.customBinary !== undefined ? { customBinary: existing.customBinary } : {}),
-        });
-        api.overlays.toast(t("accounts.vaultAssignSavedOn", { label: cred.label, agent: exec.name }), { kind: "ok" });
-      }
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      await defaults.change(...args);
     } finally {
       setBindingBusyKey(null);
     }
   };
-
-  const toggleDefaultProfile = async (profile: AgentProfile, isDefault: boolean) => {
-    if (!targetClient.bindings) return;
-    try {
-      const existing = bindings.find((b) => b.executor === profile.executor && b.scope.kind === "executor_default");
-      if (
-        !(await api.overlays.confirm({
-          title: profile.name,
-          body: t("accountChoice.impact", { scope: t("accounts.scopeDefault"), executor: profile.executor }),
-          ok: t(isDefault ? "accountChoice.inherit" : "accounts.profileBindDefault"),
-        }))
-      )
-        return;
-      const hasExtraOverrides = Boolean(existing?.customBinary || Object.keys(existing?.envOverrides ?? {}).length > 0);
-      if (isDefault) {
-        if (existing) {
-          if (hasExtraOverrides) {
-            await targetClient.bindings.upsert({
-              executor: profile.executor,
-              expectedRevision: existing.updatedAt,
-              scope: { kind: "executor_default" },
-              target: { kind: "native_default" },
-              envOverrides: existing.envOverrides,
-              customBinary: existing.customBinary,
-            });
-          } else {
-            await targetClient.bindings.remove(existing.id, existing.updatedAt);
-          }
-        }
-      } else {
-        await targetClient.bindings.upsert({
-          executor: profile.executor,
-          expectedRevision: existing?.updatedAt ?? null,
-          scope: { kind: "executor_default" },
-          target: { kind: "isolated_profile", profileId: profile.id },
-          ...(existing?.envOverrides ? { envOverrides: existing.envOverrides } : {}),
-          ...(existing?.customBinary !== undefined ? { customBinary: existing.customBinary } : {}),
-        });
-      }
-      api.overlays.toast(t("set.saved"), { kind: "ok" });
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    }
-  };
-
+  const toggleCredentialAgentBinding = (cred: HostCredential, exec: ExecutorInfo, isBound: boolean) =>
+    changeBinding(
+      `${cred.id}:${rawExecId(exec.id)}`,
+      rawExecId(exec.id),
+      { kind: "executor_default" },
+      isBound ? null : { kind: "host_credential", credentialId: cred.id },
+    );
   const removeProfile = async (profile: AgentProfile) => {
-    if (!targetClient.profiles) return;
-    if (showReferences("isolated_profile", profile.id)) return;
+    if (!targetProfilesClient || latestProfiles.current !== targetProfilesClient) return;
+    try {
+      if (await showProfileReferences(profile.id)) return;
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+      return;
+    }
     const ok = await api.overlays.confirm({
       title: `${t("common.delete")} ${profile.name}`,
       body: profile.mode === "external" ? t("accounts.profileExternalDeleteSafe") : profile.directory,
       ok: t("common.delete"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || latestProfiles.current !== targetProfilesClient) return;
     try {
-      await targetClient.profiles.remove(profile.id);
+      await targetProfilesClient.remove(profile.id);
       api.overlays.toast(t("common.delete"), { kind: "ok" });
     } catch (err) {
       api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
     }
   };
 
-  const addScopedCredentialBinding = async (
-    cred: HostCredential,
-    exec: ExecutorInfo,
-    scope:
-      | { kind: "project"; projectId: string; label: string }
-      | { kind: "workspace"; workspaceId: string; label: string },
-  ) => {
-    if (!targetClient.bindings || bindingBusyKey) return;
-    const execRaw = rawExecId(exec.id);
-    const busyKey = `${cred.id}:scope:${scope.kind}:${scope.kind === "project" ? scope.projectId : scope.workspaceId}`;
-    if (
-      !(await api.overlays.confirm({
-        title: cred.label,
-        body: t("accountChoice.impact", { scope: scope.label, executor: exec.name }),
-        ok: t("common.save"),
-      }))
-    )
+  type LabeledScope =
+    { kind: "project"; projectId: string; label: string } | { kind: "workspace"; workspaceId: string; label: string };
+  const addScopedCredentialBinding = (cred: HostCredential, exec: ExecutorInfo, scope: LabeledScope) =>
+    changeBinding(cred.id, rawExecId(exec.id), scope, { kind: "host_credential", credentialId: cred.id });
+  const removeScopedBinding = (bindingId: string) => {
+    const before = bindings.find((item) => item.id === bindingId);
+    if (before) return changeBinding(bindingId, before.executor, before.scope, null);
+  };
+
+  const signInExecutor = (exec: ExecutorInfo, destination: ReturnType<typeof executorSignIn>) => {
+    if (destination.kind !== "signIn" && destination.kind !== "probe") return;
+    if (destination.profile) {
+      signInProfile(exec, destination.profile);
       return;
-    setBindingBusyKey(busyKey);
-    try {
-      await targetClient.bindings.upsert({
-        executor: execRaw,
-        expectedRevision: scopeRevision(execRaw, scope),
-        scope:
-          scope.kind === "project"
-            ? { kind: "project", projectId: scope.projectId }
-            : { kind: "workspace", workspaceId: scope.workspaceId },
-        target: { kind: "host_credential", credentialId: cred.id },
-      });
-      api.overlays.toast(t("accounts.scopeBindingSaved", { scope: scope.label, agent: exec.name }), { kind: "ok" });
-    } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-    } finally {
-      setBindingBusyKey(null);
     }
-  };
-
-  const addScopedProfileBinding = async (
-    profile: AgentProfile,
-    scope:
-      | { kind: "project"; projectId: string; label: string }
-      | { kind: "workspace"; workspaceId: string; label: string },
-  ) => {
-    if (!targetClient.bindings || bindingBusyKey) return;
-    const busyKey = `${profile.id}:scope:${scope.kind}:${scope.kind === "project" ? scope.projectId : scope.workspaceId}`;
-    if (
-      !(await api.overlays.confirm({
-        title: profile.name,
-        body: t("accountChoice.impact", { scope: scope.label, executor: profile.executor }),
-        ok: t("common.save"),
-      }))
-    )
-      return;
-    setBindingBusyKey(busyKey);
-    try {
-      await targetClient.bindings.upsert({
-        executor: profile.executor,
-        expectedRevision: scopeRevision(profile.executor, scope),
-        scope:
-          scope.kind === "project"
-            ? { kind: "project", projectId: scope.projectId }
-            : { kind: "workspace", workspaceId: scope.workspaceId },
-        target: { kind: "isolated_profile", profileId: profile.id },
-      });
-      api.overlays.toast(t("accounts.profileScopeAdded", { scope: scope.label, name: profile.name }), { kind: "ok" });
-    } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-    } finally {
-      setBindingBusyKey(null);
-    }
-  };
-
-  const removeScopedBinding = async (bindingId: string) => {
-    if (!targetClient.bindings || bindingBusyKey) return;
-    setBindingBusyKey(`rm:${bindingId}`);
-    try {
-      const before = bindings.find((item) => item.id === bindingId);
-      if (
-        !before ||
-        !(await api.overlays.confirm({
-          title: t("accountChoice.inherit"),
-          body: t("accountChoice.impact", {
-            scope: t(before.scope.kind === "project" ? "accounts.scopeProject" : "accounts.scopeWorkspace"),
-            executor: before.executor,
-          }),
-          ok: t("accountChoice.inherit"),
-        }))
-      )
-        return;
-      await targetClient.bindings.remove(bindingId, before.updatedAt);
-      api.overlays.toast(t("common.delete"), { kind: "ok" });
-    } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-    } finally {
-      setBindingBusyKey(null);
-    }
-  };
-
-  const confirmAndLogoutExecutor = async (
-    exec: ExecutorInfo,
-    rawId: string,
-    provider?: string | null,
-    accountId?: string | null,
-  ) => {
-    if (!targetClient.agentAuth || authActionBusy) return;
-    const magpie = exec.auth?.accounts.some(
-      (a) => a.id === accountId && a.source === "host_vault" && a.provider === "magpie",
-    );
-    const ok = await api.overlays.confirm({
-      title: magpie ? t("auth.disconnectMagpie") : t("accounts.logoutConfirmTitle", { name: exec.name }),
-      body: magpie
-        ? t("auth.disconnectMagpieNote")
-        : provider
-          ? t("accounts.logoutProviderConfirmBody", { name: exec.name, provider })
-          : t("accounts.logoutConfirmBody"),
-      ok: magpie ? t("host.disconnect") : t("accounts.logout"),
-      danger: true,
+    if (!requireTargetedLogin(exec)) return;
+    openAuthWizard(api, {
+      executor: exec,
+      hostKey: effectiveKey,
+      remoteHost: !local,
+      settingsLogin: reviewSignIn(defaultBindingByExec.get(rawExecId(exec.id)), undefined, exec),
+      onSuccess: () => void quotas.refresh(),
     });
-    if (!ok) return;
-    setAuthActionBusy(rawId);
+  };
+
+  const changeLogin = async (
+    exec: ExecutorInfo,
+    account: AccountSummary,
+    switchTo?: AccountSummary,
+    explicitProfile?: AgentProfile,
+  ) => {
+    const auth = targetClient.agentAuth;
+    if (!auth || !canAuth || !connected || authActionBusy || !requireTargetedLogin(exec)) return;
+    const rawId = rawExecId(exec.id);
+    const active = explicitProfile?.lastAccountSummary ?? uniqueActiveAccount(exec.auth);
+    const location =
+      active && displayedLogin(active, defaultBindingByExec.get(rawId), profiles, credentials, explicitProfile);
+    if (!location || !active || !account.stableIdentity || (switchTo && !switchTo.stableIdentity)) {
+      api.overlays.toast(t("accounts.profileAction.pending"), { kind: "info" });
+      return;
+    }
+    await changeReviewedLogin({
+      api,
+      targetClient,
+      exec,
+      rawId,
+      location,
+      active,
+      account,
+      switchTo,
+      hostName: activeSource?.alias || activeSource?.name || hostState.host?.name || effectiveKey,
+      setBusy: setAuthActionBusy,
+      sharedDefault: () => {
+        const id = chatWorkspace();
+        const state = api.host.directory?.hostState?.(effectiveKey) ?? (local ? api.host.getState() : null);
+        const workspace = id && state?.workspaces.find((ws) => ws.id === unscopeIdentifier(id));
+        if (!state || !workspace) return null;
+        const rule = effectiveAccountBinding(state.executorBindings ?? [], rawId, workspace.id, workspace.projectId);
+        return rule && rule.target.kind !== "native_default"
+          ? choiceLabel(
+              t,
+              rule.target,
+              exec,
+              state.agentProfiles ?? [],
+              state.vaultCredentials ?? [],
+              state.accountPools ?? [],
+            )
+          : null;
+      },
+      onSuccess: () => void quotas.refresh(),
+      onCheck: async (profile) => {
+        if (profile) await probeProfile(profile);
+        else if (api.host.directory?.refreshExecutor) await api.host.directory.refreshExecutor(effectiveKey, rawId);
+        else await api.host.refreshExecutorModels?.(exec.id);
+      },
+    });
+  };
+
+  const undoImport = async (profile: AgentProfile) => {
+    if (!requireTargetedLogin(executors.find((item) => rawExecId(item.id) === profile.executor))) return;
+    const operation = profile.importRecovery;
+    if (!targetClient.profiles || !operation?.canRollback || probingProfileId || !connected) return;
+    if (
+      !(await api.overlays.confirm({
+        title: t("accounts.profileAction.undo"),
+        body: t("accounts.profileAction.undoBody", { profile: profile.name }),
+        ok: t("accounts.profileAction.undo"),
+        danger: true,
+      }))
+    )
+      return;
+    setProbingProfileId(profile.id);
     try {
-      await targetClient.agentAuth.logout(rawId, provider ?? null, accountId ?? null);
-      api.overlays.toast(magpie ? t("auth.magpieDisconnected") : t("accounts.logoutOk", { name: exec.name }), {
-        kind: "ok",
-      });
-    } catch (err) {
-      api.overlays.toast(t("accounts.logoutFailed", { error: formatUserError(err, t) }), { kind: "err" });
+      const restored = await targetClient.profiles.update(profile.id, { rollbackImport: operation.id });
+      if (restored.importRecovery || restored.configRevision === profile.configRevision)
+        throw new Error(t("accounts.profileAction.unknown"));
+      api.overlays.toast(t("set.saved"), { kind: "ok" });
+      void quotas.refresh();
+    } catch (error) {
+      api.overlays.toast(formatUserError(error, t), { kind: "err" });
     } finally {
-      setAuthActionBusy(null);
+      setProbingProfileId(null);
     }
   };
 
-  const vaultSectionNode = (
-    <SetSection
-      key="vault"
-      setting="accounts.vaultSection"
-      title={t("accounts.vaultSection")}
-      actions={
-        <div className="acct-sec-acts">
-          {secLevel ? (
-            <span className={`acct-sec-badge${secLevel === "file_protected" ? " is-warn" : ""}`}>
-              <Icon name="shield" cls="xs" />
-              {t(`accounts.vaultLevel.${secLevel}`)}
-            </span>
-          ) : null}
-          {canAuth && targetClient.vault ? (
-            <button type="button" className="btn xs primary" onClick={() => openAddCredentialWizard()}>
-              <Icon name="plus" cls="xs" />
-              {t("accounts.vaultAdd")}
-            </button>
-          ) : null}
-        </div>
-      }
-    >
-      {credentials.length > 0 ? (
-        credentials.map((cred) => {
-          const normUrl = normalizeBaseUrl(cred.baseUrl);
-          const matchedSvc = normUrl ? localServiceByUrl.get(normUrl) : undefined;
-          const isLocalCred = isLocalServiceCred(cred);
-          const isModelCred = cred.kind === "api_key" || cred.kind === "custom_gateway";
-          const models = isModelCred ? modelsForCredential(cred, matchedSvc, verifiedModelsById[cred.id]) : [];
+  const renderVault = (sections: AccountSections) => {
+    const visibleCredentials = sections.filtered
+      ? credentials.filter((item) => sections.credentials.has(item.id))
+      : credentials;
+    if (sections.filtered && !visibleCredentials.length) return null;
+    return (
+      <SetSection
+        key="vault"
+        setting="accounts.vaultSection"
+        title={t("accounts.vaultSection")}
+        actions={
+          <div className="acct-sec-acts">
+            {secLevel ? (
+              <span className={`acct-sec-badge${secLevel === "file_protected" ? " is-warn" : ""}`}>
+                <Icon name="shield" cls="xs" />
+                {t(`accounts.vaultLevel.${secLevel}`)}
+              </span>
+            ) : null}
+            {canAuth && !vaultBlocked && targetClient.vault ? (
+              <button type="button" className="btn xs primary" onClick={() => openAddCredentialWizard()}>
+                <Icon name="plus" cls="xs" />
+                {t("accounts.vaultAdd")}
+              </button>
+            ) : null}
+          </div>
+        }
+      >
+        {visibleCredentials.length > 0 ? (
+          visibleCredentials.map((cred) => {
+            const controls = sections.credentials.get(cred.id);
+            const normUrl = normalizeBaseUrl(cred.baseUrl);
+            const matchedSvc = normUrl ? localServiceByUrl.get(normUrl) : undefined;
+            const isLocalCred = isLocalServiceCred(cred);
+            const isModelCred = cred.kind === "api_key" || cred.kind === "custom_gateway";
+            const models = isModelCred ? modelsForCredential(cred, matchedSvc, verifiedModelsById[cred.id]) : [];
 
-          const boundExternalExecs = installedExternal.filter((e) => {
-            const b = defaultBindingByExec.get(rawExecId(e.id));
-            return b?.target.kind === "host_credential" && b.target.credentialId === cred.id;
-          });
-          const compatibleExternalExecs = isModelCred
-            ? installedExternal.filter((e) => {
-                const raw = rawExecId(e.id);
-                const b = defaultBindingByExec.get(raw);
-                const alreadyBound = b?.target.kind === "host_credential" && b.target.credentialId === cred.id;
-                return alreadyBound || isExecutorCompatibleWithCredential(raw, cred);
-              })
-            : [];
-          const otherRefs = cred.usedBy.filter((u) => u.kind !== "builtin_engine" && u.kind !== "executor");
-
-          const modelsDrawerOpen = openDrawer?.credId === cred.id && openDrawer.kind === "models";
-          const assignDrawerOpen = openDrawer?.credId === cred.id && openDrawer.kind === "assign";
-          const isHighlighted = highlightedCredId === cred.id;
-
-          // Honest combined status badge (live loopback health + vault verify status).
-          let statusLabel: string;
-          let statusCls = "";
-          let showLiveDot = false;
-          if (cred.verifyStatus === "invalid" || (matchedSvc?.requiresAuth && cred.verifyStatus !== "ok")) {
-            statusLabel = matchedSvc?.requiresAuth ? t("accounts.localServicesNeedsKey") : t("accounts.vaultInvalid");
-            statusCls = "err";
-          } else if (matchedSvc?.healthy) {
-            statusLabel = t("accounts.vaultRunningConnected");
-            statusCls = "ok";
-            showLiveDot = true;
-          } else if (cred.verifyStatus === "ok") {
-            statusLabel = t("accounts.vaultVerified");
-            statusCls = "ok";
-          } else if (isLocalCred && vaultStatus && !matchedSvc) {
-            statusLabel = t("accounts.vaultLocalStopped");
-          } else {
-            statusLabel = t("accounts.vaultUnverified");
-          }
-
-          const iconTone = statusCls === "ok" ? " is-ok" : statusCls === "err" ? " is-err" : "";
-
-          const openMoreMenu = (anchor: HTMLElement) => {
-            const items: MenuItem[] = [
-              {
-                label: t("accounts.vaultEdit"),
-                icon: "edit",
-                run: () => openEditCredentialDialog(cred),
-              },
-            ];
-            const credBaseUrl = cred.baseUrl;
-            if (credBaseUrl) {
-              items.push({
-                label: t("accounts.vaultCopyBaseUrl"),
-                icon: "copy",
-                run: async () => {
-                  await writeClipboardText(credBaseUrl);
-                  api.overlays.toast(t("accounts.vaultCopiedBaseUrl"), { kind: "ok" });
-                },
-              });
-            }
-            const provLinks = getProviderLinks(cred.provider);
-            const provName = getProviderCatalogEntry(cred.provider)?.name ?? cred.provider;
-            if (provLinks.apiKeyUrl) {
-              const url = provLinks.apiKeyUrl;
-              items.push({
-                label: t("accounts.getApiKeyLink", { name: provName }),
-                icon: "externalLink",
-                run: () => openExternalUrl(url, api.platform),
-              });
-            }
-            if (provLinks.billingUrl) {
-              const url = provLinks.billingUrl;
-              items.push({
-                label: t("accounts.openBillingLink"),
-                icon: "externalLink",
-                run: () => openExternalUrl(url, api.platform),
-              });
-            }
-            items.push({ sep: true });
-            items.push({
-              label: t("common.delete"),
-              icon: "trash",
-              danger: true,
-              run: () => void removeCred(cred),
+            const boundExternalExecs = installedExternal.filter((e) => {
+              const b = defaultBindingByExec.get(rawExecId(e.id));
+              return b?.target.kind === "host_credential" && b.target.credentialId === cred.id;
             });
-            api.overlays.menu(anchor, items, { align: "end" });
-          };
+            const compatibleExternalExecs = isModelCred
+              ? installedExternal.filter((e) => {
+                  const raw = rawExecId(e.id);
+                  const b = defaultBindingByExec.get(raw);
+                  const alreadyBound = b?.target.kind === "host_credential" && b.target.credentialId === cred.id;
+                  return alreadyBound || isExecutorCompatibleWithCredential(raw, cred);
+                })
+              : [];
+            const otherRefs = cred.usedBy.filter(
+              (u) => (u.kind !== "builtin_engine" || u.dependency) && u.kind !== "executor",
+            );
 
-          return (
-            <div
-              className={`acct-cred-item${isHighlighted ? " is-highlighted" : ""}`}
-              key={cred.id}
-              data-od-id={`vault.${cred.id}`}
-            >
-              <div className="set-row acct-cred-row">
-                <span className={`acct-cred-ico is-brand${iconTone}`} aria-hidden="true">
-                  <ProviderLogo provider={cred.provider} kind={cred.kind} />
-                </span>
-                <div className="rt">
-                  <div className="rt-title">
-                    <b>{cred.label}</b>
-                    <span className={`set-status${statusCls ? ` ${statusCls}` : ""}`}>
-                      {showLiveDot ? <i className="acct-live-dot" aria-hidden="true" /> : null}
-                      {statusLabel}
-                    </span>
-                  </div>
-                  <span className="set-sub acct-cred-sub">
-                    {isLocalCred && cred.baseUrl ? (
-                      <>
-                        <span className="mono">{cred.baseUrl}</span>
-                        <span> · {localServiceKindLabel(t, matchedSvc?.kind ?? cred.provider)}</span>
-                      </>
-                    ) : (
-                      <span className="mono">
-                        {cred.provider} · {cred.hint}
-                        {cred.baseUrl ? ` · ${cred.baseUrl}` : ""}
-                      </span>
-                    )}
-                  </span>
-                  {cred.verifyStatus === "invalid" && cred.lastVerifyError ? (
-                    <span className="set-sub acct-cred-err">{cred.lastVerifyError}</span>
-                  ) : null}
+            const modelsDrawerOpen = openDrawer?.credId === cred.id && openDrawer.kind === "models";
+            const assignDrawerOpen = openDrawer?.credId === cred.id && openDrawer.kind === "assign";
+            const isHighlighted = highlightedCredId === cred.id;
 
-                  {(isModelCred &&
-                    (models.length > 0 || (canAuth && targetClient.bindings && installedExternal.length > 0))) ||
-                  otherRefs.length > 0 ? (
-                    <div className="acct-usage-row">
-                      {isModelCred && models.length > 0 ? (
-                        <button
-                          type="button"
-                          className={`acct-chip is-active${modelsDrawerOpen ? " is-open" : ""}`}
-                          aria-expanded={modelsDrawerOpen}
-                          onClick={() => {
-                            setOpenDrawer((cur) =>
-                              cur?.credId === cred.id && cur.kind === "models"
-                                ? null
-                                : { credId: cred.id, kind: "models" },
-                            );
-                          }}
-                        >
-                          <span className="num">{t("accounts.localServicesModelsCount", { n: models.length })}</span>
-                          <Icon name={modelsDrawerOpen ? "down" : "chev"} cls="xs" />
-                        </button>
-                      ) : null}
-
-                      {isModelCred && canAuth && targetClient.bindings && installedExternal.length > 0 ? (
-                        <button
-                          type="button"
-                          className={`acct-chip${boundExternalExecs.length > 0 ? " is-bound" : ""}${assignDrawerOpen ? " is-open" : ""}`}
-                          aria-expanded={assignDrawerOpen}
-                          onClick={() =>
-                            setOpenDrawer((cur) =>
-                              cur?.credId === cred.id && cur.kind === "assign"
-                                ? null
-                                : { credId: cred.id, kind: "assign" },
-                            )
-                          }
-                        >
-                          <span>
-                            {boundExternalExecs.length > 0
-                              ? t("accounts.vaultAssignedAgents", {
-                                  items: formatList(
-                                    boundExternalExecs.map((e) => e.name),
-                                    locale,
-                                  ),
-                                })
-                              : t("accounts.vaultAssignAgents")}
-                          </span>
-                          <Icon name={assignDrawerOpen ? "down" : "chev"} cls="xs" />
-                        </button>
-                      ) : null}
-
-                      {otherRefs.map((ref) => (
-                        <span className="ag-prov-badge" key={`${ref.kind}:${ref.id}`}>
-                          {formatUsageRefLabel(ref, t, executors)}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-
-                <div className="ctl acct-cred-ctl">
-                  {canAuth && targetClient.vault ? (
-                    <>
-                      <button
-                        type="button"
-                        className="btn xs"
-                        disabled={verifyingId === cred.id}
-                        onClick={() => void verifyCred(cred)}
-                      >
-                        {verifyingId === cred.id ? t("accounts.vaultTesting") : t("accounts.vaultTest")}
-                      </button>
-                      <button
-                        type="button"
-                        className="ibtn xs acct-more-btn"
-                        aria-label={t("accounts.vaultMoreActions")}
-                        aria-haspopup="menu"
-                        onClick={(ev) => openMoreMenu(ev.currentTarget)}
-                      >
-                        <Icon name="more" cls="sm" />
-                      </button>
-                    </>
-                  ) : null}
-                </div>
-              </div>
-
-              {modelsDrawerOpen && models.length > 0 ? (
-                <div className="acct-drawer">
-                  <div className="acct-drawer-head">
-                    <span>{t("accounts.vaultModelsDrawerTitle")}</span>
-                  </div>
-                  <div className="acct-model-grid">
-                    {models.slice(0, MAX_INLINE_MODELS).map((m) => (
-                      <button
-                        type="button"
-                        key={m.id}
-                        className="acct-model-chip"
-                        onClick={() => {
-                          void writeClipboardText(m.display).then(() => {
-                            api.overlays.toast(t("set.copied"), { kind: "ok" });
-                          });
-                        }}
-                      >
-                        <span className="mono">{m.display}</span>
-                        <Icon name="copy" cls="xs" />
-                      </button>
-                    ))}
-                  </div>
-                  {models.length > MAX_INLINE_MODELS ? (
-                    <small className="acct-drawer-foot num">
-                      {t("accounts.vaultModelsMore", { total: models.length })}
-                    </small>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {assignDrawerOpen ? (
-                <div className="acct-drawer">
-                  <div className="acct-drawer-head">
-                    <span>{t("accounts.vaultAssignDrawerTitle")}</span>
-                  </div>
-                  {compatibleExternalExecs.length > 0 ? (
-                    <div className="acct-bind-list">
-                      {compatibleExternalExecs.map((exec) => {
-                        const raw = rawExecId(exec.id);
-                        const existing = defaultBindingByExec.get(raw);
-                        const existingTarget = existing?.target;
-                        const isBoundToThis =
-                          existingTarget?.kind === "host_credential" && existingTarget.credentialId === cred.id;
-                        const otherBoundLabel =
-                          !isBoundToThis && existingTarget?.kind === "host_credential"
-                            ? (credentialById.get(existingTarget.credentialId)?.label ?? null)
-                            : !isBoundToThis && existingTarget?.kind === "isolated_profile"
-                              ? (profiles.find((p) => p.id === existingTarget.profileId)?.name ?? null)
-                              : null;
-                        const busy = bindingBusyKey === `${cred.id}:${raw}`;
-                        const subText = isBoundToThis
-                          ? t("accounts.vaultAssignStatusBoundThis")
-                          : otherBoundLabel
-                            ? t("accounts.vaultAssignStatusBoundOther", { label: otherBoundLabel })
-                            : exec.readiness.status === "needs-login"
-                              ? t("set.agents.needsLogin")
-                              : t("accounts.vaultAssignStatusNative");
-                        return (
-                          <div className="acct-bind-row" key={exec.id}>
-                            <span className="set-logo" style={{ width: 22, height: 22 }}>
-                              <ExecLogo executor={exec.id} />
-                            </span>
-                            <div className="acct-bind-copy">
-                              <b>{exec.name}</b>
-                              <small
-                                className={exec.readiness.status === "needs-login" && !isBoundToThis ? "is-att" : ""}
-                              >
-                                {subText} ·{" "}
-                                {t("accountChoice.impact", { scope: t("accounts.scopeDefault"), executor: exec.name })}
-                              </small>
-                            </div>
-                            <button
-                              type="button"
-                              role="switch"
-                              className="switch"
-                              aria-checked={isBoundToThis}
-                              aria-label={`${cred.label} · ${exec.name}`}
-                              disabled={!exec.accountRoutingVersion || busy || bindingBusyKey !== null}
-                              onClick={() => void toggleCredentialAgentBinding(cred, exec, isBoundToThis)}
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <small className="acct-drawer-foot">{t("accounts.vaultAssignEmpty")}</small>
-                  )}
-
-                  {compatibleExternalExecs.length > 0 && (projects.length > 0 || workspaces.length > 0) ? (
-                    <div className="acct-scope-block">
-                      <div className="acct-scope-head">
-                        <span className="acct-drawer-head">{t("accounts.scopeBindingsTitle")}</span>
-                        <button
-                          type="button"
-                          className="btn xs"
-                          disabled={bindingBusyKey !== null}
-                          onClick={(ev) => {
-                            const items: MenuItem[] = [];
-                            for (const exec of compatibleExternalExecs) {
-                              for (const proj of projects.slice(0, 8)) {
-                                items.push({
-                                  label: `${exec.name} · ${proj.name}`,
-                                  sub: t("accounts.scopeProject"),
-                                  icon: "folder",
-                                  run: () =>
-                                    void addScopedCredentialBinding(cred, exec, {
-                                      kind: "project",
-                                      projectId: proj.id,
-                                      label: proj.name,
-                                    }),
-                                });
-                              }
-                              for (const ws of workspaces.slice(0, 8)) {
-                                items.push({
-                                  label: `${exec.name} · ${ws.name}`,
-                                  sub: t("accounts.scopeWorkspace"),
-                                  icon: "branch",
-                                  run: () =>
-                                    void addScopedCredentialBinding(cred, exec, {
-                                      kind: "workspace",
-                                      workspaceId: ws.id,
-                                      label: ws.name,
-                                    }),
-                                });
-                              }
-                            }
-                            if (items.length > 0) {
-                              api.overlays.menu(ev.currentTarget, items.slice(0, 20), { align: "end" });
-                            }
-                          }}
-                        >
-                          <Icon name="plus" cls="xs" />
-                          {t("accounts.scopeBindingAdd")}
-                        </button>
-                      </div>
-                      {(() => {
-                        const scopedBindings = bindings.filter(
-                          (b) =>
-                            b.scope.kind !== "executor_default" &&
-                            b.target.kind === "host_credential" &&
-                            b.target.credentialId === cred.id,
-                        );
-                        if (scopedBindings.length === 0) return null;
-                        return (
-                          <div className="acct-scope-chips">
-                            {scopedBindings.map((b) => {
-                              const execName =
-                                executors.find((e) => rawExecId(e.id) === b.executor)?.name ?? b.executor;
-                              const scope = b.scope;
-                              const scopeName =
-                                scope.kind === "project"
-                                  ? (projects.find((p) => p.id === scope.projectId)?.name ?? scope.projectId)
-                                  : scope.kind === "workspace"
-                                    ? (workspaces.find((w) => w.id === scope.workspaceId)?.name ?? scope.workspaceId)
-                                    : "";
-                              return (
-                                <span className="acct-scope-pill" key={b.id}>
-                                  <span>
-                                    {execName} · {scopeName}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    aria-label={t("accounts.scopeBindingRemove")}
-                                    onClick={() => void removeScopedBinding(b.id)}
-                                  >
-                                    <Icon name="x" cls="xs" />
-                                  </button>
-                                </span>
-                              );
-                            })}
-                          </div>
-                        );
-                      })()}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          );
-        })
-      ) : (
-        <div className="set-row">
-          <div className="rt">
-            <span className="set-sub">{t("accounts.vaultEmpty")}</span>
-          </div>
-        </div>
-      )}
-    </SetSection>
-  );
-
-  const nativeSectionNode = (
-    <SetSection
-      key="native"
-      setting="accounts.nativeSection"
-      title={t("accounts.nativeSection")}
-      actions={
-        onNavigateAgents ? (
-          <button type="button" className="btn xs ghost" onClick={onNavigateAgents}>
-            {t("set.providers.openAgents")}
-            <Icon name="arrowR" cls="xs" />
-          </button>
-        ) : undefined
-      }
-    >
-      {installedExternal.length > 0 ? (
-        installedExternal.map((e) => {
-          const rawId = rawExecId(e.id);
-          const activeAcct = e.auth?.accounts.find((a) => a.isActive) ?? e.auth?.accounts[0];
-          const accounts = e.auth?.accounts ?? [];
-          const magpie = activeAcct?.source === "host_vault" && activeAcct.provider === "magpie";
-          const execBinding = defaultBindingByExec.get(rawId);
-          const boundCred =
-            execBinding?.target.kind === "host_credential"
-              ? (credentialById.get(execBinding.target.credentialId) ?? null)
-              : null;
-          const nativeGatewayHost = (() => {
-            if (boundCred) return null;
-            const rawUrl = activeAcct?.endpoint || null;
-            if (rawUrl) {
-              try {
-                return new URL(rawUrl).host || rawUrl;
-              } catch {
-                return rawUrl.replace(/^https?:\/\//i, "").split("/")[0] || rawUrl;
-              }
+            // Honest combined status badge (live loopback health + vault verify status).
+            let statusLabel: string;
+            let statusCls = "";
+            let showLiveDot = false;
+            if (cred.verifyStatus === "invalid" || (matchedSvc?.requiresAuth && cred.verifyStatus !== "ok")) {
+              statusLabel = matchedSvc?.requiresAuth ? t("accounts.localServicesNeedsKey") : t("accounts.vaultInvalid");
+              statusCls = "err";
+            } else if (matchedSvc?.healthy) {
+              statusLabel = t("accounts.vaultRunningConnected");
+              statusCls = "ok";
+              showLiveDot = true;
+            } else if (cred.verifyStatus === "ok") {
+              statusLabel = t("accounts.vaultVerified");
+              statusCls = "ok";
+            } else if (isLocalCred && vaultStatus && !matchedSvc) {
+              statusLabel = t("accounts.vaultLocalStopped");
+            } else {
+              statusLabel = t("accounts.vaultUnverified");
             }
-            return e.environment?.detectedGateway ?? null;
-          })();
-          return (
-            <div className="set-row" key={e.id}>
-              <span className="set-logo" style={{ width: 28, height: 28 }}>
-                <ExecLogo executor={e.id} />
-              </span>
-              <div className="rt">
-                <div className="rt-title">
-                  <b>{e.name}</b>
-                  <span
-                    className={`set-status ${e.readiness.status === "ready" || e.readiness.status === "partial" ? "ok" : e.readiness.status === "needs-login" ? "att" : ""}`}
-                  >
-                    {e.readiness.status === "ready"
-                      ? t("set.agents.ready")
-                      : e.readiness.status === "needs-login"
-                        ? t("set.agents.needsLogin")
-                        : e.readiness.status}
-                  </span>
-                  {boundCred ? (
-                    <span className="ag-prov-badge is-native">
-                      {t("accounts.nativeBoundBadge", { label: boundCred.label })}
-                    </span>
-                  ) : nativeGatewayHost ? (
-                    <span className="ag-prov-badge is-native">
-                      {t("accounts.nativeGatewayBadge", { host: nativeGatewayHost })}
-                    </span>
-                  ) : null}
-                </div>
-                <span className="set-sub">
-                  {activeAcct
-                    ? [
-                        activeAcct.email ?? activeAcct.displayName,
-                        activeAcct.provider,
-                        activeAcct.plan,
-                        activeAcct.orgOrWorkspace,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")
-                    : (e.readiness.message ?? e.protocol)}
-                </span>
-                {accounts.length > 1 ? (
-                  <div className="acct-provider-pills">
-                    {accounts.map((a) => (
-                      <span className={`ag-prov-badge${a.isActive ? " is-native" : ""}`} key={a.id}>
-                        {a.email ?? a.displayName ?? a.provider}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-              <div className="ctl">
-                {canAuth && accounts.length > 1 && e.auth?.canSwitchAccount && targetClient.agentAuth ? (
-                  <button
-                    type="button"
-                    className="btn xs"
-                    disabled={authActionBusy === rawId}
-                    onClick={(event) =>
-                      api.overlays.menu(
-                        event.currentTarget,
-                        [...accounts]
-                          .sort((a, b) => {
-                            const rank = (s: typeof a.status) =>
-                              s === "active" || s === "available"
-                                ? 2
-                                : s === "rate_limited"
-                                  ? 0
-                                  : s === "expired" || s === "invalid"
-                                    ? -1
-                                    : 1;
-                            const diff = rank(b.status) - rank(a.status);
-                            return diff !== 0 ? diff : Number(b.isActive) - Number(a.isActive);
-                          })
-                          .map((a) => {
-                            const status = accountStatus(a);
-                            const statusLabel =
-                              status === "rate_limited"
-                                ? t("accounts.statusRateLimited")
-                                : status === "expired"
-                                  ? t("accounts.statusExpired")
-                                  : null;
-                            return {
-                              label: a.email ?? a.displayName ?? a.id,
-                              sub: [t("accountChoice.shared"), statusLabel, a.plan, a.orgOrWorkspace]
-                                .filter(Boolean)
-                                .join(" · "),
-                              checked: a.isActive,
-                              disabled:
-                                a.isActive ||
-                                a.source !== "native_store" ||
-                                status === "expired" ||
-                                status === "invalid",
-                              run: async () => {
-                                setAuthActionBusy(rawId);
-                                try {
-                                  if (await switchSharedLogin(api, effectiveKey, e, rawId, a, chatWorkspace()))
-                                    void quotas.refresh();
-                                } finally {
-                                  setAuthActionBusy(null);
-                                }
-                              },
-                            };
-                          }),
-                        { align: "end" },
-                      )
-                    }
-                  >
-                    {t("accounts.switchAccount")}
-                  </button>
-                ) : null}
-                {canAuth ? (
-                  <button
-                    type="button"
-                    className={`btn xs${e.readiness.status === "needs-login" ? " primary" : ""}`}
-                    onClick={() =>
-                      openAuthWizard(api, {
-                        executor: e,
-                        hostKey: effectiveKey,
-                        remoteHost: !local,
-                      })
-                    }
-                  >
-                    {activeAcct ? t("accounts.relogin") : t("accounts.signIn")}
-                  </button>
-                ) : null}
-                {canAuth && activeAcct && e.auth?.canLogout && targetClient.agentAuth ? (
-                  <button
-                    type="button"
-                    className="btn xs ghost"
-                    disabled={authActionBusy === rawId}
-                    onClick={(event) => {
-                      if (e.auth?.topology === "multi-provider" && accounts.length > 1) {
-                        api.overlays.menu(
-                          event.currentTarget,
-                          accounts.map((a) => ({
-                            label: `${t("accounts.logout")} · ${a.displayName ?? a.provider}`,
-                            sub: a.provider,
-                            danger: true,
-                            run: () => void confirmAndLogoutExecutor(e, rawId, a.provider, a.id),
-                          })),
-                          { align: "end" },
-                        );
-                        return;
-                      }
-                      void confirmAndLogoutExecutor(
-                        e,
-                        rawId,
-                        magpie || e.auth?.topology === "multi-provider" ? activeAcct.provider : null,
-                        activeAcct.id,
-                      );
-                    }}
-                  >
-                    {magpie ? t("host.disconnect") : t("accounts.logout")}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          );
-        })
-      ) : (
-        <div className="set-row">
-          <div className="rt">
-            <span className="set-sub">{t("accounts.nativeEmpty")}</span>
-          </div>
-        </div>
-      )}
-    </SetSection>
-  );
 
-  const overviewQuotas = useMemo(() => {
-    const list = quotas.data ?? [];
-    if (!credentials.length) return list;
-    return list.filter(
-      (q) =>
-        q.source !== "host_vault" ||
-        q.windows.length > 0 ||
-        Boolean(q.balanceDisplay) ||
-        q.resetCreditsAvailable != null ||
-        q.status === "expired" ||
-        q.status === "error" ||
-        q.status === "rate_limited",
-    );
-  }, [quotas.data, credentials.length]);
+            const iconTone = statusCls === "ok" ? " is-ok" : statusCls === "err" ? " is-err" : "";
 
-  const showOverviewLoading = useDelayedPending(quotas.loading, 150);
-  const showOverviewSection =
-    !connected ||
-    Boolean(quotas.error) ||
-    overviewQuotas.length > 0 ||
-    showOverviewLoading ||
-    (retryingOverview && quotas.loading) ||
-    (credentials.length === 0 && !quotas.loading);
-
-  const advancedSections = (
-    <>
-      {/* 1. Native CLI sign-ins */}
-      {nativeSectionNode}
-
-      {/* 2. Pending-Only Local AI Services Discovery Banner (auto-hides once all discovered services are connected) */}
-      {pendingLocalServices.length > 0 ? (
-        <section className="acct-service-banner" aria-label={t("accounts.localServices")}>
-          <div className="ag-focus-head">
-            <span className="ag-focus-head-title">
-              <Icon name="sparkles" cls="sm" />
-              {t("accounts.localServices")}
-            </span>
-            <span className="acct-banner-hint">{t("accounts.localServicesHint")}</span>
-          </div>
-          {pendingLocalServices.map((svc) => {
-            const busy = adoptingId === svc.id;
-            return (
-              <div className="acct-service-row" key={svc.id}>
-                <span className="acct-cred-ico is-brand" aria-hidden="true">
-                  <ProviderLogo provider={svc.kind} kind="custom_gateway" />
-                </span>
-                <div className="acct-service-copy">
-                  <div className="acct-service-title">
-                    <b>{svc.name}</b>
-                    {svc.requiresAuth ? (
-                      <span className="set-status att">{t("accounts.localServicesNeedsKey")}</span>
-                    ) : (
-                      <span className="set-status ok num">
-                        <i className="acct-live-dot" aria-hidden="true" />
-                        {svc.models.length > 0
-                          ? `${t("accounts.localServicesRunning")} · ${t("accounts.localServicesModelsCount", { n: svc.models.length })}`
-                          : t("accounts.localServicesRunning")}
-                      </span>
-                    )}
-                  </div>
-                  <small>
-                    <span className="mono">{svc.baseUrl}</span>
-                    <span> · {localServiceKindLabel(t, svc.kind)}</span>
-                  </small>
-                </div>
-                <button
-                  type="button"
-                  className="btn xs primary"
-                  disabled={!canAuth || adoptingId !== null}
-                  onClick={() => void adoptLocalService(svc)}
-                >
-                  {busy
-                    ? t("accounts.localServicesAdopting")
-                    : svc.requiresAuth
-                      ? t("accounts.localServicesAdoptWithKey")
-                      : t("accounts.localServicesAdopt")}
-                </button>
-              </div>
-            );
-          })}
-        </section>
-      ) : null}
-
-      {/* 2b. Transient Just-Adopted Ready Banner (dismissible; absent on subsequent visits) */}
-      {justAdopted ? (
-        <section className="acct-ready-banner" aria-live="polite">
-          <div className="acct-service-row acct-ready-row">
-            <span className="acct-cred-ico is-ok" aria-hidden="true">
-              <Icon name="check" cls="sm" />
-            </span>
-            <div className="acct-service-copy">
-              <div className="acct-service-title">
-                <b>{t("accounts.localServicesReadyTitle", { name: justAdopted.name })}</b>
-                {justAdopted.modelCount > 0 ? (
-                  <span className="set-status ok num">
-                    {t("accounts.localServicesReadyModels", { n: justAdopted.modelCount })}
-                  </span>
-                ) : null}
-              </div>
-              <small className="acct-ready-sub">{t("accounts.localServicesReadySub")}</small>
-            </div>
-            <div className="acct-ready-acts">
-              <button type="button" className="btn xs" onClick={() => pulseCredential(justAdopted.credentialId, true)}>
-                {t("accounts.localServicesLocate")}
-              </button>
-              <button
-                type="button"
-                className="ibtn xs"
-                aria-label={t("accounts.localServicesDismiss")}
-                onClick={() => setJustAdopted(null)}
-              >
-                <Icon name="x" cls="xs" />
-              </button>
-            </div>
-          </div>
-        </section>
-      ) : null}
-
-      {/* 2c. Model Gateways & API Credentials */}
-      {vaultSectionNode}
-
-      {/* 3. Isolated Multi-Account Profiles, Auto-Discovery & Safe RT Import */}
-      {profiles.length > 0 || (canAuth && targetClient.profiles) ? (
-        <SetSection
-          setting="accounts.profilesSection"
-          title={t("accounts.profilesSection")}
-          tip={t("accounts.profilesSubtitle")}
-          actions={
-            canAuth && targetClient.profiles ? (
-              <div className="acct-prof-actions">
-                <button
-                  type="button"
-                  className="btn xs ghost"
-                  disabled={discoveringAccounts}
-                  onClick={() => void runAccountDiscovery({ openWizardOnResult: true })}
-                >
-                  <Icon name="search" cls="xs" />
-                  {discoveringAccounts ? t("accounts.discoverScanning") : t("accounts.discoverBtn")}
-                </button>
-                <button type="button" className="btn xs ghost" onClick={openImportWizard}>
-                  <Icon name="key" cls="xs" />
-                  {t("accounts.importBtn")}
-                </button>
-                <button type="button" className="btn sm primary" onClick={() => openAddProfileWizard()}>
-                  <Icon name="plus" cls="xs" />
-                  {t("accounts.profilesAdd")}
-                </button>
-              </div>
-            ) : undefined
-          }
-        >
-          {unmanagedDiscovered.length > 0 && canAuth && targetClient.profiles ? (
-            <div className="acct-discover-banner" data-testid="accounts-discover-banner">
-              <div className="acct-discover-banner-main">
-                <div className="acct-discover-logos" aria-hidden="true">
-                  {[...new Set(unmanagedDiscovered.map((c) => c.executor))].map((ex) => (
-                    <span className="set-logo" key={ex} style={{ width: 22, height: 22 }}>
-                      <ExecLogo executor={ex} />
-                    </span>
-                  ))}
-                </div>
-                <div className="acct-discover-copy">
-                  <b>{t("accounts.discoverBannerTitle", { count: unmanagedDiscovered.length })}</b>
-                  <span className="set-sub">{t("accounts.discoverBannerSub")}</span>
-                </div>
-              </div>
-              <button type="button" className="btn xs primary" onClick={openDiscoverWizard}>
-                {t("accounts.discoverReview")}
-              </button>
-            </div>
-          ) : null}
-          {profiles.length === 0 ? (
-            <div className="set-row acct-profiles-empty">
-              <span className="set-sub">{t("accounts.profilesEmpty")}</span>
-            </div>
-          ) : null}
-          {profiles.length > 3 || profileSearch ? (
-            <div className="acct-profile-search">
-              <input
-                className="input"
-                {...accountSearchProps(profileSearch, setProfileSearch)}
-                aria-label={t("accounts.profileSearch")}
-                placeholder={t("accounts.profileSearch")}
-              />
-              <span className="num">
-                {visibleProfiles.length} / {profiles.length}
-              </span>
-              {profileSearch ? (
-                <button
-                  type="button"
-                  className="ibtn"
-                  aria-label={t("common.clear")}
-                  onClick={() => setProfileSearch("")}
-                >
-                  <Icon name="x" cls="xs" />
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-          {visibleProfiles.map((prof) => {
-            const isDefault = bindings.some(
-              (b) =>
-                b.executor === prof.executor &&
-                b.scope.kind === "executor_default" &&
-                b.target.kind === "isolated_profile" &&
-                b.target.profileId === prof.id,
-            );
-            const exec = executors.find((e) => rawExecId(e.id) === prof.executor);
-            const execInstalled = Boolean(exec && exec.readiness.status !== "not-installed");
-            const profAcct = prof.lastAccountSummary;
-            const status = accountStatus(profAcct, prof);
-            const profSignedIn = Boolean(profAcct && status !== "expired" && status !== "invalid");
-            const profStatusBadge =
-              status === "expired"
-                ? { cls: "err", label: t("accounts.statusExpired") }
-                : status === "invalid"
-                  ? { cls: "err", label: t("accounts.poolStatusInvalid") }
-                  : status === "rate_limited"
-                    ? { cls: "att", label: t("accounts.statusRateLimited") }
-                    : profSignedIn
-                      ? { cls: "ok", label: t("set.agents.ready") }
-                      : { cls: "att", label: t("accounts.vaultUnverified") };
-            const profileScopedBindings = bindings.filter(
-              (b) =>
-                b.executor === prof.executor &&
-                b.scope.kind !== "executor_default" &&
-                b.target.kind === "isolated_profile" &&
-                b.target.profileId === prof.id,
-            );
-            const rename = () =>
-              formDialog(api.overlays, {
-                title: t("common.rename"),
-                sub: exec?.name ?? prof.executor,
-                ok: t("common.save"),
-                fields: [{ id: "name", label: t("common.name"), value: prof.name }],
-                submit: async (values) => {
-                  const name = values.name?.trim();
-                  if (!name) return { field: "name", message: t("common.nameRequired") };
-                  if (profiles.some((p) => p.executor === prof.executor && p.id !== prof.id && p.name === name))
-                    return { field: "name", message: t("accounts.profileDuplicate") };
-                  await targetClient.profiles?.update(prof.id, { name });
-                  setProfileSearch("");
-                  void quotas.refresh();
-                  return null;
-                },
-              });
-            const openProfileMenu = (anchor: HTMLElement) => {
-              const items: MenuItem[] = [];
-              if (targetClient.profiles) {
-                items.push({
-                  label: t("common.rename"),
+            const openMoreMenu = (anchor: HTMLElement) => {
+              const items: MenuItem[] = [
+                {
+                  label: t("accounts.vaultEdit"),
                   icon: "edit",
-                  run: () => {
-                    rename();
+                  run: () => openEditCredentialDialog(cred),
+                },
+              ];
+              if (controls) items.push(...controls.menu(anchor));
+              const credBaseUrl = cred.baseUrl;
+              if (credBaseUrl) {
+                items.push({
+                  label: t("accounts.vaultCopyBaseUrl"),
+                  icon: "copy",
+                  run: async () => {
+                    await writeClipboardText(credBaseUrl);
+                    api.overlays.toast(t("accounts.vaultCopiedBaseUrl"), { kind: "ok" });
                   },
                 });
-                if (execInstalled)
-                  items.push({
-                    label: t("accounts.profileAddAnother"),
-                    icon: "plus",
-                    run: () => openAddProfileWizard(prof.executor),
-                  });
               }
-              if (targetClient.bindings && (projects.length > 0 || workspaces.length > 0)) {
+              const provLinks = getProviderLinks(cred.provider);
+              const provName = getProviderCatalogEntry(cred.provider)?.name ?? cred.provider;
+              if (provLinks.apiKeyUrl) {
+                const url = provLinks.apiKeyUrl;
                 items.push({
-                  label: t("accounts.profileScopeAssign"),
-                  icon: "plus",
-                  submenu: () => [
-                    ...projects.map((p) => ({
-                      label: p.name,
-                      sub: t("accounts.scopeProject"),
-                      icon: "folder" as const,
-                      run: () =>
-                        void addScopedProfileBinding(prof, {
-                          kind: "project",
-                          projectId: p.id,
-                          label: p.name,
-                        }),
-                    })),
-                    ...(projects.length && workspaces.length ? [{ sep: true as const }] : []),
-                    ...workspaces.slice(0, 12).map((w) => ({
-                      label: w.name,
-                      sub: t("accounts.scopeWorkspace"),
-                      icon: "branch" as const,
-                      run: () =>
-                        void addScopedProfileBinding(prof, {
-                          kind: "workspace",
-                          workspaceId: w.id,
-                          label: w.name,
-                        }),
-                    })),
-                  ],
+                  label: t("accounts.getApiKeyLink", { name: provName }),
+                  icon: "externalLink",
+                  run: () => openExternalUrl(url, api.platform),
                 });
               }
-              if (targetClient.profiles) {
+              if (provLinks.billingUrl) {
+                const url = provLinks.billingUrl;
                 items.push({
-                  label: t("accounts.profileProbe"),
-                  icon: "reload",
-                  disabled: Boolean(probingProfileId),
-                  run: () => probeProfile(prof),
-                });
-              }
-              if (targetClient.bindings) {
-                items.push({
-                  label: isDefault ? t("accounts.profileUnbind") : t("accounts.profileBindDefault"),
-                  icon: "check",
-                  checked: isDefault,
-                  run: () => void toggleDefaultProfile(prof, isDefault),
-                });
-              }
-              if (local && api.platform.revealPath) {
-                items.push({
-                  label: t("accounts.profileRevealDir"),
-                  icon: "folder",
-                  run: () => void api.platform.revealPath?.(prof.directory),
+                  label: t("accounts.openBillingLink"),
+                  icon: "externalLink",
+                  run: () => openExternalUrl(url, api.platform),
                 });
               }
               items.push({ sep: true });
@@ -2170,273 +1595,1155 @@ export function AccountsPage({
                 label: t("common.delete"),
                 icon: "trash",
                 danger: true,
-                run: () => void removeProfile(prof),
+                run: () => void removeCred(cred),
               });
               api.overlays.menu(anchor, items, { align: "end" });
             };
+
             return (
-              <div className="set-row acct-profile-row" key={prof.id} data-od-id={`profile.${prof.id}`}>
-                <span className="set-logo" style={{ width: 26, height: 26 }}>
-                  <ExecLogo executor={prof.executor} />
-                </span>
-                <div className="rt">
-                  <div className="rt-title">
-                    <b>{prof.name}</b>
-                    {profiles.some((p) => p.id !== prof.id && p.executor === prof.executor && p.name === prof.name) ? (
-                      <span className="set-sub mono">{prof.id.slice(-6)}</span>
-                    ) : null}
-                    <span className={`set-status ${profStatusBadge.cls}`}>{profStatusBadge.label}</span>
-                    <span className={`ag-prov-badge${prof.mode === "managed" ? " is-native" : ""}`}>
-                      {prof.mode === "managed" ? t("accounts.profileManaged") : t("accounts.profileExternal")}
+              <article
+                aria-label={cred.label}
+                tabIndex={-1}
+                className={`acct-cred-item${isHighlighted ? " is-highlighted" : ""}`}
+                key={cred.id}
+                data-od-id={`vault.${cred.id}`}
+              >
+                <div className="set-row acct-cred-row">
+                  <span className={`acct-cred-ico is-brand${iconTone}`} aria-hidden="true">
+                    <ProviderLogo provider={cred.provider} kind={cred.kind} />
+                  </span>
+                  <div className="rt">
+                    <div className="rt-title">
+                      <b id={controls?.identityId}>{cred.label}</b>
+                      <span className={`set-status${statusCls ? ` ${statusCls}` : ""}`}>
+                        {showLiveDot ? <i className="acct-live-dot" aria-hidden="true" /> : null}
+                        {statusLabel}
+                      </span>
+                    </div>
+                    <span className="set-sub acct-cred-sub">
+                      {isLocalCred && cred.baseUrl ? (
+                        <>
+                          <span className="mono">{cred.baseUrl}</span>
+                          <span> · {localServiceKindLabel(t, matchedSvc?.kind ?? cred.provider)}</span>
+                        </>
+                      ) : (
+                        <span className="mono">
+                          {cred.provider} · {cred.hint}
+                          {cred.baseUrl ? ` · ${cred.baseUrl}` : ""}
+                        </span>
+                      )}
                     </span>
-                    {prof.vaultSecretBacked ? (
-                      <span className="ag-prov-badge is-native">{t("accounts.profileVaultBadge")}</span>
+                    {controls?.reading}
+                    {cred.verifyStatus === "invalid" && cred.lastVerifyError ? (
+                      <span className="set-sub acct-cred-err">{cred.lastVerifyError}</span>
                     ) : null}
-                    {isDefault ? <span className="set-status ok">{t("accounts.scopeDefault")}</span> : null}
+
+                    {(isModelCred &&
+                      (models.length > 0 || (canAuth && targetClient.bindings && installedExternal.length > 0))) ||
+                    otherRefs.length > 0 ? (
+                      <div className="acct-usage-row">
+                        {isModelCred && models.length > 0 ? (
+                          <button
+                            type="button"
+                            className={`acct-chip is-active${modelsDrawerOpen ? " is-open" : ""}`}
+                            aria-expanded={modelsDrawerOpen}
+                            onClick={() => {
+                              setOpenDrawer((cur) =>
+                                cur?.credId === cred.id && cur.kind === "models"
+                                  ? null
+                                  : { credId: cred.id, kind: "models" },
+                              );
+                            }}
+                          >
+                            <span className="num">{t("accounts.localServicesModelsCount", { n: models.length })}</span>
+                            <Icon name={modelsDrawerOpen ? "down" : "chev"} cls="xs" />
+                          </button>
+                        ) : null}
+
+                        {isModelCred && canAuth && targetClient.bindings && installedExternal.length > 0 ? (
+                          <button
+                            type="button"
+                            className={`acct-chip${boundExternalExecs.length > 0 ? " is-bound" : ""}${assignDrawerOpen ? " is-open" : ""}`}
+                            aria-expanded={assignDrawerOpen}
+                            onClick={() =>
+                              setOpenDrawer((cur) =>
+                                cur?.credId === cred.id && cur.kind === "assign"
+                                  ? null
+                                  : { credId: cred.id, kind: "assign" },
+                              )
+                            }
+                          >
+                            <span>
+                              {boundExternalExecs.length > 0
+                                ? t("accounts.vaultAssignedAgents", {
+                                    items: formatList(
+                                      boundExternalExecs.map((e) => e.name),
+                                      locale,
+                                    ),
+                                  })
+                                : t("accounts.vaultAssignAgents")}
+                            </span>
+                            <Icon name={assignDrawerOpen ? "down" : "chev"} cls="xs" />
+                          </button>
+                        ) : null}
+
+                        {otherRefs.map((ref) => (
+                          <span className="ag-prov-badge" key={`${ref.kind}:${ref.dependency ?? ""}:${ref.id}`}>
+                            {formatUsageRefLabel(ref, t, executors)}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
-                  <span className="set-sub acct-profile-id">
-                    {[
-                      exec?.name ?? prof.executor,
-                      profAcct?.email ?? prof.authCredentialHint ?? profAcct?.displayName ?? prof.sourceHint,
-                      profAcct?.plan,
-                    ]
+
+                  <div className="ctl acct-cred-ctl">
+                    {isModelCred &&
+                      (!isLocalCred || cred.provider.toLowerCase() === "magpie" || controls?.canChat) &&
+                      !vaultBlocked &&
+                      canAuth &&
+                      controls?.chat}
+                    {controls?.check}
+                    {canAuth && !vaultBlocked && targetClient.vault ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn xs"
+                          disabled={verifyingId === cred.id}
+                          onClick={() => void verifyCred(cred)}
+                        >
+                          {verifyingId === cred.id ? t("accounts.vaultTesting") : t("accounts.vaultTest")}
+                        </button>
+                        <button
+                          type="button"
+                          className="ibtn xs acct-more-btn"
+                          aria-label={t("accounts.vaultMoreActions")}
+                          aria-haspopup="menu"
+                          onClick={(ev) => openMoreMenu(ev.currentTarget)}
+                        >
+                          <Icon name="more" cls="sm" />
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+
+                {modelsDrawerOpen && models.length > 0 ? (
+                  <div className="acct-drawer">
+                    <div className="acct-drawer-head">
+                      <span>{t("accounts.vaultModelsDrawerTitle")}</span>
+                    </div>
+                    <div className="acct-model-grid">
+                      {models.slice(0, MAX_INLINE_MODELS).map((m) => (
+                        <button
+                          type="button"
+                          key={m.id}
+                          className="acct-model-chip"
+                          onClick={() => {
+                            void writeClipboardText(m.display).then(() => {
+                              api.overlays.toast(t("set.copied"), { kind: "ok" });
+                            });
+                          }}
+                        >
+                          <span className="mono">{m.display}</span>
+                          <Icon name="copy" cls="xs" />
+                        </button>
+                      ))}
+                    </div>
+                    {models.length > MAX_INLINE_MODELS ? (
+                      <small className="acct-drawer-foot num">
+                        {t("accounts.vaultModelsMore", { total: models.length })}
+                      </small>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {assignDrawerOpen ? (
+                  <div className="acct-drawer">
+                    <div className="acct-drawer-head">
+                      <span>{t("accounts.vaultAssignDrawerTitle")}</span>
+                    </div>
+                    {compatibleExternalExecs.length > 0 ? (
+                      <div className="acct-bind-list">
+                        {compatibleExternalExecs.map((exec) => {
+                          const raw = rawExecId(exec.id);
+                          const existing = defaultBindingByExec.get(raw);
+                          const existingTarget = existing?.target;
+                          const isBoundToThis =
+                            existingTarget?.kind === "host_credential" && existingTarget.credentialId === cred.id;
+                          const otherBoundLabel =
+                            !isBoundToThis && existingTarget?.kind === "host_credential"
+                              ? (credentialById.get(existingTarget.credentialId)?.label ?? null)
+                              : !isBoundToThis && existingTarget?.kind === "isolated_profile"
+                                ? (profiles.find((p) => p.id === existingTarget.profileId)?.name ?? null)
+                                : null;
+                          const busy = bindingBusyKey === `${cred.id}:${raw}`;
+                          const subText = !defaults.supported(raw)
+                            ? t("accountChoice.upgrade")
+                            : isBoundToThis
+                              ? t("accounts.vaultAssignStatusBoundThis")
+                              : otherBoundLabel
+                                ? t("accounts.vaultAssignStatusBoundOther", { label: otherBoundLabel })
+                                : exec.readiness.status === "needs-login"
+                                  ? t("set.agents.needsLogin")
+                                  : t("accounts.vaultAssignStatusNative");
+                          return (
+                            <div className="acct-bind-row" key={exec.id}>
+                              <span className="set-logo" style={{ width: 22, height: 22 }}>
+                                <ExecLogo executor={exec.id} />
+                              </span>
+                              <div className="acct-bind-copy">
+                                <b>{exec.name}</b>
+                                <small
+                                  className={exec.readiness.status === "needs-login" && !isBoundToThis ? "is-att" : ""}
+                                >
+                                  {subText} ·{" "}
+                                  {t("accountChoice.impact", {
+                                    scope: t("accounts.scopeDefault"),
+                                    executor: exec.name,
+                                  })}
+                                </small>
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                className="switch"
+                                aria-checked={isBoundToThis}
+                                aria-label={`${cred.label} · ${exec.name}`}
+                                disabled={!defaults.supported(raw) || busy || bindingBusyKey !== null}
+                                onClick={() => void toggleCredentialAgentBinding(cred, exec, isBoundToThis)}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <small className="acct-drawer-foot">{t("accounts.vaultAssignEmpty")}</small>
+                    )}
+
+                    {compatibleExternalExecs.length > 0 && (projects.length > 0 || workspaces.length > 0) ? (
+                      <div className="acct-scope-block">
+                        <div className="acct-scope-head">
+                          <span className="acct-drawer-head">{t("accounts.scopeBindingsTitle")}</span>
+                          <button
+                            type="button"
+                            className="btn xs"
+                            disabled={
+                              bindingBusyKey !== null ||
+                              !compatibleExternalExecs.some((exec) => defaults.supported(rawExecId(exec.id)))
+                            }
+                            onClick={(ev) => {
+                              const items: MenuItem[] = [];
+                              for (const exec of compatibleExternalExecs) {
+                                if (!defaults.supported(rawExecId(exec.id))) continue;
+                                for (const proj of projects.slice(0, 8)) {
+                                  items.push({
+                                    label: `${exec.name} · ${proj.name}`,
+                                    sub: t("accounts.scopeProject"),
+                                    icon: "folder",
+                                    run: () =>
+                                      void addScopedCredentialBinding(cred, exec, {
+                                        kind: "project",
+                                        projectId: proj.id,
+                                        label: proj.name,
+                                      }),
+                                  });
+                                }
+                                for (const ws of workspaces.slice(0, 8)) {
+                                  items.push({
+                                    label: `${exec.name} · ${ws.name}`,
+                                    sub: t("accounts.scopeWorkspace"),
+                                    icon: "branch",
+                                    run: () =>
+                                      void addScopedCredentialBinding(cred, exec, {
+                                        kind: "workspace",
+                                        workspaceId: ws.id,
+                                        label: ws.name,
+                                      }),
+                                  });
+                                }
+                              }
+                              if (items.length > 0) {
+                                api.overlays.menu(ev.currentTarget, items.slice(0, 20), { align: "end" });
+                              }
+                            }}
+                          >
+                            <Icon name="plus" cls="xs" />
+                            {t("accounts.scopeBindingAdd")}
+                          </button>
+                        </div>
+                        {(() => {
+                          const scopedBindings = bindings.filter(
+                            (b) =>
+                              b.scope.kind !== "executor_default" &&
+                              b.target.kind === "host_credential" &&
+                              b.target.credentialId === cred.id,
+                          );
+                          if (scopedBindings.length === 0) return null;
+                          return (
+                            <div className="acct-scope-chips">
+                              {scopedBindings.map((b) => {
+                                const execName =
+                                  executors.find((e) => rawExecId(e.id) === b.executor)?.name ?? b.executor;
+                                const scope = b.scope;
+                                const scopeName =
+                                  scope.kind === "project"
+                                    ? (projects.find((p) => p.id === scope.projectId)?.name ?? scope.projectId)
+                                    : scope.kind === "workspace"
+                                      ? (hostState.workspaces?.find((w) => w.id === scope.workspaceId)?.name ??
+                                        scope.workspaceId)
+                                      : "";
+                                return (
+                                  <span className="acct-scope-pill" key={b.id}>
+                                    <span>
+                                      {execName} · {scopeName}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-label={t("accounts.scopeBindingRemove")}
+                                      disabled={!defaults.supported(b.executor) || bindingBusyKey !== null}
+                                      onClick={() => void removeScopedBinding(b.id)}
+                                    >
+                                      <Icon name="x" cls="xs" />
+                                    </button>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </article>
+            );
+          })
+        ) : (
+          <div className="set-row">
+            <div className="rt">
+              <span className="set-sub">{t("accounts.vaultEmpty")}</span>
+            </div>
+          </div>
+        )}
+      </SetSection>
+    );
+  };
+  const renderSignIns = (sections: AccountSections, tools: ExecutorInfo[]) => {
+    if (sections.filtered && !tools.length) return null;
+    return (
+      <SetSection
+        key="native"
+        setting="accounts.nativeSection"
+        title={t("accounts.nativeSection")}
+        actions={
+          !tools.length && onNavigateAgents ? (
+            <button type="button" className="btn xs ghost" onClick={onNavigateAgents}>
+              {t("set.providers.openAgents")}
+              <Icon name="arrowR" cls="xs" />
+            </button>
+          ) : undefined
+        }
+      >
+        {tools.length > 0 ? (
+          tools.map((e) => {
+            const rawId = rawExecId(e.id);
+            const activeAcct = uniqueActiveAccount(e.auth);
+            const controls = activeAcct && sections.native.get(activeAcct);
+            const receiptMissing = !!targetClient.agentAuth?.confirmLogin && !e.accountLifecycle?.loginReceipt;
+            const accounts = e.auth?.accounts ?? [];
+            const [readiness, tone] = statusChip(t, e);
+            const statusFor = (item: AccountSummary) => sections.native.get(item)?.loginStatus ?? accountStatus(item);
+            const activeStatus = activeAcct && statusFor(activeAcct);
+            const needsLogin = activeStatus === "expired" || activeStatus === "invalid";
+            const connectedIdentity = activeAcct
+              ? [
+                  activeAcct.email ?? activeAcct.displayName ?? activeAcct.id,
+                  activeAcct.provider,
+                  activeAcct.plan,
+                  loginScopeLabel(activeAcct, accounts),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : e.readiness.status === "error" || e.readiness.status === "partial"
+                ? e.readiness.message
+                : null;
+            const magpie = activeAcct?.source === "host_vault" && activeAcct.provider === "magpie";
+            const execBinding = defaultBindingByExec.get(rawId);
+            const destination = executorSignIn(e, execBinding, profiles, activeStatus ?? undefined);
+            const login = activeAcct && displayedLogin(activeAcct, execBinding, profiles, credentials);
+            const pool =
+              destination.kind === "pool"
+                ? accountPools.find((item) => item.executor === rawId && item.id === destination.poolId)
+                : undefined;
+            const pending = destination.kind === "unavailable" || (destination.kind === "pool" && !pool);
+            const probe = destination.kind === "probe";
+            const needsUpgrade = destination.kind === "signIn" && !supportsTargetedLogin(e);
+            const signInDisabled =
+              !connected ||
+              !!authActionBusy ||
+              needsUpgrade ||
+              (probe && (!!probingProfileId || !targetClient.profiles));
+            const canSwitch = Boolean(
+              canAuth &&
+                supportsTargetedLogin(e) &&
+                login &&
+                activeAcct &&
+                accounts.length > 1 &&
+                e.auth?.canSwitchAccount &&
+                targetClient.agentAuth,
+            );
+            // Ordinary maintenance shares a single menu with sign-out. Keep recovery and
+            // switching available without opening it, and never nest a provider picker.
+            const maintenance: MenuItem[] = [];
+            if (
+              canAuth &&
+              supportsTargetedLogin(e) &&
+              activeAcct &&
+              login &&
+              e.auth?.canLogout &&
+              targetClient.agentAuth
+            ) {
+              const byProvider = rawId === "opencode" && e.auth.topology === "multi-provider" && accounts.length > 1;
+              const targets = byProvider
+                ? accounts.filter(
+                    (a) =>
+                      a.stableIdentity &&
+                      (a.source === "native_store" || (login.profile && a.source === "isolated_profile")),
+                  )
+                : [activeAcct];
+              for (const account of targets) {
+                maintenance.push({
+                  label: byProvider
+                    ? `${t("accounts.logout")} · ${account.displayName ?? account.provider}`
+                    : magpie
+                      ? t("host.disconnect")
+                      : t("accounts.logout"),
+                  ...(byProvider
+                    ? {
+                        sub: [
+                          login.profile?.name ?? t("accountChoice.sharedLogin"),
+                          account.provider,
+                          loginScopeLabel(account, accounts),
+                          account.id,
+                        ]
+                          .filter(Boolean)
+                          .join(" · "),
+                      }
+                    : {}),
+                  danger: true,
+                  disabled: receiptMissing,
+                  run: () => void changeLogin(e, account),
+                });
+              }
+            }
+            const needsSharedSignIn = (item: AccountSummary) =>
+              canSwitch &&
+              destination.kind === "signIn" &&
+              destination.ready &&
+              !destination.profile &&
+              !item.isActive &&
+              item.source === "native_store" &&
+              item.authKind === "subscription_oauth" &&
+              (statusFor(item) === "expired" || statusFor(item) === "invalid");
+            const methodInMenu =
+              destination.kind === "signIn" &&
+              destination.ready &&
+              maintenance.length > 0 &&
+              !accounts.some(needsSharedSignIn);
+            if (methodInMenu) {
+              maintenance.unshift({
+                label: t("auth.chooseMethod"),
+                icon: "key",
+                disabled: signInDisabled,
+                run: () => signInExecutor(e, destination),
+              });
+            }
+            // Switch-only identities belong in the switch menu. Keep a direct action when
+            // the login can actually be pinned, needs attention, or is a search result.
+            const alternatives = accounts.flatMap((item) => {
+              if (item === activeAcct) return [];
+              const option = sections.native.get(item);
+              if (!option || (!sections.filtered && canSwitch && !option.chat && !option.attention)) return [];
+              return (
+                <div key={option.identityId} className="acct-alternative">
+                  <span id={option.identityId} className="set-sub">
+                    {[item.email ?? item.displayName ?? item.id, loginScopeLabel(item, accounts), item.provider]
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
-                  {profileScopedBindings.length > 0 ? (
-                    <div className="acct-scope-chips" style={{ marginTop: 6 }}>
-                      {profileScopedBindings.map((b) => {
-                        const scope = b.scope;
-                        const scopeName =
-                          scope.kind === "project"
-                            ? (projects.find((p) => p.id === scope.projectId)?.name ?? scope.projectId)
-                            : scope.kind === "workspace"
-                              ? (workspaces.find((w) => w.id === scope.workspaceId)?.name ?? scope.workspaceId)
-                              : "";
-                        return (
-                          <span className="acct-scope-pill" key={b.id}>
-                            <span>{scopeName}</span>
-                            {canAuth && targetClient.bindings ? (
-                              <button
-                                type="button"
-                                aria-label={t("accounts.scopeBindingRemove")}
-                                onClick={() => void removeScopedBinding(b.id)}
-                              >
-                                <Icon name="x" cls="xs" />
-                              </button>
-                            ) : null}
-                          </span>
-                        );
-                      })}
+                  {option.reading}
+                  {needsSharedSignIn(item) && (
+                    <span className="set-sub">{t("accounts.profileAction.otherSignIn")}</span>
+                  )}
+                  {option.chat || option.check ? (
+                    <div className="acct-alternative-actions">
+                      {option.check}
+                      {option.chat}
                     </div>
                   ) : null}
                 </div>
-                {canAuth ? (
-                  <div className="ctl">
-                    {exec && execInstalled && profSignedIn && canOpenChat ? (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        disabled={!connected}
-                        onClick={() => startProfileChat(exec, prof)}
-                      >
-                        {t("accounts.quotaActionChat")}
-                      </button>
-                    ) : null}
-                    {exec && execInstalled ? (
-                      <button
-                        type="button"
-                        className={profSignedIn || prof.vaultSecretBacked ? "btn sm ghost" : "btn sm primary"}
-                        disabled={!connected || probingProfileId === prof.id}
-                        onClick={() => signInProfile(exec, prof)}
-                      >
-                        {probingProfileId === prof.id ? <span className="spin" aria-hidden="true" /> : null}
-                        {profSignedIn ? t("accounts.relogin") : t("accounts.profileLogin")}
-                      </button>
-                    ) : null}
+              );
+            });
+            const boundCred =
+              execBinding?.target.kind === "host_credential"
+                ? (credentialById.get(execBinding.target.credentialId) ?? null)
+                : null;
+            const nativeGatewayHost = (() => {
+              if (boundCred) return null;
+              const rawUrl = activeAcct?.endpoint || null;
+              if (rawUrl) {
+                try {
+                  return new URL(rawUrl).host || rawUrl;
+                } catch {
+                  return rawUrl.replace(/^https?:\/\//i, "").split("/")[0] || rawUrl;
+                }
+              }
+              return e.environment?.detectedGateway ?? null;
+            })();
+            return (
+              <article className="set-row acct-native-login" aria-label={e.name} tabIndex={-1} key={e.id}>
+                <span className="set-logo" style={{ width: 28, height: 28 }}>
+                  <ExecLogo executor={e.id} />
+                </span>
+                <div className="rt">
+                  <div id={controls?.identityId}>
+                    <div className="rt-title">
+                      <b>{e.name}</b>
+                      {needsLogin ? (
+                        <span className="set-status err">
+                          {t(activeStatus === "invalid" ? "accounts.profileAction.invalid" : "accounts.statusExpired")}
+                        </span>
+                      ) : (tone !== "ok" || controls?.showReady) &&
+                        (activeAcct ||
+                          (e.readiness.status !== "ready" &&
+                            (e.readiness.status !== "needs-login" || !canAuth || pending || pool))) ? (
+                        <span className={`set-status ${tone}`}>{readiness}</span>
+                      ) : null}
+                      {pool ? (
+                        <span className="ag-prov-badge is-native">
+                          {t("accounts.profileAction.pool", { name: pool.name })}
+                        </span>
+                      ) : (destination.kind === "signIn" || probe) && destination.profile ? (
+                        <span className="ag-prov-badge is-native">
+                          {t("flow.isolatedBadge", { name: destination.profile.name })}
+                        </span>
+                      ) : boundCred ? (
+                        <span className="ag-prov-badge is-native">
+                          {t("accounts.nativeBoundBadge", { label: boundCred.label })}
+                        </span>
+                      ) : nativeGatewayHost ? (
+                        <span className="ag-prov-badge is-native">
+                          {t("accounts.nativeGatewayBadge", { host: nativeGatewayHost })}
+                        </span>
+                      ) : null}
+                    </div>
+                    {connectedIdentity && <span className="set-sub">{connectedIdentity}</span>}
+                  </div>
+                  {controls?.reading}
+                  {pending && <span className="set-sub">{t("accountChoice.unavailable")}</span>}
+                  {alternatives}
+                </div>
+                <div className="ctl">
+                  {controls?.check}
+                  {controls?.chat}
+                  {canSwitch && activeAcct && login ? (
+                    <button
+                      type="button"
+                      className="btn xs"
+                      data-shared-login-action=""
+                      aria-haspopup="menu"
+                      aria-describedby={
+                        [controls?.identityId, receiptMissing && sections.upgradeId].filter(Boolean).join(" ") ||
+                        undefined
+                      }
+                      disabled={!connected || !!authActionBusy || receiptMissing}
+                      onClick={(event) =>
+                        api.overlays.menu(
+                          event.currentTarget,
+                          [...accounts]
+                            .sort((a, b) => {
+                              const rank = (s: typeof a.status) =>
+                                s === "active" || s === "available"
+                                  ? 2
+                                  : s === "rate_limited"
+                                    ? 0
+                                    : s === "expired" || s === "invalid"
+                                      ? -1
+                                      : 1;
+                              const diff = rank(statusFor(b) ?? b.status) - rank(statusFor(a) ?? a.status);
+                              return diff !== 0 ? diff : Number(b.isActive) - Number(a.isActive);
+                            })
+                            .map((a) => {
+                              const status = statusFor(a);
+                              const statusLabel =
+                                status === "rate_limited"
+                                  ? t("accounts.statusRateLimited")
+                                  : status === "invalid"
+                                    ? t("accounts.profileAction.invalid")
+                                    : status === "expired"
+                                      ? t("accounts.statusExpired")
+                                      : null;
+                              return {
+                                label: a.email ?? a.displayName ?? a.id,
+                                sub: [
+                                  login.profile?.name ?? t("accountChoice.sharedLogin"),
+                                  a.provider,
+                                  statusLabel,
+                                  a.plan,
+                                  loginScopeLabel(a, accounts),
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · "),
+                                checked: a.isActive,
+                                disabled:
+                                  a.isActive ||
+                                  a.stableIdentity !== true ||
+                                  (a.source !== "native_store" &&
+                                    !(login.profile && a.source === "isolated_profile")) ||
+                                  status === "expired" ||
+                                  status === "invalid",
+                                run: () => changeLogin(e, activeAcct, a),
+                              };
+                            }),
+                          { align: "end" },
+                        )
+                      }
+                    >
+                      {t("accounts.switchAccount")}
+                    </button>
+                  ) : null}
+                  {canAuth && (probe || (destination.kind === "signIn" && !methodInMenu)) ? (
+                    <button
+                      type="button"
+                      className={
+                        probe ? "btn xs" : destination.ready ? "btn xs ghost" : needsLogin ? "btn xs primary" : "btn xs"
+                      }
+                      aria-describedby={
+                        [controls?.identityId, needsUpgrade && sections.upgradeId].filter(Boolean).join(" ") ||
+                        undefined
+                      }
+                      disabled={signInDisabled}
+                      onClick={() => signInExecutor(e, destination)}
+                    >
+                      {probe
+                        ? t("accounts.profileProbe")
+                        : destination.ready
+                          ? t("accounts.profileAction.methods")
+                          : t(destination.label)}
+                    </button>
+                  ) : null}
+                  {maintenance.length > 0 ? (
                     <button
                       type="button"
                       className="ibtn sm"
                       aria-label={t("agents.store.moreActions")}
                       aria-haspopup="menu"
-                      onClick={(ev) => openProfileMenu(ev.currentTarget)}
+                      aria-describedby={
+                        [controls?.identityId, receiptMissing && sections.upgradeId].filter(Boolean).join(" ") ||
+                        undefined
+                      }
+                      disabled={!connected || !!authActionBusy}
+                      onClick={(event) => api.overlays.menu(event.currentTarget, maintenance, { align: "end" })}
                     >
                       <Icon name="more" cls="sm" />
                     </button>
-                  </div>
-                ) : null}
-              </div>
+                  ) : null}
+                </div>
+              </article>
             );
-          })}
-        </SetSection>
-      ) : (
-        <div className="set-section" data-setting="accounts.profilesSection">
-          <Disclosure variant="section" className="set-disc-standalone" summary={t("accounts.profilesSection")}>
-            <div className="set-row">
-              <div className="rt">
-                <span className="set-sub">{t("accounts.profilesSubtitle")}</span>
+          })
+        ) : (
+          <div className="set-row">
+            <div className="rt">
+              <span className="set-sub">{t("accounts.nativeEmpty")}</span>
+            </div>
+          </div>
+        )}
+      </SetSection>
+    );
+  };
+
+  const renderSections = (sections: AccountSections) => {
+    const visibleProfiles = profiles
+      .filter((profile) => sections.profiles.has(profile.id))
+      .sort((a, b) => (sections.profiles.get(a.id)?.rank ?? 0) - (sections.profiles.get(b.id)?.rank ?? 0));
+    const tools = installedExternal.filter(
+      (e) =>
+        !sections.filtered ||
+        sections.matchingTools.has(e.id) ||
+        e.auth?.accounts.some((item) => sections.native.has(item)),
+    );
+    const upgrade =
+      sections.requiresUpgrade ||
+      (canAuth &&
+        installedExternal.some((exec) => {
+          const shown =
+            tools.includes(exec) || visibleProfiles.some((profile) => profile.executor === rawExecId(exec.id));
+          if (!shown) return false;
+          return (
+            !supportsTargetedLogin(exec) ||
+            (!!targetClient.agentAuth?.confirmLogin &&
+              !exec.accountLifecycle?.loginReceipt &&
+              (exec.auth?.canLogout || exec.auth?.canSwitchAccount))
+          );
+        }));
+    return (
+      <>
+        {upgrade && (
+          <p className="set-sub" id={sections.upgradeId}>
+            {t("accountChoice.upgrade")}
+          </p>
+        )}
+        {renderSignIns(sections, tools)}
+        {!sections.filtered && pendingLocalServices.length > 0 ? (
+          <section className="acct-service-banner" aria-label={t("accounts.localServices")}>
+            <div className="ag-focus-head">
+              <span className="ag-focus-head-title">
+                <Icon name="sparkles" cls="sm" />
+                {t("accounts.localServices")}
+              </span>
+              <span className="acct-banner-hint">{t("accounts.localServicesHint")}</span>
+            </div>
+            {pendingLocalServices.map((svc) => {
+              const busy = adoptingId === svc.id;
+              return (
+                <div className="acct-service-row" key={svc.id}>
+                  <span className="acct-cred-ico is-brand" aria-hidden="true">
+                    <ProviderLogo provider={svc.kind} kind="custom_gateway" />
+                  </span>
+                  <div className="acct-service-copy">
+                    <div className="acct-service-title">
+                      <b>{svc.name}</b>
+                      {svc.requiresAuth ? (
+                        <span className="set-status att">{t("accounts.localServicesNeedsKey")}</span>
+                      ) : (
+                        <span className="set-status ok num">
+                          <i className="acct-live-dot" aria-hidden="true" />
+                          {svc.models.length > 0
+                            ? `${t("accounts.localServicesRunning")} · ${t("accounts.localServicesModelsCount", { n: svc.models.length })}`
+                            : t("accounts.localServicesRunning")}
+                        </span>
+                      )}
+                    </div>
+                    <small>
+                      <span className="mono">{svc.baseUrl}</span>
+                      <span> · {localServiceKindLabel(t, svc.kind)}</span>
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    disabled={!canAuth || vaultBlocked || adoptingId !== null}
+                    onClick={() => void adoptLocalService(svc)}
+                  >
+                    {busy
+                      ? t("accounts.localServicesAdopting")
+                      : svc.requiresAuth
+                        ? t("accounts.localServicesAdoptWithKey")
+                        : t("accounts.localServicesAdopt")}
+                  </button>
+                </div>
+              );
+            })}
+          </section>
+        ) : null}
+
+        {/* 2b. Transient Just-Adopted Ready Banner (dismissible; absent on subsequent visits) */}
+        {justAdopted ? (
+          <section className="acct-ready-banner" aria-live="polite">
+            <div className="acct-service-row acct-ready-row">
+              <span className="acct-cred-ico is-ok" aria-hidden="true">
+                <Icon name="check" cls="sm" />
+              </span>
+              <div className="acct-service-copy">
+                <div className="acct-service-title">
+                  <b>{t("accounts.localServicesReadyTitle", { name: justAdopted.name })}</b>
+                  {justAdopted.modelCount > 0 ? (
+                    <span className="set-status ok num">
+                      {t("accounts.localServicesReadyModels", { n: justAdopted.modelCount })}
+                    </span>
+                  ) : null}
+                </div>
+                <small className="acct-ready-sub">{t("accounts.localServicesReadySub")}</small>
               </div>
-              {canAuth && targetClient.profiles ? (
-                <div className="ctl">
+              <div className="acct-ready-acts">
+                <button
+                  type="button"
+                  className="btn xs"
+                  onClick={() => pulseCredential(justAdopted.credentialId, true)}
+                >
+                  {t("accounts.localServicesLocate")}
+                </button>
+                <button
+                  type="button"
+                  className="ibtn xs"
+                  aria-label={t("accounts.localServicesDismiss")}
+                  onClick={() => setJustAdopted(null)}
+                >
+                  <Icon name="x" cls="xs" />
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : null}
+
+        {/* 2c. Model Gateways & API Credentials */}
+        {renderVault(sections)}
+        {visibleProfiles.length || (!sections.filtered && canAuth && targetClient.profiles) ? (
+          <SetSection
+            setting="accounts.profilesSection"
+            title={t("accounts.profilesSection")}
+            actions={
+              canAuth && targetClient.profiles ? (
+                <div className="acct-prof-actions">
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    disabled={discoveringAccounts}
+                    onClick={() => void runAccountDiscovery({ openWizardOnResult: true })}
+                  >
+                    <Icon name="search" cls="xs" />
+                    {discoveringAccounts ? t("accounts.discoverScanning") : t("accounts.discoverBtn")}
+                  </button>
+                  <button type="button" className="btn xs ghost" onClick={openImportWizard}>
+                    <Icon name="key" cls="xs" />
+                    {t("accounts.importBtn")}
+                  </button>
                   <button type="button" className="btn sm primary" onClick={() => openAddProfileWizard()}>
                     <Icon name="plus" cls="xs" />
                     {t("accounts.profilesAdd")}
                   </button>
                 </div>
-              ) : null}
-            </div>
-          </Disclosure>
-        </div>
-      )}
+              ) : undefined
+            }
+          >
+            {unmanagedDiscovered.length > 0 && canAuth && targetClient.profiles ? (
+              <div className="acct-discover-banner" data-testid="accounts-discover-banner">
+                <div className="acct-discover-banner-main">
+                  <div className="acct-discover-logos" aria-hidden="true">
+                    {[...new Set(unmanagedDiscovered.map((c) => c.executor))].map((ex) => (
+                      <span className="set-logo" key={ex} style={{ width: 22, height: 22 }}>
+                        <ExecLogo executor={ex} />
+                      </span>
+                    ))}
+                  </div>
+                  <div className="acct-discover-copy">
+                    <b>{t("accounts.discoverBannerTitle", { count: unmanagedDiscovered.length })}</b>
+                    <span className="set-sub">{t("accounts.discoverBannerSub")}</span>
+                  </div>
+                </div>
+                <button type="button" className="btn xs primary" onClick={openDiscoverWizard}>
+                  {t("accounts.discoverReview")}
+                </button>
+              </div>
+            ) : null}
+            {profiles.length === 0 ? (
+              <div className="set-row acct-profiles-empty">
+                <span className="set-sub">
+                  {t(connected ? "accounts.profilesEmpty" : "accountChoice.noOfflineReadings")}
+                </span>
+              </div>
+            ) : null}
+            {visibleProfiles.map((prof) => {
+              const controls = sections.profiles.get(prof.id);
+              if (!controls) return null;
+              const isDefault = bindings.some(
+                (b) =>
+                  b.executor === prof.executor &&
+                  b.scope.kind === "executor_default" &&
+                  b.target.kind === "isolated_profile" &&
+                  b.target.profileId === prof.id,
+              );
+              const exec = executors.find((e) => rawExecId(e.id) === prof.executor);
+              const execInstalled = Boolean(exec && exec.readiness.status !== "not-installed");
+              const profAcct = prof.lastAccountSummary;
+              const status = controls.loginStatus;
+              const profSignedIn = Boolean(
+                !prof.loginUnconfirmed && profAcct && status !== "expired" && status !== "invalid",
+              );
+              const profStatusBadge = prof.loginUnconfirmed
+                ? { cls: "att", label: t("accounts.vaultUnverified") }
+                : status === "expired"
+                  ? { cls: "err", label: t("accounts.statusExpired") }
+                  : status === "invalid"
+                    ? {
+                        cls: "err",
+                        label: t(
+                          profAcct?.authKind === "subscription_oauth"
+                            ? "accounts.profileAction.invalid"
+                            : "accounts.vaultInvalid",
+                        ),
+                      }
+                    : status === "rate_limited"
+                      ? { cls: "att", label: t("accounts.statusRateLimited") }
+                      : profSignedIn
+                        ? { cls: "ok", label: t("set.agents.ready") }
+                        : { cls: "att", label: t("accounts.vaultUnverified") };
+              const profileScopedBindings = bindings.filter(
+                (b) =>
+                  b.executor === prof.executor &&
+                  b.scope.kind !== "executor_default" &&
+                  b.target.kind === "isolated_profile" &&
+                  b.target.profileId === prof.id,
+              );
+              const rename = () =>
+                formDialog(api.overlays, {
+                  title: t("common.rename"),
+                  sub: exec?.name ?? prof.executor,
+                  ok: t("common.save"),
+                  fields: [{ id: "name", label: t("common.name"), value: prof.name }],
+                  submit: async (values) => {
+                    const name = values.name?.trim();
+                    if (!name) return { field: "name", message: t("common.nameRequired") };
+                    if (profiles.some((p) => p.executor === prof.executor && p.id !== prof.id && p.name === name))
+                      return { field: "name", message: t("accounts.profileDuplicate") };
+                    await targetClient.profiles?.update(prof.id, { name });
+                    void quotas.refresh();
+                    return null;
+                  },
+                });
+              const checkOnly = profileNeedsCheck(prof);
+              const showMethod = !checkOnly && profSignedIn;
+              const openProfileMenu = (anchor: HTMLElement) => {
+                const items: MenuItem[] = [];
+                if (exec && execInstalled && showMethod) {
+                  items.push({
+                    label: t("auth.chooseMethod"),
+                    icon: "key",
+                    disabled: !supportsTargetedLogin(exec)
+                      ? t("accountChoice.upgrade")
+                      : !!authActionBusy || probingProfileId === prof.id,
+                    run: () => signInProfile(exec, prof),
+                  });
+                }
+                if (targetClient.profiles) {
+                  items.push({
+                    label: t("common.rename"),
+                    icon: "edit",
+                    run: () => {
+                      rename();
+                    },
+                  });
+                  if (execInstalled)
+                    items.push({
+                      label: t("accounts.profileAddAnother"),
+                      icon: "plus",
+                      run: () => openAddProfileWizard(prof.executor),
+                    });
+                }
+                items.push(...controls.menu(anchor));
+                if (targetClient.profiles && !controls.check && !checkOnly) {
+                  items.push({
+                    label: t("accounts.profileProbe"),
+                    icon: "reload",
+                    disabled: !!probingProfileId,
+                    run: () => probeProfile(prof),
+                  });
+                }
+                if (
+                  exec &&
+                  supportsTargetedLogin(exec) &&
+                  profSignedIn &&
+                  profAcct &&
+                  displayedLogin(profAcct, undefined, profiles, credentials, prof) &&
+                  !checkOnly &&
+                  targetClient.agentAuth &&
+                  (exec.auth?.canLogout || (exec.auth?.supportsIsolatedProfiles && !exec.auth.accounts.length))
+                ) {
+                  items.push({
+                    label: t("accounts.logout"),
+                    danger: true,
+                    disabled:
+                      targetClient.agentAuth.confirmLogin && !exec.accountLifecycle?.loginReceipt
+                        ? t("accountChoice.upgrade")
+                        : !connected || !!authActionBusy,
+                    run: () => changeLogin(exec, profAcct, undefined, prof),
+                  });
+                }
+                if (local && api.platform.revealPath) {
+                  items.push({
+                    label: t("accounts.profileRevealDir"),
+                    icon: "folder",
+                    run: () => void api.platform.revealPath?.(prof.directory),
+                  });
+                }
+                items.push({ sep: true });
+                items.push({
+                  label: t("common.delete"),
+                  icon: "trash",
+                  danger: true,
+                  run: () => void removeProfile(prof),
+                });
+                api.overlays.menu(anchor, items, { align: "end" });
+              };
+              return (
+                <article
+                  className="set-row acct-profile-row"
+                  tabIndex={-1}
+                  ref={sections.focusProfile(prof.id)}
+                  key={prof.id}
+                  aria-label={prof.name}
+                  data-od-id={`profile.${prof.id}`}
+                >
+                  <span className="set-logo" style={{ width: 26, height: 26 }}>
+                    <ExecLogo executor={prof.executor} />
+                  </span>
+                  <div className="rt">
+                    <div id={controls.identityId}>
+                      <div className="rt-title">
+                        <b>{prof.name}</b>
+                        {profiles.some(
+                          (p) => p.id !== prof.id && p.executor === prof.executor && p.name === prof.name,
+                        ) ? (
+                          <span className="set-sub mono">{prof.id.slice(-6)}</span>
+                        ) : null}
+                        {(controls.showReady || profStatusBadge.cls !== "ok") && (
+                          <span className={`set-status ${profStatusBadge.cls}`}>{profStatusBadge.label}</span>
+                        )}
+                        <span className={`ag-prov-badge${prof.mode === "managed" ? " is-native" : ""}`}>
+                          {prof.mode === "managed" ? t("accounts.profileManaged") : t("accounts.profileExternal")}
+                        </span>
+                        {prof.vaultSecretBacked ? (
+                          <span className="ag-prov-badge is-native">{t("accounts.profileVaultBadge")}</span>
+                        ) : null}
+                        {isDefault ? <span className="set-status ok">{t("accounts.scopeDefault")}</span> : null}
+                      </div>
+                      <span className="set-sub acct-profile-id">
+                        {[
+                          exec?.name ?? prof.executor,
+                          profAcct?.email ?? prof.authCredentialHint ?? profAcct?.displayName ?? prof.sourceHint,
+                          profAcct?.orgOrWorkspace ?? profAcct?.organizationId,
+                          profAcct?.plan,
+                        ]
+                          .filter((value, i, values) => value && value !== prof.name && values.indexOf(value) === i)
+                          .join(" · ")}
+                      </span>
+                    </div>
+                    {controls.reading}
+                    {profileScopedBindings.length > 0 ? (
+                      <div className="acct-scope-chips" style={{ marginTop: 6 }}>
+                        {profileScopedBindings.map((b) => {
+                          const scope = b.scope;
+                          const scopeName =
+                            scope.kind === "project"
+                              ? (projects.find((p) => p.id === scope.projectId)?.name ?? scope.projectId)
+                              : scope.kind === "workspace"
+                                ? (hostState.workspaces?.find((w) => w.id === scope.workspaceId)?.name ??
+                                  scope.workspaceId)
+                                : "";
+                          return (
+                            <span className="acct-scope-pill" key={b.id}>
+                              <span>{scopeName}</span>
+                              {canAuth && targetClient.bindings ? (
+                                <button
+                                  type="button"
+                                  aria-label={`${t("accounts.scopeBindingRemove")} · ${scopeName}`}
+                                  disabled={!connected || !defaults.supported(b.executor) || bindingBusyKey !== null}
+                                  onClick={() => void removeScopedBinding(b.id)}
+                                >
+                                  <Icon name="x" cls="xs" />
+                                </button>
+                              ) : null}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                  {canAuth ? (
+                    <div className="ctl">
+                      {controls.check}
+                      {exec && execInstalled && profSignedIn && controls.chat}
+                      {prof.importRecovery?.canRollback ? (
+                        <button
+                          type="button"
+                          className="btn sm ghost"
+                          disabled={!connected || !!probingProfileId}
+                          onClick={() => void undoImport(prof)}
+                        >
+                          {t("accounts.profileAction.undo")}
+                        </button>
+                      ) : null}
+                      {exec && execInstalled && !showMethod && !(checkOnly && controls.check) ? (
+                        <button
+                          type="button"
+                          className={checkOnly ? "btn sm" : "btn sm primary"}
+                          disabled={
+                            !connected ||
+                            !!authActionBusy ||
+                            !!probingProfileId ||
+                            (checkOnly ? !targetClient.profiles : !supportsTargetedLogin(exec))
+                          }
+                          aria-describedby={
+                            !checkOnly && !supportsTargetedLogin(exec)
+                              ? `${controls.identityId} ${sections.upgradeId}`
+                              : controls.identityId
+                          }
+                          onClick={() => (checkOnly ? void probeProfile(prof) : signInProfile(exec, prof))}
+                        >
+                          {probingProfileId === prof.id ? <span className="spin" aria-hidden="true" /> : null}
+                          {checkOnly
+                            ? t("accounts.profileProbe")
+                            : profAcct?.authKind === "subscription_oauth" &&
+                                (status === "expired" || status === "invalid")
+                              ? t("accounts.relogin")
+                              : t("accounts.signIn")}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="ibtn sm"
+                        aria-label={t("agents.store.moreActions")}
+                        aria-haspopup="menu"
+                        disabled={!connected}
+                        aria-describedby={controls.identityId}
+                        onClick={(ev) => openProfileMenu(ev.currentTarget)}
+                      >
+                        <Icon name="more" cls="sm" />
+                      </button>
+                    </div>
+                  ) : null}
+                </article>
+              );
+            })}
+          </SetSection>
+        ) : null}
+        {!sections.filtered && (accountPools.length > 0 || (canAuth && targetClient.pools)) ? (
+          <AccountPoolsSection
+            showReviewNotices={false}
+            api={api}
+            targetClient={targetClient}
+            canAuth={canAuth}
+            pools={accountPools}
+            profiles={profiles}
+            credentials={credentials}
+            bindings={bindings}
+            executors={choiceExecutors}
+            quotas={displayedQuotas}
+            projects={projects}
+            workspaces={workspaces}
+          />
+        ) : null}
 
-      {/* 3b. Account Pools & Auto-Failover */}
-      {accountPools.length > 0 || (canAuth && targetClient.pools) ? (
-        <AccountPoolsSection
-          api={api}
-          targetClient={targetClient}
-          canAuth={canAuth}
-          pools={accountPools}
-          profiles={profiles}
-          credentials={credentials}
-          bindings={bindings}
-          executors={executors}
-          quotas={quotas.data ?? []}
-          projects={projects}
-          workspaces={workspaces}
-        />
-      ) : null}
-
-      {/* 4. Accounts & subscriptions (quota & subscription overview at the bottom) */}
-      {showOverviewSection ? (
-        <SetSection setting="accounts.overview" title={t("accounts.overview")}>
-          {!connected ? (
-            <div className="usage-empty-box" role="status">
-              {t("host.disconnected")}
-            </div>
-          ) : null}
-          {quotas.error ? (
-            <div className="set-note err voice-error-row" role="alert">
-              <span>{quotas.error}</span>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={!connected}
-                onClick={() => {
-                  setRetryingOverview(true);
-                  void quotas.refresh().finally(() => setRetryingOverview(false));
-                }}
-              >
-                {t("common.retry")}
-              </button>
-            </div>
-          ) : null}
-          {overviewQuotas.length ? (
+        {sections.subscriptions.length > 0 && (
+          <SetSection title={t("accounts.overview")}>
             <AccountQuotaList
-              quotas={overviewQuotas}
+              quotas={sections.subscriptions}
               now={Date.now()}
               showAll
               actions={{
                 local: local && !unavailableHost,
-                onManageCredentials: (quota) => {
-                  const credential = credentials.find((item) => quota.id === `vault:${item.id}`);
-                  if (credential && canAuth && targetVault) return openEditCredentialDialog(credential);
-                  const section = advanced.current?.querySelector<HTMLElement>(
-                    '[data-setting="accounts.vaultSection"]',
-                  );
-                  if (section) {
-                    section.tabIndex = -1;
-                    section.focus({ preventScroll: true });
-                    section.scrollIntoView?.({ block: "start" });
-                  }
-                },
                 recheck: connected && canReadQuotas && getQuotas ? recheckQuotas : undefined,
+                upstream,
                 refreshing: quotas.loading || quotas.refreshing,
                 busyId: authActionBusy,
-                canRelogin: (q) =>
-                  canAuth &&
-                  q.source !== "gateway_live" &&
-                  quotaProfile(q, profiles) !== null &&
-                  executors.some((e) => rawExecId(e.id) === q.executor && e.readiness.status !== "not-installed"),
-                onRelogin: (q) => {
-                  const executor = executors.find((e) => rawExecId(e.id) === q.executor);
-                  const profile = quotaProfile(q, profiles);
-                  if (!executor || profile === null) return;
-                  if (profile) signInProfile(executor, profile);
-                  else
-                    openAuthWizard(api, {
-                      executor,
-                      hostKey: effectiveKey,
-                      remoteHost: !local,
-                      onSuccess: () => void quotas.refresh(),
-                    });
-                },
-                canSwitch: (q) => {
-                  if (
-                    !canAuth ||
-                    !targetClient.agentAuth ||
-                    q.source === "gateway_live" ||
-                    quotaProfile(q, profiles) !== undefined
-                  )
-                    return false;
-                  const exec = executors.find((e) => rawExecId(e.id) === q.executor);
-                  if (!exec?.accountRoutingVersion || !exec.auth?.canSwitchAccount || exec.auth.accounts.length <= 1)
-                    return false;
-                  const match = quotaNativeAccount(q, exec.auth.accounts);
-                  return Boolean(match && !match.isActive);
-                },
-                onSwitch: async (q) => {
-                  const exec = executors.find((e) => rawExecId(e.id) === q.executor);
-                  const match = quotaNativeAccount(q, exec?.auth?.accounts ?? []);
-                  if (!exec || !match || !targetClient.agentAuth) return;
-                  setAuthActionBusy(q.id);
-                  try {
-                    if (await switchSharedLogin(api, effectiveKey, exec, rawExecId(exec.id), match, chatWorkspace()))
-                      void quotas.refresh();
-                  } finally {
-                    setAuthActionBusy(null);
-                  }
-                },
-                canStartChat: (q) => {
-                  const executor = executors.find((item) => rawExecId(item.id) === q.executor);
-                  if (
-                    !canOpenChat ||
-                    !executor?.accountRoutingVersion ||
-                    executor.readiness.status === "not-installed" ||
-                    q.source === "gateway_live"
-                  )
-                    return false;
-                  return Boolean(
-                    quotaProfile(q, profiles) ||
-                      (executor.auth?.canPinAccount && quotaNativeAccount(q, executor.auth.accounts)?.stableIdentity),
-                  );
-                },
-                onStartChat: (q) => {
-                  const executor = executors.find((e) => rawExecId(e.id) === q.executor);
-                  const profile = quotaProfile(q, profiles);
-                  if (!executor) return;
-                  if (profile) return startProfileChat(executor, profile);
-                  const native = quotaNativeAccount(q, executor.auth?.accounts ?? []);
-                  if (native?.stableIdentity && executor.auth?.canPinAccount) startChat(executor, nativeTarget(native));
-                },
               }}
             />
-          ) : connected && !quotas.error ? (
-            <div className="usage-empty-box" role="status" aria-busy={quotas.loading}>
-              {quotas.loading ? (
-                <SurfacePending variant="inline" labelKey="accounts.loading" />
-              ) : !getQuotas ? (
-                t("accounts.unavailable")
-              ) : !canReadQuotas || quotas.data === null ? (
-                t("accounts.readDenied")
-              ) : (
-                t("accounts.empty")
-              )}
-            </div>
-          ) : null}
-        </SetSection>
-      ) : null}
-    </>
-  );
+          </SetSection>
+        )}
+      </>
+    );
+  };
 
   return (
     <div ref={pageRootRef}>
@@ -2453,22 +2760,88 @@ export function AccountsPage({
         </div>
       ) : (
         <>
+          {canAuth && connected && targetClient.agentAuth?.confirmLogin && (
+            <LoginActionNotices key={quotaResource.key} api={api} client={targetClient} />
+          )}
+          {canAuth && vaultBlocked ? (
+            <section
+              className="acct-service-banner acct-vault-recovery"
+              aria-label={t("accounts.vaultProtected")}
+              aria-busy={checkingVault}
+            >
+              <div className="acct-vault-actions">
+                <div className="acct-service-copy" role="status">
+                  <b className="acct-service-title">
+                    <Icon name="shield" cls="sm" />
+                    {checkingVault ? t("accounts.vaultChecking") : t("accounts.vaultProtected")}
+                  </b>
+                  <p>{t("accounts.vaultProtectedHint")}</p>
+                </div>
+                <div className="acct-vault-choices">
+                  {credentials.length > 0 ? (
+                    <button
+                      type="button"
+                      className="btn xs"
+                      aria-expanded={showAffected}
+                      onClick={() => setShowAffected((v) => !v)}
+                    >
+                      {t("accounts.vaultAffected")}
+                      <Icon name={showAffected ? "down" : "chev"} cls="xs" />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    disabled={!connected || checkingVault}
+                    onClick={() => void recoverVault("recheck")}
+                  >
+                    {t("accounts.vaultRecheck")}
+                  </button>
+                  {vaultStatus?.canRestore ? (
+                    <button
+                      type="button"
+                      className="btn xs"
+                      disabled={!connected || checkingVault}
+                      onClick={() => void recoverVault("restore")}
+                    >
+                      {t("accounts.vaultRestore")}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              {showAffected ? (
+                <ul>
+                  {credentials.map((c) => (
+                    <li key={c.id}>
+                      {c.label}
+                      {c.usedBy.length
+                        ? " · " +
+                          formatList(
+                            c.usedBy.map((u) => formatUsageRefLabel(u, t, executors)),
+                            locale,
+                          )
+                        : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </section>
+          ) : null}
           <AccountCenter
             key={quotaResource.key}
-            local={local && !unavailableHost}
+            offlineReadings={offlineReadings}
             revealProfile={revealProfile?.scope === quotaResource.key ? revealProfile : null}
             api={api}
-            hostKey={effectiveKey}
-            workspaceId={chatWorkspace() ?? undefined}
+            workspaceId={chatWorkspaceId}
             targetClient={targetClient}
             profiles={profiles}
             credentials={credentials}
-            executors={executors}
+            executors={choiceExecutors}
             pools={accountPools}
             projects={projects}
             workspaces={workspaces}
             bindings={bindings}
-            quotas={quotas.data ?? []}
+            quotas={displayedQuotas}
             canAuth={canAuth}
             connected={connected}
             loading={quotas.loading || quotas.refreshing}
@@ -2476,38 +2849,17 @@ export function AccountsPage({
             onRefresh={recheckQuotas}
             canRefresh={Boolean(getQuotas && canReadQuotas)}
             probingProfileId={probingProfileId}
-            onProbe={(profile) => probeProfile(profile, true)}
+            onProbe={(profile) => probeProfile(profile, !profile.loginUnconfirmed)}
             onAddProfile={openAddProfileWizard}
-            onAddCredential={() => openAddCredentialWizard()}
+            onAddCredential={() =>
+              vaultBlocked
+                ? api.overlays.toast(t("accounts.vaultProtectedHint"), { kind: "err" })
+                : openAddCredentialWizard()
+            }
             onChat={startChat}
-            onEdit={(row) => {
-              if (row.credential) openEditCredentialDialog(row.credential);
-            }}
-            onLogin={(row) => {
-              if (!row.executor) return;
-              if (row.profile) signInProfile(row.executor, row.profile);
-              else
-                openAuthWizard(api, {
-                  executor: row.executor,
-                  hostKey: effectiveKey,
-                  remoteHost: !local,
-                  onSuccess: recheckQuotas,
-                });
-            }}
-            onAdvanced={() => {
-              const details = advanced.current?.querySelector("details");
-              if (details) {
-                details.open = true;
-                details.querySelector("summary")?.focus();
-                details.scrollIntoView?.({ block: "start" });
-              }
-            }}
-          />
-          <div ref={advanced}>
-            <Disclosure variant="section" summary={t("accountChoice.advanced")} bodyClassName="account-center-advanced">
-              {advancedSections}
-            </Disclosure>
-          </div>
+          >
+            {renderSections}
+          </AccountCenter>
         </>
       )}
     </div>

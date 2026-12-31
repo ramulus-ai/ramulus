@@ -200,7 +200,7 @@ describe("Desktop tray menu, glass panel, multi-platform icons, Quick Entry HTML
     expect(html).toContain('id="pick-companion"');
     expect(html).toContain('aria-label="打开草稿"');
     expect(html).toContain('role="listbox"');
-    expect(html).toContain('id="voice-done-kbd" class="kbd-chip" aria-hidden="true">⌥⌘V</kbd>');
+    expect(html).toMatch(/id="voice-done-btn"[^>]*aria-label="完成"/);
     expect(html).toContain('id="voice-bar"');
     expect(html).not.toMatch(/https?:\/\//i);
     const qeScript = /<script nonce="testNonce123">([\s\S]*?)<\/script>/.exec(html);
@@ -220,7 +220,7 @@ describe("Desktop tray menu, glass panel, multi-platform icons, Quick Entry HTML
     expect(winVibrancyHtml).toContain('data-native-vibrancy="true"');
     expect(winVibrancyHtml).toContain('data-theme="ramulus"');
     expect(winVibrancyHtml).toContain('aria-label="Open draft"');
-    expect(winVibrancyHtml).toContain('id="voice-done-kbd" class="kbd-chip" aria-hidden="true">Ctrl+Alt+V</kbd>');
+    expect(winVibrancyHtml).toMatch(/id="voice-done-btn"[^>]*aria-label="Done"/);
 
     expect(parseDesktopDeepLink("ramulus://companion/host-1/companion-9")).toEqual({
       url: "ramulus://companion/host-1/companion-9",

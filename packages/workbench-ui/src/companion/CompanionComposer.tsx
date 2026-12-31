@@ -26,8 +26,10 @@ import {
   type DragEvent,
   memo,
   type ReactNode,
+  type Ref,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -57,12 +59,13 @@ import { ComposerModeBar, useExpandedSurfaceMotion } from "../workbench/Composer
 import { ComposerTriggerPop } from "../workbench/ComposerTriggerPop.tsx";
 import { DraftMaterials, draftThumbnails } from "../workbench/DraftMaterials.tsx";
 import { ModelChip, type ModelChipHandle, type ModelChipProps, modelDisplayName } from "../workbench/ModelPicker.tsx";
-import { modelSupportsFast, resolveModel } from "../workbench/model/composer.ts";
+import { modelSupportsFast, PERMISSION_MODES, resolveModel } from "../workbench/model/composer.ts";
 import { formatSnippetForPrompt, type LongPasteClassification } from "../workbench/model/composer-snippet.ts";
 import { openWorkspaceFile } from "../workbench/model/file-navigation.ts";
 import { fuzzyScore } from "../workbench/model/mentions.ts";
 import { isDraftMaterialPulsed, useDraftMaterialPulseVersion } from "../workbench/model/selection-handoff.ts";
 import { modelPickerPreferences } from "../workbench/model-picker-preferences.ts";
+import { PERM_ICON } from "../workbench/PermPicker.tsx";
 import { dataUrlToFile } from "../workbench/rich/data-url.ts";
 import { useImageLightbox } from "../workbench/rich/ImageLightbox.tsx";
 import {
@@ -81,11 +84,12 @@ import { useMediaPicker } from "../workbench/rich/use-media-picker.ts";
 import { SnippetPopover } from "../workbench/SnippetPopover.tsx";
 import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "../workbench/use-compact-composer.ts";
+import { useComposerDictation } from "../workbench/use-composer-dictation.ts";
 import type { TriggerCandidate, TriggerSection } from "../workbench/use-composer-triggers.ts";
 import { useEffortShortcut } from "../workbench/use-effort-shortcut.ts";
 import { useActiveExecutorCatalog } from "../workbench/use-executor-catalog.ts";
-import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "../workbench/VoiceDictationBar.tsx";
+import { useCompanionAccess } from "./companion-access.ts";
 import { useCompanionCapsuleMotion } from "./companion-capsule-motion.ts";
 import {
   addCompanionAttachedRef,
@@ -113,7 +117,15 @@ interface CompanionDraftAttachment {
   error?: string;
 }
 
+export interface CompanionDraftRestore {
+  companionId: string;
+  matterId: string | null;
+  isEmpty: () => boolean;
+  restore: (text: string) => void;
+}
+
 export interface CompanionComposerProps {
+  restoreRef?: Ref<CompanionDraftRestore>;
   companion: CompanionSummary;
   companions: readonly CompanionSummary[];
   matters: readonly CompanionMatter[];
@@ -173,6 +185,7 @@ export function resolveCompanionAttachmentCapabilityWarning(
 
 export const CompanionComposer = memo(function CompanionComposer({
   companion,
+  restoreRef,
   companions,
   matters,
   activeMatter,
@@ -183,6 +196,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   isEmpty = false,
   onStop,
   onConfigureExec,
+  onConfigurePermission,
   historyPrompts,
   notices,
   draft: draftProp,
@@ -435,6 +449,17 @@ export const CompanionComposer = memo(function CompanionComposer({
     ? findExecutorByRawKey(executors, effective.executor)
     : defaultCompanionExecutor(executors);
   const activeExecId = activeExec?.id ?? effective.executor;
+  const [savingPermission, setSavingPermission] = useState(false);
+  const access = useCompanionAccess(companion.hostId, config ?? null);
+  const editPermission = async (mode: PermissionMode) => {
+    if (!onConfigurePermission || mode === access.effectiveMode || savingPermission) return;
+    setSavingPermission(true);
+    try {
+      if (await access.confirmChange(mode)) await onConfigurePermission(mode);
+    } finally {
+      setSavingPermission(false);
+    }
+  };
   const hidden = useTabHidden();
   const catalog = useActiveExecutorCatalog(activeExec, !hidden && !!onConfigureExec, { hydrate: true });
   const resolvedModel = resolveModel(activeExec, effective.model, effective.effort);
@@ -814,28 +839,46 @@ export const CompanionComposer = memo(function CompanionComposer({
     [api.platform.desktop, ingestFiles, t],
   );
 
-  const appendDictatedText = useCallback(
-    (incoming: string) => {
-      const trimmed = incoming.trim();
-      if (!trimmed) return;
-      const cur = textRef.current;
-      const joined = cur.trim() ? `${cur.trimEnd()} ${trimmed}` : trimmed;
-      updateText(joined);
-      requestAnimationFrame(() => editorRef.current?.focus());
-    },
-    [updateText],
-  );
-
-  const voiceDictation = useVoiceDictation({
+  const voiceDictation = useComposerDictation(editorRef, {
     targetKey: companion.companionId,
     hostId: companion.hostId,
-    disabled: disabled || !hostOnline || !voice.sttEnabled,
+    disabled: disabled || hidden || !hostOnline || !voice.sttEnabled,
     prewarm: voice.sttEnabled && hostOnline,
-    onCommitText: appendDictatedText,
   });
 
   const hasExplicitMaterials = Boolean(
     attachments.length > 0 || snippets.length > 0 || attachedRefs.length > 0 || replyQuote,
+  );
+  // Read the live editor as well as the saved draft. Typing can be ahead
+  // of the debounced store when a withdrawal receipt or toast arrives.
+  useImperativeHandle(
+    restoreRef,
+    () => ({
+      companionId: companion.companionId,
+      matterId: activeMatter?.matterId ?? null,
+      isEmpty: () =>
+        !disabled &&
+        !hidden &&
+        voiceDictation.phase === "idle" &&
+        !hasExplicitMaterials &&
+        !draft?.text &&
+        !textRef.current &&
+        !!editorRef.current?.isEmpty(),
+      restore: (value: string) => {
+        updateText(value);
+        editorRef.current?.focus();
+      },
+    }),
+    [
+      companion.companionId,
+      activeMatter?.matterId,
+      hasExplicitMaterials,
+      updateText,
+      disabled,
+      hidden,
+      voiceDictation.phase,
+      draft?.text,
+    ],
   );
   const hasReference = text.includes("ramulus://");
   const companionCapsuleForceExpanded = Boolean(
@@ -846,6 +889,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       editorExpanded ||
       dragging ||
       trigger ||
+      voiceDictation.undo ||
       voiceDictation.phase !== "idle",
   );
   const { expanded: companionCapsuleExpanded, interruptMotion: interruptCapsule } = useCompanionCapsuleMotion(
@@ -862,6 +906,7 @@ export const CompanionComposer = memo(function CompanionComposer({
     compact &&
     !compactExpanded &&
     voiceDictation.phase === "idle" &&
+    !voiceDictation.undo &&
     !hasExplicitMaterials &&
     !hasReference &&
     !composerError;
@@ -873,7 +918,8 @@ export const CompanionComposer = memo(function CompanionComposer({
   };
 
   const hasSendablePayload = text.trim().length > 0 || snippets.length > 0 || attachments.length > 0;
-  const canSend = hasSendablePayload && !disabled;
+  const canSend =
+    hasSendablePayload && !disabled && !savingPermission && !(isEmpty && onConfigurePermission && !config);
 
   useEffect(() => {
     if (!editorExpanded && previewMode) setPreviewMode(false);
@@ -918,16 +964,16 @@ export const CompanionComposer = memo(function CompanionComposer({
   }, []);
 
   const handleSubmit = useCallback(() => {
-    const trimmed = text.trim();
-    const bodyText = [trimmed, ...snippets.map(formatSnippetForPrompt)].filter(Boolean).join("\n\n");
-    const composedText = replyQuote ? formatQuotedMessage(replyQuote, bodyText) : bodyText;
-    if (!canSend) return;
     if (voiceDictation.phase === "listening") {
       voiceDictation.finish();
       return;
     }
-    if (voiceDictation.phase === "starting" || voiceDictation.phase === "transcribing") return;
+    if (voiceDictation.phase !== "idle" || voiceDictation.justFinished()) return;
 
+    const trimmed = text.trim();
+    const bodyText = [trimmed, ...snippets.map(formatSnippetForPrompt)].filter(Boolean).join("\n\n");
+    const composedText = replyQuote ? formatQuotedMessage(replyQuote, bodyText) : bodyText;
+    if (!canSend) return;
     setComposerError(null);
     try {
       // Resolve structured CompanionMessageRef[] from inline editor tokens, explicitly attached refs, and user-selected side-pane context
@@ -974,7 +1020,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       const pending = onSend({
         text: composedText,
         matterId: activeMatter?.matterId ?? null,
-        mode: "steer",
+        mode: running && hostOnline ? "steer" : "queue",
         attachments: attachments.flatMap((item) => (item.ref ? [item.ref] : [])),
         refs: activeRefs,
         ...(jobs.length
@@ -1025,6 +1071,8 @@ export const CompanionComposer = memo(function CompanionComposer({
     focusEditor,
     uploadSingleDraft,
     activeMatter?.matterId,
+    running,
+    hostOnline,
     attachedRefs,
     clearDraft,
     onClearReplyQuote,
@@ -1040,6 +1088,7 @@ export const CompanionComposer = memo(function CompanionComposer({
 
     voiceDictation.finish,
     voiceDictation.phase,
+    voiceDictation.justFinished,
   ]);
 
   const onDragEnter = (e: DragEvent) => {
@@ -1365,6 +1414,27 @@ export const CompanionComposer = memo(function CompanionComposer({
     };
   }, [composerRef, disabled, companion.companionId]);
 
+  const stopButton =
+    running && hostOnline ? (
+      <button
+        type="button"
+        className="stopb"
+        data-stopping={stopping ? "true" : undefined}
+        disabled={!onStop || stopping}
+        data-tip={stopping ? t("composer.stopping") : t("composer.stop")}
+        aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
+        onClick={() => {
+          if (stopping || !onStop) return;
+          triggerHaptic(api.platform, api.ui, "light");
+          setStoppingTurnId(runningTurnId);
+          void Promise.resolve(onStop()).catch(() => {
+            if (mountedRef.current) setStoppingTurnId((id) => (id === runningTurnId ? null : id));
+          });
+        }}
+      >
+        {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
+      </button>
+    ) : null;
   const voiceNode = voice.sttEnabled ? (
     <VoiceDictationButton voice={voiceDictation} disabled={disabled || !hostOnline} />
   ) : null;
@@ -1378,6 +1448,32 @@ export const CompanionComposer = memo(function CompanionComposer({
       <div className="dock-in">
         <ChristmasTrim />
         {notices ? <div className="companion-composer-notices">{notices}</div> : null}
+        {isEmpty && access.ready && onConfigurePermission ? (
+          <button
+            type="button"
+            className="btn sm ghost companion-access-summary"
+            disabled={disabled || !hostOnline || savingPermission}
+            onClick={(event) =>
+              api.overlays.menu(
+                event.currentTarget,
+                PERMISSION_MODES.map((mode) => ({
+                  icon: PERM_ICON[mode],
+                  label: t(`perm.${mode}`),
+                  sub: t(`perm.${mode}.desc`),
+                  checked: mode === access.effectiveMode,
+                  disabled: access.supportedModes?.includes(mode) === false,
+                  run: () => void editPermission(mode),
+                })),
+              )
+            }
+          >
+            {savingPermission ? <span className="spin" /> : <Icon name={PERM_ICON[access.effectiveMode]} cls="xs" />}
+            <span>
+              {t(`perm.${access.effectiveMode}`)} · {access.workspaceLabel}
+            </span>
+            <span>{t("companion.access.change")}</span>
+          </button>
+        ) : null}
         {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule click surface & Escape keyboard exit */}
         <div
           ref={composerRef}
@@ -1385,7 +1481,7 @@ export const CompanionComposer = memo(function CompanionComposer({
           data-companion-capsule={companionCapsuleEnabled ? "true" : undefined}
           data-companion-expanded={companionCapsuleEnabled && companionCapsuleExpanded ? "true" : undefined}
           data-empty={isEmpty ? "true" : undefined}
-          data-compact={compact && voiceDictation.phase === "idle" ? "auto" : "off"}
+          data-compact={compact && voiceDictation.phase === "idle" && !voiceDictation.undo ? "auto" : "off"}
           data-expanded={compact && (compactExpanded || hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
           data-has-draft={text.trim().length > 0 ? "true" : undefined}
@@ -1828,7 +1924,7 @@ export const CompanionComposer = memo(function CompanionComposer({
             />
           ) : null}
 
-          {editorExpanded && previewMode ? (
+          {editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
             <div className="composer-preview-pane composer-pane-in">
               <UserMessageContent text={text} foldable={false} />
             </div>
@@ -1838,10 +1934,14 @@ export const CompanionComposer = memo(function CompanionComposer({
             ref={editorRef}
             workspaceId={companionFsWorkspaceId(companion.companionId)}
             value={text}
-            className={editorExpanded && previewMode ? "is-hidden" : undefined}
-            placeholder={t(isMobile ? "companion.composer.mobilePlaceholder" : "companion.composer.placeholder", {
-              name: companion.name,
-            })}
+            className={editorExpanded && previewMode && voiceDictation.phase === "idle" ? "is-hidden" : undefined}
+            placeholder={
+              voiceDictation.phase !== "idle"
+                ? voiceDictation.placeholder
+                : t(isMobile ? "companion.composer.mobilePlaceholder" : "companion.composer.placeholder", {
+                    name: companion.name,
+                  })
+            }
             ariaLabel={t("composer.input")}
             disabled={disabled}
             expanded={editorExpanded}
@@ -1973,6 +2073,10 @@ export const CompanionComposer = memo(function CompanionComposer({
               }
               if (e.key === "Enter") {
                 if (isVirtualKb) return false;
+                if (e.repeat && voiceDictation.undo) {
+                  e.preventDefault();
+                  return true;
+                }
                 const mod = e.metaKey || e.ctrlKey;
                 if (sendKeyPref === "mod-enter") {
                   if (!mod) return false;
@@ -2022,9 +2126,11 @@ export const CompanionComposer = memo(function CompanionComposer({
             />
           ) : null}
 
-          {voice.sttEnabled ? <VoiceDictationBar voice={voiceDictation} compact={isMobile} /> : null}
+          {voice.sttEnabled ? (
+            <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
+          ) : null}
 
-          <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
+          <div className="cbar" hidden={voiceDictation.phase !== "idle"} data-mobile={isMobile ? "true" : undefined}>
             <div className="l">
               {attachNode}
               {isMobile ? (
@@ -2053,25 +2159,8 @@ export const CompanionComposer = memo(function CompanionComposer({
                 </>
               ) : null}
               {voiceNode}
-              {running && hostOnline && !hasSendablePayload ? (
-                <button
-                  type="button"
-                  className="stopb"
-                  data-stopping={stopping ? "true" : undefined}
-                  disabled={!onStop || stopping}
-                  data-tip={stopping ? t("composer.stopping") : t("composer.stop")}
-                  aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-                  onClick={() => {
-                    if (stopping || !onStop) return;
-                    triggerHaptic(api.platform, api.ui, "light");
-                    setStoppingTurnId(runningTurnId);
-                    void Promise.resolve(onStop()).catch(() => {
-                      if (mountedRef.current) setStoppingTurnId((id) => (id === runningTurnId ? null : id));
-                    });
-                  }}
-                >
-                  {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
-                </button>
+              {running && hostOnline && (!hasSendablePayload || voiceDictation.phase !== "idle") ? (
+                stopButton
               ) : (
                 <button
                   type="button"

@@ -2,11 +2,37 @@
 
 [English](README.md)
 
+[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。
+
+可选的 `ExecutorInfo.accountLifecycle` 独立于 `accountRoutingVersion`，按操作声明能力。缺少标记时不提供对应操作。每次投递前都要比对所选主机、范围、身份和版本。子任务省略账号选择时可以继承父任务覆盖，显式 `null` 使用生效的默认规则。`inheritAuth` 保留启动选项，并向上查找认证规则。
+
+在所选执行器上，`accountLifecycle.loginReceipt` 表示支持核对原生账号切换和退出的回执，`accountLifecycle.poolCreateReceipt` 表示支持按调用方指定的命令编号创建账号池并核对回执。两个标记均为可选，不能从 `targetedLogin` 或 `poolModelPreview` 推断回执支持情况。
+
+设置发起登录时可用 `expectedLogin.sharedAccount` 传入已核对的共享身份，空值表示当时没有活动账号。可选的 `AuthSessionView.loginUpdate` 只含本次会话写入的修订，用于用户明确重试或改选登录方式。
+
+`probesSharedLogin` 判断执行器默认绑定能否代表共享登录。账号池须恰好拥有一个已启用的 `native_default` 成员，且没有其他成员。
+
+在同类额度观测内调用 `quotaWindowsForModel`。次数和余额保留原单位，不进入百分比排名。池计划中的 `selected` 表示按给定输入计算出的选择，点名预览使用 `predicted`。候选打平且缺少决定结果的活动租约计数时，计划省略预测。只有完整计数表中的缺项才能视为空闲。
+
+声明 `accountLifecycle.poolModelPreview` 的主机在创建或更新账号池时接受可选的 `previewModel`。主机用它核对开启自动切换的条件，不将它写入账号池。派发时重新核对实际模型。包含 `auto/` 路径段的网关组要求完整编号，后缀匹配不能在网关组与直连模型之间替换。
+
+账号复核返回 `409 command_conflict` 时，可在可选的错误明细中附带 `BindingReviewConflict`，列出受影响的字段及变更前后的类别。客户端须兼容没有明细的响应，重新提交之前先获取新预览。比较结果不授予编辑权限。
+
+`accountLifecycle.bindingLaunch` 表示支持 `ExecutorBindingLaunchUpdate`。该请求严格校验执行器、范围和原始 `expectedRevision`（空范围传 `null`），只允许修改 `customBinary` 和 `envPatch` 中指定的环境变量。省略的值保持不变，`null` 清除指定值。认证仍由绑定和复核接口管理。
+
+轮次可在打开会话前预留池成员。`submitted: false` 的预留不计入历史来源。旧版尝试按已提交处理。使用当前模型适用的未取整额度窗口做比较。补充余额、未知范围和预警均不能证明耗尽。按量备用需要与凭据版本一致的计费依据及单独授权。
+
+主机预览时，`activeLeaseCounts` 包含待派发的预留。可选的 `pendingDispatchOrder` 从一开始记录每名成员最后一次预留的顺序。轮转时，预留排在已记录的使用之后。预览保留原使用时间。派发时，`reservedMemberId` 让已接纳的请求在负载或轮转顺序变化时保留原选择。主机仍须核对资格、订阅优先级及所选额度策略。
+
+`paidFallbackExclusion` 为新分配和已有租约核对凭据修订、许可字段及工作区或项目范围。主机无法执行的费用上限需要重新复核。
+
 `ComputerCapabilities.viewerAnnotations` 独立于原生 `liveAnnotations`，表示支持在客户端会话画面内标注。启动实时引导时可提示模型即将打开会话画面。只有通过已鉴权的流发送 `overlay.viewer` 并登记当前 `geometryEpoch`，才会收到 `overlay.annotations.upsert` 和 `overlay.annotations.clear`。旧客户端可省略提示和登记。
 
 使用 HTTP 流时，`overlay.viewer` 的 `viewerId` 必须对应同一操作者、同一会话的特定 `stream-http` 响应。其他传输方式直接绑定当前连接。标注的 `ttlMs` 省略或为零时，五秒后自动过期。
 
-原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
+原生工具契约区分已连接的 Android 设备、已保存的 AVD、iOS 模拟器和 Apple 真机。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
+
+可选字段 `NativeInventory.apple` 描述真机发现状态、已安装的模拟器运行时及其兼容机型。`apple` 真机提供设备系列、截图能力以及已知的连接方式和开发者模式状态。模拟器改名后仍可通过 `simulatorFamily` 识别设备系列。严格校验的 `simCreate` 操作接收名称及相互兼容的机型和运行时标识。
 
 可选能力 `androidVideo` 支持通过在线设备 ID 和 AVD 名称发起 `video` 读取。第一版二进制格式采用 16 字节大端包头，依次为 32 位数据长度、一个标志字节（第 0 位表示独立帧，第 1–2 位表示逆时针旋转的直角个数）、三个零字节和 64 位微秒采集时间。每个数据包最多携带 8 MiB 的单个 H.264 Annex B 访问单元。空包仅用于保活。
 
@@ -14,7 +40,7 @@
 
 可选能力 `androidPreview` 在已有操作员路由上启用 `preview` 读取。每帧以大端无符号 32 位长度开头，后接一张 JPEG 或 PNG。零表示上一帧仍然有效，保留值 `0xffffffff` 表示需要重新鉴权读取。可选能力 `androidContact` 支持单指 `contact` 操作。同一传输上的按下、移动和抬起或取消由同一 UUID 关联。已选用 ADB Keyboard 的模拟器可以通过 `androidIme: "adbKeyboard"` 声明支持已确认的 UTF-8 输入。
 
-设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
+设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。已保存设备的可选字段 `avdProfileIssue` 可取 `external`、`locked` 或 `unavailable`，仅作提示，不包含文件系统路径，也不授予权限。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
 
 可选字段 `NativeInventory.management` 表示支持模拟器生命周期操作、应用查询与管理、设备控制和 Android APK 安装。字段缺失时客户端隐藏相关操作。Host 校验应用标识，文本上限为 256 个 UTF-8 字节，APK 上限为 128 MiB。清空已关机模拟器的数据时必须同时提交设备 ID 和完整名称。
 
@@ -40,7 +66,11 @@
 
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
 
+HTML、Markdown（含 MDX）、SVG、JSON、CSV 和 TSV 预览响应可携带 `FileContent.previewTail`。仅在预览时将它拼接到同一响应的 `text` 末尾。截断的 `text` 仍为只读，缺少后半部分时须另取原文件才能解析或渲染。`MAX_TEXT_PREVIEW_BYTES` 将带版本的文本快照与工作台文档预览限制为 8 MiB。
+
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。
+
+`RelayRuntimeStatus.regions` 是可选的注册诊断列表，按配置顺序列出本地序号、连接代次、状态、边缘测量、计量档和配额。被取代的备用注册可能处于暂停状态。旧 Host 可以省略该字段。不得用诊断列表选择凭据、推断权限或生成新地址。
 
 `HostProofRelayCapabilities.unmeteredReprDigest` 用于声明已配对的非计量 Relay 会话的可选能力。符合条件的区间 GET 使用 `RELAY_RESUME_DIGEST_PREFERENCE` 请求完整内容的 SHA-256 `Repr-Digest`。大小限制按整个文件计算（1 至 5 MiB），需要已收到部分内容且剩余超过四分之一。
 
@@ -54,7 +84,15 @@
 
 `BrowserCursorEvent` 用归一化视口坐标表示单个会话和控制租约中的 Agent 动作。`agentCursorLabel` 优先采用显式任务标题，排除从提示词截取的默认 Agent 标题。`ComputerCursorSettings.idle` 为可选项，缺省时停留 30 秒，`short` 为 15 秒，`control` 表示显示至控制结束。
 
+伙伴计划运行完成表示任务已交给伙伴。对话发布状态由 `CompanionTurn.publicDelivery` 记录。可选字段 `CompanionTriggerRun.quietAction` 和 `WorkRun.companionQuietAction` 区分静默跳过和延后汇总。摘要可用 `CompanionTriggerRun.digestOf` 关联原始触发回执。旧记录可以缺少这些字段。
+
+当可选字段 `CompanionMemoryRun.restoreScope` 为 `archive_entry` 时，回滚仅恢复一条已遗忘的记忆，保留同一归档中的其他内容。Host 根据私有快照清单执行恢复。旧记录保留文件级恢复警告。
+
 `CompanionWorkerSession.originMessageId` 可选，由 Host 记录聊天或 CLI 主轮次派发任务时对应的公开消息。旧记录、手动启动的 Worker 和后台任务可省略此字段。
+
+`companion.send` 可用 `expectedTurnId` 指定追问的目标回合。支持该字段的 Host 在目标变化时会将消息作为新回合排队。撤回仅在 `companion.turn.cancel` 回执已接受、回合标识匹配且 `withdrawn` 为 `"true"` 时成功。
+
+结果未知时，`companion.turn.check` 对可重试的用户请求返回 `checkedCompanionId`，对已经重试的请求返回 `retryTurnId`。用户明确确认后，用同一授权身份调用 `companion.turn.retry`，将核对命令的 ID 填入 `confirmedCheckId`。普通失败回合无需该可选字段。旧版 Host 可能忽略这些字段，依赖上述检查前请先升级 Host。
 
 `companion.matter.update` 支持可选字段 `expectedVersion`，取自完整读取伙伴文件时返回的版本。支持该字段的 Host 会以 `conflict` 拒绝过期编辑。旧调用方可以省略此字段。`notes` 只包含 Markdown 正文。
 
@@ -92,6 +130,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 `CloudBindingStatus.heartbeatFailure` 可区分需要重新登录、临时网络故障和目录更新被拒绝。`CloudAccountRoutes.localAccess` 接受本机操作端的 `CloudLocalSessionRequest`，返回不含刷新令牌的 `CloudLocalAccess`，独立会话则返回 `null`。
 
+`TailscaleDiscovery.serveIssue` 和 `previousHostPort` 为可选字段，兼容旧版 Host。提供配对链接时应使用 `configuredTailscaleOrigin(status)`。处理转发故障时，仍可编辑保存的地址。
+
 带有 `routes=1` 的已认证身份响应可包含 `HostProof.tailscale`。独立签名覆盖 Host 身份、实例、随机挑战、授权 ID，以及当前 HTTPS 地址或 `null`。原身份凭证保持不变，旧客户端忽略扩展，旧 Host 不返回扩展。设备列表提供 `canAddTailscale` 时，只有操作者可请求 `UpdateDeviceGrant.addTailscale`。
 
 对于已获局域网授权的设备，已认证的 `routes=1` 响应还可携带 `HostProof.lan`。独立签名绑定 Host 身份和实例、随机挑战、授权 ID 及最多八个局域网地址。签名的 `null` 撤回之前同步的地址。旧版 Host 等未返回此字段时保留现有地址。可选字段 `RemoteHostBinding.syncedLanOrigins` 记录该状态，设备授权保持不变。
@@ -101,6 +141,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 `HostMaintenanceCommand` 将 [Web 维护 Host](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host) 限定为状态查询、检查更新、预览、确认和取消。`HostMaintenanceStatus` v1 不含路径、进程号、凭据和原始诊断信息。设备配对后才可通过授权记录开启 `hostMaintenance`。字段缺失或为假均表示关闭，并且始终需要完整范围和 `admin` 权限。
 
 `HostBindingsDocument` 的可选字段 `aiSharing` 记录本设备的共享选择。待完成的注册可暂存首次选择，直到配对成功。该偏好不授予 Host 操作权限。
+
+账号生命周期更新在两种连接文档中增加了可选的 `pendingCloudClaims`。旧文档可省略此列表，编辑和回退时须保留已有列表。`prepared` 表示尚未发出请求。核实拒绝凭证后可标记为 `not_issued`。`submitted` 或缺少阶段字段的旧记录都需要核对原授权。待处理记录与设备凭据一起保存，直到恢复结果落盘或明确结束未签发的配对。[客户端迁移说明](../client/README.zh-CN.md)介绍存储适配器和绑定校验。
 
 `AgentAccessSummary.depth` 和 `Assignment.depth` 记录委派层级。Agent 树的深度、直属子 Agent 数和树内总数均无固定上限。
 
@@ -180,11 +222,15 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 `McpHealthReport` 的账号摘要限于该服务器的 MCP OAuth 账号和已配置的请求头账号。
 
+`AgentProfileReferences` 描述可见的绑定、池成员和会话。`source: "retained"` 表示更改默认账号后仍在占用档案。`blocked` 涵盖全部依赖，包括读取范围以外的依赖。
+
 `ProfileProbeResult` 通过 Host API 承载隔离 Agent Profile 的认证状态与账号摘要。
 
 `accounts.ts`、`model.ts`、`commands.ts` 与 `events.ts` 定义了本机多账号发现与凭据/刷新令牌安全导入契约（`DiscoveredAccountCandidate`、`ProfileImportPreviewResult`、`ProfileImportResult`、`AccountVaultRoutes.profileDiscover`/`profileImportPreview`/`profileImport`）以及单执行器账号池契约（`AccountPool`、`AccountPoolMember`、`AccountPoolMemberHealth`、`ExecutorBindingTarget` / `AgentAuthOverride` 的 `"account_pool"`、会话级粘性租约 `Agent.poolLease`、`AgentNativeSession.authTargetKey`、`agent.switchAccount`、`Snapshot.accountPools` 与 `pools.updated`）。
 
 `UsageExecutorQuota` 描述单个账号、Profile 或网关条目，额度列表与用量摘要共享这一契约。
+
+仅更新额度观测时，Host 可在 `executors.updated` 和 `profiles.updated` 中标记 `quotaObservation: true`。客户端仅在同一来源和授权下比较事件 `seq` 与额度响应的 `x-ramulus-seq`。无标记事件沿用完整失效规则。
 
 `quotaHeadroom` 取适用的数值窗口中剩余额度最低的一项。只要其中一个窗口到达重置时间，综合剩余额度就变为未知，直到收到新观测。仍有效的窗口用尽或服务商明确拒绝时，继续阻止选择。纯文本指标和仅适用于其他模型的窗口不参与计算。
 
@@ -194,7 +240,13 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
 
-Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。提供采集时间戳后，即使编码耗时变化，调度器也能按采集节奏发送。突发帧限速和末帧发送使用本地时钟。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+
+浏览器控制权申请和输入请求可携带 `BrowserControlReceipt`，其中包含活动连接标识和正整数请求序号。它仅指定单次写入的确认路径，不授予访问权限，也不能用于重试操作。
+
+[浏览器输入协议](src/browser.ts)保留驱动使用的相对滚动量。查看器可以在活动连接上协商使用 `wheel_position`，发送一次手势的累计滚动量、起始序号和当前序号。Host 在调用驱动前将每个新位置转换为相对滚动量。
+
+Host 声明支持 `wheelSamples` 后，HTTP 请求可附带最多两个较早的采样点。这些采样点属于同一手势，序号连续且紧邻最终位置之前。每个点都包含自己的坐标、累计滚动量和距下一点的间隔，范围为 0 至 17 毫秒。
 
 `ComputerOpenSession` 要求传入已有目标的 ID。`ComputerTargetKind` 支持窗口和显示器，`BrowserBackendKind` 标识桌面桥接、无头 CDP 或后端不可用。旧版 `smart` 输入模式解析为 `background_only`。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
 
@@ -208,6 +260,14 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 
 可选的实时运行字段用于区分电脑会话和某一次模型连接。`ComputerLiveInstruction` 将文字绑定到运行标识和命令标识。`live.audio.*` 控制消息携带通道标识和运行标识。音频包独立于视频编号。实时耗时统计显示近期样本数、P50 和 P95，没有样本时省略对应序列。可选的操作速度只影响自动操作间隔，逐次点击确认单独控制。
 
+在标准模式实时操作会话中，`ComputerLivePlanRequest` 将 1 至 8 个有序步骤绑定到 `liveRunId`、`planId`、`observedFrameSeq` 和 `expectedGeometryEpoch`。`ComputerLivePlanResult` 返回 `completedSteps`，并按顺序在 `results` 中列出对应的 `sent`、`confirmed` 或 `matched` 状态。请通过 `stopped` 检查提前终止原因，通过 `verificationPending` 判断是否仍需观察实际效果。
+
+可选的 `AgentLivePlan` 由 `AgentSession.send` 在内存中交给适配器，仅用于当前受保护的操作者回合。适配器可把增量参数交给只读观察逻辑，并确认原生回执中携带的画面。`AgentLiveObservation.duringInput` 标识输入期间采到的变化画面。持久化回合输入、HTTP 命令和会话恢复均不包含这些回调和提示。 `planInput` 表示当前原生计划中从 1 开始计数的输入序号。`controlReady` 标记控件变为可用时主动请求的画面。可选回调 `prepared` 仅可提前唤醒一次帧号和输入序号均匹配的只读查询。回调不携带坐标或操作权限。对于已提交的本地动作，Pi 和 Codex 还可通过 `AgentSession.send` 接收一次性 `openingReceipt` 回调。该回调返回受保护的 `AgentLiveObservation` 或空结果，不写入持久化输入。
+
+`AgentLivePlan.upcomingWait` 绑定序列化受保护视图的摘要。可选的 `index` 从零开始，指向控件列表中的等待目标。若指令明确指定两个按钮且采用默认的五秒等待上限，`firstIndex` 还可指向首步要点击的已启用按钮。此时可在发出原请求的同时进行一次只读定位。两个名称及其顺序都必须与获批的原生调用一致。没有索引时，适配器须等已批准的计划指定目标。使用提示前，适配器必须核对当前发出的请求中的视图和绑定图像。提示不授予输入权限，适配器可以忽略它。
+
+`AgentLivePlan.upcomingPoints` 包含受保护视图摘要和二至八个从零开始且互不相同的控件索引，顺序与操作者要求一致。该可选提示仅供同一模型提前进行一次只读定位，不携带名称或坐标。输入仍须对相同目标取得原生批准并经主机校验。
+
 可选的 `timings.readyToStart` 记录实时工具调用就绪入队至处理函数开始之间的等待时间。执行前取消的调用不计入样本。原有 `tool` 单独统计执行耗时。两者都不能证明应用已经完成绘制。
 
 可选的 `ComputerVisionCaptureMetrics` 描述一次成功取图。来源包括近期窗口像素（`window_stream`）、完整编码静帧（`stream_still`）和重新采集（`fresh`）。各进程独立测量时长，单位为微秒。Host 的 IPC 往返已包含原生处理时间。
@@ -218,7 +278,7 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 
 声明支持 `ComputerLiveRunnerStatus.standardFollow` 的 Host 允许在 `agent.create` 和 `agent.send` 中为指定的实时协同会话及运行传入可选的 `computerLiveFollow`。仅支持图片输入和回合内追加消息的 Codex 与 Pi 可用。活动回合的 `AgentSession.observeLive` 接收内嵌的受保护图片和不可信上下文，可附带操作结果优先标记。返回 false 表示暂时忙碌，Host 会重新采样，不排队积压旧画面。Host 未声明该能力时客户端省略此字段，旧客户端仍然仅随明确指令发送截图。
 
-实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。
+实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。 若适配器确认原生回合已无法接收这条输入，可在拒绝修订前调用可选的 `onTurnUnavailable` 回调。缺少确认或超时无法提供这一保证。
 
 急停可以携带请求标识。只有 `ComputerEmergencyStopResult` 的请求、目标和确认状态都匹配时，才能确认停止。用户消息上的可选 `computerLiveInput` 标记用于阻止自动恢复重放受保护的回合。旧消息仍可读取。
 
@@ -233,6 +293,12 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可视化界面元数据、限额（`512 KiB`，每条消息最多 8 个界面）、离线运行库 ID（`chart`、`d3`、`katex`、`marked`、`react`、`three`）、`::genui{...}` 指令的格式化与解析，以及线性流式 HTML/CSS/SVG 稳定化（`stabilizeStreamingHtml`、`stabilizeStreamingSvg`、`extractCompleteCssPrefix`）与结构完整性校验（`checkGenuiCompleteness`）。
 
 工作区、项目、编排、终端、浏览器、电脑会话、Spec、计划和运行记录的 URI 通过 `host` 查询参数保留显式指定的 `hostId`。未指定 Host 的链接格式不变。复制的资源 ID 属于对应 Host，共享链接不包含目录的数据版本或授权 ID。
+
+终端回放游标按原始 PTY 输出的 UTF-16 代码单元计数，包含已过滤的设备查询，不包含为恢复模式而添加的序列。进程重启成功后终端 ID 保持不变，`TerminalInfo.generation` 加一。客户端在该值变化时丢弃旧游标。旧版 Host 可能省略此字段，因此客户端发起的重启成功后也会重置游标。 Host 通过 `TerminalStreamTicket.rawReplayCursors` 声明每帧游标准确。直连旧版 Host 时，客户端改用单条 SSE 事件接收回放并通过 HTTP 发送输入，避免中途断线时保存估算的游标。
+
+`ToolOutputChunk.offset` 和 `nextOffset` 都是原始 UTF-8 输出中的字节位置。`hasMore` 为真时，从 `nextOffset` 指示的下一字节继续读取。为兼容旧版 Host，该字段可省略。
+
+工具报告的增删行数由 `computeFileDiffLineStats` 计算。截断预览或精简读取时会保留已有的成对计数。对于文本快照，`splitDiffTextLines` 统一处理 CRLF，并将末尾换行符视为行结束标记。`diffLineRanges` 返回按顺序排列、从零开始的左闭右开变更区间，供统计、生成补丁和预览共用。大规模重写超出搜索预算时会改用线性对齐，得到的编辑序列可能更长。
 
 文件和差异链接保留工作区和可选的 Host。文件链接中的 `#L18C7-L26` 表示从第 18 行第 7 列到第 26 行。交付物链接保留 Companion ID。路径中的空格、括号和非 ASCII 字符经过编码后可还原。
 
@@ -295,11 +361,21 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 
 ## 配置契约
 
+资源库的单目标、整行和批量分配共用 `changeLibraryTarget`。省略 `pinnedRevision` 的启用操作保留现有固定修订和顺序。显式指定 `0` 表示跟随最新修订，即使全局目标已固定也一样。只有工作区能用 `inherit` 清除覆盖。停用或继承不能同时指定修订。暂停状态独立于分配。
+
+Library 契约分别表达分配修订、核验后的原生写入和会话采纳。可选的修订文件信息包含可用状态、文件数量与摘要。项目包 v2 携带可迁移资源、停用目标及固定修订。Host 会返回逐项操作和复核版本。旧 Host 缺少字段时，相应状态为未知。
+
+先应用活动指令集，再按声明顺序为指定的 Agent 叠加其他集合。附加集合的执行器列表为空时，该集合不生效。同源技能的显式调用按来源和相对位置解析，支持安装时改名。共享 MCP 服务的 `callTimeoutSec` 可设为 1 至 1800，`idleTimeoutSec` 可设为 15 至 86400，单位均为秒。直连仍沿用原生限制。
+
 `settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
 
 `general.workbenchView` 作用于当前设备，默认使用对话。旧键 `general.mobileWorkbenchView` 仍接受 `threads` 和 `worktrees`，读取时返回当前设备实际使用的视图。
 
 操作者视图 `SessionIdentity` 和 `LibraryConsumers` 分别区分候选账号与已有租约、采用记录与未来分配。`PluginImpact` 携带不透明的复核版本。`McpHealthReport` 分别表示已观测工具和启用的子集，未知的启用清单可为 `null`。可选字段 `LibraryEntry.serverRedacted` 标记受保护连接设置的只读摘要。`McpLoginStatus` 只包含流程 ID、状态与过期时间。
+
+已有对话中的 `accountTransfer` 保存待确认的选择。手动发送时，`agent.send` 通过 `accountTransferConsent.reviewCommandId` 引用绑定到操作者的复核回执。编辑后需重新复核。新建对话的 `agent.create` 使用独立的 `carriedContextConsent`。选择不带历史时，在实际派发时记录 `accountContextStart`，以免后续重建时再次带入更早的轮次。明确重发时，通过 `resendOf` 标明原失败轮次与目标修订。
+
+只读核对回执时，在 `RECEIPT_MATCH_HEADER` 中发送 `v1.` 和原请求按 UTF-8 编码计算的小写 SHA-256 摘要。`commandReceiptPayload` 接收按模式规范化的命令，递归排序对象键，保持数组顺序。`accountWriteReceiptPayload` 将方法、路径、预期修订和正文编码为 JSON 元组。DELETE 的正文为空。复核变更使用带版本的原始 JSON 字节。只有匹配的 GET 响应才附加 `requestMatched: true`，已保存的 `Receipt` 格式不变。
 
 `AccountChange` 区分查询解析与复核后的绑定或账号池修改。`AccountImpact` 报告影响范围、回退绑定与已有租约引用。版本关联提案、Host 和相关记录。`selectExecutorBinding` 依次检查工作区、项目与执行器绑定。启动时会话覆盖优先。
 

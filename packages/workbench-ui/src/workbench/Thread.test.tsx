@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { createHostStore } from "@ramulus/client";
 import type { Agent, Item, Turn } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import DOMPurify from "dompurify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
@@ -25,7 +25,7 @@ import { buildInlineDiffRows } from "./InlineDiff.tsx";
 import { workbenchDest } from "./index.tsx";
 import { JumpToLatest } from "./JumpToLatest.tsx";
 import { formatCompactDuration } from "./labels.ts";
-import { buildEntries, collapseCompletedWork, sameEntry, tailLines } from "./model/entries.ts";
+import { type Activity, buildEntries, collapseCompletedWork, sameEntry, tailLines } from "./model/entries.ts";
 import {
   type ThreadActions,
   type ThreadFootState,
@@ -35,7 +35,14 @@ import {
   useReadingWork,
 } from "./Thread.tsx";
 import { ThreadIcon } from "./ThreadIcons.tsx";
-import { LIVE_IDLE_GRACE_MS, LIVE_MIN_DWELL_MS, settleDelay } from "./use-settled-activity.ts";
+import {
+  LIVE_IDLE_GRACE_MS,
+  LIVE_MIN_DWELL_MS,
+  LIVE_PHASE_CONFIRM_MS,
+  LIVE_PHASE_DWELL_MS,
+  settleDelay,
+  useSettledActivity,
+} from "./use-settled-activity.ts";
 import { snapCodePointEnd, snapWordBoundary } from "./use-smooth-stream.ts";
 
 describe("turn summaries while reading", () => {
@@ -58,9 +65,9 @@ describe("turn summaries while reading", () => {
     text: id,
     streaming: false,
   }));
-  const timeline = buildEntries([turn], items);
-  const projected = collapseCompletedWork(timeline);
-  function setup(done = false, el: HTMLDivElement | null = null) {
+  function setup(done = false, el: HTMLDivElement | null = null, data = items) {
+    const timeline = buildEntries([turn], data);
+    const projected = collapseCompletedWork(timeline);
     const ui = createUiStore(null);
     const scrollRef = { current: el };
     function Rows({ settled, tail }: { settled: boolean; tail: boolean }) {
@@ -99,6 +106,47 @@ describe("turn summaries while reading", () => {
     el.scrollTop = 400;
     fireEvent.scroll(el);
     expect(container.textContent).toBe("work:active answer");
+  });
+  it.each(["proc:first", "compact:note", "proc:next-first"])("defers the whole summary while reading %s", (id) => {
+    const note: Item = {
+      kind: "note",
+      id: "note",
+      turnId: turn.id,
+      agentId: turn.agentId,
+      createdAt: 2400,
+      order: 2,
+      text: "Context compacted: Current task",
+    };
+    const { container, show, choose } = setup(false, null, [
+      ...items.slice(0, 2),
+      note,
+      ...items.map((item, index) => ({ ...item, id: `next-${item.id}`, order: index + 3 })),
+    ]);
+    choose(id, true);
+    expect(show(true)).toBe("proc:first note proc:next-first next-answer");
+    choose(id, false);
+    expect(container.textContent).toBe("work:active next-answer");
+  });
+  it("keeps only the manually opened section visible across a separate checkpoint", () => {
+    const note: Item = {
+      kind: "note",
+      id: "note",
+      turnId: turn.id,
+      agentId: turn.agentId,
+      createdAt: 2400,
+      order: 2,
+      text: "Checkpoint saved",
+    };
+    const { container, show, choose } = setup(false, null, [
+      ...items.slice(0, 2),
+      note,
+      ...items.map((item, index) => ({ ...item, id: `next-${item.id}`, order: index + 3 })),
+    ]);
+    choose("proc:first", true);
+    expect(show(false)).toBe("proc:first note proc:next-first next-answer");
+    expect(show(true)).toBe("proc:first note work:active next-answer");
+    choose("proc:first", false);
+    expect(container.textContent).toBe("work:active:proc:first note work:active next-answer");
   });
   it("shows a history summary immediately even when restoring a detached bookmark", () => {
     const { container } = setup(true);
@@ -808,6 +856,12 @@ describe("entries helpers and Collapsible", () => {
       Object.assign(new Event("transitionend", { bubbles: true }), { propertyName: "grid-template-rows" });
     fireEvent(gallery, end());
     expect(gallery.isConnected).toBe(true);
+    // The queued opening event can arrive after the closing animation starts.
+    const closing = { transitionProperty: "grid-template-rows", playState: "running" };
+    Object.defineProperty(track, "getAnimations", { value: () => [closing] });
+    fireEvent(track, end());
+    expect(gallery.isConnected).toBe(true);
+    closing.playState = "finished";
     fireEvent(track, end());
     expect(gallery.isConnected).toBe(false);
     rerender(view(true));
@@ -1083,7 +1137,9 @@ describe("Conversation stream surface", () => {
         await client.command("agent.send", { agentId: "a-theme", text: "Remote turn", mentions: [], mode: "queue" });
       });
       await waitFor(() => expect(jump.textContent).toContain("1 条新消息"));
-      await waitFor(() => expect(store.getState().conversations["a-theme"]?.turns.at(-1)?.status).toBe("completed"));
+      await waitFor(() => expect(store.getState().conversations["a-theme"]?.turns.at(-1)?.status).toBe("completed"), {
+        timeout: 5_000,
+      });
       expect(jump.textContent).toBe("1 条新消息 · 回到底部");
       expect(scroll.scrollTop).toBe(445);
       expect(scroll.dataset.pin).toBe("reading");
@@ -1219,11 +1275,11 @@ describe("Conversation stream surface", () => {
         kind: "tool_call",
         callId: "c1",
         toolKind: "execute",
-        title: "rg missing-token",
-        input: { command: "rg missing-token" },
+        title: "git status --short && git rev-parse --show-toplevel",
+        input: { command: "git status --short && git rev-parse --show-toplevel" },
         output: "",
         status: "failed",
-        exitCode: 1,
+        exitCode: 128,
         locations: [],
         diffs: [],
       },
@@ -1352,7 +1408,9 @@ describe("Conversation stream surface", () => {
 
     const failedToolBtn = container.querySelector<HTMLButtonElement>('.proc-body .tool[data-status="failed"]');
     expect(failedToolBtn).toBeTruthy();
-    expect(failedToolBtn?.querySelector(".tm.bad")?.textContent).toBe("exit 1");
+    // The lazy Teams stylesheet makes .tm an inline-size container, collapsing its intrinsic width.
+    expect(failedToolBtn?.querySelector(".tm")).toBeNull();
+    expect(failedToolBtn?.querySelector(".tool-status.bad")?.textContent).toBe("exit 128");
     expect(failedToolBtn?.querySelector(".ti.is-failed")).toBeTruthy();
     expect(container.querySelector(".proc-body .copy-btn")).toBeNull();
 
@@ -1489,10 +1547,15 @@ describe("Conversation stream surface", () => {
 
     const activity = container.querySelector(".live-activity");
     const iconSlot = container.querySelector(".live-mark");
+    const icon = iconSlot?.querySelector(".ti-think");
+    const label = activity?.querySelector(".shine");
+    const clock = container.querySelector(".live .el");
+    expect(label?.textContent).toBe("正在思考");
+    expect(clock).toBeTruthy();
     expect(iconSlot).toBeTruthy();
     expect(container.querySelector(".live-halo")).toBeNull();
     expect(container.querySelector(".live-cadence")).toBeNull();
-    expect(container.querySelector(".live-mark .ti-think")).toBeTruthy();
+    expect(icon).toBeTruthy();
     expect(container.querySelectorAll(".live .ti-think > .ti-layer > svg")).toHaveLength(3);
 
     vi.useFakeTimers();
@@ -1518,26 +1581,41 @@ describe("Conversation stream surface", () => {
         expect(container.querySelector("[data-find-entry=tc1]")?.getAttribute("data-fresh")).toBe("true");
       } else {
         expect(container.querySelector(".proc-body")).toBeNull();
+        const summary = header.querySelector(".work-dur .shine");
+        expect(summary?.textContent).toBeTruthy();
+        expect(summary?.childElementCount).toBe(0);
       }
       // The settled phase holds briefly instead of flipping on every raw activity change.
-      expect(container.querySelector(".live-mark .ti-think")).toBeTruthy();
-      act(() => {
-        vi.advanceTimersByTime(LIVE_MIN_DWELL_MS);
-      });
+      act(() => vi.advanceTimersByTime(LIVE_MIN_DWELL_MS));
+      expect(iconSlot?.querySelector(".ti-think")).toBe(icon);
+      expect(activity?.querySelector(".shine")).toBe(label);
+      act(() => vi.advanceTimersByTime(LIVE_PHASE_DWELL_MS - LIVE_MIN_DWELL_MS));
 
       expect(container.querySelector(".live-halo")).toBeNull();
       expect(container.querySelector(".live-activity")).toBe(activity);
       expect(container.querySelector(".live-mark")).toBe(iconSlot);
-      expect(container.querySelector(".live-mark .ti-read")).toBeTruthy();
+      expect(iconSlot?.querySelector(".live-glyph .ti-read")).toBeTruthy();
+      expect(activity?.querySelector(".shine")?.textContent).toBe("读取");
+      const digest = container.querySelector(".live-digest");
+      expect(digest?.textContent).toContain("1 步");
+      const idleItems = toolItems.map((it) => (it.kind === "tool_call" ? { ...it, status: "completed" as const } : it));
       if (!autoExpandToolGroups) {
-        expect(activity?.querySelector(".live-detail")?.textContent).toBe("src/workbench/Thread.tsx");
+        const detail = activity?.querySelector(".live-detail");
+        expect(detail?.textContent).toBe("src/workbench/Thread.tsx");
+        // The closed group leaves its detail in the strip until the whole action changes.
+        renderItems(idleItems);
+        act(() => vi.advanceTimersByTime(250));
+        expect(activity?.querySelector(".live-detail")).toBe(detail);
         fireEvent.click(header);
+        expect(activity?.querySelector(".live-detail")).toBeNull();
+        renderItems(toolItems);
         expect(header.parentElement?.hasAttribute("data-promoting")).toBe(false);
       }
       const toolRow = container.querySelector('.proc-body .tool-wrap[data-find-entry="tc1"]');
       expect(toolRow).toBeTruthy();
       expect(toolRow?.querySelectorAll(".ti-read.is-live > .ti-layer > svg")).toHaveLength(4);
       expect(toolRow?.querySelectorAll(".shine")).toHaveLength(1);
+      expect(toolRow?.querySelector(".tool-status.run")).toBeTruthy();
       // Duplicate tool title in `.live-detail` is suppressed because tc1 is already shown in the timeline above.
       expect(container.querySelector(".live .live-detail")).toBeNull();
 
@@ -1545,7 +1623,7 @@ describe("Conversation stream surface", () => {
       const orbit = container.querySelector(".work-head .ti-cluster.is-live > .ti-orbit");
       const readIcon = iconSlot?.querySelector(".ti-read");
       expect(orbit).toBeTruthy();
-      const idleItems = toolItems.map((it) => (it.kind === "tool_call" ? { ...it, status: "completed" as const } : it));
+      act(() => vi.advanceTimersByTime(LIVE_PHASE_DWELL_MS));
       renderItems(idleItems);
       expect(container.querySelector(".work-head .ti-orbit")).toBe(orbit);
       expect(iconSlot?.querySelector(".ti-read")).toBe(readIcon);
@@ -1565,14 +1643,15 @@ describe("Conversation stream surface", () => {
       const spark = iconSlot?.querySelector(".ti-think.is-live > .ti-spark");
       expect(spark).toBeTruthy();
       expect(container.querySelector(".live .ti-chrono-rotor")).toBeNull();
-      const label = container.querySelector(".live .shine");
-      expect(label?.textContent).toBe("正在思考");
-      expect(label?.querySelector('[aria-hidden="true"]')?.getAttribute("data-label")).toBe(label?.textContent);
+      const thinkingLabel = activity?.querySelector(".shine");
+      expect(thinkingLabel?.textContent).toBe("正在思考");
       act(() => {
         vi.advanceTimersByTime(1000);
       });
       expect(iconSlot?.querySelector(".ti-spark")).toBe(spark);
-      expect(container.querySelector(".live .shine")).toBe(label);
+      expect(activity?.querySelector(".shine")).toBe(thinkingLabel);
+      expect(container.querySelector(".live .el")).toBe(clock);
+      expect(container.querySelector(".live-digest")).toBe(digest);
       const reply: Extract<Item, { kind: "agent_message" }> = {
         id: "reply",
         agentId: agent.id,
@@ -1596,6 +1675,7 @@ describe("Conversation stream surface", () => {
       };
       renderItems([...idleItems, secondCall]);
       expect(container.querySelector(".work-head .ti-orbit")).toBe(orbit);
+      expect(digest?.textContent).toContain("2 步");
       // The just-finished call stays beside the newly running one.
       expect(container.querySelector('.proc-body .tool-wrap[data-find-entry="tc1"]')).toBeTruthy();
       expect(container.querySelector('.proc-body .tool-wrap[data-find-entry="tc2"]')).toBeTruthy();
@@ -1668,19 +1748,27 @@ describe("Conversation stream surface", () => {
       expect(header.getAttribute("aria-expanded")).toBe("false");
 
       renderItems([...idleItems, reply]);
+      expect(container.querySelector('[data-msg-entry-id="reply"]')).toBeTruthy();
+      expect(iconSlot?.querySelector(".ti-reply")).toBeNull();
+      act(() => vi.advanceTimersByTime(LIVE_PHASE_DWELL_MS));
       const replyStatus = screen.getByRole("status", { name: "正在回复" });
       expect(replyStatus.querySelector(".live-mark")).toBe(iconSlot);
-      expect(replyStatus.querySelector(".live-digest, .el, .shine")).toBeNull();
+      expect(iconSlot?.querySelector(".ti-reply")).toBeTruthy();
+      expect(replyStatus.querySelector(".shine")).toBeNull();
+      expect(replyStatus.querySelector(".live-digest")).toBe(digest);
+      expect(replyStatus.querySelector(".el")).toBe(clock);
 
       const finalItems = [...idleItems, { ...reply, streaming: false }];
       renderItems(finalItems);
+      act(() => vi.advanceTimersByTime(LIVE_IDLE_GRACE_MS));
       const workingStatus = screen.getByRole("status", { name: "正在思考" });
       expect(workingStatus).toBe(replyStatus);
       expect(workingStatus.querySelector(".live-mark")).toBe(iconSlot);
       expect(workingStatus.querySelector(".live-halo")).toBeNull();
       expect(workingStatus.querySelector(".live-mark .ti-think.is-live")).toBeTruthy();
-      expect(workingStatus.querySelector(".live-digest")?.textContent).toContain("1 步");
-      expect(workingStatus.querySelector(".el")?.textContent).toBeTruthy();
+      expect(workingStatus.querySelector(".live-digest")).toBe(digest);
+      expect(digest?.textContent).toContain("1 步");
+      expect(workingStatus.querySelector(".el")).toBe(clock);
       const response = container.querySelector('[data-msg-entry-id="reply"]');
       expect(response).toBeTruthy();
 
@@ -1699,23 +1787,88 @@ describe("Conversation stream surface", () => {
     client.dispose();
   });
 
-  it("settles work phases with a short dwell and displays reply and attention states immediately", () => {
+  it("paces ordinary thread phases including replies, with immediate attention and retry feedback", () => {
     const thinking = { kind: "thinking", preview: "a" } as const;
     const replying = { kind: "replying" } as const;
     const working = { kind: "working" } as const;
     const read = { kind: "tool", title: "a.ts", toolKind: "read", detail: null } as const;
     const approval = { kind: "approval", title: "rm -rf build" } as const;
 
-    expect(settleDelay(thinking, read, 200)).toBe(LIVE_MIN_DWELL_MS - 200);
-    expect(settleDelay(thinking, read, LIVE_MIN_DWELL_MS + 50)).toBe(0);
-    expect(settleDelay(thinking, working, LIVE_MIN_DWELL_MS + 50)).toBe(LIVE_IDLE_GRACE_MS);
-    expect(settleDelay(read, replying, 0)).toBe(0);
-    expect(settleDelay(replying, working, 0)).toBe(0);
-    expect(settleDelay(replying, read, 0)).toBe(0);
-    expect(settleDelay(working, approval, 0)).toBe(0);
-    expect(settleDelay(approval, replying, 0)).toBe(0);
-    expect(settleDelay({ kind: "sending" }, working, 0)).toBe(0);
-    expect(settleDelay({ kind: "thinking", preview: "a" }, { kind: "thinking", preview: "ab" }, 0)).toBe(0);
+    expect(settleDelay(thinking, read, 200, "thread")).toBe(LIVE_PHASE_DWELL_MS - 200);
+    expect(settleDelay(thinking, read, 5000, "thread")).toBe(LIVE_PHASE_CONFIRM_MS);
+    expect(settleDelay(thinking, working, 5000, "thread")).toBe(LIVE_IDLE_GRACE_MS);
+    expect(settleDelay(read, replying, 0, "thread")).toBe(LIVE_PHASE_DWELL_MS);
+    expect(settleDelay(replying, working, 5000, "thread")).toBe(LIVE_IDLE_GRACE_MS);
+    expect(settleDelay(replying, read, 0, "thread")).toBe(LIVE_PHASE_DWELL_MS);
+    expect(settleDelay(working, approval, 0, "thread")).toBe(0);
+    expect(settleDelay(approval, replying, 0, "thread")).toBe(0);
+    expect(settleDelay(read, { kind: "question", prompt: "Which file?" }, 0, "thread")).toBe(0);
+    expect(settleDelay(read, { kind: "retrying", message: "retry" }, 0, "thread")).toBe(0);
+    expect(settleDelay({ kind: "sending" }, working, 0, "thread")).toBe(0);
+    expect(settleDelay(thinking, { ...thinking, preview: "ab" }, 0, "thread")).toBe(0);
+    expect(settleDelay(read, replying, 0, "summary")).toBe(0);
+    expect(settleDelay(thinking, read, 200, "summary")).toBe(LIVE_MIN_DWELL_MS - 200);
+  });
+
+  it("skips fleeting tools and replies even after a long pause, then shows only the latest stable action", () => {
+    vi.useFakeTimers();
+    const idle: Activity = { kind: "working" };
+    const read = { kind: "tool", toolKind: "read", title: "a.ts", detail: null } as const;
+    const { result, rerender } = renderHook<Activity, Activity>((a) => useSettledActivity(a, "thread"), {
+      initialProps: idle,
+    });
+    const tick = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+
+    tick(5000);
+    for (const candidate of [read, { kind: "replying" } as const, { ...read, title: "b.ts" }]) {
+      rerender(candidate);
+      tick(LIVE_PHASE_CONFIRM_MS - 1);
+      expect(result.current).toBe(idle);
+    }
+    rerender(idle);
+    tick(2000);
+    expect(result.current).toBe(idle);
+    rerender(read);
+    tick(LIVE_PHASE_CONFIRM_MS);
+    expect(result.current).toBe(read);
+    rerender({ kind: "replying" });
+    // A confirmed reply can replace the tool exactly one second after it appeared.
+    tick(999);
+    expect(result.current).toBe(read);
+    tick(1);
+    expect(result.current.kind).toBe("replying");
+  });
+
+  it("drops a finished command once a short reply passes without animating an intermediate reply label", () => {
+    vi.useFakeTimers();
+    const read = { kind: "tool", toolKind: "read", title: "a.ts", detail: null } as const;
+    const { result, rerender } = renderHook<Activity, Activity>((a) => useSettledActivity(a, "thread"), {
+      initialProps: read,
+    });
+    act(() => vi.advanceTimersByTime(5000));
+    rerender({ kind: "replying" });
+    act(() => vi.advanceTimersByTime(200));
+    expect(result.current).toBe(read);
+    rerender({ kind: "working" });
+    act(() => vi.advanceTimersByTime(LIVE_PHASE_CONFIRM_MS - 200));
+    expect(result.current.kind).toBe("working");
+  });
+
+  it("retires a stale command during sustained churn and cancels pending changes on a question", () => {
+    vi.useFakeTimers();
+    const read = { kind: "tool", toolKind: "read", title: "a.ts", detail: null } as const;
+    const { result, rerender } = renderHook<Activity, Activity>((a) => useSettledActivity(a, "thread"), {
+      initialProps: read,
+    });
+    for (let i = 0; i < 10; i++) {
+      rerender({ ...read, title: `${i}.ts` });
+      act(() => vi.advanceTimersByTime(200));
+    }
+    expect(result.current.kind).toBe("working");
+    rerender({ kind: "question", prompt: "Which file?" });
+    expect(result.current.kind).toBe("question");
+    act(() => vi.advanceTimersByTime(3000));
+    expect(result.current.kind).toBe("question");
   });
 
   it("keeps live thinking peek aligned on the 7px timeline spine without duplicate rails", () => {
@@ -2615,7 +2768,8 @@ describe("Conversation stream surface", () => {
     const recoveredCard = container.querySelector<HTMLElement>(".card.recovered");
     expect(recoveredCard).toBeTruthy();
     expect(recoveredCard?.textContent).toContain("Account Switched");
-    fireEvent.click(within(recoveredCard!).getByRole("button", { name: "Resend Message" }));
+    expect(resendTurn).not.toHaveBeenCalled();
+    fireEvent.click(within(recoveredCard!).getByRole("button", { name: "Review and resend" }));
     expect(resendTurn).toHaveBeenCalledWith("t-rl-recovered");
 
     // Failed turn with tool calls exposes "View turn tool records" cleanly inside `⋯` overflow menu.
@@ -3146,6 +3300,7 @@ describe("Conversation stream surface", () => {
     expect(liveRow.textContent).toContain("2 steps");
     expect(liveRow.querySelector(".diffn .p")?.textContent).toBe("+4");
     expect(liveRow.querySelector(".diffn .m")?.textContent).toBe("−2");
+    expect(liveRow.querySelector(".diffn")?.getAttribute("title")).toBe(translate(i18n, "tool.diffTotals"));
 
     store.stop();
     client.dispose();
@@ -3295,7 +3450,7 @@ describe("Conversation stream surface", () => {
     if (!autoExpandToolGroups) fireEvent.click(container.querySelector(".turn-group > .work-head")!);
     const failedBtn = container.querySelector<HTMLButtonElement>('.proc-body .tool[data-status="failed"]')!;
     expect(failedBtn).toBeTruthy();
-    expect(failedBtn.querySelector(".tm.bad")?.textContent).toBe("exit 1");
+    expect(failedBtn.querySelector(".tool-status.bad")?.textContent).toBe("exit 1");
     fireEvent.click(failedBtn);
     expect(container.querySelector(".tool-detail .out")?.textContent).toContain("hunk mismatch");
     expect(container.querySelector(".tool-detail .inline-diff")).toBeTruthy();
@@ -3334,7 +3489,7 @@ describe("Conversation stream surface", () => {
       id: "answer",
       agentId: agent.id,
       turnId: runningTurn.id,
-      order: 4,
+      order: 5,
       createdAt: 2600,
       kind: "agent_message" as const,
       text: "Done.",
@@ -3343,7 +3498,8 @@ describe("Conversation stream surface", () => {
     const completed = [
       ...items.slice(0, 2),
       { ...answer, id: "progress", order: 2, text: "Checking another file." },
-      { ...failedDiffTool, order: 3 },
+      { ...answer, kind: "note" as const, id: "compact", order: 3, text: "Context compacted: Preserved detail" },
+      { ...failedDiffTool, order: 4 },
       answer,
     ];
     const show = (find?: string) =>
@@ -3366,6 +3522,13 @@ describe("Conversation stream surface", () => {
     expect(finalHead.getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector('[data-msg-entry-id="answer"]')).toBeTruthy();
     expect(container.querySelector('[data-msg-entry-id="progress"]')).toBeNull();
+    expect(container.querySelector(".compact-note")).toBeNull();
+    show("compact");
+    expect(container.querySelectorAll(".turn-group")).toHaveLength(1);
+    expect(container.querySelector('.proc-body [data-find-entry="compact"]')?.getAttribute("data-find-hit")).toBe(
+      "active",
+    );
+    expect(container.querySelector(".compact-body")?.textContent).toContain("Preserved detail");
     show("progress");
     expect(container.querySelector('.proc-body [data-msg-entry-id="progress"]')?.getAttribute("data-find-hit")).toBe(
       "active",
@@ -3376,6 +3539,8 @@ describe("Conversation stream surface", () => {
     show();
     expect(finalHead.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelectorAll(".turn-group")).toHaveLength(1);
+    fireEvent.click(container.querySelector(".proc-body button.compact-pill")!);
+    expect(container.querySelector(".compact-body")?.textContent).toContain("Preserved detail");
     expect(container.querySelector(".proc-body .tool-detail .out")?.textContent).toContain("hunk mismatch");
 
     store.stop();

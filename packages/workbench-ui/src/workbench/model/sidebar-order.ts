@@ -1,7 +1,7 @@
 // Pure drag-and-drop & keyboard reordering helpers for the Workbench sidebar tree
 // (Projects, Workspaces with Worktree Family grouping, and sibling Agents).
 import type { Workspace } from "@ramulus/core";
-import type { SidebarOrderPrefs } from "../../state/ui-store.ts";
+import type { SidebarOrderPrefs, WorkbenchView } from "../../state/ui-store.ts";
 
 export type DropSide = "before" | "after";
 
@@ -12,14 +12,25 @@ export interface WorkspaceFamilyEntry {
   parentWsId?: string | null;
 }
 
-/** Returns true when any custom sidebar ordering is currently saved. */
-export function hasCustomSidebarOrder(order: SidebarOrderPrefs): boolean {
-  return order.projects.length > 0 || Object.keys(order.workspaces).length > 0 || Object.keys(order.agents).length > 0;
+function belongsToView(key: string, view: WorkbenchView): boolean {
+  return (key.startsWith("p:") || key.startsWith("t:")) === (view === "threads");
 }
 
-/** Stable container key for sibling Agent custom ordering (`w:<workspaceId>` or `a:<parentId>`). */
-export function agentContainerKey(workspaceId: string, parentId: string | null, hasParentInTree: boolean): string {
-  return hasParentInTree && parentId ? `a:${parentId}` : `w:${workspaceId}`;
+export function hasCustomSidebarOrder(order: SidebarOrderPrefs, view: WorkbenchView): boolean {
+  return (
+    order.projects.length > 0 ||
+    (view === "worktrees" && Object.keys(order.workspaces).length > 0) ||
+    Object.keys(order.agents).some((key) => belongsToView(key, view))
+  );
+}
+
+/** Projects are shared across destinations. Only reset the list's own workspace and conversation orders. */
+export function resetSidebarOrder(order: SidebarOrderPrefs, view: WorkbenchView): SidebarOrderPrefs {
+  return {
+    projects: [],
+    workspaces: view === "worktrees" ? {} : order.workspaces,
+    agents: Object.fromEntries(Object.entries(order.agents).filter(([key]) => !belongsToView(key, view))),
+  };
 }
 
 /**

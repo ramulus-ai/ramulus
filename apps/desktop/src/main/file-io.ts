@@ -1,4 +1,4 @@
-// Native Desktop file save, clipboard image/file write, and local reveal controller.
+// Native Desktop file save, clipboard image/file write, local reveal and HTML browser handoff.
 // Enforces strict local-Host workspace containment, signed `/media-stream/` allowlisting,
 // atomic Downloads/Save-As writes, zero-copy local file fast paths, and OS file pasteboard writes.
 import { randomUUID } from "node:crypto";
@@ -8,8 +8,14 @@ import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
-import { MAX_BUFFERED_DOWNLOAD_BYTES, MAX_WORKSPACE_DOWNLOAD_BYTES } from "@ramulus/core";
-import type { SaveClientFileMode, SaveClientFileResult } from "@ramulus/workbench-ui";
+import {
+  hostFsRootPath,
+  MAX_BUFFERED_DOWNLOAD_BYTES,
+  MAX_WORKSPACE_DOWNLOAD_BYTES,
+  normalizeRelativePath,
+  parseHostFsWorkspaceId,
+} from "@ramulus/core";
+import type { OpenHtmlFileInput, SaveClientFileMode, SaveClientFileResult } from "@ramulus/workbench-ui";
 import {
   type BrowserWindow,
   ClipboardItem as ElectronClipboardItem,
@@ -62,8 +68,7 @@ export interface DesktopCopyImageIpcPayload {
 export interface LocalHostFileContext {
   hostId: string;
   baseUrl: string;
-  workspacePaths: string[];
-  companionWorkspacePaths: string[];
+  workspaceRoots: ReadonlyMap<string, string>;
   profileDirs: string[];
   agentConfigPaths: string[];
 }
@@ -74,6 +79,7 @@ export interface DesktopFileIoDeps {
   getLocalHostContext: () => Promise<LocalHostFileContext | null>;
   getAllowedStreamOrigins: () => Promise<Set<string>>;
   isWindowValid: (win: BrowserWindow) => boolean;
+  openHtmlInBrowser: (path: string) => Promise<void>;
   clipboard?: typeof electronClipboard;
   ClipboardItemCtor?: typeof ElectronClipboardItem;
   nativeImage?: typeof electronNativeImage;
@@ -252,8 +258,7 @@ export function createDesktopFileIoController(deps: DesktopFileIoDeps) {
     if (!canonical || !info) return null;
     if (!info.isFile() && !(opts.allowDirectories && info.isDirectory())) return null;
 
-    const roots = [...ctx.workspacePaths, ...ctx.companionWorkspacePaths];
-    for (const root of roots) {
+    for (const root of ctx.workspaceRoots.values()) {
       if (!root || !isAbsolute(root)) continue;
       const rootReal = await realpath(root).catch(() => null);
       // Reject redirected/symlinked roots (matches desktop boundary tests).
@@ -399,7 +404,7 @@ export function createDesktopFileIoController(deps: DesktopFileIoDeps) {
     }
   }
 
-  async function stageFileForClipboard(
+  async function stageFile(
     safeName: string,
     source: {
       localPath?: unknown;
@@ -445,6 +450,55 @@ export function createDesktopFileIoController(deps: DesktopFileIoDeps) {
     }
     void pruneClipboardStage();
     return target;
+  }
+
+  async function resolveLocalHtml(input: Extract<OpenHtmlFileInput, { kind: "local" }>): Promise<string | null> {
+    const { hostId, workspaceId, path } = input;
+    if (
+      typeof workspaceId !== "string" ||
+      typeof path !== "string" ||
+      !/\.html?$/i.test(path) ||
+      path.includes("\0") ||
+      path.includes(":") ||
+      normalizeRelativePath(path) !== path
+    )
+      return null;
+    const ctx = await deps.getLocalHostContext();
+    if (!ctx || ctx.hostId !== hostId) return null;
+
+    // Only the local operator's explicit Host file tabs can address files outside a
+    // registered root. Never add the filesystem root to the copy/save/reveal allowlist.
+    const hostFs = parseHostFsWorkspaceId(workspaceId);
+    if (hostFs?.scope) return null;
+    if (hostFs && (hostPlatform === "win32" ? hostFs.root === "posix" : hostFs.root !== "posix")) return null;
+    const root = hostFs ? hostFsRootPath(hostFs.root) : ctx.workspaceRoots.get(workspaceId);
+    if (!root || !isAbsolute(root)) return null;
+    const target = join(root, path);
+    const canonical = await realpath(target).catch(() => null);
+    if (canonical !== target || !(await lstat(canonical).catch(() => null))?.isFile()) return null;
+    return canonical;
+  }
+
+  async function openHtmlFile(win: BrowserWindow, payload: unknown): Promise<boolean> {
+    if (!payload || typeof payload !== "object" || !deps.isWindowValid(win)) return false;
+    const input = payload as OpenHtmlFileInput;
+    let target: string | null;
+    if (input.kind === "local") {
+      target = await resolveLocalHtml(input);
+    } else if (input.kind === "snapshot" && typeof input.html === "string") {
+      // Remote files and drafts have no trusted local path. Keep the snapshot in
+      // the bounded private staging area and its scripts in an opaque origin.
+      if (Buffer.byteLength(input.html) > MAX_IPC_SAVE_BYTES) return false;
+      const src = input.html.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
+      target = await stageFile("preview.html", {
+        text: `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" style="position:fixed;inset:0;width:100%;height:100%;border:0" srcdoc="${src}"></iframe>`,
+      });
+    } else {
+      return false;
+    }
+    if (!target || !deps.isWindowValid(win)) return false;
+    await deps.openHtmlInBrowser(target);
+    return true;
   }
 
   async function revealPath(win: BrowserWindow, rawPath: unknown): Promise<boolean> {
@@ -507,7 +561,7 @@ export function createDesktopFileIoController(deps: DesktopFileIoDeps) {
     }
     const input = rawInput as DesktopCopyFileIpcPayload;
     const safeName = sanitizeDownloadFilename(input.filename, "attachment");
-    const stagedPath = await stageFileForClipboard(safeName, input);
+    const stagedPath = await stageFile(safeName, input);
     const fileUri = pathToFileURL(stagedPath).href;
     await clipboard.write([new ClipboardItemCtor({ "text/uri-list": fileUri })]);
     return true;
@@ -526,7 +580,7 @@ export function createDesktopFileIoController(deps: DesktopFileIoDeps) {
 
     let stagedPath: string | null = null;
     if (needsFile) {
-      stagedPath = await stageFileForClipboard(safeName, input);
+      stagedPath = await stageFile(safeName, input);
     }
 
     let pngBytes: Uint8Array | null = null;
@@ -619,6 +673,7 @@ export function createDesktopFileIoController(deps: DesktopFileIoDeps) {
   }
 
   return {
+    openHtmlFile,
     revealPath,
     saveFile,
     copyFileToClipboard,

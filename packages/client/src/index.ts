@@ -15,5 +15,6 @@ export * from "./resource-cache.ts";
 export * from "./shared-sse.ts";
 export * from "./sse.ts";
 export * from "./store.ts";
+export * from "./team-client.ts";
 export * from "./terminal-socket.ts";
 export type { WorkspaceFileIndex } from "./workspace-files.ts";

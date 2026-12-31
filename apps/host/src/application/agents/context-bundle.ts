@@ -15,6 +15,13 @@ import type {
 } from "@ramulus/core";
 import { CommandError } from "../command-error.ts";
 
+/** Omit a failed reservation from both the content and the identity review. Legacy
+ * history with unknown delivery still needs the normal source checks. */
+export function hasSubmittedContext(turn: Turn) {
+  if (turn.accountAttempts?.length) return turn.accountAttempts.some((attempt) => attempt.submitted !== false);
+  return turn.nativeDispatched !== false;
+}
+
 const CHARS_PER_TOKEN = 3.2;
 
 const DEFAULT_PRESET_CHAR_BUDGET: Record<ContextCarryPreset, number> = {
@@ -544,12 +551,15 @@ export function buildCarriedContextBundle(params: BuildCarriedContextParams): Ca
   const workspacePath = workspace?.path ?? null;
 
   const sourceAgentId = params.sourceAgentOverride?.id ?? agent.id;
-  const sourceTitle = params.sourceAgentOverride?.title ?? agent.title;
+  // A title (including a fork override) can quote the first prompt or an
+  // attachment name. It has no independent provenance after a fresh start.
+  const sourceTitle =
+    (agent.accountContextStart ?? 1) > 1 ? sourceAgentId : (params.sourceAgentOverride?.title ?? agent.title);
   const sourceExecutor = params.sourceAgentOverride?.executor ?? agent.executor;
   const sourceModel = params.sourceAgentOverride?.model ?? agent.model;
 
   // 1. Filter real turns (index > 0) and apply optional upToTurnId / fromTurnIndex bounds.
-  const realTurns = turns.filter((t) => t.index > 0).sort((a, b) => a.index - b.index);
+  const realTurns = turns.filter((t) => t.index > 0 && hasSubmittedContext(t)).sort((a, b) => a.index - b.index);
   let includedTurns = realTurns;
   let resolvedUpToTurnId: string | null = realTurns.at(-1)?.id ?? null;
   let resolvedUpToTurnIndex = realTurns.at(-1)?.index ?? 0;
@@ -564,10 +574,11 @@ export function buildCarriedContextBundle(params: BuildCarriedContextParams): Ca
     resolvedUpToTurnIndex = target.index;
   }
 
-  const normalizedFromTurnIndex =
-    typeof params.fromTurnIndex === "number" && Number.isFinite(params.fromTurnIndex) && params.fromTurnIndex > 1
-      ? Math.trunc(params.fromTurnIndex)
-      : null;
+  const lowerBound = Math.max(
+    agent.accountContextStart ?? 1,
+    Number.isFinite(params.fromTurnIndex) ? Math.trunc(params.fromTurnIndex ?? 1) : 1,
+  );
+  const normalizedFromTurnIndex = lowerBound > 1 ? lowerBound : null;
   if (normalizedFromTurnIndex !== null) {
     includedTurns = includedTurns.filter((t) => t.index >= normalizedFromTurnIndex);
   }
@@ -697,7 +708,7 @@ export function buildCarriedContextBundle(params: BuildCarriedContextParams): Ca
   }
   if (compactionAnchor) {
     headerBlocks.push(`## Compacted Summary (up to Turn ${compactionAnchor.turnIndex})\n${compactionAnchor.summary}`);
-  } else if (effectiveFromTurnIndex === null) {
+  } else if (normalizedFromTurnIndex === null) {
     // Preserve bounded prior inherited context when a conversation originally started from a context-carried fork/handoff.
     const turn0Ids = new Set(turns.filter((t) => t.index === 0).map((t) => t.id));
     const inherited = items.find(

@@ -5,9 +5,12 @@ import { createFixtureClient } from "../../fixtures/index.ts";
 import { ChangesPanel, Conversation, DiffView, FileView, NewAgentDraft } from "../lazy-surfaces.ts";
 import { DocumentPreview, SourcePreview } from "../preview/lazy-previews.ts";
 import {
+  completePreviewText,
   FILE_RESOURCE_STALE_MS,
+  fileResourceBytes,
   prefetchWorkspaceDiff,
   prefetchWorkspaceFile,
+  readFileForView,
   resetFilePreloadForTest,
   scheduleWorkbenchIdlePrewarm,
   takePrefetchedStreamTicket,
@@ -22,6 +25,15 @@ import {
 } from "./file-sessions.ts";
 
 describe("file-preload engine & frame-0 hydration", () => {
+  it("keeps editor prefixes and binary data away from structured decoders", () => {
+    const file = { path: "a.svg", text: "<svg>", version: "one", size: 11, truncated: true };
+    expect(completePreviewText(file)).toBeNull();
+    expect(completePreviewText({ ...file, previewTail: "" })).toBeNull();
+    expect(completePreviewText({ ...file, previewTail: "</svg>" })).toBe("<svg></svg>");
+    expect(completePreviewText({ ...file, text: null, previewTail: "</svg>" })).toBeNull();
+    expect(completePreviewText({ ...file, truncated: false, text: "" })).toBe("");
+  });
+
   afterEach(() => {
     resetFilePreloadForTest();
     vi.restoreAllMocks();
@@ -106,6 +118,33 @@ describe("file-preload engine & frame-0 hydration", () => {
       // Subsequent prefetch while fresh hits cache with zero extra network calls.
       prefetchWorkspaceFile(host, "w-main", "src/app.ts", { priority: "commit" });
       expect(readSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("fetches HTML on open and preserves the complete cached representation when revalidating Source", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const path = "sample.html";
+    const file = { path, text: "<p>A", previewTail: "</p>", version: "v1", size: 8, truncated: true };
+    const read = vi.spyOn(client, "readFile").mockResolvedValue(file);
+    const host = createHostStore(client);
+    host.start();
+    try {
+      await vi.waitFor(() => expect(host.getState().connection).toBe("live"));
+      const ws = "w-main";
+      const signal = new AbortController().signal;
+      prefetchWorkspaceFile(host, ws, path, { priority: "hover" });
+      expect(read).not.toHaveBeenCalled();
+      await readFileForView(host, ws, path, signal, "source");
+      expect(read).toHaveBeenLastCalledWith(ws, path, signal);
+      prefetchWorkspaceFile(host, ws, path, { priority: "commit", mode: "preview" });
+      await vi.waitFor(() => expect(host.resources?.peek(`file:${ws}:${path}`)?.data).toEqual(file));
+      expect(read).toHaveBeenLastCalledWith(ws, path, expect.anything(), { textPreview: true });
+      expect(fileResourceBytes(file)).toBe(16);
+      await readFileForView(host, ws, path, signal, "source");
+      expect(read).toHaveBeenLastCalledWith(ws, path, signal, { textPreview: true });
     } finally {
       host.stop();
       client.dispose();

@@ -1,10 +1,10 @@
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AgentError } from "@ramulus/agents";
+import { AgentError, createAgentAdapters } from "@ramulus/agents";
 import { type AgentEvent, type CommandOf, pendingFollowUps, type Receipt } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
 import type { RuntimeOptions } from "./application/agents/runtime.ts";
@@ -12,6 +12,7 @@ import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost } from "./host.ts";
 import { type ControlledSession, createControlledAdapter } from "./testing/controlled-adapter.ts";
+import { handoffAccount } from "./testing/handoff-account.ts";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -351,13 +352,172 @@ it("marks an unacknowledged stop unknown and ignores buffered events from the re
   }
 });
 
+it("keeps native title failures out of diagnostics and the unbound account inbox", async () => {
+  const { host, adapter, create } = await open(config());
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const start = adapter.start;
+  const marker = "private-test-title";
+  const rename = vi.fn(async (title: string) => {
+    if (title.includes(marker)) throw new AgentError("auth_required", title, false);
+    return true;
+  });
+  adapter.start = async (options) => {
+    const session = await start(options);
+    session.setTitle = rename;
+    session.generateTitle = async (prompt) => {
+      throw new Error(prompt);
+    };
+    return session;
+  };
+  adapter.renameNativeSession = async (_ref, title) => rename(title);
+  const agentId = admitted(await executeCommand(host, { ...create, text: marker }));
+  const session = await adapter.waitForSend(1);
+  session.emit({ type: "turn.done", status: "completed", message: null });
+  await expect.poll(() => warn.mock.calls.length).toBe(1);
+  const notifications = host.notifications.list().notifications.filter((n) => n.agentId === agentId);
+  expect(notifications).toHaveLength(1);
+  expect(notifications[0]).toMatchObject({ kind: "agent.completed", deepLink: expect.stringContaining(agentId) });
+  expect(JSON.stringify(notifications)).not.toContain(marker);
+  expect(JSON.stringify(host.repo.eventsSince(0).filter((e) => e.type === "notification.upserted"))).not.toContain(
+    marker,
+  );
+  expect(host.repo.agent(agentId)?.title).toContain(marker);
+
+  for (const mode of ["live", "offline"]) {
+    if (mode === "offline") host.runtime.closeIdle(agentId);
+    const title = marker + mode;
+    await executeCommand(host, { type: "agent.rename", commandId: mode, agentId, title });
+    await expect.poll(() => rename.mock.calls.some(([value]) => value === title)).toBe(true);
+    expect(host.repo.agent(agentId)?.pendingNativeTitle).toBe(title);
+    await executeCommand(host, { type: "agent.rename", commandId: `${mode}-retry`, agentId, title: `Renamed ${mode}` });
+    await expect.poll(() => host.repo.agent(agentId)?.pendingNativeTitle).toBeNull();
+  }
+  expect(warn.mock.calls).toEqual([
+    [expect.stringContaining("native title generation failed"), "internal"],
+    [expect.stringContaining("failed to sync native title to live session"), "auth_required"],
+    [expect.stringContaining("failed to sync native title offline"), "auth_required"],
+  ]);
+});
+
+it("does not persist transport exception text when the native event stream ends", async () => {
+  const { host, adapter, create } = await open(config());
+  const stop = gate();
+  const start = adapter.start;
+  adapter.start = async (options) => {
+    const session = await start(options);
+    session.events = async function* () {
+      yield { type: "session.ref" as const, ref: { executor: "fake", nativeId: "connection" } };
+      await stop.promise;
+      throw new Error("synthetic-raw-transport-detail");
+    };
+    return session;
+  };
+  const agentId = admitted(await executeCommand(host, create));
+  await adapter.waitForSend(1);
+  stop.release();
+  await expect.poll(() => host.repo.agent(agentId)?.state).toBe("unknown");
+  expect(host.repo.items(agentId)).toContainEqual(expect.objectContaining({ kind: "error", code: "transport_lost" }));
+  expect(JSON.stringify(host.repo.eventsSince(0))).not.toContain("synthetic-raw-transport-detail");
+  expect(adapter.sessions[0]?.sent).toHaveLength(1);
+});
+
+it.each(["network_error", "overloaded", "transport_lost", "invalid_request", "internal", "protocol_error"] as const)(
+  "retains retry metadata without storing provider text for %s",
+  async (code) => {
+    const { host, adapter, create } = await open(config());
+    const agentId = admitted(await executeCommand(host, create));
+    const session = await adapter.waitForSend(1);
+    await expect.poll(() => host.repo.latestTurn(agentId)?.nativeDispatched).toBe(true);
+    const marker = "private-upstream-diagnostic";
+    session.emit({ type: "status.notice", level: "warning", code, title: marker, message: marker });
+    session.emit({ type: "status.notice", level: "retry", code, message: marker, attempt: 2, retryDelayMs: 500 });
+    await expect
+      .poll(() => host.repo.latestTurn(agentId)?.retryNotice)
+      .toMatchObject({
+        code,
+        attempt: 2,
+        retryDelayMs: 500,
+      });
+    session.emit({
+      type: "error",
+      code,
+      message: marker,
+      detail: marker,
+      nativeCode: marker,
+      retryable: true,
+      retryAfterSec: 12,
+    });
+    await expect
+      .poll(() => host.repo.latestTurn(agentId)?.status)
+      .toBe(code === "transport_lost" ? "unknown" : "failed");
+    const items = host.repo.items(agentId);
+    expect(items).toContainEqual(expect.objectContaining({ kind: "error", code, retryable: true, retryAfterSec: 12 }));
+    expect(
+      JSON.stringify([items, host.repo.turns(agentId), host.repo.eventsSinceRaw(0), host.notifications.list()]),
+    ).not.toContain(marker);
+    expect(session.sent).toHaveLength(1);
+  },
+);
+
+it.each(["throw", "plain", "legacy"] as const)("keeps unknown provider prose private on %s", async (mode) => {
+  const { host, adapter, create } = await open(config());
+  const marker = "synthetic-private-document-body";
+  const start = adapter.start;
+  if (mode !== "legacy") {
+    adapter.start = async (options) => {
+      const session = await start(options);
+      session.send = async () => {
+        if (mode === "plain") throw new Error(marker);
+        throw new AgentError("internal", marker, true, { detail: marker, nativeCode: marker, retryAfterSec: 7 });
+      };
+      return session;
+    };
+  }
+  const agentId = admitted(await executeCommand(host, create));
+  if (mode === "legacy") {
+    const session = await adapter.waitForSend(1);
+    await expect.poll(() => host.repo.latestTurn(agentId)?.nativeDispatched).toBe(true);
+    session.emit({ type: "status.notice", level: "warning", title: marker, message: marker });
+    session.emit({ type: "status.notice", level: "retry", message: marker, attempt: 2, maxAttempts: 4 });
+    await expect.poll(() => host.repo.latestTurn(agentId)?.retryNotice).toMatchObject({ attempt: 2, maxAttempts: 4 });
+    expect(host.repo.items(agentId).some((item) => item.kind === "note")).toBe(true);
+    session.emit({ type: "turn.done", status: "failed", message: marker });
+  }
+  await expect.poll(() => host.repo.latestTurn(agentId)?.status).toBe(mode === "legacy" ? "failed" : "unknown");
+  const items = host.repo.items(agentId);
+  const error = items.find((item) => item.kind === "error");
+  expect(error).toMatchObject({ code: mode === "plain" ? "start_failed" : "internal" });
+  if (mode === "throw") expect(error).toMatchObject({ retryAfterSec: 7, retryable: true });
+  expect(error).not.toHaveProperty("nativeCode");
+  expect(error).not.toHaveProperty("detail");
+  expect(
+    JSON.stringify([
+      items,
+      host.repo.turns(agentId),
+      host.repo.eventsSinceRaw(0),
+      host.notifications.list(),
+      host.scheduler.recentRuns(),
+    ]),
+  ).not.toContain(marker);
+});
+
+it("summarizes a legacy failed turn without forwarding the provider response", async () => {
+  const { host, adapter, create } = await open(config());
+  const agentId = admitted(await executeCommand(host, create));
+  const session = await adapter.waitForSend(1);
+  session.emit({ type: "turn.done", status: "failed", message: "HTTP 503 private-upstream-response" });
+  await expect.poll(() => host.repo.latestTurn(agentId)?.status).toBe("failed");
+  expect(host.repo.items(agentId)).toContainEqual(expect.objectContaining({ kind: "error", code: "overloaded" }));
+  expect(JSON.stringify(host.repo.eventsSince(0))).not.toContain("private-upstream-response");
+});
+
 it("preserves unknown status when transport is lost during native send", async () => {
   const { host, adapter, create } = await open(config());
   const start = adapter.start;
   adapter.start = async (options) => {
     const session = await start(options);
     session.send = async () => {
-      throw new AgentError("transport_lost", "The transport exited", true);
+      throw new AgentError("transport_lost", "The transport exited private-upstream-exception", true);
     };
     return session;
   };
@@ -365,6 +525,7 @@ it("preserves unknown status when transport is lost during native send", async (
   await expect.poll(() => host.repo.agent(agentId)?.state).toBe("unknown");
   expect(host.repo.items(agentId)).toContainEqual(expect.objectContaining({ kind: "error", code: "transport_lost" }));
   expect(adapter.sessions[0]?.closed).toBe(true);
+  expect(JSON.stringify(host.repo.eventsSince(0))).not.toContain("private-upstream-exception");
 });
 
 it("provisions the registered personal directory and preserves a conflicting file", async () => {
@@ -418,6 +579,264 @@ it("settles a pending executor refresh on close without publishing to the closed
   await host.executors.refresh();
   const reopened = await open(cfg);
   expect(reopened.host.repo.eventsSince(0).filter((event) => event.type === "executors.updated")).toHaveLength(1);
+});
+
+it("reconciles Pi's opening prompt, two steers and a tool once across two restarts without replay", async () => {
+  const cfg = config();
+  const nativeId = "01a20291-fe26-739c-a4bd-553768bd2c96";
+  const sessions = join(cfg.home, "sessions");
+  mkdirSync(sessions);
+  const path = join(sessions, `${nativeId}.jsonl`);
+  const trace = join(cfg.home, "dispatches.log");
+  const script = join(cfg.home, "pi.mjs");
+  // Drive the production Pi RPC adapter. The tool starts, but the Host never
+  // receives tool_execution_end or agent_settled before losing the connection.
+  writeFileSync(
+    script,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+const record = (kind) => appendFileSync(${JSON.stringify(trace)}, kind + "\\n");
+const write = (entry) => appendFileSync(${JSON.stringify(path)}, JSON.stringify(entry) + "\\n");
+const sessionId = ${JSON.stringify(nativeId)};
+const users = [];
+let parentId = null;
+function append(id, message) {
+  const entry = { type: "message", id, parentId, timestamp: new Date().toISOString(), message };
+  parentId = id;
+  write(entry);
+  send({ type: "entry_appended", entry });
+}
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, type, message } = JSON.parse(line);
+  const reply = (data = {}) => send({ id, type: "response", command: type, success: true, data });
+  if (type === "get_state") return reply({ sessionId, model: { id: "local", provider: "fixture" } });
+  if (type === "get_commands") return reply({ commands: [] });
+  if (type === "get_fork_messages") return reply({ messages: users });
+  if (type !== "prompt" && type !== "steer") return reply();
+  record(type);
+  if (type === "prompt") {
+    write({ type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd: process.cwd() });
+    send({ type: "agent_start" });
+    send({ type: "turn_start" });
+  }
+  const entryId = "input-" + users.length;
+  users.push({ entryId, text: message });
+  append(entryId, { role: "user", content: [{ type: "text", text: message }] });
+  if (type === "prompt") {
+    const args = { path: "report.md", oldText: "old", newText: "new" };
+    append("call", { role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id: "edit-1", name: "edit", arguments: args }
+    ] });
+    record("edit-1");
+    send({ type: "tool_execution_start", toolCallId: "edit-1", toolName: "edit", args });
+  }
+  reply({ disposition: type === "prompt" ? "started" : "queued" });
+});\n`,
+    { mode: 0o700 },
+  );
+  const binary = process.platform === "win32" ? join(cfg.home, "pi.cmd") : script;
+  if (binary !== script) writeFileSync(binary, `@echo off\r\n"${process.execPath}" "%~dp0pi.mjs" %*\r\n`);
+  const env = {
+    HOME: cfg.home,
+    TMPDIR: cfg.home,
+    PATH: dirname(process.execPath),
+    PI_CODING_AGENT_DIR: cfg.home,
+    RAMULUS_AGENT_PI_BIN: binary,
+  };
+  const openPi = async () => {
+    const pi = createAgentAdapters({ env }).find((adapter) => adapter.id === "pi")!;
+    pi.probe = async () => ({
+      status: "ready",
+      version: "1.0.0",
+      binary,
+      message: null,
+      loginCommand: null,
+      models: [],
+    });
+    const host = createHost(cfg, {
+      adapters: [pi],
+      env,
+      probeOnStart: false,
+      runtime: { shutdownCancelTimeoutMs: 0 },
+      autoResume: { mode: "safe", graceDelayMs: 60_000, staggerMs: 0 },
+    });
+    cleanup.push(async () => {
+      if (host.repo.db.open) await host.close();
+    });
+    await host.executors.refresh();
+    return host;
+  };
+  const first = await openPi();
+  const agentId = admitted(
+    await executeCommand(first, {
+      type: "agent.create",
+      commandId: "create-pi",
+      workspaceId: first.repo.workspaces().find((ws) => ws.role === "home")!.id,
+      executor: "pi",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      parentId: null,
+      text: "Edit the report",
+      mentions: [],
+    }),
+  );
+  await expect
+    .poll(() => first.repo.items(agentId).find((item) => item.kind === "tool_call"), { timeout: 5_000 })
+    .toMatchObject({
+      callId: "edit-1",
+      status: "running",
+    });
+  expect(first.repo.latestTurn(agentId)?.nativeEntryId).toBe("input-0");
+  for (const [index, text] of ["Keep the heading", "Use the updated total"].entries()) {
+    expect(
+      await executeCommand(first, {
+        type: "agent.send",
+        mode: "steer",
+        commandId: `pi-steer-${index}`,
+        agentId,
+        text,
+        mentions: [],
+      }),
+    ).toMatchObject({ status: "accepted" });
+  }
+  const turnId = first.repo.latestTurn(agentId)!.id;
+  expect(first.repo.agent(agentId)?.nativeRef).toMatchObject({ executor: "pi", nativeId });
+  expect(first.repo.latestTurn(agentId)).toMatchObject({
+    nativeEntryId: "input-0",
+    steering: [{ messageId: expect.any(String) }, { messageId: expect.any(String) }],
+  });
+  await first.close();
+
+  // Keep the exact RPC inputs (including Host envelopes). Re-link each variant
+  // so a missing input also exercises ordered comparison on a valid parent chain.
+  const transcript = readFileSync(path, "utf8");
+  const [header, ...entries] = transcript
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { id: string; message: object });
+  expect(entries.map((entry) => entry.id)).toEqual(["input-0", "call", "input-1", "input-2"]);
+  const result = {
+    id: "result",
+    message: {
+      role: "toolResult",
+      toolCallId: "edit-1",
+      toolName: "edit",
+      isError: false,
+      content: [{ type: "text", text: "Edited" }],
+    },
+  };
+  const end = {
+    id: "end",
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Report updated" }] },
+  };
+  const writeHistory = (rows: typeof entries) => {
+    const chain = rows.map((row, i) => ({ type: "message", ...row, parentId: rows[i - 1]?.id ?? null }));
+    writeFileSync(path, `${[header, ...chain].map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+  };
+  const checkDispatches = () =>
+    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(["prompt", "edit-1", "steer", "steer"]);
+  const second = await openPi();
+  const original = second.repo.latestTurn(agentId)!;
+  expect(original).toMatchObject({
+    id: turnId,
+    status: "unknown",
+    nativeEntryId: "input-0",
+    interruptedWithOpenTool: true,
+  });
+  const complete = [...entries, result, end];
+  for (const rows of [
+    complete.filter((row) => row.id !== "input-1"),
+    complete.filter((row) => row.id !== "call"),
+    [entries[0]!, entries[1]!, entries[3]!, entries[2]!, result, end],
+    [...entries, { ...entries[3]!, id: "extra" }, result, end],
+    [{ ...entries[0]!, id: "other" }, ...complete.slice(1)],
+    [...entries, result],
+    [...entries, end],
+    [...entries, { ...result, message: { role: "toolResult", toolCallId: "edit-1" } }, end],
+    [...entries, { ...result, message: { ...result.message, toolCallId: "wrong" } }, end],
+    [...entries, result, { ...result, id: "duplicate" }, end],
+  ]) {
+    writeHistory(rows);
+    expect((await second.runtime.reconcileUnknown(agentId, "check")).settledAs).toBe("unknown");
+    expect(second.repo.latestTurn(agentId)?.interruptedWithOpenTool).toBe(true);
+    checkDispatches();
+  }
+  // For the success path keep the adapter's original parent links byte-for-byte.
+  const tail = [
+    { type: "message", parentId: "input-2", ...result },
+    { type: "message", parentId: "result", ...end },
+  ];
+  writeFileSync(path, `${transcript + tail.map((row) => JSON.stringify(row)).join("\n")}\n`);
+  second.repo.write(() => second.repo.saveTurn({ ...original, nativeEntryId: null }));
+  expect((await second.runtime.reconcileUnknown(agentId, "check")).settledAs).toBe("unknown");
+  second.repo.write(() => second.repo.saveTurn(original));
+  expect(second.autoResume.triggerNow(agentId).triggered).toBe(1);
+  await expect
+    .poll(() => second.repo.agent(agentId)?.autoResumeState?.reason, { timeout: 5_000 })
+    .toBe("recovered_from_native_history");
+  const verifyOnce = async (host: typeof first) => {
+    expect((await host.runtime.reconcileUnknown(agentId, "check")).settledAs).toBe("completed");
+    expect(host.repo.turns(agentId)).toMatchObject([
+      { id: turnId, status: "completed", interruptedWithOpenTool: false },
+    ]);
+    const items = host.repo.items(agentId);
+    expect(
+      items
+        .filter((item) => item.kind === "user_message")
+        .sort((a, b) => a.order - b.order)
+        .map((item) => item.text),
+    ).toEqual(["Edit the report", "Keep the heading", "Use the updated total"]);
+    expect(items.filter((item) => item.kind === "tool_call")).toMatchObject([
+      { callId: "edit-1", status: "completed" },
+    ]);
+    expect(items.filter((item) => item.kind === "agent_message")).toMatchObject([{ text: "Report updated" }]);
+    expect(
+      items.filter((item) => item.kind === "note" && item.text.includes("Reconciled and recovered turn reply")),
+    ).toHaveLength(1);
+    checkDispatches();
+  };
+  await verifyOnce(second);
+  await second.close();
+  const third = await openPi();
+  expect(third.autoResume.triggerNow(agentId).triggered).toBe(0);
+  await verifyOnce(third);
+}, 15_000);
+
+it("holds a queued correction across restart if native completion arrived before its ACK", async () => {
+  const cfg = config();
+  const first = await open(cfg, { shutdownCancelTimeoutMs: 0 });
+  const agentId = admitted(await executeCommand(first.host, first.create));
+  const session = await first.adapter.waitForSend(1);
+  await executeCommand(first.host, {
+    type: "agent.send",
+    commandId: "queue-correction",
+    agentId,
+    mode: "queue",
+    text: "Use the revised figures",
+    mentions: [],
+  });
+  const item = first.host.repo.pendingFollowUps(agentId)[0]!;
+  const ack = gate();
+  session.steer = vi.fn(() => ack.promise);
+  const steering = first.host.runtime.steerFollowUp(agentId, item.id, item.revision);
+  expect(session.steer).toHaveBeenCalledOnce();
+  session.emit({ type: "turn.done", status: "completed", message: null });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(first.host.repo.latestTurn(agentId)?.status).toBe("running");
+  await first.close();
+  ack.release();
+  await steering;
+  const reopened = await open(cfg);
+  expect(reopened.host.repo.latestTurn(agentId)).toMatchObject({
+    status: "unknown",
+    steering: [{ id: item.id, messageId: null }],
+  });
+  expect(reopened.host.repo.pendingFollowUps(agentId)).toMatchObject([{ id: item.id, afterTurnId: null }]);
+  expect(reopened.adapter.sessions).toHaveLength(0);
+  expect(session.sent).toHaveLength(1);
 });
 
 it("settles active turn as interrupted during graceful shutdown when native session confirms cancel with no running tool", async () => {
@@ -515,7 +934,13 @@ it("supports non-destructive reconcileUnknown(mode='check') for unknown, confirm
 
   // 2. Native history confirms clean interrupted with no unfinished tool -> mode='check' settles cleanly & unblocks!
   reopened.adapter.readNativeHistory = async () => [
-    { userText: first.create.text, assistantText: "", status: "interrupted", timestamp: null },
+    {
+      userText: first.create.text,
+      assistantText: "",
+      nativeTerminal: "interrupted",
+      status: "interrupted",
+      timestamp: null,
+    },
   ];
   const checkInterrupted = await executeCommand(reopened.host, {
     type: "agent.reconcileUnknown",
@@ -561,6 +986,17 @@ it("reconcileUnknown ignores synthetic Turn 0, backfills completed text over par
     mode: "managed",
     cloneBaseConfig: false,
   });
+  cline.auth = {
+    probeProfile: async (env, args) => {
+      expect(env.CLINE_DIR).toBe(profile.directory);
+      expect(args).toEqual(["--config", profile.directory]);
+      return { state: "authenticated", account: handoffAccount("cline").auth.accounts[0]! };
+    },
+  };
+  expect(await host.profiles.probe(profile.id)).toMatchObject({
+    state: "authenticated",
+    account: { source: "isolated_profile", stableIdentity: true },
+  });
   host.repo.write(() =>
     host.repo.saveExecutorBinding({
       id: "bind-cline-ws",
@@ -573,6 +1009,18 @@ it("reconcileUnknown ignores synthetic Turn 0, backfills completed text over par
     }),
   );
 
+  // The first verified login rotates the profile revision. Use the resolved
+  // workspace route for both the original dispatch and the saved history.
+  const { accountRoute, organization } = host.authResolver.resolveForTarget(
+    { workspaceId: ws.id, executor: "cline" },
+    null,
+  );
+  if (!accountRoute) throw new Error("Missing Cline account route");
+  expect(accountRoute).toMatchObject({
+    route: "isolated_profile",
+    reference: profile.id,
+    revision: host.repo.agentProfile(profile.id)!.configRevision,
+  });
   // Seed an Agent with synthetic Turn 0 (carried_context) + Turn 1 (unknown) containing a partial agent_message chunk.
   const agentId = "a-reconcile-edge";
   const now = Date.now();
@@ -594,6 +1042,14 @@ it("reconcileUnknown ignores synthetic Turn 0, backfills completed text over par
       archivedAt: null,
       pinned: false,
       nativeRef: { executor: "cline", nativeId: "cline-native-1" },
+      accountHistory: {
+        executor: "cline",
+        subject: accountRoute.subject,
+        reference: accountRoute.reference,
+        revision: accountRoute.revision,
+        organization: organization ?? null,
+        lease: null,
+      },
       createdAt: now,
       updatedAt: now,
     });
@@ -642,6 +1098,9 @@ it("reconcileUnknown ignores synthetic Turn 0, backfills completed text over par
       id: "t-real-1",
       agentId,
       index: 1,
+      executor: "cline",
+      nativeDispatched: true,
+      accountAttempts: [{ ...accountRoute, at: now + 1, outcome: "unknown" }],
       status: "unknown",
       startedAt: now + 1,
       endedAt: null,
@@ -677,7 +1136,7 @@ it("reconcileUnknown ignores synthetic Turn 0, backfills completed text over par
       {
         userText: "<carried_context>...</carried_context>\n\nFix the race",
         assistantText: "partial reply",
-        status: "completed",
+        status: "unknown",
         timestamp: now + 3,
       },
     ];
@@ -691,14 +1150,14 @@ it("reconcileUnknown ignores synthetic Turn 0, backfills completed text over par
     },
   ]);
 
-  // 2. Native history now contains the strictly longer completed reply -> Turn 0 excluded from realTurns.length,
-  //    existing partial agent_message is updated in place, and turn settles as completed!
+  // 2. A matching completed record can settle the turn and extend the existing partial message.
   cline.readNativeHistory = async (_ref, _cwd, env, extraArgs) => {
     historyCalls.push({ env, extraArgs });
     return [
       {
         userText: "<carried_context>...</carried_context>\n\nFix the race",
         assistantText: "partial reply — now completely finished with verification!",
+        nativeTerminal: "completed",
         status: "completed",
         timestamp: now + 4,
       },
@@ -708,6 +1167,9 @@ it("reconcileUnknown ignores synthetic Turn 0, backfills completed text over par
   expect(settled).toEqual({ settledAs: "completed", backfilled: "true" });
   expect(host.repo.agent(agentId)?.state).toBe("idle");
   expect(host.repo.turns(agentId).find((t) => t.id === "t-real-1")?.status).toBe("completed");
+  expect(host.repo.latestTurn(agentId)?.accountAttempts).toEqual([
+    { ...accountRoute, at: now + 1, outcome: "completed" },
+  ]);
   const assistantItems = host.repo
     .itemsForTurns(agentId, ["t-real-1"], false)
     .filter((i) => i.kind === "agent_message");
@@ -855,7 +1317,7 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
   session.emit({
     type: "status.notice",
     level: "retry",
-    message: "HTTP 503 upstream overloaded",
+    message: "HTTP 503 upstream overloaded private-retry-body",
     attempt: 1,
     maxAttempts: 3,
     retryDelayMs: 2000,
@@ -863,12 +1325,13 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
   await expect
     .poll(() => host.repo.turns(agentId)[0]?.retryNotice)
     .toMatchObject({
-      message: "HTTP 503 upstream overloaded",
+      message: expect.stringMatching(/Service temporarily overloaded|服务暂时过载/),
       attempt: 1,
       maxAttempts: 3,
       retryDelayMs: 2000,
     });
 
+  expect(JSON.stringify(host.repo.eventsSince(0))).not.toContain("private-retry-body");
   session.emit({ type: "status.notice", level: "warning", title: "Config", message: "Deprecated flag ignored" });
   session.emit({ type: "status.notice", level: "warning", title: "Config", message: "Deprecated flag ignored" });
   await expect.poll(() => host.repo.items(agentId).filter((i) => i.kind === "note")).toHaveLength(1);
@@ -879,7 +1342,7 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
   session.emit({ type: "turn.done", status: "completed", message: null });
   await expect.poll(() => host.repo.agent(agentId)?.state).toBe("idle");
 
-  // 2. Structured error event persists detail, nativeCode, retryAfterSec, and recoveryAction.
+  // 2. Keep actionable recovery metadata without retaining adapter diagnostics.
   await executeCommand(host, {
     type: "agent.send",
     commandId: "send-ctx-overflow",
@@ -902,12 +1365,13 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
   expect(ctxItem).toMatchObject({
     kind: "error",
     code: "context_overflow",
-    message: "Prompt exceeds 200k token limit",
-    detail: "tokens=215000 limit=200000",
-    nativeCode: "contextWindowExceeded",
+    message: expect.stringMatching(/Context window exceeded|已超出上下文窗口/),
     retryable: false,
     recoveryAction: "compact",
   });
+  expect(ctxItem).not.toHaveProperty("detail");
+  expect(ctxItem).not.toHaveProperty("nativeCode");
+  expect(JSON.stringify(host.repo.eventsSinceRaw(0))).not.toMatch(/200k token|tokens=215000|contextWindowExceeded/);
 
   // 3. Defense-in-depth: legacy turn.done(failed) without prior error event synthesizes a classified error item.
   await executeCommand(host, {
@@ -974,8 +1438,17 @@ it("persists structured error diagnostics, live retryNotice lifecycle, failed tu
   );
   const session2 = await scoped.waitForSend(1);
   expect(session2.options.env?.OPENAI_API_KEY).toBe("synthetic-override-credential");
-  session2.emit({ type: "error", code: "auth_required", message: "Invalid override key", retryable: false });
-  await expect.poll(() => host.repo.latestTurn(scopedId)?.accountAttempts?.at(-1)?.reason).toBe("auth_required");
+  await expect.poll(() => host.repo.latestTurn(scopedId)?.accountAttempts?.at(-1)?.outcome).toBe("accepted");
+  session2.emit({ type: "error", code: "auth_required", message: "Invalid API key", retryable: false });
+  await expect
+    .poll(() => host.repo.latestTurn(scopedId)?.accountAttempts?.at(-1))
+    .toMatchObject({
+      reference: credential.id,
+      outcome: "failed",
+      reason: "auth_required",
+      poolId: null,
+    });
+  expect(scoped.sessions).toHaveLength(1);
   expect(host.repo.items(scopedId).find((item) => item.kind === "error")).toMatchObject({ code: "auth_required" });
   expect(host.executors.info(scoped.id)?.readiness.status).toBe("ready");
 });
@@ -1104,8 +1577,8 @@ it("recovers seamlessly from session_expired on an unmaterialized 0-turn session
     nativeId: "imported-native-thread-1",
   });
 
-  // (a2) Raced setting change during Turn 1 cold start before send(): initial start() persists nativeRef
-  //      with lastSyncedTurnIndex: 0; reopen calls resume() -> session_expired -> seamlessly starts fresh and completes Turn 1.
+  // (a2) Race an effort change, keeping the admitted model and account fixed.
+  // Reopening the unsent native session must recover from session_expired without repeating the prompt.
   const resumeCallsBeforeRaced = resumeCalls;
   const startCallsBeforeRaced = startCalls;
   let racedTriggered = false;
@@ -1116,7 +1589,7 @@ it("recovers seamlessly from session_expired on an unmaterialized 0-turn session
       const target = host.repo.agents().find((a) => a.title === "Raced Turn 1 prompt");
       if (target) {
         racedTriggered = true;
-        host.repo.write(() => host.repo.saveAgent({ ...target, model: "gpt-6-luna" }));
+        host.repo.write(() => host.repo.saveAgent({ ...target, effort: opts.effort === "high" ? "low" : "high" }));
       }
     }
     return s;
@@ -1133,6 +1606,9 @@ it("recovers seamlessly from session_expired on an unmaterialized 0-turn session
   expect(racedTriggered).toBe(true);
   expect(resumeCalls).toBe(resumeCallsBeforeRaced + 1);
   const racedSession = await adapter.waitForSend(adapter.sessions.length);
+  expect(adapter.sessions.at(-2)?.sent).toEqual([]);
+  expect(racedSession.options.effort).toBe(host.repo.agent(racedAgentId)?.effort);
+  expect(racedSession.options.effort).not.toBe(adapter.sessions.at(-2)?.options.effort);
   expect(racedSession.sent).toEqual([{ text: "Raced Turn 1 prompt", mentions: [] }]);
   racedSession.emit({ type: "text.done", key: "raced-1", text: "Raced Turn 1 done" });
   racedSession.emit({ type: "turn.done", status: "completed", message: null });

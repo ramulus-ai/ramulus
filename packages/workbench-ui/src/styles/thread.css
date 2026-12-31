@@ -1866,8 +1866,9 @@ button.inline-material:active {
 /* A line wrap changes the height of the row, not the styles of every
    paragraph and rich block inside it. */
 @property --reply-height {
-  syntax: "*";
+  syntax: "<length>";
   inherits: false;
+  initial-value: 0px;
 }
 /* An answer uses the full column like the activity, plan and cards around it; the document-page
    `.prose` measure would otherwise leave its right edge short of theirs. */
@@ -1878,13 +1879,22 @@ button.inline-material:active {
 }
 @media (prefers-reduced-motion: no-preference) {
   .scroll[data-pin="latest"] .m.prose[data-line-wrap]:not(:focus-within) {
-    max-height: var(--reply-height, none);
+    max-height: var(--reply-height);
     /* Let the leading glyph fade into the existing gap as the row grows. */
     overflow-y: clip;
     overflow-clip-margin: 0.85em;
   }
+  /* The action strip replaces the live strip in one frame. Only the
+     Markdown height glides. Leave extra cards and multi-row footers free. */
+  .scroll[data-pin="latest"] .m.prose[data-line-wrap][data-has-foot]:not(:focus-within) {
+    max-height: none;
+  }
+  .scroll[data-pin="latest"]
+    .m.prose[data-line-wrap]:has(> .md + .turn-foot > .msg-acts:only-child):not(:focus-within) {
+    max-height: calc(var(--reply-height) + var(--thread-live-height, 28px) + 4px);
+  }
   .scroll[data-pin="latest"] .m.prose[data-line-wrap="glide"]:not(:focus-within) {
-    transition: max-height var(--motion-surface) var(--ease-standard);
+    transition: --reply-height var(--motion-surface) var(--ease-standard);
   }
   .scroll[data-pin="latest"] .prose-a > .md-block-enter[data-flow-text]:not(:first-child) {
     --md-entry-opacity: 0;
@@ -1950,6 +1960,13 @@ button.inline-material:active {
 .prose-a ul,
 .prose-a ol {
   padding-left: 22px;
+}
+.md .md-task-mark {
+  font-family: var(--font-mono);
+  white-space: pre;
+}
+.md ul > li:has(> .md-task-mark:first-child, > p:first-child > .md-task-mark:first-child) {
+  list-style: none;
 }
 .prose-a li + li {
   margin-top: 4px;
@@ -2456,6 +2473,11 @@ button.compact-pill:active {
   overflow: clip;
   user-select: none;
 }
+.work-exit-rows[data-pinned] {
+  mask-image: linear-gradient(transparent var(--work-cover), #000 calc(var(--work-cover) + 1lh));
+  mask-size: 100% calc(100% + var(--work-cover));
+  mask-repeat: no-repeat;
+}
 .work-exit[data-replaces-text] .work-exit-rows > :first-child {
   animation: work-fade-out var(--motion-feedback) var(--ease-theme) both;
 }
@@ -2476,55 +2498,6 @@ button.compact-pill:active {
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  /* Reveal the earlier turns at their settled positions. Neither the
-     answer nor the composer participates in this transition. */
-  [data-work-fold] > :has(~ [data-work-reveal]) {
-    animation: work-history-in var(--motion-sheet) linear both;
-  }
-  [data-work-fold] > :has(+ * + [data-work-reveal]) {
-    animation-duration: var(--motion-overlay);
-  }
-  [data-work-fold] > :has(+ [data-work-reveal]) {
-    animation-duration: var(--motion-surface);
-  }
-  /* Clear the area behind the title and history from the bottom up.
-     Below the title, let the reply clip the remaining steps as it rises. */
-  [data-work-reveal] .work-exit-rows {
-    mask-image:
-      linear-gradient(#000 36%, transparent 64%),
-      linear-gradient(transparent var(--work-cover), #000 calc(var(--work-cover) + 1lh));
-    mask-size:
-      100% calc(3 * var(--work-cover)),
-      100% 100%;
-    mask-repeat: no-repeat;
-    animation: work-clear var(--motion-surface) linear both;
-  }
-  @keyframes work-clear {
-    to {
-      mask-position:
-        0 calc(-2.4 * var(--work-cover)),
-        0 0;
-    }
-  }
-  [data-work-reveal] > .work-head,
-  [data-work-reveal] > .turn-group > .work-head {
-    animation: work-title-in var(--motion-overlay) var(--ease-standard) both;
-  }
-  @keyframes work-history-in {
-    from {
-      translate: 0 var(--work-previous-y);
-      animation-timing-function: var(--ease-theme);
-    }
-    45% {
-      translate: 0 var(--work-previous-y);
-      opacity: 0;
-    }
-    50% {
-      translate: 0 -8px;
-      opacity: 0;
-      animation-timing-function: var(--ease-standard);
-    }
-  }
   .turn-group[data-work-summary][data-fresh] > .work-head :is(.work-dur, .work-digest) {
     animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
   }
@@ -2663,7 +2636,7 @@ button.compact-pill:active {
 @media (prefers-reduced-motion: no-preference) {
   .m.prose[data-stream-start="true"],
   .proc-body > :is(.tool-wrap, .think-wrap)[data-fresh="true"]:has(> button:only-child),
-  .m.tight[data-fresh="true"]:has(> .tool-wrap:only-child) {
+  .m.tight[data-fresh="true"]:not(.turn-group):has(> :is(.tool-wrap, .act-line):only-child) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
@@ -2698,6 +2671,7 @@ button.compact-pill:active {
 @keyframes step-arrive {
   from {
     grid-template-rows: minmax(0, 0fr);
+    margin-bottom: 0;
     overflow-y: clip;
     opacity: 0;
   }
@@ -2744,6 +2718,11 @@ button.compact-pill:active {
 .proc-pending,
 .tool {
   min-height: max(28px, calc(1.5 * var(--text-meta)));
+}
+/* The summary replaces a standalone step in place. Nested steps stay compact. */
+.m.tight > .tool-wrap > .tool,
+.m.tight:not(.turn-group) > .act-line {
+  min-height: max(32px, calc(1.5 * var(--text-meta)));
 }
 .proc-pending {
   display: flex;
@@ -2882,17 +2861,15 @@ button.compact-pill:active {
 .tool-background[data-live="true"] {
   color: var(--status-running);
 }
-.tool .tm {
+.tool .tool-status {
   font: var(--text-caption) var(--font-mono);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--secondary);
   flex: none;
   margin-left: auto;
 }
-.tool .tm.ok {
-  color: var(--status-accepted);
-}
-.tool .tm.bad {
+.tool .tool-status.bad {
   color: var(--status-error);
   font-weight: 500;
 }
@@ -3049,7 +3026,7 @@ button.compact-pill:active {
   background: color-mix(in oklab, var(--status-running) 12%, transparent);
 }
 .cm-row .cm-head-diff,
-.cm-row .tm {
+.cm-row .tool-status {
   margin-left: 0;
 }
 .cm-live-peek {
@@ -3943,14 +3920,13 @@ button.compact-pill:active {
   /* Match the single-line footer including its margins and taller touch actions. */
   min-height: var(--thread-live-height, 28px);
 }
-/* The virtual row wrappers keep adjacent margins from collapsing. Count the
-   preceding message's bottom margin toward the live strip's 10px gap, just
-   as in a short thread, so the reply footer can take over in place. */
-.thread-vrow:has(> .m.prose) + .thread-vrow > .live {
+/* A new reply starts at zero height and zero margin. Keep the previous
+   message's spacing through that handoff, including the separate flow
+   roots around virtual messages and the wrapper around activity steps. */
+.m + .live,
+.col > div:has(> .m.tight) + .live,
+.thread-vrow:has(> .m, > div > .m.tight) + .thread-vrow > .live {
   margin-top: 0;
-}
-.thread-vrow:has(> .turn-group) + .thread-vrow > .live {
-  margin-top: 4px;
 }
 .live b {
   color: var(--text);
@@ -3984,13 +3960,15 @@ button.compact-pill:active {
   display: inline-flex;
   align-items: baseline;
   gap: 7px;
-  flex: 0 1 auto;
+  /* Keep the counters at the trailing edge as the current action changes. */
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
 }
 .live .live-activity > b {
   flex: none;
+  max-width: 100%;
 }
 /* Retire stale nested calls and closing dock content with their owner. */
 .cm-wrap:not([data-status="running"]),
@@ -3998,10 +3976,10 @@ section[data-activity="closing"] {
   --live-animation: none;
 }
 /* A cached tool or reasoning row may still carry its last live status. */
-.conv[data-executing="false"] .shine > [data-label],
 .conv[data-executing="false"] .activity-stack[data-live="true"] > .m.tight:not(:last-child)::before {
   display: none;
 }
+.conv[data-executing="false"] .shine,
 .conv[data-executing="false"] .ti.is-live,
 .conv[data-executing="false"] .ti.is-live > .ti-layer,
 .conv[data-executing="false"] .cm-st.is-running::after,
@@ -4032,6 +4010,7 @@ section[data-activity="closing"] {
   /* Truncate the current action before clipping step counts or diff badges. */
   flex: none;
   font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
   color: var(--secondary);
   white-space: nowrap;
 }
@@ -4047,18 +4026,13 @@ section[data-activity="closing"] {
 }
 .live .el {
   flex: none;
+  min-width: 3ch;
+  text-align: end;
   white-space: nowrap;
   color: var(--secondary);
   font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
   line-height: 16px;
-}
-.live[data-kind="replying"] {
-  gap: 4px;
-  font-size: var(--text-caption);
-}
-.live[data-kind="replying"] b {
-  color: var(--secondary);
 }
 .live[data-s="waiting"] .live-mark,
 .live[data-kind="retrying"] .live-mark {
@@ -4401,7 +4375,7 @@ section[data-activity="closing"] {
     opacity: 1;
   }
 }
-.tool .tm.run {
+.tool .tool-status.run {
   color: var(--status-running);
 }
 .tool-tail {
@@ -5094,6 +5068,8 @@ section[data-activity="closing"] {
   --shelf-row: 28px;
   --shelf-action: 44px;
   --shelf-button: 24px;
+  --shelf-action-gap: 0px;
+  --shelf-clear-shift: calc((var(--shelf-action) - var(--shelf-button)) / 2);
   --shelf-gap: 5px;
   --shelf-font: calc((var(--text-meta) + var(--text-caption)) / 2);
   --shelf-start: 8px;
@@ -5129,7 +5105,7 @@ section[data-activity="closing"] {
     height: 18px;
     margin-inline-end: calc(var(--shelf-label-gap) - var(--shelf-gap));
   }
-  & :is(.goal-summary .goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
+  & :is(.goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
     width: 1em;
     height: 1em;
   }
@@ -5157,8 +5133,34 @@ section[data-activity="closing"] {
     text-align: center;
     background: transparent;
   }
-  /* Center the readings in one column. Let a lone row use its full
-     width, and keep the Plan hit area intact above the composer's rim. */
+  /* The first action's hit padding already separates its icon from the timer. */
+  & .goal-timer:has(+ .goal-icon-acts:not(:empty)) {
+    margin-inline-end: calc(-1 * var(--shelf-gap));
+  }
+  /* Keep the two 44px targets side by side. Move Clear to the inner edge
+     of its target and leave 4px between the two 24px buttons. */
+  @container goal (max-width: 680px) {
+    & .goal-timer {
+      min-inline-size: 0;
+    }
+    & .goal-icon-btn .i {
+      width: var(--icon-sm);
+      height: var(--icon-sm);
+    }
+    & .goal-icon-btn:has(+ [data-goal-action="clear"]) {
+      --button-shift: calc(var(--shelf-clear-shift) - 4px);
+    }
+    & .goal-icon-btn + [data-goal-action="clear"] {
+      --button-shift: calc(-1 * var(--shelf-clear-shift));
+    }
+  }
+  @container plan-dock (max-width: 680px) {
+    & .goal-dock:has(.goal-icon-btn + [data-goal-action="clear"]) + .plan-dock .plan-dock-chev-slot {
+      position: relative;
+      inset-inline-end: var(--shelf-clear-shift);
+    }
+  }
+  /* Center the readings in one column and keep the Plan hit area intact. */
   & .goal-dock:has(+ .plan-dock) .goal-timer,
   & .goal-dock + .plan-dock .plan-dock-count {
     min-inline-size: 3.75em;
@@ -5198,6 +5200,9 @@ section[data-activity="closing"] {
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head) {
   position: relative;
 }
+.dock-in .goal-icon-btn {
+  inset-inline-start: var(--button-shift, 0px);
+}
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head)::after {
   content: "";
   position: absolute;
@@ -5205,13 +5210,14 @@ section[data-activity="closing"] {
   height: var(--shelf-action);
 }
 .dock-in .goal-icon-btn::after {
-  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2);
+  width: var(--shelf-action);
+  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2 - var(--button-shift, 0px)) auto;
   bottom: calc((var(--shelf-button) - var(--shelf-row)) / 2);
 }
-/* A resting capsule has 36px controls. Limit their upper hit padding to its
-   4px inset so tapping the bottom of the summary cannot stop a running turn. */
+/* Keep the resting capsule's hit padding within its 4px inset so it can't
+   intercept taps along the bottom of Goal or Plan. */
 .dock-in > :is(.goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
-  & :is(.send, .stopb)::after,
+  & :is(.voice-btn, .send, .stopb)::after,
   & .chip.icon[data-composer-add]::before {
     top: -4px;
   }
@@ -6274,6 +6280,10 @@ section[data-activity] {
   justify-content: flex-end;
   min-width: 0;
 }
+/* Let the isolated account label truncate before the running controls cross into it. */
+.cbar:not([data-mobile="true"]):has(.send-split) > .l:has(.profile-warn-pill) + .r {
+  min-width: min-content;
+}
 :where(.cbar .r) .chip:not(.icon) {
   flex: 0 1 auto;
   min-width: 0;
@@ -6978,6 +6988,23 @@ section[data-activity] {
 }
 .blocked-note.err {
   color: var(--status-error);
+}
+.composer .blocked-note > .link-btn {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  max-width: 50%;
+  font-size: var(--text-control);
+  text-align: center;
+  text-wrap: balance;
+}
+@media (pointer: coarse) {
+  .composer .blocked-note > .link-btn {
+    min-height: 44px;
+    margin-block: 0;
+    margin-inline-end: 0;
+    padding-inline: 10px;
+    background: var(--hover);
+  }
 }
 .pop .ctx-pop {
   padding: 6px 2px 10px;

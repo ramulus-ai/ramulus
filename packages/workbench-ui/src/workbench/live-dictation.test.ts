@@ -16,6 +16,29 @@ function setup(id = "x-asr-160ms") {
   return { session, send, transcribe, append, show };
 }
 
+it("starts the first preview at 160 ms and shares preparation with microphone setup", async () => {
+  const prepareVoiceDictation = vi.fn(async () => true);
+  const previewVoiceDictation = vi.fn<NonNullable<HostClient["previewVoiceDictation"]>>().mockResolvedValue("text");
+  const session = startLiveDictation(
+    { previewVoiceDictation, transcribeVoiceAudio: vi.fn(), prepareVoiceDictation } as unknown as HostClient,
+    "auto",
+    "x-asr-160ms",
+    vi.fn(),
+    prepareVoiceDictation(),
+  )!;
+  session.append(new Uint8Array(160 * 32), 0.1);
+  await flush();
+  session.append(new Uint8Array(160 * 32), 0.1);
+  await flush();
+  expect(prepareVoiceDictation).toHaveBeenCalledOnce();
+  expect(previewVoiceDictation).toHaveBeenCalledOnce();
+  expect((await session.finish())?.text).toBe("text");
+  expect(previewVoiceDictation.mock.calls.map(([c]) => [c.pcm.length / 32, c.final])).toEqual([
+    [160, false],
+    [160, true],
+  ]);
+});
+
 it("sends each PCM byte once and flushes an empty tail on Done", async () => {
   const { session, send, append, transcribe, show } = setup();
   send.mockResolvedValueOnce("partial").mockResolvedValueOnce("complete");

@@ -38,6 +38,7 @@ import {
   type GlobalAgentFileEntry,
   type GlobalFileChange,
   type GlobalFileResult,
+  instructionSetOrder,
   isBuiltinSkillEnabled,
   type LibraryAdoption,
   type LibraryEntry,
@@ -67,6 +68,7 @@ import { loadSkillDirectory, type ProfileCatalog, parseFrontmatter } from "@ramu
 import { newId } from "../../../util/ids.ts";
 import type { CommandStore, NativeAppliedRecord } from "../../ports.ts";
 import { resolveEntryResource, resolveInstructionText } from "../catalog.ts";
+import { materializePinnedSkill } from "../skill-history.ts";
 import {
   copySkillDirFiltered,
   extractSkillMetadataFromDir,
@@ -75,6 +77,7 @@ import {
 } from "../skill-store.ts";
 import { nativeAssetStatus, syncNativeAssets } from "./assets.ts";
 import { NativeSyncBackupStore } from "./backups.ts";
+import { discoverCommands, importDiscoveredCommand } from "./command-discovery.ts";
 import { formatConfigText, readJsonConfig, readJsonObject } from "./config-text.ts";
 import { previewInstructionSet } from "./instruction-set-preview.ts";
 import { extractMarkerBlock, mergeInstructionBlock, mergeMarkerBlock, sha256Hex } from "./markers.ts";
@@ -87,7 +90,8 @@ import {
   projectInstructionPath,
   readInstructionFile,
 } from "./project-instructions.ts";
-import { ProjectSyncService } from "./project-sync.ts";
+import { projectSkillTree } from "./project-skills.ts";
+import { ProjectSyncService, verifiedProjectRecord } from "./project-sync.ts";
 import { markNativeSkillVariants } from "./skill-variants.ts";
 import { importNativeSubagent, preserveNativeFields } from "./subagent-import.ts";
 import {
@@ -179,6 +183,35 @@ function hashDirectory(dir: string): string {
   };
   if (existsSync(dir)) walk(dir, "");
   return hash.digest("hex");
+}
+
+function skillTreeReceipt(source: string) {
+  try {
+    return { treeHash: projectSkillTree(source).hash };
+  } catch {
+    return {};
+  }
+}
+
+function recordedLink(record: NativeAppliedRecord) {
+  return (
+    !!record.meta?.source &&
+    lstatSync(record.path, { throwIfNoEntry: false })?.isSymbolicLink() &&
+    resolve(dirname(record.path), readlinkSync(record.path)) === resolve(record.meta.source)
+  );
+}
+
+function verifiedGlobalSkill(record: NativeAppliedRecord) {
+  try {
+    const st = lstatSync(record.path);
+    if (!st.isDirectory() && !recordedLink(record)) return false;
+    if (!existsSync(join(record.path, "SKILL.md"))) return false;
+    return record.meta?.treeHash
+      ? projectSkillTree(record.path).hash === record.meta.treeHash
+      : hashDirectory(record.path) === record.hash;
+  } catch {
+    return false;
+  }
 }
 
 function resolveEffectiveMcpServer(server: LibraryMcp): LibraryMcp {
@@ -531,6 +564,7 @@ export class NativeSyncService {
       now: this.#now,
       installed: (spec) => this.isExecutorInstalled(spec),
       backup: (path) => !!this.backups.snapshot([path], "project_write", this.#now())?.paths.includes(path),
+      backupFiles: (paths) => this.backups.snapshot(paths, "project_skill", this.#now())?.fileCount === paths.length,
     });
   }
 
@@ -589,7 +623,12 @@ export class NativeSyncService {
     skill: LibrarySkill,
     revision?: number,
     useLiveStore = false,
+    entryId?: string | null,
   ): { dir: string; hash: string } {
+    if (entryId && revision && !useLiveStore) {
+      const dir = materializePinnedSkill(this.skillStore, this.#repo, entryId, revision);
+      return { dir, hash: hashDirectory(dir) };
+    }
     if (useLiveStore && skill.source !== "builtin") {
       const dir = this.skillStore.ensureMaterialized(skill);
       return { dir, hash: hashDirectory(dir) };
@@ -622,8 +661,23 @@ export class NativeSyncService {
     return this.#queue;
   }
 
-  instructionSetPreview(setId: string) {
-    return previewInstructionSet(this.#repo, setId, this.#home, this.#env, (spec) => this.isExecutorSyncActive(spec));
+  discoverCommands(workspaceId: string | null) {
+    return discoverCommands(this.#repo, workspaceId, this.#home, this.#env);
+  }
+  importCommand(workspaceId: string | null, version: string, name?: string) {
+    return importDiscoveredCommand(this.#repo, this.discoverCommands(workspaceId), version, name);
+  }
+
+  instructionSetPreview(setId: string, composition?: import("@ramulus/core").InstructionComposition) {
+    return previewInstructionSet(
+      this.#repo,
+      setId,
+      this.#home,
+      this.#env,
+      (spec) => this.isExecutorSyncActive(spec),
+      undefined,
+      composition,
+    );
   }
 
   status(): NativeSyncStatus {
@@ -643,18 +697,21 @@ export class NativeSyncService {
         instructionFiles,
       );
     }
-    const applied = records.filter(
-      (record) =>
-        record.kind !== "instruction" ||
-        (!record.meta?.mirrorFile &&
-          instructionFiles.some(
-            (item) =>
-              item.path === record.path &&
-              item.setId === record.entryKey &&
-              record.executor ===
-                (item.workspaceId === null ? item.executor : `ws:${item.workspaceId}:${item.executor}`),
-          )),
-    );
+    const applied = records
+      .filter(verifiedProjectRecord)
+      .filter((r) => !r.meta?.skillRevision || verifiedGlobalSkill(r))
+      .filter(
+        (record) =>
+          record.kind !== "instruction" ||
+          (!record.meta?.mirrorFile &&
+            instructionFiles.some(
+              (item) =>
+                item.path === record.path &&
+                item.setId === record.entryKey &&
+                record.executor ===
+                  (item.workspaceId === null ? item.executor : `ws:${item.workspaceId}:${item.executor}`),
+            )),
+      );
     const withdrawnInstructionFiles = [...this.#withdrawnInstructions].filter((file) => {
       try {
         const text = readInstructionFile(dirname(file), basename(file));
@@ -695,6 +752,11 @@ export class NativeSyncService {
             workspaceId,
             shared: key === "shared-agents",
             syncedAt: r.syncedAt,
+            ...(r.meta?.projectVersion === "2" && r.meta.revision
+              ? { verifiedRevision: Number(r.meta.revision) }
+              : r.meta?.treeHash && r.meta?.skillRevision && Number(r.meta.skillRevision) > 0
+                ? { verifiedRevision: Number(r.meta.skillRevision) }
+                : {}),
           },
         ];
       });
@@ -759,10 +821,13 @@ export class NativeSyncService {
     });
     return {
       supportsAssignment: true,
+      supportsScopedPlugins: true,
       supportsBatchEdit: true,
       instructionFiles,
       withdrawnInstructionFiles,
       supportsInstructionSetPreview: true,
+      supportsInstructionComposition: true,
+      supportsCommandDiscovery: true,
       supportsProjectMcpCopy: true,
       supportsInstructionProtection: true,
       enabled: settings.nativeSync.enabled,
@@ -785,6 +850,11 @@ export class NativeSyncService {
    * and re-syncs all targeted agents so the edit propagates everywhere.
    */
   async takeEdits(problemId: string): Promise<NativeSyncStatus> {
+    // The dedicated take-edits endpoint and the generic resolver must check the same project review.
+    return this.resolveConflict(problemId, "take_edits");
+  }
+
+  async #takeGlobalEdits(problemId: string): Promise<NativeSyncStatus> {
     const problem = this.#problems.find((p) => p.id === problemId);
     if (!problem || problem.kind !== "skill" || !problem.entryId || !existsSync(problem.path)) {
       return this.status();
@@ -830,6 +900,66 @@ export class NativeSyncService {
       return this.syncNow(`resolve:${problemId}`, new Set([problemId]));
     }
 
+    if (problem.workspaceId && problem.projectReview && action === "take_edits") {
+      if (!problem.projectReview.canImportCopy || !problem.entryId)
+        throw new Error("Review the project copy before importing");
+      await this.syncNow("check_project_copy");
+      const fresh = this.projectSync.problems.find((p) => p.id === problemId);
+      if (!fresh?.projectReview?.canImportCopy) return this.status();
+      const entry = this.#repo.libraryEntry(problem.entryId);
+      const prior = this.#repo
+        .nativeApplied()
+        .find(
+          (record) =>
+            record.executor.startsWith(`ws:${problem.workspaceId}:`) &&
+            record.path === problem.path &&
+            record.entryId === problem.entryId &&
+            record.meta?.mode === "copy",
+        );
+      if (
+        !prior ||
+        !entry ||
+        entry.resource.kind !== "skill" ||
+        entry.resource.linkedDir ||
+        entry.revision !== fresh.projectReview.revision
+      )
+        throw new Error("Skill changed during review");
+      const skill = entry.resource;
+      const disk = projectSkillTree(problem.path);
+      const library = this.skillStore.skillDirPath(skill.name);
+      const previous = projectSkillTree(library);
+      const files = [...previous.files.keys()].filter((f) => !f.endsWith("/")).map((f) => join(library, f));
+      if (this.backups.snapshot(files, "project_import", this.#now())?.fileCount !== files.length)
+        throw new Error("Could not back up the Library copy");
+      this.skillStore.installDirectory(skill.name, problem.path, {
+        validate: (staging) => {
+          if (
+            projectSkillTree(staging).hash !== disk.hash ||
+            projectSkillTree(problem.path).hash !== disk.hash ||
+            projectSkillTree(library).hash !== previous.hash
+          )
+            throw new Error("Project files changed or include unsupported files");
+        },
+        commit: (stored) => {
+          const extracted = extractSkillMetadataFromDir(stored.dirPath, skill);
+          this.#repo.write(() => {
+            this.#repo.saveLibraryEntry({
+              ...entry,
+              resource: {
+                ...extracted,
+                name: skill.name,
+                ...(stored.hasCode ? { hasCode: true } : {}),
+                ...(stored.assetFiles.length ? { assetFiles: stored.assetFiles } : {}),
+              },
+              revision: entry.revision + 1,
+              updatedAt: this.#now(),
+            });
+            this.#repo.saveNativeApplied({ ...prior, hash: disk.hash });
+          });
+        },
+      });
+      return this.syncNow("project_copy_import");
+    }
     if (problem.workspaceId && (action === "take_edits" || action === "import"))
       throw new Error("Use project import for workspace files.");
     if (problem.nativeAsset && action !== "use_ramulus") {
@@ -847,7 +977,7 @@ export class NativeSyncService {
     }
 
     if (action === "take_edits") {
-      return this.takeEdits(problemId);
+      return this.#takeGlobalEdits(problemId);
     }
 
     if (action === "use_ramulus") {
@@ -856,11 +986,18 @@ export class NativeSyncService {
 
     if (action === "keep_mine") {
       if (problem.entryId) {
+        if (problem.workspaceId && problem.projectReview) {
+          await this.syncNow("check_project_assignment");
+          if (!this.projectSync.problems.some((p) => p.id === problemId)) return this.status();
+        }
         const entry = this.#repo.libraryEntry(problem.entryId);
         if (entry) {
           const nextTargets = entry.targets.filter((t) =>
             problem.workspaceId
-              ? !(t.workspaceId === problem.workspaceId && t.executor === problem.executor)
+              ? !(
+                  t.workspaceId === problem.workspaceId &&
+                  (problem.affectedExecutors ?? [problem.executor]).includes(t.executor)
+                )
               : !(t.workspaceId === null && t.executor === problem.executor) &&
                 !(t.workspaceId !== null && t.executor === problem.executor && t.mode === "disable"),
           );
@@ -958,8 +1095,8 @@ export class NativeSyncService {
       : [];
     const includeProject =
       settings.nativeSync.projectSync || projectAppliedRaw.length > 0 || projectSharedRaw.length > 0;
-    const projectApplied = includeProject ? projectAppliedRaw : [];
-    const projectSharedApplied = includeProject ? projectSharedRaw : [];
+    const projectApplied = includeProject ? projectAppliedRaw.filter(verifiedProjectRecord) : [];
+    const projectSharedApplied = includeProject ? projectSharedRaw.filter(verifiedProjectRecord) : [];
 
     if (
       applied.length === 0 &&
@@ -988,11 +1125,37 @@ export class NativeSyncService {
       if (entry.resource.kind !== "skill") continue;
       const res = resolveLibraryTarget(entry, workspaceId, executor);
       if (!res.enabled) continue;
-      const { resource } = resolveEntryResource<LibrarySkill>(this.#repo, entry, res);
-      const synced =
-        res.source === "global"
-          ? appliedSet.has(`skill:${resource.name}`) || (hasSkillRouter && isSkillRoutable(resource))
-          : res.source === "workspace" && projectAppliedSet.has(`skill:${resource.name}`);
+      const { resource, revision } = resolveEntryResource<LibrarySkill>(this.#repo, entry, res);
+      if (res.pinnedRevision && res.pinnedRevision !== revision) continue;
+      const captured = adoption.entryRevisions?.[entry.id] ?? revision;
+      const receipts =
+        res.source === "global" ? [...applied, ...sharedApplied] : [...projectApplied, ...projectSharedApplied];
+      const synced = receipts.some((r) => {
+        if (r.kind !== "skill") return false;
+        if (
+          res.source === "global" &&
+          hasSkillRouter &&
+          r.entryKey === SKILL_ROUTER_NAME &&
+          isSkillRoutable(resource)
+        ) {
+          try {
+            return (
+              (JSON.parse(r.meta?.skillRevisions ?? "[]") as [string, number, string][]).some(
+                ([id, rev, hash]) =>
+                  id === entry.id &&
+                  rev === captured &&
+                  !!hash &&
+                  hashDirectory(join(r.path, ".skills", resource.name)) === hash,
+              ) && existsSync(join(r.path, ".skills", resource.name, "SKILL.md"))
+            );
+          } catch {
+            return false;
+          }
+        }
+        if (r.entryId !== entry.id || r.entryKey !== resource.name) return false;
+        if (res.source === "workspace") return Number(r.meta?.revision) === captured;
+        return Number(r.meta?.skillRevision) === captured && verifiedGlobalSkill(r);
+      });
       if (synced) {
         syncedSkillNames.add(resource.name);
         deduplicated.push({ kind: "skill", name: resource.name });
@@ -1073,7 +1236,7 @@ export class NativeSyncService {
         const body = res.source === "global" ? globalBody : res.source === "workspace" ? projectBody : "";
         if (!body) continue;
         const { resource } = resolveEntryResource<LibraryInstruction>(this.#repo, entry, res);
-        if ((resource.setId ?? "default") !== setId) continue;
+        if (!instructionSetOrder(settings, executor).includes(resource)) continue;
         const base = resolveInstructionText(resource).trim();
         const extra = resource.executorAddenda?.[executor]?.trim();
         const value = (extra ? `${base}\n\n${extra}` : base).trim();
@@ -1220,7 +1383,7 @@ export class NativeSyncService {
     const spec = getNativeSyncSpec(executor);
     if (!spec?.instructionsFile) throw new Error(`${executor} has no global instructions file`);
     const settings = this.#repo.librarySettings();
-    const activeSetId = settings.activeInstructionSetId;
+    const order = instructionSetOrder(settings, executor);
     const entries = this.#repo.library();
     const activeInstrs = entries
       .flatMap((e) => {
@@ -1228,10 +1391,10 @@ export class NativeSyncService {
         const target = resolveLibraryTarget(e, null, executor);
         if (!target.enabled) return [];
         const { resource } = resolveEntryResource<LibraryInstruction>(this.#repo, e, target);
-        if ((resource.setId ?? "default") !== activeSetId) return [];
+        if (!order.includes(resource)) return [];
         return [{ resource }];
       })
-      .sort((a, b) => a.resource.order - b.resource.order);
+      .sort((a, b) => order.compare(a.resource, b.resource));
 
     const body = activeInstrs
       .map(({ resource }) => {
@@ -2095,7 +2258,11 @@ export class NativeSyncService {
     if (entry.resource.kind !== "skill") return { restored: false, path: null };
     const name = entry.resource.name;
     // First withdraw our symlinks/copies from native directories so the destination is clear
-    const applied = this.#repo.nativeApplied().filter((r) => r.kind === "skill" && r.entryKey === name);
+    const applied = this.#repo
+      .nativeApplied()
+      .filter(
+        (r) => !r.executor.startsWith("ws:") && r.kind === "skill" && r.entryId === entry.id && r.entryKey === name,
+      );
     for (const rec of applied) {
       if (existsSync(rec.path)) {
         try {
@@ -2294,6 +2461,7 @@ export class NativeSyncService {
     const sharedDir = join(this.#home, ".agents", "skills");
     const sharedApplied = this.#repo.nativeApplied("shared-agents");
     const sharedAppliedByKey = new Map(sharedApplied.map((r) => [r.entryKey, r]));
+    const heldSharedNames = new Set<string>();
     const sharedWanted: Array<{ entryId: string | null; resource: LibrarySkill; revision: number; isLive: boolean }> =
       [];
     if (settings.nativeSync.enabled && settings.nativeSync.sharedAgentsSkillsDir) {
@@ -2304,10 +2472,41 @@ export class NativeSyncService {
           (t) => !t.executor.startsWith("@profile/") && t.workspaceId === null && (t.mode ?? "enable") !== "disable",
         );
         if (globalTargets.length === 0) continue;
-        const distinctPins = new Set(globalTargets.map((t) => t.pinnedRevision ?? 0));
-        const sharedPin = distinctPins.size === 1 ? ([...distinctPins][0] ?? 0) : 0;
+        const pins = globalTargets.flatMap((t) => (t.pinnedRevision ? [t.pinnedRevision] : []));
+        if (new Set(globalTargets.map((t) => t.pinnedRevision || entry.revision)).size > 1) {
+          heldSharedNames.add(entry.resource.name);
+          problems.push({
+            id: `shared-pin:${entry.id}`,
+            kind: "skill",
+            entryId: entry.id,
+            executor: "shared-agents",
+            name: entry.resource.name,
+            path: join(sharedDir, entry.resource.name),
+            code: "user_owned_clash",
+            message: "Different pinned revisions require separate Skill directories.",
+            detectedAt: now,
+            affectedExecutors: globalTargets.map((t) => t.executor),
+          });
+          continue;
+        }
+        const sharedPin = pins[0] ?? 0;
         const resolved = resolveEntryResource<LibrarySkill>(this.#repo, entry, { pinnedRevision: sharedPin });
-        const isLive = sharedPin === 0 || sharedPin === entry.revision;
+        if (sharedPin && resolved.revision !== sharedPin) {
+          heldSharedNames.add(entry.resource.name);
+          problems.push({
+            id: `shared-revision:${entry.id}`,
+            kind: "skill",
+            entryId: entry.id,
+            executor: "shared-agents",
+            name: entry.resource.name,
+            path: join(sharedDir, entry.resource.name),
+            code: "io_error",
+            message: "Pinned Skill revision unavailable.",
+            detectedAt: now,
+          });
+          continue;
+        }
+        const isLive = sharedPin === 0;
         seenSharedNames.add(resolved.resource.name);
         sharedWanted.push({ entryId: entry.id, resource: resolved.resource, revision: resolved.revision, isLive });
       }
@@ -2319,10 +2518,10 @@ export class NativeSyncService {
     }
     const sharedWantedNames = new Set(sharedWanted.map((item) => item.resource.name));
     for (const prev of sharedApplied) {
-      if (sharedWantedNames.has(prev.entryKey)) continue;
+      if (sharedWantedNames.has(prev.entryKey) || heldSharedNames.has(prev.entryKey)) continue;
       if (existsSync(prev.path)) {
         try {
-          if (this.isOwnedSkillSymlink(prev.path)) {
+          if (recordedLink(prev)) {
             unlinkSync(prev.path);
           } else {
             const st = lstatSync(prev.path);
@@ -2339,8 +2538,25 @@ export class NativeSyncService {
     if (sharedWanted.length > 0) {
       mkdirSync(sharedDir, { recursive: true });
       for (const { entryId, resource, revision, isLive } of sharedWanted) {
-        const { dir: srcDir, hash } = this.materializeCanonicalSkill(resource, revision, isLive);
         const dest = join(sharedDir, resource.name);
+        let material: { dir: string; hash: string };
+        try {
+          material = this.materializeCanonicalSkill(resource, revision, isLive, entryId);
+        } catch {
+          problems.push({
+            id: `shared-revision:${entryId}`,
+            kind: "skill",
+            entryId,
+            executor: "shared-agents",
+            name: resource.name,
+            path: dest,
+            code: "io_error",
+            message: "Could not verify the complete Skill revision.",
+            detectedAt: now,
+          });
+          continue;
+        }
+        const { dir: srcDir, hash } = material;
         const prev = sharedAppliedByKey.get(resource.name);
         let destExists = false;
         let isOurLink = false;
@@ -2353,10 +2569,10 @@ export class NativeSyncService {
         } catch {
           destExists = false;
         }
-        if (destExists && !isOurLink) {
-          if (!prev) continue;
+        if (destExists && (!isOurLink || settings.nativeSync.skillDelivery === "copy")) {
+          if (!prev || prev.path !== dest || prev.entryId !== entryId) continue;
           try {
-            if (this.isOwnedSkillSymlink(dest)) {
+            if (recordedLink(prev)) {
               unlinkSync(dest);
               destExists = false;
             } else {
@@ -2390,6 +2606,7 @@ export class NativeSyncService {
           entryId,
           path: dest,
           hash,
+          meta: { skillRevision: String(revision), source: srcDir, ...skillTreeReceipt(srcDir) },
           syncedAt: now,
         });
       }
@@ -2410,7 +2627,7 @@ export class NativeSyncService {
         this.#syncInstructions(
           spec,
           entries,
-          settings.activeInstructionSetId,
+          settings,
           kindEnabled("instruction"),
           appliedById,
           problems,
@@ -2489,7 +2706,7 @@ export class NativeSyncService {
   #syncInstructions(
     spec: NativeSyncTargetSpec,
     entries: readonly LibraryEntry[],
-    activeSetId: string,
+    settings: import("@ramulus/core").LibrarySettings,
     enabled: boolean,
     appliedById: Map<string, NativeAppliedRecord>,
     problems: NativeSyncProblem[],
@@ -2498,6 +2715,8 @@ export class NativeSyncService {
   ) {
     if (!spec.instructionsFile) return;
     const filePath = spec.instructionsFile(this.#home, this.#env);
+    const activeSetId = settings.activeInstructionSetId;
+    const order = instructionSetOrder(settings, spec.executor);
     const id = recordId(spec.executor, "instruction", activeSetId);
     const prev = [...appliedById.values()].find((r) => r.kind === "instruction");
 
@@ -2508,10 +2727,10 @@ export class NativeSyncService {
         const target = resolveLibraryTarget(entry, null, spec.executor);
         if (!target.enabled) continue;
         const { resource } = resolveEntryResource<LibraryInstruction>(this.#repo, entry, target);
-        if ((resource.setId ?? "default") !== activeSetId) continue;
+        if (!order.includes(resource)) continue;
         activeInstrs.push(resource);
       }
-      activeInstrs.sort((a, b) => a.order - b.order);
+      activeInstrs.sort(order.compare);
     }
 
     const body = activeInstrs
@@ -3117,7 +3336,21 @@ export class NativeSyncService {
         if (!target.enabled) continue;
         const { resource, revision } = resolveEntryResource<LibrarySkill>(this.#repo, entry, target);
         if (skipSharedNames.has(resource.name)) continue;
-        const isLive = !target.pinnedRevision || target.pinnedRevision === entry.revision;
+        if (target.pinnedRevision && target.pinnedRevision !== revision) {
+          problems.push({
+            id: `skill:${spec.executor}:${resource.name}`,
+            kind: "skill",
+            entryId: entry.id,
+            executor: spec.executor,
+            name: resource.name,
+            path: join(targetRoot, resource.name),
+            code: "io_error",
+            message: "Pinned Skill revision unavailable.",
+            detectedAt: now,
+          });
+          return;
+        }
+        const isLive = !target.pinnedRevision;
         seenNames.add(resource.name);
         wanted.push({ entryId: entry.id, resource, revision, isLive });
       }
@@ -3158,7 +3391,7 @@ export class NativeSyncService {
       if (wantedKeys.has(prev.entryKey)) continue;
       if (existsSync(prev.path)) {
         try {
-          if (this.isOwnedSkillSymlink(prev.path)) {
+          if (recordedLink(prev)) {
             unlinkSync(prev.path);
           } else {
             const st = lstatSync(prev.path);
@@ -3196,8 +3429,25 @@ export class NativeSyncService {
     // 1. Direct skills (unrouted or router disabled)
     for (const item of direct) {
       const { entryId, resource: skill, revision, isLive } = item;
-      const { dir: srcDir, hash } = this.materializeCanonicalSkill(skill, revision, isLive);
       const dest = join(targetRoot, skill.name);
+      let material: { dir: string; hash: string };
+      try {
+        material = this.materializeCanonicalSkill(skill, revision, isLive, entryId);
+      } catch {
+        problems.push({
+          id: `skill:${spec.executor}:${skill.name}`,
+          kind: "skill",
+          entryId,
+          executor: spec.executor,
+          name: skill.name,
+          path: dest,
+          code: "io_error",
+          message: "Could not verify the complete Skill revision.",
+          detectedAt: now,
+        });
+        continue;
+      }
+      const { dir: srcDir, hash } = material;
       const prev = prevByKey.get(skill.name);
       const probId = `skill:${spec.executor}:${skill.name}`;
 
@@ -3228,9 +3478,14 @@ export class NativeSyncService {
         continue;
       }
 
-      if (destExists && !isOurLink && prev && delivery === "copy" && !forceOverwriteIds.has(probId)) {
-        const diskHash = hashDirectory(dest);
-        if (diskHash !== prev.hash && diskHash !== hash) {
+      if (destExists && !isOurLink && prev && !forceOverwriteIds.has(probId)) {
+        const st = lstatSync(dest);
+        const knownLink =
+          st.isSymbolicLink() &&
+          !!prev.meta?.source &&
+          resolve(dirname(dest), readlinkSync(dest)) === resolve(prev.meta.source);
+        const diskHash = st.isDirectory() ? hashDirectory(dest) : null;
+        if (prev.path !== dest || (!knownLink && diskHash !== prev.hash && diskHash !== hash)) {
           problems.push({
             id: probId,
             executor: spec.executor,
@@ -3268,6 +3523,7 @@ export class NativeSyncService {
         entryId,
         path: dest,
         hash,
+        meta: { skillRevision: String(revision), source: srcDir, ...skillTreeReceipt(srcDir) },
         syncedAt: now,
       });
     }
@@ -3297,6 +3553,28 @@ export class NativeSyncService {
       return;
     }
 
+    const sources = new Map<string, string>();
+    const fingerprints = new Map<string, string>();
+    for (const item of routed) {
+      try {
+        const material = this.materializeCanonicalSkill(item.resource, item.revision, item.isLive, item.entryId);
+        sources.set(item.resource.name, material.dir);
+        fingerprints.set(item.resource.name, material.hash);
+      } catch {
+        problems.push({
+          id: routerProbId,
+          executor: spec.executor,
+          entryId: item.entryId,
+          kind: "skill",
+          name: item.resource.name,
+          path: routerDir,
+          code: "io_error",
+          message: "Could not verify the complete Skill revision.",
+          detectedAt: now,
+        });
+        return;
+      }
+    }
     syncClaudeSkillReadPerm(true);
 
     const hiddenRoot = join(routerDir, ".skills");
@@ -3304,7 +3582,8 @@ export class NativeSyncService {
     mkdirSync(hiddenRoot, { recursive: true });
 
     for (const item of routed) {
-      const { dir: srcDir } = this.materializeCanonicalSkill(item.resource, item.revision, item.isLive);
+      const srcDir = sources.get(item.resource.name);
+      if (!srcDir) continue;
       const dest = join(hiddenRoot, item.resource.name);
       if (delivery === "link") {
         try {
@@ -3336,6 +3615,9 @@ export class NativeSyncService {
       entryKey: SKILL_ROUTER_NAME,
       entryId: null,
       path: routerDir,
+      meta: {
+        skillRevisions: JSON.stringify(routed.map((r) => [r.entryId, r.revision, fingerprints.get(r.resource.name)])),
+      },
       hash: hashDirectory(routerDir),
       syncedAt: now,
     });

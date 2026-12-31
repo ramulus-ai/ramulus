@@ -1,4 +1,4 @@
-import { CommandOutcomeUnknownError, createHostStore } from "@ramulus/client";
+import { CommandOutcomeUnknownError, createHostStore, type HostSourceSummary } from "@ramulus/client";
 import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -87,6 +87,86 @@ async function makeHarness() {
 afterEach(cleanup);
 
 describe("Guided CreationDialogs", () => {
+  it.each(["return", "cancel", "replaced"] as const)(
+    "keeps account registration on its remote Host with no preselected project (%s)",
+    async (scenario) => {
+      const h = await makeHarness();
+      try {
+        const local: HostSourceSummary = {
+          key: "local",
+          name: "This device",
+          reference: "local-v1",
+          local: true,
+          enabled: true,
+          connection: "live",
+          host: null,
+          path: null,
+          paths: [],
+          observations: [],
+          observedAt: null,
+          capabilities: ["read", "admin"],
+          authorization: null,
+          mode: "auto",
+          error: null,
+        };
+        const remote = { ...local, key: "remote", name: "Other device", reference: "remote-v1", local: false };
+        const commandOn = vi.fn().mockResolvedValue({ status: "accepted", result: { workspaceId: "w-remote" } });
+        const command = vi.spyOn(h.host, "command");
+        const state = { ...h.host.getState(), hostSources: [local, remote] };
+        vi.spyOn(h.host, "getState").mockReturnValue(state);
+        Object.assign(h.host, {
+          directory: {
+            commandOn,
+            sourceForProject: () => local,
+            sourceForWorkspace: () => local,
+            clientForHost: () => h.fixture,
+          },
+        });
+        h.renderWith((api) =>
+          openAddWorkspaceDialog(api, null, {
+            accountSource: { key: remote.key, reference: remote.reference },
+          }),
+        );
+        expect(screen.getByText("Other device")).toBeTruthy();
+        expect(screen.queryByText("This device")).toBeNull();
+        expect(screen.queryByRole("button", { name: "Choose…" })).toBeNull();
+        if (scenario === "cancel") {
+          fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        } else {
+          fireEvent.change(screen.getByRole("textbox", { name: "Enter path manually" }), {
+            target: { value: "/demo/remote" },
+          });
+          fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+          if (scenario === "replaced") remote.reference = "remote-v2";
+          fireEvent.click(screen.getByRole("button", { name: "Add Workspace" }));
+          if (scenario === "return") {
+            await screen.findByText("Workspace ready");
+            expect(commandOn).toHaveBeenCalledWith(
+              "remote",
+              "workspace.add",
+              expect.objectContaining({
+                path: "/demo/remote",
+                projectId: null,
+              }),
+              expect.any(String),
+              "remote-v1",
+            );
+            expect(screen.queryByRole("button", { name: "New Agent" })).toBeNull();
+            fireEvent.click(screen.getByRole("button", { name: "Done" }));
+          } else {
+            expect(await screen.findByRole("alert")).toBeTruthy();
+          }
+        }
+        expect(commandOn).toHaveBeenCalledTimes(scenario === "return" ? 1 : 0);
+        expect(command).not.toHaveBeenCalled();
+        expect(h.setWs).not.toHaveBeenCalled();
+        expect(h.newAgent).not.toHaveBeenCalled();
+      } finally {
+        h.dispose();
+      }
+    },
+  );
+
   it("guides CreateProjectDialog into a completion screen with a direct Add Workspace CTA", async () => {
     const h = await makeHarness();
     try {
@@ -131,6 +211,28 @@ describe("Guided CreationDialogs", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "New Agent" }));
       expect(h.newAgent).toHaveBeenCalledTimes(1);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("can return to the requesting setup flow without opening the newly registered workspace", async () => {
+    const h = await makeHarness();
+    try {
+      h.renderWith((api) =>
+        openAddWorkspaceDialog(api, null, {
+          initialPath: "/Users/demo/team-work",
+          returnLabel: "Return to settings",
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "Add Workspace" }));
+      const back = await screen.findByRole("button", { name: "Return to settings" });
+      expect(screen.queryByRole("button", { name: "New Agent" })).toBeNull();
+      fireEvent.click(back);
+      await waitFor(() => expect(screen.queryByText("Workspace ready")).toBeNull());
+      expect(h.go).not.toHaveBeenCalled();
+      expect(h.setWs).not.toHaveBeenCalled();
     } finally {
       h.dispose();
     }

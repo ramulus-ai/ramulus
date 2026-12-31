@@ -2,7 +2,7 @@
 // right sidebar, with the responsive seats of docs/en/architecture/clients.md.
 
 import { type CompanionPoseState, DEFAULT_COMPANION_APPEARANCE, ramulusSiteUrl } from "@ramulus/core";
-import { getLocaleMeta, LOCALE_META_LIST, loadCatalog } from "@ramulus/i18n/runtime";
+import { formatNumber, getLocaleMeta, LOCALE_META_LIST, loadCatalog } from "@ramulus/i18n/runtime";
 import {
   type CSSProperties,
   memo,
@@ -33,13 +33,15 @@ import {
 } from "../model/use-cloud-account.ts";
 import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
 import { openExternalUrl } from "../platform-io.ts";
+import { countExpiredLogins } from "../settings/accounts/account-quotas.ts";
+import { useAccountClock } from "../settings/accounts/use-account-clock.ts";
 import {
   GitHubMark,
   GoogleMark,
   openCloudSignInDialog,
   startCloudOAuthProvider,
 } from "../settings/host/cloud-signin-lazy.tsx";
-import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
+import { preloadSettingsPage, settingsHostKey } from "../settings/SettingsPages.tsx";
 import { type Group, activeKey as groupActiveKey, type LayoutNode, panes } from "../state/layout.ts";
 import {
   DEST_SHORTCUT_ID,
@@ -109,6 +111,7 @@ import {
   useDeviceEnvironment,
   useInputModality,
 } from "./environment.ts";
+import { InspectorTitle, rtabOf } from "./InspectorTabs.tsx";
 import { keyboardLayoutHeight, revealRotatedDraft, useKeyboardStyles, useKeyboardValue } from "./keyboard.ts";
 import {
   LazyMobileBottomNav,
@@ -295,7 +298,10 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const t = useT();
   const ui = useUiStore();
   const destId = useUi((s) => s.dest);
-  const dest = api.dests[destId];
+  const key = useActiveKey();
+  const definition = api.dests[destId];
+  const inspector = definition.rightForTab?.(key);
+  const dest = useMemo(() => (inspector ? { ...definition, right: inspector } : definition), [definition, inspector]);
   const sheet = useUi((s) => s.sheet);
   const rightSheet = useUi((s) => s.rightSheet);
   const browsing = useUi((s) => s.browsing);
@@ -335,7 +341,6 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const fitKeyboardViewport = api.platform.kind === "web" && env.keyboardAware;
   const keyboardAware = env.keyboardAware || initialKeyboardAware;
   useSyncShellFormTier(api, seats.tier);
-  const key = useActiveKey();
   const isMobileSplit = useUi((s) => seats.compact && !api.dests[s.dest].Single && api.group(s).root.kind === "split");
   const companionTalk =
     seats.compact && isMobileCompanionTalk({ dest: destId, mobileTab, mobileView }, key, isMobileSplit);
@@ -376,12 +381,12 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const leftFromPeekRef = useRef(false);
   const rightFromPeekRef = useRef(false);
   const stageRef = useRef<HTMLElement>(null);
+  // Workbench tabs restore their own reading position before paint. Sliding
+  // that viewport on every switch looks like an extra scroll after restore.
   useSelectionReveal(
     stageRef,
-    !seats.compact && (destId === "workbench" || destId === "companion") ? key : null,
-    destId === "companion"
-      ? '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .companion-talk-stage > .companion-stream-host'
-      : '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .conv > .scroll-stage',
+    !seats.compact && destId === "companion" ? key : null,
+    '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .companion-talk-stage > .companion-stream-host',
   );
   const hdLeftRowRef = useRef<HTMLDivElement>(null);
   const hdRightInRef = useRef<HTMLDivElement>(null);
@@ -453,7 +458,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     seats.compact && env.formFactor === "phone" && seats.w > seats.h && seats.h <= 520 && viewingComputerStage;
   const isComputerImmersive =
     (!seats.compact || mobileView === "detail") &&
-    !rightOn &&
+    (!rightOn || seats.right === "dock") &&
     !settingsOpen &&
     viewingComputerStage &&
     (computerImmersive || isPhoneLandscapeComputer);
@@ -2045,12 +2050,15 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 : undefined
             }
           >
-            {seats.compact && !mobileCoversStage && !(mobileView === "detail" && key?.startsWith("agent:")) ? (
+            {seats.compact &&
+            !mobileCoversStage &&
+            !(mobileView === "detail" && (key?.startsWith("agent:") || key?.startsWith("team:"))) ? (
               <ConnectionTag compact />
             ) : null}
             {!seats.compact ? <LocalHostRecoveryBanner /> : null}
             <MobileCompanionBack.Provider value={companionTalk ? api.goBackMobile : null}>
               <KeepAliveStage
+                focusOnly={isComputerImmersive}
                 animateModeSwitch={!seats.compact}
                 compact={seats.compact}
                 covered={seats.compact && mobileCoversStage && !swipingBack && !pageSlide}
@@ -2099,7 +2107,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 </div>
                 {rightDestsToRender.length > 0 ? (
                   rightDestsToRender.map((dId) => {
-                    const d = api.dests[dId];
+                    const d = dId === destId ? dest : api.dests[dId];
                     if (!d.right) return null;
                     const isActive = dId === destId;
                     const isVisible = isActive && rightInteractive;
@@ -2159,7 +2167,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               }
             />
           )}
-          <SettingsOverlaySlot open={settingsOpen}>{settings}</SettingsOverlaySlot>
+          <SettingsOverlaySlot root={root} open={settingsOpen}>
+            {settings}
+          </SettingsOverlaySlot>
           {palette ? (
             <Suspense fallback={null}>
               <LazyPalette mode={palette} />
@@ -2203,10 +2213,12 @@ function browserScopesSignature(groups: Record<string, Group>): string {
  * prioritizing scopes with open Browser tabs so switching workspaces or destinations never reloads them.
  */
 const KeepAliveStage = memo(function KeepAliveStage({
+  focusOnly,
   animateModeSwitch,
   compact,
   covered,
 }: {
+  focusOnly: boolean;
   animateModeSwitch: boolean;
   compact: boolean;
   covered: boolean;
@@ -2342,7 +2354,12 @@ const KeepAliveStage = memo(function KeepAliveStage({
             aria-hidden={isHidden ? true : undefined}
             inert={isHidden ? true : undefined}
           >
-            <Stage scope={entry.scope} dest={api.dests[entry.destId]} hidden={isHidden || covered} />
+            <Stage
+              scope={entry.scope}
+              dest={api.dests[entry.destId]}
+              hidden={isHidden || covered}
+              focusOnly={focusOnly && !isHidden}
+            />
           </div>
         );
       })}
@@ -2350,17 +2367,49 @@ const KeepAliveStage = memo(function KeepAliveStage({
   );
 });
 
-function SettingsOverlaySlot({ open, children }: { open: boolean; children: ReactNode }) {
+function SettingsOverlaySlot({
+  root,
+  open,
+  children,
+}: {
+  root: RefObject<HTMLDivElement | null>;
+  open: boolean;
+  children: ReactNode;
+}) {
   const presence = usePresence(open, 150);
+  const ui = useUiStore();
+  const opener = useRef<{ element: HTMLElement; dest: DestId } | null>(null);
+  // Capture before the shell becomes inert, even if Settings first mounts a loading fallback.
+  useLayoutEffect(
+    () =>
+      ui.subscribe((next, previous) => {
+        if (previous.settings !== null || next.settings === null) return;
+        const active = document.activeElement;
+        if (!(active instanceof HTMLElement) || !root.current?.contains(active) || active.closest(".set-veil")) return;
+        opener.current = { element: active, dest: previous.dest };
+        active.blur();
+      }),
+    [root, ui],
+  );
+  useLayoutEffect(() => {
+    if (open) return;
+    const saved = opener.current;
+    opener.current = null;
+    const active = document.activeElement;
+    if (
+      saved &&
+      ui.getState().dest === saved.dest &&
+      root.current?.contains(saved.element) &&
+      !saved.element.closest("[inert]") &&
+      (!active || active === document.body || active.closest(".set-veil"))
+    ) {
+      saved.element.focus({ preventScroll: true });
+    }
+  }, [open, root, ui]);
   if (!presence.mounted) return null;
   return (
     <SettingsClosingContext.Provider value={presence.state === "closing"}>{children}</SettingsClosingContext.Provider>
   );
-}
-
-function rtabOf(dest: DestDef, stored: string | undefined): string {
-  const tabs = dest.right?.tabs ?? [];
-  return tabs.find((x) => x.id === stored)?.id ?? tabs[0]?.id ?? "";
 }
 
 function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boolean }) {
@@ -2800,15 +2849,9 @@ const RightHead = memo(function RightHead({
   );
 
   if (right.tabs.length <= 1) {
-    const only = right.tabs[0];
     return (
       <>
-        {only ? (
-          <span className="rhead-single">
-            <Icon name={only.icon} cls="sm" />
-            <span className="rhead-single-t">{t(only.title)}</span>
-          </span>
-        ) : null}
+        <InspectorTitle tab={right.tabs[0]} />
         {panelAction}
       </>
     );
@@ -2816,7 +2859,13 @@ const RightHead = memo(function RightHead({
 
   return (
     <>
-      <div ref={trackRef} role="toolbar" className="rtab-track" aria-label={t("shell.rightSidebar")}>
+      <div
+        ref={trackRef}
+        role="toolbar"
+        className="rtab-track"
+        data-inspector={dest.id}
+        aria-label={t("shell.rightSidebar")}
+      >
         <span ref={thumbRef} className="rtab-thumb" aria-hidden="true" />
         {right.tabs.map((x) => (
           <RightTabButton
@@ -2862,8 +2911,9 @@ function RightTabButton({
       data-act="rtab"
       data-has-count={count > 0 ? "true" : undefined}
       aria-pressed={pressed}
-      data-tip={t(tab.title)}
+      data-tip={count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title)}
       aria-label={t(tab.title)}
+      aria-description={count && dest.id === "companion" ? String(count) : undefined}
       onPointerEnter={() => tab.preload?.()}
       onFocus={() => tab.preload?.()}
       onClick={onClick}
@@ -3416,9 +3466,14 @@ function AvatarMenu({ close }: { close: () => void }) {
   const cloudUser = activeCloudUser(cloudAcct);
   const cloudDisabled = Boolean(cloudAcct.hostStatus && !cloudAcct.hostStatus.enabled);
   const updateAttention = useUpdateAttention();
-  const needsLoginCount = useHostTree(
-    (s) => s.executors.filter((e) => e.kind === "external" && e.readiness.status === "needs-login").length,
+  const hostKey = settingsHostKey(api.activeKey());
+  const directory = api.host.directory;
+  const executors = useHostTree((s) => (directory?.hostState ? directory.hostState(hostKey)?.executors : s.executors));
+  const profiles = useHostTree((s) =>
+    directory?.hostState ? directory.hostState(hostKey)?.agentProfiles : s.agentProfiles,
   );
+  const now = useAccountClock({ executors, profiles });
+  const needsLoginCount = countExpiredLogins(executors, profiles, now);
   const [view, setView] = useState<AvatarMenuView>("root");
   const rootRef = useRef<HTMLDivElement>(null);
   const layoutSig = `${prefs.rail.visible ? 1 : 0}:${tier}:${leftOpen ? 1 : 0}`;
@@ -3788,7 +3843,7 @@ function AvatarMenu({ close }: { close: () => void }) {
             >
               <i className="avm-att-dot" aria-hidden="true" />
               <span className="num" aria-hidden="true">
-                {needsLoginCount}
+                {formatNumber(needsLoginCount, resolvedLocale)}
               </span>
             </span>
           ) : null}

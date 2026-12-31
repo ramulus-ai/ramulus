@@ -558,23 +558,23 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     expect(newAgent).toHaveBeenCalledWith("w-2");
   });
 
-  it("still offers an explicit checkout in Worktrees when the project is not focused", () => {
-    const { container, newAgent } = renderSidebar([], [], (root) => [
-      root,
-      { ...root, id: "w-2", name: "Review", branch: "review", primary: false, worktree: true },
-    ]);
+  it("adds a workspace from the Worktrees project plus and uses Agent wording in empty directories", () => {
+    const { container, newAgent, addWorkspace } = renderSidebar([]);
     fireEvent.click(container.querySelector(".sb-project-create")!);
     expect(newAgent).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }));
-    expect(newAgent).toHaveBeenCalledWith("w-2");
+    expect(addWorkspace).toHaveBeenCalledWith("p-1");
+    expect(screen.getByText("还没有 Agent")).toBeTruthy();
+    fireEvent.click(screen.getByText("新建"));
+    expect(newAgent).toHaveBeenCalledWith("w-1");
   });
 
-  it("keeps project counts, creation targets and subtask disclosures when regrouping", () => {
+  it("keeps distinct counts, creation targets, row styles and disclosures in each view", () => {
     const { container, ui, newAgent, addWorkspace } = renderSidebar(
       [
         makeAgent({ id: "root", title: "Review" }),
         makeAgent({ id: "child", title: "Subtask", parentId: "root" }),
         makeAgent({ id: "other", title: "Other" }),
+        makeAgent({ id: "running", title: "Running agent", state: "running" }),
       ],
       [],
       (root) => [
@@ -593,28 +593,35 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     );
     const row = (node: string) => container.querySelector<HTMLElement>(`[data-node="${node}"]`)!;
     act(() => ui.getState().set(() => ({ ws: "w-1" })));
-    for (const view of ["threads", "worktrees"] as const) {
-      act(() => chooseWorkbenchView(ui, view));
-      expect(container.querySelector(".sb-create .act-t")?.textContent).toBe("开始新对话");
-      expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("2");
-      expect(row("a:root").getAttribute("aria-expanded")).toBe(view === "threads" ? "false" : "true");
-      fireEvent.click(row("a:root").querySelector(".row-chev")!);
-      fireEvent.click(row("p:p-1").querySelector('[aria-label="开始新对话"]')!);
-      expect(newAgent).toHaveBeenLastCalledWith("w-1");
-      expect(addWorkspace).not.toHaveBeenCalled();
-    }
-    expect(newAgent).toHaveBeenCalledTimes(2);
-    fireEvent.click(row("w:w-2").querySelector('[aria-label^="开始新对话"]')!);
+    expect(container.querySelector(".sb-create .act-t")?.textContent).toBe("新建 Agent");
+    expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("2");
+    expect(row("a:running").classList.contains("sb-thread")).toBe(false);
+    expect(row("a:running").querySelector(".sb-thread-time")).toBeNull();
+    expect(row("a:root").getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(row("a:root").querySelector(".row-chev")!);
+    fireEvent.click(row("p:p-1").querySelector('[aria-label="添加工作区"]')!);
+    expect(addWorkspace).toHaveBeenCalledWith("p-1");
+    fireEvent.click(row("w:w-2").querySelector('[aria-label="在「Lab」新建 Agent"]')!);
     expect(newAgent).toHaveBeenLastCalledWith("w-2");
     act(() => chooseWorkbenchView(ui, "threads"));
+    expect(container.querySelector(".sb-create .act-t")?.textContent).toBe("开始新对话");
+    expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("3");
+    expect(row("a:running").querySelector(".sb-thread-time")?.textContent).toBe("运行中");
+    fireEvent.click(row("p:p-1").querySelector('[aria-label="开始新对话"]')!);
+    expect(newAgent).toHaveBeenLastCalledWith("w-1");
     expect(row("a:root").getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(row("a:root").querySelector(".row-chev")!);
+    act(() => chooseWorkbenchView(ui, "worktrees"));
+    expect(row("a:root").getAttribute("aria-expanded")).toBe("false");
+    act(() => chooseWorkbenchView(ui, "threads"));
+    expect(row("a:root").getAttribute("aria-expanded")).toBe("true");
     act(() => ui.getState().set(() => ({ filter: { workbench: "Review" } })));
     expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("1");
     act(() => chooseWorkbenchView(ui, "worktrees"));
     expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("1");
   });
 
-  it("keeps cross-worktree slots and pinned boundaries while reordering a project from either view", () => {
+  it("keeps manual ranks and resets local to the chosen list, without crossing pinned boundaries", () => {
     const { container, ui, rootAgentIds } = renderSidebar(
       [
         makeAgent({ id: "pinned", title: "Pinned", pinned: true }),
@@ -630,23 +637,25 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     act(() => chooseWorkbenchView(ui, "threads"));
     expect(rootAgentIds()).toEqual(["pinned", "a", "b", "c"]);
     up("a");
-    expect(ui.getState().wbSort).toBe("recent");
+    expect(ui.getState().threadSort).toBe("recent");
     up("c");
-    expect(ui.getState().wbSort).toBe("manual");
+    expect(ui.getState()).toMatchObject({ threadSort: "manual", wbSort: "created" });
     expect(rootAgentIds()).toEqual(["pinned", "a", "c", "b"]);
     act(() => chooseWorkbenchView(ui, "worktrees"));
     expect(rootAgentIds()).toEqual(["pinned", "a", "b", "c"]);
     up("b");
     expect(rootAgentIds()).toEqual(["pinned", "b", "a", "c"]);
     act(() => chooseWorkbenchView(ui, "threads"));
-    expect(rootAgentIds()).toEqual(["pinned", "b", "c", "a"]);
+    expect(rootAgentIds()).toEqual(["pinned", "a", "c", "b"]);
     fireEvent.click(screen.getByRole("button", { name: "排序方式 · 手动排序" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "重置自定义顺序" }));
     expect(rootAgentIds()).toEqual(["pinned", "a", "b", "c"]);
-    expect(ui.getState().wbSort).toBe("recent");
+    expect(ui.getState()).toMatchObject({ threadSort: "recent", wbSort: "manual" });
+    act(() => chooseWorkbenchView(ui, "worktrees"));
+    expect(rootAgentIds()).toEqual(["pinned", "b", "a", "c"]);
   });
 
-  it("preserves the workspace's pinned order when first reordering ordinary threads", () => {
+  it("does not import a workspace's pinned order into Threads when reordering ordinary threads", () => {
     const { container, ui, rootAgentIds } = renderSidebar([
       makeAgent({ id: "older", title: "Older", pinned: true, createdAt: 10 }),
       makeAgent({ id: "newer", title: "Newer", pinned: true, createdAt: 20 }),
@@ -659,21 +668,21 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     expect(rootAgentIds()).toEqual(["older", "newer", "a", "b"]);
     act(() => chooseWorkbenchView(ui, "threads"));
     up("b");
-    expect(rootAgentIds()).toEqual(["older", "newer", "b", "a"]);
+    expect(rootAgentIds()).toEqual(["newer", "older", "b", "a"]);
     act(() => chooseWorkbenchView(ui, "worktrees"));
-    expect(rootAgentIds()).toEqual(["older", "newer", "b", "a"]);
+    expect(rootAgentIds()).toEqual(["older", "newer", "a", "b"]);
   });
 
-  it("defaults to recent activity and offers the same five sort choices", async () => {
+  it("defaults to creation time in Worktrees and offers all five sort choices", async () => {
     const { rootAgentIds } = renderSidebar([
       makeAgent({ id: "a-old-hot", title: "Old Hot", createdAt: 100, updatedAt: 9_000 }),
       makeAgent({ id: "a-mid", title: "Mid", createdAt: 200, updatedAt: 200 }),
       makeAgent({ id: "a-new-quiet", title: "New Quiet", createdAt: 300, updatedAt: 300 }),
     ]);
 
-    const sortBtn = screen.getByRole("button", { name: "排序方式 · 最近活跃" });
+    const sortBtn = screen.getByRole("button", { name: "排序方式 · 创建时间" });
     expect(sortBtn).toBeTruthy();
-    expect(rootAgentIds()).toEqual(["a-old-hot", "a-new-quiet", "a-mid"]);
+    expect(rootAgentIds()).toEqual(["a-new-quiet", "a-mid", "a-old-hot"]);
 
     fireEvent.click(sortBtn);
     const radios = await screen.findAllByRole("menuitemradio");
@@ -684,7 +693,7 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
       "按名称",
       "手动排序",
     ]);
-    expect(radios[1]?.getAttribute("aria-checked")).toBe("true");
+    expect(radios[0]?.getAttribute("aria-checked")).toBe("true");
   });
 
   it("holds recent-activity order steady across live updates, pauses while hovered, seeds new agents immediately, and flushes on demand or after throttle", async () => {
@@ -762,7 +771,7 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     expect(rootAgentIds()).toEqual(["a2", "a4", "a3", "a1"]);
   });
 
-  it("restores recent activity when resetting manual order", async () => {
+  it("restores creation time when resetting manual order in Worktrees", async () => {
     const { ui, rootAgentIds } = renderSidebar([
       makeAgent({ id: "a1", title: "One", createdAt: 100, updatedAt: 5_000 }),
       makeAgent({ id: "a2", title: "Two", createdAt: 200, updatedAt: 1_000 }),
@@ -771,17 +780,17 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     act(() => {
       ui.getState().set((s) => ({
         wbSort: "manual",
-        prefs: { ...s.prefs, sidebarOrder: { ...s.prefs.sidebarOrder, agents: { "w:w-1": ["a2", "a1"] } } },
+        prefs: { ...s.prefs, sidebarOrder: { ...s.prefs.sidebarOrder, agents: { "w:w-1": ["a1", "a2"] } } },
       }));
     });
-    expect(rootAgentIds()).toEqual(["a2", "a1"]);
+    expect(rootAgentIds()).toEqual(["a1", "a2"]);
 
     const sortBtn = screen.getByRole("button", { name: "排序方式 · 手动排序" });
     fireEvent.click(sortBtn);
     fireEvent.click(await screen.findByRole("menuitem", { name: "重置自定义顺序" }));
 
-    expect(ui.getState().wbSort).toBe("recent");
-    expect(rootAgentIds()).toEqual(["a1", "a2"]);
+    expect(ui.getState().wbSort).toBe("created");
+    expect(rootAgentIds()).toEqual(["a2", "a1"]);
   });
 
   it("keeps Live sessions anchored with user sessions before agent sessions in ascending creation order across activity bursts", () => {
@@ -878,7 +887,6 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
       child("two", `${intro}#11。网络`, 6),
       child("delegated", `${intro}委派`, 7, { nativeSubagent: null }),
     ]);
-    fireEvent.click(container.querySelector('[data-node="a:parent"] .row-chev')!);
     const row = (id: string) => container.querySelector(`[data-node="a:${id}"]`);
     const label = (id: string) => row(id)?.querySelector(".t")?.textContent;
     expect(label("one")).toBe("#10 存储");
@@ -908,7 +916,6 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
       });
     const done = Array.from({ length: 11 }, (_, index) => child(`done-${index}`, index));
     const { container, setAgents } = renderSidebar([parent, ...done.slice(0, 5)]);
-    fireEvent.click(container.querySelector('[data-node="a:parent"] .row-chev')!);
     const pager = () => container.querySelector<HTMLElement>(".sb-subagent-pager");
     const shown = () =>
       [...container.querySelectorAll<HTMLElement>(".row.agent.is-native-subagent")]
@@ -949,6 +956,8 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     const browser = makeBrowserSession({ id: "b-1", name: "Preview" });
     const { container, setBrowserSessions } = renderSidebar([agent], [browser]);
     const row = container.querySelector(".row.agent")!;
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(row.querySelector(".row-chev")!);
     expect(row.getAttribute("aria-expanded")).toBe("false");
     expect(row.querySelector(".sb-agent-sess-badge")?.textContent).toBe("1");
     const mark = vi.spyOn(icons, "AgentMark");
@@ -973,7 +982,6 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     });
     const { container, setAgents } = renderSidebar([parent, sub]);
     const row = container.querySelector('[data-node="a:parent"]')!;
-    fireEvent.click(row.querySelector(".row-chev")!);
     fireEvent.click(row.querySelector(".row-chev")!);
     act(() => setAgents([parent, sub, { ...sub, id: "new", state: "running" }]));
     expect(row.getAttribute("aria-expanded")).toBe("false");
@@ -1000,8 +1008,6 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
         el.dataset.node?.slice(2),
       );
 
-    act(() => ui.getState().set(() => ({ wbSort: "created" })));
-    fireEvent.click(container.querySelector('[data-node="a:a-parent"] .row-chev')!);
     // Roots: pinned first, then newest created first; Subagents: chronological dispatch order (ASC)
     expect(rootIds()).toEqual(["a-pin", "a-parent", "a-other"]);
     expect(subIds()).toEqual(["sub-1", "sub-2", "sub-3"]);

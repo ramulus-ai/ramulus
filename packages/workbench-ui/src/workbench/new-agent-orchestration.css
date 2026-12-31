@@ -17,21 +17,6 @@
   overflow-wrap: anywhere;
 }
 
-:is(.newwrap, .mob-create-stage) .blocked-note > .link-btn {
-  margin-inline-start: auto;
-  flex-shrink: 0;
-  max-width: 50%;
-  font-size: var(--text-control);
-  text-align: center;
-  text-wrap: balance;
-}
-@media (pointer: coarse) {
-  :is(.newwrap, .mob-create-stage) .blocked-note > .link-btn {
-    min-height: 44px;
-    padding-inline: 10px;
-    background: var(--hover);
-  }
-}
 @media (max-height: 500px) {
   .newwrap:has(> .new-account-notice) > .newwrap-mascot {
     display: none;
@@ -1482,6 +1467,30 @@
 }
 
 /* ── Compact Unified 2-Tab Session Setup Studio Popover (.pop.orch-pop.orch-studio-pop) ── */
+.orch-studio-pop {
+  --orch-list-limit: min(256px, 41dvh);
+  --orch-studio-controls: 104px;
+  --orch-studio-limit: calc(var(--orch-list-limit) + var(--orch-studio-controls));
+}
+.orch-studio-pop.is-sheet {
+  /* The sheet uses intrinsic tab and category heights. */
+  --orch-studio-controls: 96px;
+}
+.orch-studio-pending {
+  /* Reserve the list and the default tabs, category rail and footer while the chunk loads. */
+  height: var(--orch-studio-limit);
+  min-height: 0;
+  display: grid;
+  align-items: center;
+  overflow: hidden;
+}
+.orch-studio-pop .orch-studio {
+  max-height: var(--orch-studio-limit);
+}
+/* When the catalog needs search and categories, only the scrolling list gives up space. */
+.orch-studio-pop :is(.op-search, .suite-cat-bar) {
+  flex: none;
+}
 .pop.orch-pop.orch-studio-pop {
   width: min(348px, calc(var(--vp-w) - 24px));
   max-width: calc(var(--vp-w) - 24px - var(--sal) - var(--sar));
@@ -1743,7 +1752,7 @@
   animation: orch-pane-from-left 220ms var(--ease-expo) both;
 }
 .pop.orch-pop.orch-studio-pop .op-list {
-  max-height: min(256px, 41dvh);
+  max-height: var(--orch-list-limit);
   padding: 1px 1px 2px;
   gap: 0;
 }

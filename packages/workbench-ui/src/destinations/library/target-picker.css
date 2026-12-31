@@ -59,7 +59,8 @@
   color: var(--status-attention);
   border-color: currentColor;
 }
-.lib-pick-fan {
+.lib-pick-fan,
+.lib-picker[data-row] > .lib-pick-all {
   display: none;
 }
 
@@ -84,11 +85,11 @@
       min-width: 0;
       max-width: 100%;
     }
-    .lib-row-actions > .lib-picker:not(.is-compact) .lib-pick-fan:not(:empty) ~ .lib-pick-summary .lib-pick-icon {
+    .lib-row-actions > .lib-picker:not(.is-compact):has(.lib-pick-fan:not(:empty)) .lib-pick-summary .lib-pick-icon {
       display: none;
     }
     .library-page .library-rows :is(.lib-flat-row, .lib-expandable-row):has(.lib-pick-fan:not(:empty)) > .lib-row-lead {
-      flex: 1 1 355px;
+      flex: 1 1 var(--lib-row-copy-basis, 355px);
     }
   }
   .lib-pick-chip {
@@ -106,6 +107,7 @@
       transform var(--motion-feedback) var(--ease-standard);
   }
   .lib-pick-chip .logo {
+    transition: opacity var(--motion-feedback) var(--ease-standard);
     width: 15px;
     height: 15px;
   }
@@ -230,6 +232,7 @@
   font-size: var(--text-caption);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .lib-pick-controls .lib-pick-all {
   min-width: 44px;
@@ -258,6 +261,37 @@
     padding-inline: 4px;
   }
 }
+/* The whole row toggles. Slot the separate copy and reset buttons between
+   the label and switch so the switch never moves when an action appears. */
+@supports (grid-template-columns: subgrid) {
+  .lib-pick-list > .wiz-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  }
+  .lib-pick-list .lib-pick-choice {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
+    grid-row: 1;
+    column-gap: 0;
+  }
+  .lib-pick-mark {
+    margin-inline-end: 10px;
+  }
+  .lib-pick-switch {
+    grid-column: -2;
+    margin-inline-start: 8px;
+  }
+  .lib-pick-list .wiz-row > .ibtn {
+    grid-column: 3;
+    grid-row: 1;
+    z-index: 1;
+    margin-inline-end: 0;
+  }
+  .lib-pick-list .wiz-row > .ibtn + .ibtn {
+    grid-column: 4;
+  }
+}
 .lib-pick-list .wiz-row {
   padding: 0;
   gap: 0;
@@ -283,6 +317,25 @@
 }
 .lib-pick-choice .wiz-row-t {
   overflow-wrap: anywhere;
+}
+.lib-pick-choice .wiz-row-t > span {
+  word-break: keep-all;
+  text-wrap: balance;
+}
+.lib-pick-dialog .lib-pick-controls .lib-pick-all {
+  min-height: 36px;
+}
+@media (pointer: coarse), (hover: none), (max-width: 720px) {
+  .lib-pick-dialog .lib-pick-controls :is(.lib-pick-all, .lib-pick-search .input),
+  .lib-pick-list .wiz-row > .ibtn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@media (max-width: 480px) {
+  .lib-pick-choice {
+    padding-inline: 10px;
+  }
 }
 .lib-pick-choice .wiz-row-t .lib-pick-problem {
   color: var(--status-attention);
@@ -363,30 +416,184 @@
     outline-offset: 1px;
   }
   @container pane (min-width: 820px) {
-    .library-page .library-rows > li:has(.lib-row-actions > .lib-picker) {
+    .library-page:not([data-organized]) .library-rows > li:has(.lib-row-actions > .lib-picker) {
       padding: 9px 14px;
     }
   }
 }
 
-/* Long target lists form a second, left-aligned line under the resource text. */
+/* The toolbar and the summary share one row. Wide panes reserve a fixed
+   hit area per Agent so pointing at one never moves the other targets. */
+.lib-pick-short,
+.lib-pick-zero {
+  display: none;
+}
+.lib-pick-both {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.lib-pick-both .lib-pick-all:disabled {
+  color: var(--secondary);
+  background: transparent;
+}
+.lib-picker[data-row] .lib-pick-summary:has(.lib-pick-short) .lib-pick-description {
+  display: none;
+}
+.lib-picker[data-row] .lib-pick-short {
+  display: inline;
+  min-width: 1ch;
+}
+
 @media (pointer: fine) and (hover: hover) {
   @container pane (min-width: 820px) {
-    .library-rows .lib-row-actions:has(> .lib-picker:not(.is-compact) .lib-pick-chip:nth-child(11)) {
-      flex-basis: 100%;
-      padding-inline-start: 44px;
-      justify-content: flex-start;
+    .lib-row-actions > .lib-picker[data-row]:not(.is-compact) .lib-pick-fan:not(:empty) {
+      flex-wrap: nowrap;
+      gap: 0;
     }
-    .library-rows .lib-row-lead:has(.lib-row-switch) + .lib-row-actions:has(.lib-pick-chip:nth-child(11)) {
-      padding-inline-start: 92px;
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary .lib-assigned-logos {
+      display: none;
     }
-    .lib-row-actions > .lib-picker:not(.is-compact):has(.lib-pick-chip:nth-child(11)) {
-      flex: 1 1 420px;
-      justify-content: flex-start;
+    .lib-picker[data-row] > .lib-pick-all {
+      display: inline-flex;
+      font-size: var(--text-caption);
+      min-width: 5.5em;
+      padding-inline: 8px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--secondary);
     }
-    .lib-row-actions > .lib-picker:not(.is-compact) .lib-pick-fan:has(.lib-pick-chip:nth-child(11)) {
-      gap: 4px;
-      flex: 1 1 340px;
+    .lib-picker[data-row] > .lib-pick-all:is(:hover, :focus-visible, [aria-pressed="true"]) {
+      color: var(--text);
+      border-color: var(--border);
+      background: var(--raised);
     }
+    .lib-picker[data-row] > .lib-pick-all[aria-busy] {
+      border-style: dashed;
+      border-color: var(--brand-accent);
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary {
+      width: 56px;
+      justify-content: flex-end;
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary.has-problem {
+      padding-inline: 6px;
+      justify-content: center;
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary.has-problem .lib-pick-description,
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-summary:has(.lib-pick-zero) .lib-pick-description {
+      display: none;
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty)) .lib-pick-zero {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      min-width: 1ch;
+    }
+    .lib-picker[data-row] .lib-pick-chip .logo {
+      width: 14px;
+      height: 14px;
+    }
+    /* Spread on row entry so the targets remain still between consecutive clicks. */
+    @media (prefers-reduced-motion: no-preference) {
+      .lib-picker[data-row] .lib-pick-chip {
+        transition:
+          translate var(--motion-surface) var(--ease-standard),
+          background var(--motion-feedback) var(--ease-standard),
+          border-color var(--motion-feedback) var(--ease-standard),
+          transform var(--motion-feedback) var(--ease-standard);
+      }
+      .library-rows
+        li:not(:hover, :focus-within)
+        .lib-picker[data-row]
+        .lib-pick-fan:has(:nth-child(10))
+        .lib-pick-chip {
+        translate: calc((var(--lib-size) - var(--lib-index) - 1) * 7px);
+      }
+    }
+    .lib-picker[data-row] .lib-pick-chip {
+      flex: none;
+      background: transparent;
+      border-color: transparent;
+    }
+    .lib-picker[data-row] .lib-pick-chip[aria-pressed="false"]:not([data-via], .has-problem) .logo {
+      opacity: 0.27;
+    }
+    .library-rows li:is(:hover, :focus-within) .lib-picker[data-row] .lib-pick-chip[aria-pressed="false"] .logo {
+      opacity: 0.7;
+    }
+    .lib-picker[data-row]
+      .lib-pick-chip:is([aria-pressed="true"], [aria-pressed="mixed"], [data-via], :hover, :focus-visible) {
+      border-color: var(--border);
+      background: var(--raised);
+    }
+    .lib-picker[data-row] .lib-pick-chip[aria-pressed="true"] {
+      border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
+      box-shadow: var(--elevation-raised);
+    }
+    .lib-picker[data-row] .lib-pick-chip:active:not([aria-disabled]) {
+      transform: scale(0.92);
+    }
+    .lib-picker[data-row] .lib-pick-chip:is(:hover, :focus-visible) .logo {
+      opacity: 1;
+    }
+    .lib-picker[data-row] .lib-pick-chip:is(:hover, :focus-visible) {
+      border-color: var(--focus);
+    }
+  }
+  @container pane (820px <= width < 960px) {
+    .lib-row-actions > .lib-picker[data-row] .lib-pick-fan:has(:nth-child(17)):not(:empty) {
+      display: none;
+    }
+    .lib-picker[data-row]:has(.lib-pick-fan:not(:empty) > :nth-child(17)) {
+      .lib-pick-summary .lib-assigned-logos,
+      .lib-pick-summary .lib-pick-icon {
+        display: inline-flex;
+      }
+      .lib-pick-summary {
+        width: auto;
+      }
+      .lib-pick-short {
+        display: inline;
+      }
+      .lib-pick-summary .lib-pick-zero {
+        display: none;
+      }
+      .lib-pick-summary.has-problem .lib-pick-description,
+      .lib-pick-summary:has(.lib-pick-zero) .lib-pick-description {
+        display: inline;
+      }
+      .lib-pick-summary:has(.lib-pick-short) .lib-pick-description {
+        display: none;
+      }
+    }
+  }
+}
+
+.lib-assigned-logos {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.lib-assigned-logos .logo {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+.lib-picker .lib-pick-summary.has-problem {
+  white-space: normal;
+  text-align: start;
+  max-width: 100%;
+}
+.lib-pick-summary.has-problem .num {
+  white-space: normal;
+}
+@media (pointer: coarse), (hover: none) {
+  .lib-picker .lib-pick-summary {
+    min-height: 44px;
+    min-width: 44px;
   }
 }

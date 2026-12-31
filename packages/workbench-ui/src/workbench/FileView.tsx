@@ -18,6 +18,7 @@ import {
   parseHostFsWorkspaceId,
   parseSpecFsWorkspaceId,
   RELAY_FREE_AUTO_PREVIEW_MAX_BYTES,
+  textFilePreviewKind,
 } from "@ramulus/core";
 import {
   type ReactNode,
@@ -50,10 +51,12 @@ import { openAgentDraftWithContext, switchWorkspace, writeClipboardText } from "
 import { fileKey, wtDiffKey } from "./keys.ts";
 import { findWorktreeFamily, hostFsDraftWorkspace, openWorkspaceFile } from "./model/file-navigation.ts";
 import {
+  completePreviewText,
   FILE_RESOURCE_STALE_MS,
   fileResourceBytes,
   prefetchWorkspaceFile,
   preloadPreviewRendererForPath,
+  readFileForView,
   takePrefetchedStreamTicket,
 } from "./model/file-preload.ts";
 import {
@@ -109,10 +112,12 @@ import {
 import type { MediaSiblingImage } from "./preview/MediaPreview.tsx";
 import { parseMarkdownDocument, toggleMarkdownTask } from "./preview/markdown-doc.ts";
 import { playbackSource } from "./preview/media-playback.ts";
+import { OpenHtmlButton } from "./preview/OpenHtmlButton.tsx";
 import { PreviewFileContext } from "./preview/preview-position.ts";
 import { buildSelectionTargetMenuItems } from "./preview/SelectionHandoffBar.tsx";
 import type { SourceSelection } from "./preview/SourcePreview.tsx";
-import { useVideoTransfer } from "./preview/VideoDownload.tsx";
+import { useTextPreview } from "./preview/use-text-preview.tsx";
+import { useVideoTransfer, VideoDownload } from "./preview/VideoDownload.tsx";
 import { FileActions, fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { type LightboxImageItem, useImageLightbox } from "./rich/ImageLightbox.tsx";
 import { warmPreviewImageBlob } from "./rich/image-decode-cache.ts";
@@ -127,26 +132,33 @@ function formatSize(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function useDebounced<T>(value: T, ms: number, active = true): T {
-  const [debounced, setDebounced] = useState(value);
+function useDebouncedText(key: string, value: string | null, ms: number, active: boolean) {
+  const [settled, setSettled] = useState({ key, value });
   useEffect(() => {
-    if (!active) {
-      setDebounced(value);
+    if (settled.key !== key || !active) {
+      setSettled({ key, value });
       return;
     }
-    const timer = setTimeout(() => setDebounced(value), ms);
+    const timer = setTimeout(() => setSettled({ key, value }), ms);
     return () => clearTimeout(timer);
-  }, [value, ms, active]);
-  return active ? debounced : value;
+  }, [value, key, ms, active, settled.key]);
+  return active && settled.key === key && value !== null ? (settled.value ?? value) : value;
 }
 
 type FileResource = FileContent | Blob;
 type Read =
   | { kind: "text"; content: FileContent }
   | { kind: "binary"; content: Blob }
-  | { kind: "stream"; url: string; size: number; mime: string; expiresAt?: number | undefined }
+  | {
+      kind: "stream";
+      url: string;
+      size: number;
+      mime: string;
+      etag?: string | undefined;
+      expiresAt?: number | undefined;
+    }
   | { kind: "playback"; playback: FilePlayback }
-  | { kind: "range"; size: number; mime: string }
+  | { kind: "range"; size: number; mime: string; etag: string }
   | { kind: "error"; message: string; tooLarge: boolean; relayLargeMedia?: boolean };
 
 export interface EmbeddedFileViewOptions {
@@ -205,13 +217,14 @@ export function FileView({
   const connection = useHostTree((s) => host.connectionForWorkspace?.(ws) ?? s.connection);
   const canWrite = host.canWriteWorkspace ? host.canWriteWorkspace(ws) : true;
   const format = useMemo(() => binaryFilePreview(path), [path]);
-  const markdown = /\.(md|markdown|mdx)$/i.test(path);
-  const markup = /\.html?$/i.test(path);
-  const delimited = /\.(csv|tsv)$/i.test(path);
-  const jsonFile = /\.json$/i.test(path);
-  const svg = format?.mime === "image/svg+xml";
+  const textKind = textFilePreviewKind(path);
+  const markdown = textKind === "markdown";
+  const markup = textKind === "html";
+  const delimited = textKind === "delimited";
+  const jsonFile = textKind === "json";
+  const svg = textKind === "svg";
   const supportsSplit = markdown || markup || svg;
-  const supportsPreviewSwitch = markdown || markup || delimited || svg || jsonFile;
+  const supportsPreviewSwitch = textKind !== null;
 
   const defaultMode: FileViewMode = jsonFile ? "source" : supportsPreviewSwitch ? "preview" : "source";
   // Each mounted view can read or edit independently; new views inherit the last choice for this file.
@@ -247,6 +260,7 @@ export function FileView({
   if (prevTargetKey !== targetKey) {
     setPrevTargetKey(targetKey);
     setStreamRead(null);
+    setReloading(false);
     setReloadError(null);
     setTooLarge(false);
     setRelayLargeMedia(false);
@@ -290,14 +304,15 @@ export function FileView({
     preloadPreviewRendererForPath(path, mode);
   }, [mode, path]);
 
-  useEffect(() => {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a reload must not outlive the target that started it
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       reloadCtrlRef.current?.abort();
       reloadCtrlRef.current = null;
     };
-  }, []);
+  }, [targetKey]);
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -355,7 +370,7 @@ export function FileView({
       try {
         const previewOpts = allowLargeOverRelay ? { allowLarge: true } : undefined;
         if (svg) {
-          const content = await host.client.readFile(ws, path, signal);
+          const content = await readFileForView(host, ws, path, signal, mode);
           if (content.text !== null) return content;
           return await host.client.readFilePreview(ws, path, signal, undefined, previewOpts);
         }
@@ -370,7 +385,7 @@ export function FileView({
             previewOpts,
           );
         }
-        return await host.client.readFile(ws, path, signal);
+        return await readFileForView(host, ws, path, signal, mode);
       } catch (err: unknown) {
         if (!signal.aborted && mountedRef.current) {
           const isRelayGate = err instanceof HostRequestError && err.code === "relay_large_media";
@@ -385,9 +400,14 @@ export function FileView({
       sizeOf: fileResourceBytes,
       tags: resourceTags,
       enabled: !hidden && !disconnected && !isStreamableBinary,
-      keepPreviousData: true,
+      keepPreviousData: isImageFile,
     },
   );
+
+  // A retained image belongs to a different cache key. Only lastImageRef
+  // may carry it across a navigation, with its original workspace and path.
+  const fileData = resource.isPreviousData ? null : resource.data;
+  const useDraft = session && !session.truncated && (session.dirty || session.snapshot || disconnected);
 
   const parentDir = useMemo(() => {
     const idx = path.lastIndexOf("/");
@@ -433,12 +453,21 @@ export function FileView({
             : await host.client.createFileStreamTicket?.(ws, path, signal);
       signal.throwIfAborted();
       if (ticket?.url)
-        return { kind: "stream", url: ticket.url, size: ticket.size, mime: ticket.mime, expiresAt: ticket.expiresAt };
+        return {
+          kind: "stream",
+          url: ticket.url,
+          size: ticket.size,
+          mime: ticket.mime,
+          etag: ticket.etag,
+          expiresAt: ticket.expiresAt,
+        };
       if (format?.kind === "pdf" && host.client.probeFilePreview && host.client.readFilePreviewRange) {
         const probed = await host.client.probeFilePreview(ws, path, signal).catch(() => null);
         signal.throwIfAborted();
-        if (probed && probed.size > 0 && probed.acceptRanges) {
-          return { kind: "range", size: probed.size, mime: probed.mime };
+        // A mutable path needs a version before the first range. Older
+        // Hosts without one use the existing bounded, single-Blob read.
+        if (probed?.etag && probed.size > 0 && probed.acceptRanges) {
+          return { kind: "range", size: probed.size, mime: probed.mime, etag: probed.etag };
         }
       } else if (format?.kind === "video" || format?.kind === "audio") {
         const playback = await openPlayback(signal, true);
@@ -568,7 +597,7 @@ export function FileView({
       if (cached && !cached.stale && cached.data instanceof Blob) {
         void warmPreviewImageBlob("file-preview", `${ws}:${target.path}`, cached.data, ac.signal);
       } else if (targetSvg && cached && !cached.stale && !(cached.data instanceof Blob) && cached.data.text !== null) {
-        const svgBlob = prepareSvgTextBlob(cached.data.text);
+        const svgBlob = prepareSvgTextBlob(completePreviewText(cached.data) ?? "");
         if (svgBlob) void warmPreviewImageBlob("file-preview", `${ws}:${target.path}`, svgBlob, ac.signal);
       } else {
         prefetchWorkspaceFile(host, ws, target.path, { priority: "hover" });
@@ -577,13 +606,11 @@ export function FileView({
     return () => ac.abort();
   }, [disconnected, hidden, host, isImageFile, path, siblingImages, unauthorized, ws]);
 
-  const svgLiveBlobRef = useRef<Blob | null>(null);
-  const activeTextRef = useRef<string | null>(null);
-
-  const handleOpenImageLightbox = useCallback(() => {
-    if (!lightbox || !isImageFile) return;
-    const currentBlob = resource.data instanceof Blob ? resource.data : svg ? svgLiveBlobRef.current : null;
-    const list = siblingImages.length > 0 ? siblingImages : [{ path, name: path.split("/").at(-1) ?? path }];
+  const openImageLightbox = (currentBlob: Blob | null, currentOriginal: Blob | null) => {
+    if (!lightbox || !imageReady) return;
+    const list = siblingImages.some((img) => img.path === path)
+      ? siblingImages
+      : [{ path, name: path.split("/").at(-1) ?? path }];
     const isRelay = (host.routeKindForResource?.(ws) ?? host.client.getRouteKind?.()) === "relay";
     const readSiblingBlob = (targetPath: string, signal: AbortSignal, allowLarge: boolean): Promise<Blob> => {
       const key = `filePreview:${ws}:${targetPath}`;
@@ -620,20 +647,15 @@ export function FileView({
         if (cachedRes.data instanceof Blob) {
           warmBlob = cachedRes.data;
         } else if (isItemSvg && cachedRes.data.text !== null) {
-          warmBlob = prepareSvgTextBlob(cachedRes.data.text);
+          warmBlob = prepareSvgTextBlob(completePreviewText(cachedRes.data) ?? "");
         }
       }
-      const previewUrl =
-        mediaUrlPool.peek("file-preview", `${ws}:${img.path}`) ??
-        mediaUrlPool.peek("lightbox", `ws:${ws}:${img.path}`) ??
-        null;
-      const itemLocalPath = resolveLocalWorkspaceFilePath(host, ws, img.path);
-      const itemRawBlob =
-        isItemSvg && img.path === path && activeTextRef.current !== null
-          ? new Blob([activeTextRef.current], { type: "image/svg+xml;charset=utf-8" })
-          : !isItemSvg
-            ? warmBlob
-            : null;
+      const previewUrl = warmBlob
+        ? (mediaUrlPool.peekBlob("file-preview", `${ws}:${img.path}`, warmBlob) ??
+          mediaUrlPool.peekBlob("lightbox", `ws:${ws}:${img.path}`, warmBlob))
+        : null;
+      const itemLocalPath = img.path === path && useDraft ? null : resolveLocalWorkspaceFilePath(host, ws, img.path);
+      const itemRawBlob = img.path === path ? currentOriginal : isItemSvg ? null : warmBlob;
       const createTicket = host.client.createFileStreamTicket;
       const loadStreamUrl =
         typeof createTicket === "function"
@@ -657,7 +679,7 @@ export function FileView({
         ...(itemRawBlob ? { rawBlob: itemRawBlob } : {}),
         loadFull: (signal) => readSiblingBlob(img.path, signal, true),
         loadRawFull: (signal) => readSiblingBlob(img.path, signal, true),
-        ...(loadStreamUrl ? { loadStreamUrl } : {}),
+        ...(loadStreamUrl && !(img.path === path && useDraft) ? { loadStreamUrl } : {}),
         ...(!isRelay ? { prefetch: (signal) => readSiblingBlob(img.path, signal, false) } : {}),
       };
     });
@@ -666,7 +688,7 @@ export function FileView({
       list.findIndex((img) => img.path === path),
     );
     lightbox.open(items, idx);
-  }, [api.platform, host, isImageFile, lightbox, path, resource.data, resourceTags, siblingImages, svg, ws]);
+  };
 
   const readPdfRange = useMemo(() => {
     const reader = host.client.readFilePreviewRange;
@@ -675,14 +697,14 @@ export function FileView({
   }, [format?.kind, host.client, path, ws]);
 
   useLayoutEffect(() => {
-    const content = resource.data;
+    const content = fileData;
     if (!content || content instanceof Blob) return;
     if (content.text !== null) {
       hydrateFileSession(ws, content);
       const preload = takePreloadLine(ws, path);
       if (preload) requestFileJump(ws, path, preload);
     }
-  }, [path, resource.data, ws]);
+  }, [fileData, path, ws]);
 
   // Recover gracefully when a stale/legacy tab key carries an embedded `:line[:col]` suffix (e.g. `index.ts:181`) and 404s.
   const colonRecovery = useMemo(() => {
@@ -741,8 +763,8 @@ export function FileView({
       if (reloadError) return reloadError;
       return streamRead;
     }
-    if (resource.data instanceof Blob) return { kind: "binary", content: resource.data };
-    if (resource.data) return { kind: "text", content: resource.data };
+    if (fileData instanceof Blob) return { kind: "binary", content: fileData };
+    if (fileData) return { kind: "text", content: fileData };
     if (sessionFileContent) return { kind: "text", content: sessionFileContent };
     if (reloadError) return reloadError;
     if (resource.error) return { kind: "error", message: resource.error, tooLarge, relayLargeMedia };
@@ -751,7 +773,7 @@ export function FileView({
     isStreamableBinary,
     relayLargeMedia,
     reloadError,
-    resource.data,
+    fileData,
     resource.error,
     sessionFileContent,
     streamRead,
@@ -760,11 +782,35 @@ export function FileView({
   ]);
 
   const fileTargetKey = `${ws}\0${path}`;
-  const activeText = session?.draftText ?? (read?.kind === "text" ? read.content.text : null);
-  const [svgBlobState, setSvgBlobState] = useState<{ key: string; text: string } | null>(() =>
-    svg && activeText !== null ? { key: fileTargetKey, text: activeText } : null,
+  const textFile =
+    read?.kind === "text"
+      ? sessionFileContent && (session?.dirty || session?.snapshot)
+        ? sessionFileContent
+        : read.content
+      : null;
+  const activeText = session?.dirty || session?.snapshot ? session.draftText : (textFile?.text ?? null);
+  const preview = useTextPreview(
+    host,
+    ws,
+    textKind && textFile?.truncated ? textFile : null,
+    mode !== "source" && !hidden,
+    !disconnected,
+    skeletonKind,
+    resource.refresh,
   );
-  const svgBlobText = svgBlobState?.key === fileTargetKey ? svgBlobState.text : null;
+  const previewText = textFile?.truncated ? preview.text : activeText;
+  const imageReady =
+    isImageFile &&
+    !unauthorized &&
+    (useDraft ||
+      (fileData !== null &&
+        (fileData instanceof Blob || !fileData.truncated || (svg && previewText !== null)) &&
+        (disconnected ||
+          (!resource.refreshing &&
+            !resource.error &&
+            !reloading &&
+            !reloadError &&
+            !host.resources?.peek(resourceKey)?.stale))));
 
   // If a jump-to-line arrives while viewing Preview/Tree, switch cleanly to Source;
   // if a heading anchor arrives on Markdown while in raw Source, keep/switch to Preview.
@@ -792,6 +838,7 @@ export function FileView({
   // so SourcePreview never flashes a 1-frame Read-Only -> Editable toolbar layout shift on cold open.
   const editable =
     isTextBacked &&
+    !textFile?.truncated &&
     (session
       ? !session.truncated && !session.locked
       : Boolean(read?.kind === "text" && read.content.text !== null && !read.content.truncated)) &&
@@ -885,7 +932,7 @@ export function FileView({
         try {
           const previewOpts = allowLargeOverRelay ? { allowLarge: true } : undefined;
           if (isTextBacked) {
-            const fresh = await host.client.readFile(ws, path, controller.signal);
+            const fresh = await readFileForView(host, ws, path, controller.signal, mode);
             if (controller.signal.aborted || !mountedRef.current) return false;
             if (fresh.text !== null) {
               reloadFileSession(ws, fresh);
@@ -897,7 +944,11 @@ export function FileView({
             } else if (svg) {
               const blob = await host.client.readFilePreview(ws, path, controller.signal, undefined, previewOpts);
               if (controller.signal.aborted || !mountedRef.current) return false;
-              host.resources?.prime(resourceKey, blob, { tags: resourceTags, staleTimeMs: FILE_RESOURCE_STALE_MS });
+              host.resources?.prime(resourceKey, blob, {
+                tags: resourceTags,
+                staleTimeMs: FILE_RESOURCE_STALE_MS,
+                sizeOf: fileResourceBytes,
+              });
             } else {
               host.resources?.prime(resourceKey, fresh, {
                 tags: resourceTags,
@@ -913,7 +964,11 @@ export function FileView({
           } else {
             const blob = await host.client.readFilePreview(ws, path, controller.signal, undefined, previewOpts);
             if (controller.signal.aborted || !mountedRef.current) return false;
-            host.resources?.prime(resourceKey, blob, { tags: resourceTags, staleTimeMs: FILE_RESOURCE_STALE_MS });
+            host.resources?.prime(resourceKey, blob, {
+              tags: resourceTags,
+              staleTimeMs: FILE_RESOURCE_STALE_MS,
+              sizeOf: fileResourceBytes,
+            });
             setAttempt((n) => n + 1);
           }
           return true;
@@ -941,10 +996,10 @@ export function FileView({
       api.platform,
       api.ui,
       disconnected,
-      host.client,
-      host.resources,
+      host,
       isStreamableBinary,
       isTextBacked,
+      mode,
       path,
       readStream,
       reloadFeedback.run,
@@ -1103,15 +1158,13 @@ export function FileView({
     }
   };
 
-  activeTextRef.current = activeText;
   const rawSvgBlob = useMemo(
-    () => (svg && activeText !== null ? new Blob([activeText], { type: "image/svg+xml;charset=utf-8" }) : null),
-    [activeText, svg],
+    () => (svg && previewText !== null ? new Blob([previewText], { type: "image/svg+xml;charset=utf-8" }) : null),
+    [previewText, svg],
   );
 
   // Only an editable draft or a complete offline snapshot can substitute for original bytes.
   // Never serialize a truncated text preview or the displayed frame of a neighboring image.
-  const useDraft = session && !session.truncated && (session.dirty || session.snapshot || disconnected);
   const transfer = useVideoTransfer(format?.kind === "video" ? targetKey : null);
   const downloadSource = useDraft
     ? {
@@ -1122,7 +1175,12 @@ export function FileView({
         overlays: api.overlays,
         t,
       }
-    : { ...original, transfer, mimeType: format?.mime, blob: read?.kind === "binary" ? read.content : null };
+    : {
+        ...original,
+        transfer,
+        mimeType: format?.mime,
+        blob: read?.kind === "binary" && (!isImageFile || imageReady) ? read.content : null,
+      };
   const downloadFile = (mode: SaveClientFileMode = "downloads") => {
     void saveMediaFile({ ...downloadSource, mode });
   };
@@ -1132,6 +1190,7 @@ export function FileView({
     Boolean(
       useDraft ||
         read?.kind === "binary" ||
+        (isImageFile && (!disconnected || localFilePath)) ||
         (read &&
           (read.kind !== "error" || read.tooLarge || read.relayLargeMedia || format) &&
           (!disconnected || localFilePath)),
@@ -1143,30 +1202,25 @@ export function FileView({
     (svg && mode === "preview") ||
     (jsonFile && mode === "source" && (activeText?.length ?? 0) > 24_000);
   const debounceMs = (activeText?.length ?? 0) > 120_000 ? 280 : 160;
-  const debouncedText = useDebounced(activeText, debounceMs, needsLiveDebounce);
-  useEffect(() => {
-    if (!svg) {
-      setSvgBlobState((prev) => (prev === null ? prev : null));
-      return;
-    }
-    if (activeText === null) {
-      setSvgBlobState((prev) => (prev?.key === fileTargetKey ? prev : null));
-      return;
-    }
-    if (svgBlobText === null) {
-      setSvgBlobState({ key: fileTargetKey, text: activeText });
-      return;
-    }
-    if (debouncedText !== null && debouncedText !== svgBlobText) {
-      setSvgBlobState({ key: fileTargetKey, text: debouncedText });
-    }
-  }, [activeText, debouncedText, fileTargetKey, svg, svgBlobText]);
-  const effectiveSvgText = svg ? (svgBlobText ?? activeText) : null;
+  // Read-only previews never debounce. A previous prefix or revision must not enter a decoder.
+  const debouncedText = useDebouncedText(
+    `${fileTargetKey}\0${textFile?.version ?? ""}`,
+    previewText,
+    debounceMs,
+    needsLiveDebounce && !textFile?.truncated,
+  );
+  const effectiveSvgText = svg ? debouncedText : null;
   const svgLiveBlob = useMemo(() => {
     if (!svg || effectiveSvgText === null) return null;
     return prepareSvgTextBlob(effectiveSvgText);
   }, [svg, effectiveSvgText]);
-  svgLiveBlobRef.current = svgLiveBlob;
+  // Bind both forms to this render. A menu from another image must not
+  // pick up the current SVG draft under the previous image's filename.
+  const imageOriginal = imageReady ? (read?.kind === "binary" ? read.content : rawSvgBlob) : null;
+  const handleOpenImageLightbox =
+    lightbox && imageOriginal
+      ? () => openImageLightbox(read?.kind === "binary" ? read.content : svgLiveBlob, imageOriginal)
+      : undefined;
 
   // Track whether this SVG file has committed Source/Split in this tab so switching Preview <-> Split
   // keeps CodeMirror mounted, while pure Preview browsing across PNG <-> SVG keeps MediaPreview mounted.
@@ -1181,12 +1235,12 @@ export function FileView({
 
   // Source tools and the lazy tree share the current parse. Large source edits settle before validation.
   const jsonTextForValidation =
-    jsonFile && read?.kind === "text" ? (needsLiveDebounce ? debouncedText : activeText) : null;
+    jsonFile && textFile && (!textFile.truncated || mode === "preview") ? debouncedText : null;
   const jsonValidation = useMemo(
     () => (jsonTextForValidation === null ? null : validateJson(jsonTextForValidation)),
     [jsonTextForValidation],
   );
-  const currentJson = jsonTextForValidation === activeText ? jsonValidation : null;
+  const currentJson = jsonTextForValidation === previewText ? jsonValidation : null;
   // Retain the last settled validation badge while large JSON edits debounce so Format/Minify never jump 80px per keystroke.
   const displayJson = currentJson ?? jsonValidation;
   const jsonValidationPending = displayJson !== null && currentJson === null;
@@ -1485,14 +1539,19 @@ export function FileView({
   const wsBadgeLabel = workspace?.branch || workspace?.name || "";
 
   const staleRefreshError = read && read.kind !== "error" ? (reloadError?.message ?? resource.error ?? null) : null;
-  if (unauthorized || !isImageFile || lastImageRef.current?.ws !== ws) {
-    lastImageRef.current = null;
-  } else if (read?.kind === "binary" && format) {
-    lastImageRef.current = { ws, path, blob: read.content, mime: format.mime };
-  } else if (svg && svgLiveBlob) {
-    lastImageRef.current = { ws, path, blob: svgLiveBlob, mime: "image/svg+xml" };
-  }
-  const retainedImage = isImageFile && !read && !unauthorized ? lastImageRef.current : null;
+  useLayoutEffect(() => {
+    if (unauthorized || !isImageFile) {
+      lastImageRef.current = null;
+    } else if (read?.kind === "binary" && format) {
+      lastImageRef.current = { ws, path, blob: read.content, mime: format.mime };
+    } else if (svg && svgLiveBlob) {
+      lastImageRef.current = { ws, path, blob: svgLiveBlob, mime: "image/svg+xml" };
+    } else if (lastImageRef.current?.ws !== ws) {
+      lastImageRef.current = null;
+    }
+  }, [format, isImageFile, path, read, svg, svgLiveBlob, unauthorized, ws]);
+  const retainedImage =
+    isImageFile && !read && !unauthorized && lastImageRef.current?.ws === ws ? lastImageRef.current : null;
   const previewKeyboardActive = focused && !hidden;
 
   // Unify pure-image rendering (retained holdover, raster binary images, and pure-preview SVGs)
@@ -1509,12 +1568,7 @@ export function FileView({
       : null
     : read.kind === "binary" && format?.kind === "image"
       ? { blob: read.content, mime: format.mime, cacheKey: `${ws}:${path}` }
-      : read.kind === "text" &&
-          svg &&
-          mode === "preview" &&
-          !read.content.truncated &&
-          svgLiveBlob &&
-          svgSourceVisitedKey !== fileTargetKey
+      : read.kind === "text" && svg && mode === "preview" && svgLiveBlob && svgSourceVisitedKey !== fileTargetKey
         ? { blob: svgLiveBlob, mime: "image/svg+xml", cacheKey: `${ws}:${path}` }
         : null;
 
@@ -1571,6 +1625,15 @@ export function FileView({
           ) : null}
 
           <div className="fv-slot" ref={headerHost.slotRef} />
+          {markup && read?.kind === "text" && activeText !== null ? (
+            <OpenHtmlButton
+              key={`open-html:${targetKey}`}
+              ws={ws}
+              path={path}
+              text={previewText}
+              useDraft={Boolean(useDraft)}
+            />
+          ) : null}
           {embedded?.navigation ? (
             embedded.navigation.controls
           ) : !noPreview && !unauthorized ? (
@@ -1737,21 +1800,21 @@ export function FileView({
               <MediaPreview
                 key={attempt}
                 blob={directImagePreview.blob}
-                rawBlob={svg ? rawSvgBlob : directImagePreview.blob}
+                rawBlob={imageOriginal}
                 onDownload={downloadFile}
-                localPath={session?.dirty ? null : localFilePath}
+                localPath={useDraft ? null : localFilePath}
                 onReveal={reveal}
                 mime={directImagePreview.mime}
                 kind="image"
                 name={name}
                 retry={availableRetry}
-                loading={directImagePreview.loading}
+                loading={directImagePreview.loading || !imageReady}
                 cacheKey={directImagePreview.cacheKey}
                 siblingImages={siblingImages}
                 currentPath={path}
                 onSelectSibling={handleSelectSiblingImage}
                 onPrefetchSibling={handlePrefetchSiblingImage}
-                onOpenLightbox={lightbox ? handleOpenImageLightbox : undefined}
+                onOpenLightbox={handleOpenImageLightbox}
                 keyboardActive={previewKeyboardActive}
               />
             ) : !read ? (
@@ -1771,8 +1834,9 @@ export function FileView({
                 }
                 retry={read.relayLargeMedia ? undefined : availableRetry}
                 extraActions={
-                  read.relayLargeMedia || colonRecovery || siblings.length > 0 ? (
+                  transfer || read.relayLargeMedia || colonRecovery || siblings.length > 0 ? (
                     <>
+                      {transfer ? <VideoDownload transfer={transfer} inline /> : null}
                       {read.relayLargeMedia ? (
                         <button
                           type="button"
@@ -1846,7 +1910,10 @@ export function FileView({
               />
             ) : read.kind === "text" ? (
               <TextSurface
-                file={read.content}
+                file={textFile ?? read.content}
+                previewText={previewText}
+                previewStatus={preview.status}
+                rawSvgBlob={rawSvgBlob}
                 ws={ws}
                 path={path}
                 paneId={paneId}
@@ -1858,7 +1925,7 @@ export function FileView({
                 jsonValidation={currentJson}
                 svg={svg}
                 svgLiveBlob={svgLiveBlob}
-                debouncedText={debouncedText ?? activeText ?? ""}
+                debouncedText={debouncedText}
                 activeText={activeText}
                 editable={editable}
                 dirty={!!session?.dirty}
@@ -1872,7 +1939,8 @@ export function FileView({
                 siblingImages={siblingImages}
                 onSelectSiblingImage={handleSelectSiblingImage}
                 onPrefetchSiblingImage={handlePrefetchSiblingImage}
-                onOpenImageLightbox={lightbox && svg ? handleOpenImageLightbox : undefined}
+                imageLoading={svg && !imageReady}
+                onOpenImageLightbox={handleOpenImageLightbox}
                 keyboardActive={previewKeyboardActive}
                 onScrollRatio={handleEditorScrollRatio}
                 onCursorLine={handleCursorLine}
@@ -1897,7 +1965,7 @@ export function FileView({
                   workspaceFile={{ ws, path }}
                   streamUrl={read.url}
                   streamSize={read.size}
-                  readRange={readPdfRange}
+                  streamEtag={read.etag}
                   name={name}
                   retry={availableRetry}
                   onDownload={downloadFile}
@@ -1928,6 +1996,7 @@ export function FileView({
                   key={attempt}
                   workspaceFile={{ ws, path }}
                   streamSize={read.size}
+                  streamEtag={read.etag}
                   readRange={readPdfRange}
                   name={name}
                   retry={availableRetry}
@@ -1940,7 +2009,6 @@ export function FileView({
                 key={attempt}
                 workspaceFile={{ ws, path }}
                 file={read.content}
-                readRange={readPdfRange}
                 name={name}
                 retry={availableRetry}
                 onDownload={downloadFile}
@@ -1979,7 +2047,7 @@ export function FileView({
                 currentPath={format.kind === "image" ? path : undefined}
                 onSelectSibling={format.kind === "image" ? handleSelectSiblingImage : undefined}
                 onPrefetchSibling={format.kind === "image" ? handlePrefetchSiblingImage : undefined}
-                onOpenLightbox={format.kind === "image" && lightbox ? handleOpenImageLightbox : undefined}
+                onOpenLightbox={handleOpenImageLightbox}
                 keyboardActive={previewKeyboardActive}
               />
             ) : null}
@@ -2001,6 +2069,9 @@ function TextSurface({
   markup,
   delimited,
   jsonValidation,
+  previewText,
+  previewStatus,
+  rawSvgBlob,
   svg,
   svgLiveBlob,
   debouncedText,
@@ -2017,6 +2088,7 @@ function TextSurface({
   siblingImages,
   onSelectSiblingImage,
   onPrefetchSiblingImage,
+  imageLoading,
   onOpenImageLightbox,
   keyboardActive,
   onScrollRatio,
@@ -2047,7 +2119,10 @@ function TextSurface({
   jsonValidation: JsonValidation | null;
   svg: boolean;
   svgLiveBlob: Blob | null;
-  debouncedText: string;
+  previewText: string | null;
+  previewStatus: ReactNode;
+  rawSvgBlob: Blob | null;
+  debouncedText: string | null;
   activeText: string | null;
   editable: boolean;
   dirty: boolean;
@@ -2061,6 +2136,7 @@ function TextSurface({
   siblingImages?: readonly MediaSiblingImage[] | undefined;
   onSelectSiblingImage?: ((path: string) => void) | undefined;
   onPrefetchSiblingImage?: ((path: string) => void) | undefined;
+  imageLoading: boolean;
   onOpenImageLightbox?: (() => void) | undefined;
   keyboardActive?: boolean | undefined;
   onScrollRatio: (ratio: number) => void;
@@ -2109,28 +2185,17 @@ function TextSurface({
   }, [visitKey, visited.key, visited.preview, visited.source, visitedPreview, visitedSource]);
 
   // Freeze secondary preview inputs while hidden in pure Source mode so keystrokes never re-parse hidden DOM.
-  const lastMarkdownSourceRef = useRef<string | null>(null);
-  const liveMarkdownSource =
-    markdown && mode !== "source"
-      ? mode === "split"
-        ? debouncedText
-        : (activeText ?? "")
-      : lastMarkdownSourceRef.current;
-  if (markdown && mode !== "source") lastMarkdownSourceRef.current = liveMarkdownSource;
-
+  const lastPreviewRef = useRef<string | null>(null);
+  const livePreview = mode === "source" ? lastPreviewRef.current : mode === "split" ? debouncedText : previewText;
+  if (mode !== "source") lastPreviewRef.current = livePreview;
   const parsedMarkdown = useMemo(
-    () => (liveMarkdownSource !== null ? parseMarkdownDocument(liveMarkdownSource) : null),
-    [liveMarkdownSource],
+    () => (markdown && livePreview !== null ? parseMarkdownDocument(livePreview) : null),
+    [markdown, livePreview],
   );
-
-  const lastHtmlRef = useRef<string>("");
-  const liveHtml =
-    markup && mode !== "source" ? (mode === "split" ? debouncedText : (activeText ?? "")) : lastHtmlRef.current;
-  if (markup && mode !== "source") lastHtmlRef.current = liveHtml;
 
   const lastSvgBlobRef = useRef<Blob | null>(null);
   const liveSvgBlob = svg && mode !== "source" ? svgLiveBlob : lastSvgBlobRef.current;
-  if (svg && mode !== "source" && svgLiveBlob) lastSvgBlobRef.current = svgLiveBlob;
+  if (svg && mode !== "source") lastSvgBlobRef.current = svgLiveBlob;
 
   const pendingAnchor = useMemo(
     () =>
@@ -2188,13 +2253,15 @@ function TextSurface({
   );
 
   const secondaryPreviewNode =
-    markdown && parsedMarkdown ? (
+    !markup && previewStatus ? (
+      previewStatus
+    ) : markdown && parsedMarkdown ? (
       <DocumentPreview
         html={parsedMarkdown.html}
         ws={ws}
         path={path}
         paneId={paneId}
-        rawSource={liveMarkdownSource ?? activeText}
+        rawSource={livePreview ?? ""}
         fullPath={fullPath}
         sourceBranch={sourceBranch}
         canSendSelection={canSendSelection}
@@ -2209,7 +2276,9 @@ function TextSurface({
       />
     ) : markup ? (
       <HtmlPreview
-        html={liveHtml}
+        key={visitKey}
+        html={livePreview ?? ""}
+        status={previewStatus}
         ws={ws}
         path={path}
         paneId={paneId}
@@ -2221,7 +2290,8 @@ function TextSurface({
       <MediaPreview
         key={`${ws}:${path}:${svgRetrySeq}`}
         blob={liveSvgBlob}
-        rawBlob={activeText !== null ? new Blob([activeText], { type: "image/svg+xml;charset=utf-8" }) : liveSvgBlob}
+        loading={imageLoading}
+        rawBlob={rawSvgBlob}
         localPath={!dirty ? localPath : null}
         onDownload={onDownload}
         mime="image/svg+xml"
@@ -2238,26 +2308,42 @@ function TextSurface({
       />
     ) : null;
 
+  const truncatedNotice = file.truncated ? (
+    <div className="preview-notice" role="status">
+      {t("file.truncated", { size: formatSize(file.size) })}
+    </div>
+  ) : null;
+
   return (
     <PreviewFileContext.Provider value={previewFile}>
-      {file.truncated ? (
-        <div className="preview-notice" role="status">
-          {t("file.truncated", { size: formatSize(file.size) })}
-        </div>
-      ) : null}
-
       {supportsSplit ? (
         <PreviewSplit
           layout={mode === "split" ? "split" : mode === "source" ? "primary" : "secondary"}
-          primary={visitedSource ? editorNode(mode === "split") : null}
+          primary={
+            visitedSource ? (
+              <>
+                {truncatedNotice}
+                {editorNode(mode === "split")}
+              </>
+            ) : null
+          }
           secondary={visitedPreview ? secondaryPreviewNode : null}
         />
-      ) : delimited && mode === "preview" ? (
-        <CsvPreview text={activeText} path={path} editable={editable} onChange={onChangeSync} />
+      ) : mode === "preview" && previewStatus ? (
+        previewStatus
+      ) : delimited && mode === "preview" && previewText !== null ? (
+        <CsvPreview text={previewText} path={path} editable={editable} onChange={onChangeSync} />
       ) : jsonValidation && mode === "preview" ? (
-        <JsonPreview validation={jsonValidation} onJumpToLine={onJumpToLine} onSendNode={onSendJsonNode} />
+        <JsonPreview
+          validation={jsonValidation}
+          onJumpToLine={file.truncated ? undefined : onJumpToLine}
+          onSendNode={onSendJsonNode}
+        />
       ) : (
-        editorNode(false)
+        <>
+          {truncatedNotice}
+          {editorNode(false)}
+        </>
       )}
     </PreviewFileContext.Provider>
   );

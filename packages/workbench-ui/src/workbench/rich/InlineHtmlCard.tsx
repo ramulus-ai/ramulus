@@ -56,9 +56,10 @@ function formatHtmlByteSize(bytes: number): string {
  * Prepends an unbypassable CSP <meta> at byte 0 (after stripping any leading doctype) so HTML comments
  * like `<!-- <head> -->` or attributes containing `<head>` can never neutralize the sandbox CSP.
  */
-export function applyStaticHtmlCsp(html: string): string {
+export function applyPreviewHtmlCsp(html: string, enableScripts = false, bootstrap = ""): string {
   const body = html.replace(/^\uFEFF?\s*<!doctype\b[^>]*>/i, "");
-  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${STATIC_CSP}">${body}`;
+  const csp = enableScripts ? SCRIPT_CSP : STATIC_CSP;
+  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp} base-uri 'none'; form-action 'none'; connect-src 'none';">${enableScripts ? bootstrap : ""}${body}`;
 }
 
 const SAFE_SVG_FRAGMENT_RE = /^#[A-Za-z_][\w.:-]*$/;

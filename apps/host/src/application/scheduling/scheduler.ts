@@ -58,6 +58,10 @@ export interface SchedulerOptions {
   catchupWithinMs?: number;
 }
 
+export function companionScheduleEventId(triggerId: string, scheduledAt: number): string {
+  return `sched:${triggerId}:${scheduledAt}`;
+}
+
 const minute = 60_000;
 const MAX_SLEEP_MS = 60_000;
 const isActiveRun = (run: WorkRun) => ACTIVE_RUN_STATES.some((status) => run.status === status);
@@ -106,53 +110,90 @@ export class Scheduler implements TurnScheduling {
     const zone = canonicalScheduleTimeZone(input.timeZone);
     const now = this.now();
     const existing = input.scheduleId ? this.store.schedule(input.scheduleId) : null;
-    const nextAt = input.enabled ? nextOccurrence(input.cadence, zone, now) : null;
-    const schedule: Schedule = existing
-      ? {
-          ...existing.schedule,
-          title: input.title,
-          cadence: input.cadence,
-          timeZone: zone,
-          missedPolicy: input.missedPolicy,
-          target: { kind: "companion_trigger", companionId: input.companionId, triggerId: input.triggerId },
-          companionId: input.companionId,
-          triggerId: input.triggerId,
-          workspaceId: null,
-          revision: existing.schedule.revision + 1,
-          enabled: input.enabled,
-          executionAuthorized: input.enabled,
-          deletedAt: null,
-          nextAt,
-          updatedAt: now,
-        }
-      : {
-          id: newId("s"),
-          workspaceId: null,
-          companionId: input.companionId,
-          triggerId: input.triggerId,
-          title: input.title,
-          cadence: input.cadence,
-          timeZone: zone,
-          missedPolicy: input.missedPolicy,
-          target: { kind: "companion_trigger", companionId: input.companionId, triggerId: input.triggerId },
-          revision: 1,
-          enabled: input.enabled,
-          executionAuthorized: input.enabled,
-          calendarVersion: 1,
-          nextAt,
-          createdAt: now,
-          updatedAt: now,
-          deletedAt: null,
-        };
+    const previous = existing?.schedule;
+    if (
+      input.scheduleId &&
+      (!previous ||
+        previous.target.kind !== "companion_trigger" ||
+        previous.target.companionId !== input.companionId ||
+        previous.target.triggerId !== input.triggerId)
+    ) {
+      throw new CommandError("invalid_schedule_target", "Schedule does not belong to this Companion trigger");
+    }
+    // The rule owns its definition. Plans owns the grant, pause and deletion decisions.
+    if (previous && previous.deletedAt !== null) return previous;
+    const enabled = previous?.enabled ?? input.enabled;
+    const executionGrantId = existing ? existing.executionGrantId : input.enabled ? newId("sg") : null;
+    const nextAt =
+      enabled && executionGrantId && input.enabled
+        ? nextOccurrence(input.cadence, zone, Math.max(now, existing?.processedThroughAt ?? now))
+        : null;
+    const schedule: Schedule = {
+      id: previous?.id ?? newId("s"),
+      workspaceId: null,
+      companionId: input.companionId,
+      triggerId: input.triggerId,
+      title: input.title.slice(0, 120),
+      cadence: input.cadence,
+      timeZone: zone,
+      missedPolicy: input.missedPolicy,
+      target: { kind: "companion_trigger", companionId: input.companionId, triggerId: input.triggerId },
+      revision: (previous?.revision ?? 0) + 1,
+      enabled,
+      executionAuthorized: executionGrantId !== null,
+      calendarVersion: 1,
+      nextAt,
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+      deletedAt: null,
+    };
     this.store.write(() => {
       this.store.saveSchedule({
         schedule,
-        executionGrantId: input.enabled ? (existing?.executionGrantId ?? newId("sg")) : null,
+        executionGrantId,
         processedThroughAt: existing?.processedThroughAt ?? null,
       });
       this.store.afterCommit(() => this.wake());
     });
     return schedule;
+  }
+
+  private companionTargetActive(schedule: Schedule): boolean {
+    const { target } = schedule;
+    if (target.kind !== "companion_trigger") return true;
+    const trigger = this.ctx.repo.companionTrigger(target.triggerId);
+    const companion = this.ctx.repo.companion(target.companionId);
+    return Boolean(
+      companion &&
+        companion.status !== "archived" &&
+        trigger?.enabled &&
+        trigger.companionId === target.companionId &&
+        trigger.source.type === "schedule" &&
+        trigger.source.scheduleId === schedule.id,
+    );
+  }
+
+  /** Suspend only the clock. Keep the grant, calendar watermark and user-selected plan state. */
+  syncCompanionTriggerClock(scheduleId: string, suspended = false): void {
+    const record = this.store.schedule(scheduleId);
+    if (!record || record.schedule.target.kind !== "companion_trigger") return;
+    const { schedule } = record;
+    const active =
+      !suspended &&
+      schedule.deletedAt === null &&
+      schedule.enabled &&
+      schedule.executionAuthorized &&
+      record.executionGrantId &&
+      this.companionTargetActive(schedule);
+    if (Boolean(active) === (schedule.nextAt !== null)) return;
+    const now = this.now();
+    const nextAt = active
+      ? nextOccurrence(schedule.cadence, schedule.timeZone, Math.max(now, record.processedThroughAt ?? now))
+      : null;
+    this.store.write(() => {
+      this.store.saveSchedule({ ...record, schedule: { ...schedule, nextAt } });
+      this.store.afterCommit(() => this.wake());
+    });
   }
 
   removeCompanionTriggerSchedule(scheduleId: string): void {
@@ -346,7 +387,9 @@ export class Scheduler implements TurnScheduling {
     this.store.write(() => {
       const now = this.now();
       for (const record of this.store.liveRuns()) {
-        if (record.run.status === "queued" && record.run.trigger === "interactive") {
+        if (record.run.status === "starting" && record.run.companionId && record.run.triggerId && !record.work) {
+          this.finishCompanionDispatch(record, "Interrupted by Host restart");
+        } else if (record.run.status === "queued" && record.run.trigger === "interactive") {
           this.change(record, { status: "held", reason: "Awaiting confirmation after Host restart" });
         } else if (
           record.run.status === "unknown" &&
@@ -595,7 +638,7 @@ export class Scheduler implements TurnScheduling {
       updatedAt: now,
       nextAt: null as number | null,
     };
-    if (enabled && authorized) {
+    if (enabled && authorized && this.companionTargetActive(next)) {
       next.nextAt = nextOccurrence(next.cadence, next.timeZone, Math.max(now, record.processedThroughAt ?? now));
     }
     this.store.saveSchedule({ ...record, schedule: next, executionGrantId });
@@ -843,6 +886,46 @@ export class Scheduler implements TurnScheduling {
     };
   }
 
+  private finishCompanionDispatch(record: RunRecord, failure?: string): void {
+    const { run } = record;
+    if (!run.companionId || !run.triggerId) return;
+    const eventId = companionScheduleEventId(run.triggerId, run.scheduledAt ?? run.createdAt);
+    const result = this.ctx.repo.companionTriggerRunByEvent(run.companionId, run.triggerId, eventId);
+    // WorkRun.turnId references Agent turns only. Keep the Companion audit ID in the dispatch receipt.
+    if (result) {
+      const accepted = result.outcome === "accepted" && result.turnId;
+      this.change(record, {
+        status: accepted ? "completed" : "skipped",
+        ...(result.quietAction ? { companionQuietAction: result.quietAction } : {}),
+        reason: `${result.runId} · ${accepted ? "Companion turn queued" : (result.reason ?? result.outcome)}`,
+        endedAt: this.now(),
+      });
+    } else {
+      this.change(record, {
+        status: "failed",
+        reason: failure ?? "Companion trigger returned no dispatch receipt",
+        endedAt: this.now(),
+      });
+    }
+  }
+
+  private async fireCompanionTrigger(record: RunRecord): Promise<void> {
+    const { run } = record;
+    if (!run.companionId || !run.triggerId || this.closed) return;
+    let failure: string | undefined;
+    try {
+      if (!this.companionTriggerFireHandler) throw new Error("Companion trigger handler unavailable");
+      await this.companionTriggerFireHandler(run.companionId, run.triggerId, run.scheduledAt ?? run.createdAt);
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    }
+    if (this.closed) return;
+    this.store.write(() => {
+      const current = this.store.run(run.id);
+      if (current?.run.status === "starting") this.finishCompanionDispatch(current, failure);
+    });
+  }
+
   private enqueueSchedule(
     schedule: ScheduleRecord,
     at: number | null,
@@ -854,30 +937,20 @@ export class Scheduler implements TurnScheduling {
     const commandId = id ?? newId("scheduled");
     if (target.kind === "companion_trigger") {
       const record = this.newRun(null, authorityId, schedule, at, commandId, now);
-      const fireAt = at ?? now;
-      const runRecord: RunRecord = {
-        ...record,
-        expiresAt: null,
-        run: {
-          ...record.run,
-          status: "completed",
-          admittedAt: now,
-          dispatchAt: now,
-          startedAt: now,
-          endedAt: now,
-          reason: null,
-        },
-      };
-      this.store.saveRun(runRecord);
-      const hook = this.companionTriggerFireHandler;
-      if (hook) {
-        this.store.afterCommit(() => {
-          void Promise.resolve(hook(target.companionId, target.triggerId, fireAt)).catch((err) => {
-            console.error("[scheduler] companion trigger hook failed:", err);
-          });
-        });
+      if (!this.companionTargetActive(schedule.schedule) || !this.canRun(record)) {
+        return this.terminal(record, "skipped", "Companion trigger is disabled or no longer linked to this schedule");
       }
-      return runRecord.run;
+      const eventId = companionScheduleEventId(target.triggerId, at ?? now);
+      if (this.ctx.repo.companionTriggerRunByEvent(target.companionId, target.triggerId, eventId)) {
+        return this.terminal(record, "skipped", "Companion trigger occurrence already dispatched");
+      }
+      const starting = this.change(record, { status: "starting", admittedAt: now, dispatchAt: now, startedAt: now });
+      this.store.afterCommit(() => {
+        void this.fireCompanionTrigger(starting).catch((error) => {
+          console.error("[scheduler] failed to record Companion trigger dispatch:", error);
+        });
+      });
+      return starting.run;
     }
     if (!workspaceId) {
       const record = this.newRun(null, authorityId, schedule, at, commandId, now);

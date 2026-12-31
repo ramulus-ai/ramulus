@@ -22,6 +22,22 @@ export function useTabHidden(): boolean {
   return useContext(TabVisibilityContext);
 }
 
+// Moving a live panel can clear nested scroll offsets without changing
+// its size. Request a fresh pre-paint delivery without reading layout in Stage.
+export const TAB_REPARENT = "ramulus-tab-reparent";
+
+export function reobserveOnTabMove(el: HTMLElement, observer: ResizeObserver, beforeMeasure?: () => void) {
+  const panel = el.closest("[data-tab-panel]");
+  if (!panel) return;
+  const refresh = () => {
+    beforeMeasure?.();
+    observer.unobserve(el);
+    observer.observe(el);
+  };
+  panel.addEventListener(TAB_REPARENT, refresh);
+  return () => panel.removeEventListener(TAB_REPARENT, refresh);
+}
+
 export const FormTierContext = createContext<FormTier | null>(null);
 
 interface TierChannel {

@@ -14,6 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::mux::{encode_mux_frame, MuxFrameType, MAX_MUX_PAYLOAD_BYTES};
 
@@ -23,6 +24,11 @@ pub const DEFAULT_BULK_CHUNK_BYTES: usize = 24 * 1024;
 pub const DEFAULT_FAIRNESS_BURST_LIMIT: usize = 8;
 /// CoDel-style sojourn AQM ceiling for non-keyframe `P2Media` frames before Noise encryption.
 pub const DEFAULT_MAX_MEDIA_SOJOURN_MS: u64 = 150;
+
+// A session can contain many independent streams and control frames.
+// Bound both payload and metadata even when its shared WS writer stalls.
+const MAX_SESSION_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SESSION_QUEUE_FRAMES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PriorityTier {
@@ -35,6 +41,18 @@ pub enum PriorityTier {
 impl PriorityTier {
     /// Classify a Relay HTTP request path into its default response scheduling tier.
     pub fn classify_http_path(path: &str, content_type: Option<&str>, is_streaming: bool) -> Self {
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        // Download names and query parameters are opaque, even for image previews.
+        if path.ends_with("/file-preview") || path.starts_with("/api/attachments/") {
+            return Self::P3Bulk;
+        }
+        let mime = content_type
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
         if path.contains("emergency-stop") || path.contains("emergency_stop") {
             return Self::P0Control;
         }
@@ -42,17 +60,28 @@ impl PriorityTier {
             || path.contains("/control")
             || path.contains("/terminal")
             || path.contains("/events")
-            || content_type.is_some_and(|ct| ct.contains("text/event-stream"))
+            || matches!(mime.as_str(), "text/event-stream" | "application/x-ndjson")
         {
             return Self::P1Interactive;
         }
         if path.contains("/computer/sessions/") && path.contains("/stream")
             || path.contains("/browser/") && path.contains("/stream")
-            || content_type.is_some_and(|ct| ct.contains("application/x-ramulus-media"))
+            || mime == "application/x-ramulus-media"
+            || path.contains("/stream-http")
+            || path.contains("/screenshot")
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("image/")
         {
             return Self::P2Media;
         }
-        if is_streaming || path.contains("/files/") || path.contains("/download") || path.contains("/recordings/") {
+        if is_streaming
+            || mime == "application/octet-stream"
+            || path.ends_with("/file")
+            || path.contains("/files/")
+            || path.contains("/download")
+            || path.contains("/recordings/")
+        {
             return Self::P3Bulk;
         }
         Self::P1Interactive
@@ -79,22 +108,40 @@ pub struct SchedulerStats {
     pub fairness_grants: u64,
     /// Expired non-keyframe `P2Media` chunks dropped by pre-encryption sojourn AQM.
     pub media_aqm_drops: u64,
+    pub peak_pending_frames: usize,
+    pub peak_pending_bytes: usize,
+    /// Terminal for this session. The owner must retire its transport.
+    pub overflowed: bool,
+}
+
+// Keep the read reservation with the plaintext until dequeue or cancellation.
+pub(crate) type BulkPermits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+struct QueuedFrame {
+    frame: ScheduledFrame,
+    _reservation: Option<BulkPermits>,
 }
 
 #[derive(Default)]
 struct TierQueue {
     /// Per-stream FIFO queues so frames within a single stream stay strictly ordered.
-    by_stream: HashMap<u32, VecDeque<ScheduledFrame>>,
+    by_stream: HashMap<u32, VecDeque<QueuedFrame>>,
     /// Round-robin ring of stream IDs that currently have at least one pending frame.
     ring: VecDeque<u32>,
+    frames: usize,
+    bytes: usize,
 }
 
 impl TierQueue {
-    fn push(&mut self, frame: ScheduledFrame) {
+    fn push(&mut self, frame: ScheduledFrame, reservation: Option<BulkPermits>) {
+        self.frames += 1;
+        self.bytes += frame.wire.len();
         let sid = frame.stream_id;
         let q = self.by_stream.entry(sid).or_default();
         let was_empty = q.is_empty();
-        q.push_back(frame);
+        q.push_back(QueuedFrame {
+            frame,
+            _reservation: reservation,
+        });
         if was_empty {
             self.ring.push_back(sid);
         }
@@ -107,7 +154,9 @@ impl TierQueue {
         let mut dropped = 0u64;
         while let Some(sid) = self.ring.pop_front() {
             if let Some(q) = self.by_stream.get_mut(&sid) {
-                while let Some(frame) = q.pop_front() {
+                while let Some(QueuedFrame { frame, .. }) = q.pop_front() {
+                    self.frames -= 1;
+                    self.bytes -= frame.wire.len();
                     if keep(&frame) {
                         if !q.is_empty() {
                             self.ring.push_back(sid);
@@ -133,11 +182,16 @@ impl TierQueue {
     }
 
     fn len_frames(&self) -> usize {
-        self.by_stream.values().map(VecDeque::len).sum()
+        self.frames
     }
 
     fn remove_stream(&mut self, stream_id: u32) -> usize {
-        let removed = self.by_stream.remove(&stream_id).map_or(0, |q| q.len());
+        let Some(queue) = self.by_stream.remove(&stream_id) else {
+            return 0;
+        };
+        let removed = queue.len();
+        self.frames -= removed;
+        self.bytes -= queue.iter().map(|f| f.frame.wire.len()).sum::<usize>();
         self.ring.retain(|&id| id != stream_id);
         removed
     }
@@ -190,7 +244,11 @@ impl RelayPriorityScheduler {
 
     /// Enqueue a pre-encoded 9-byte `RelayMux` wire frame into its priority tier.
     pub fn enqueue_wire(&mut self, stream_id: u32, tier: PriorityTier, wire: Bytes) {
-        self.enqueue_wire_with_aqm(stream_id, tier, wire, 0, false);
+        self.enqueue_wire_with_aqm(stream_id, tier, wire, 0, false, None);
+    }
+
+    pub(crate) fn enqueue_bulk(&mut self, stream_id: u32, wire: Bytes, permit: BulkPermits) {
+        self.enqueue_wire_with_aqm(stream_id, PriorityTier::P3Bulk, wire, 0, false, Some(permit));
     }
 
     fn enqueue_wire_with_aqm(
@@ -200,18 +258,30 @@ impl RelayPriorityScheduler {
         wire: Bytes,
         enqueued_ms: u64,
         droppable: bool,
+        reservation: Option<BulkPermits>,
     ) {
+        let frames = self.pending_frames() + 1;
+        let bytes = self.pending_bytes().saturating_add(wire.len());
+        if self.stats.overflowed || frames > MAX_SESSION_QUEUE_FRAMES || bytes > MAX_SESSION_QUEUE_BYTES {
+            self.stats.overflowed = true;
+            return;
+        }
+        self.stats.peak_pending_frames = self.stats.peak_pending_frames.max(frames);
+        self.stats.peak_pending_bytes = self.stats.peak_pending_bytes.max(bytes);
         self.seq = self.seq.wrapping_add(1);
         let idx = tier as usize;
         self.stats.enqueued_by_tier[idx] += 1;
-        self.tiers[idx].push(ScheduledFrame {
-            stream_id,
-            tier,
-            wire,
-            enqueued_order: self.seq,
-            enqueued_ms,
-            droppable,
-        });
+        self.tiers[idx].push(
+            ScheduledFrame {
+                stream_id,
+                tier,
+                wire,
+                enqueued_order: self.seq,
+                enqueued_ms,
+                droppable,
+            },
+            reservation,
+        );
     }
 
     /// Enqueue a `P2Media` frame with pre-encryption sojourn AQM metadata.
@@ -227,7 +297,8 @@ impl RelayPriorityScheduler {
         let mut count = 0usize;
         for chunk in payload.chunks(MAX_MUX_PAYLOAD_BYTES) {
             let wire = encode_mux_frame(stream_id, MuxFrameType::Data, chunk)?;
-            self.enqueue_wire_with_aqm(stream_id, PriorityTier::P2Media, wire, now_ms, !is_keyframe);
+            self.enqueue_wire_with_aqm(stream_id, PriorityTier::P2Media, wire, now_ms, !is_keyframe, None);
+            anyhow::ensure!(!self.stats.overflowed, "Relay session output queue full");
             count += 1;
         }
         Ok(count)
@@ -245,6 +316,7 @@ impl RelayPriorityScheduler {
         for chunk in payload.chunks(max_slice) {
             let wire = encode_mux_frame(stream_id, MuxFrameType::Data, chunk)?;
             self.enqueue_wire(stream_id, tier, wire);
+            anyhow::ensure!(!self.stats.overflowed, "Relay session output queue full");
             if tier == PriorityTier::P3Bulk {
                 self.stats.bulk_slices_emitted += 1;
             }
@@ -256,6 +328,10 @@ impl RelayPriorityScheduler {
     /// Drop any queued frames for a cancelled/reset stream across all tiers.
     pub fn cancel_stream(&mut self, stream_id: u32) -> usize {
         self.tiers.iter_mut().map(|q| q.remove_stream(stream_id)).sum()
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.tiers.iter().map(|q| q.bytes).sum()
     }
 
     pub fn pending_frames(&self) -> usize {
@@ -270,68 +346,126 @@ impl RelayPriorityScheduler {
         &self.stats
     }
 
-    /// Pop the next pre-encryption frame without AQM age expiration.
+    pub(crate) fn front_cost(&self, tier: PriorityTier) -> Option<usize> {
+        if self.stats.overflowed {
+            return None;
+        }
+        let q = &self.tiers[tier as usize];
+        Some(q.by_stream.get(q.ring.front()?)?.front()?.frame.wire.len())
+    }
+
+    pub(crate) fn has_stream(&self, stream: u32) -> bool {
+        self.tiers.iter().any(|q| q.by_stream.contains_key(&stream))
+    }
+
+    pub(crate) fn pop_tier(&mut self, tier: PriorityTier, now_ms: u64) -> Option<ScheduledFrame> {
+        if self.stats.overflowed {
+            return None;
+        }
+        let idx = tier as usize;
+        let q = &mut self.tiers[idx];
+        let frame = if tier == PriorityTier::P2Media {
+            let max_age = self.max_media_sojourn_ms;
+            let (frame, dropped) = q.pop_round_robin_filtered(|f| {
+                now_ms == 0 || !f.droppable || f.enqueued_ms == 0 || now_ms.saturating_sub(f.enqueued_ms) <= max_age
+            });
+            self.stats.media_aqm_drops += dropped;
+            frame?
+        } else {
+            q.pop_round_robin()?
+        };
+        self.stats.dequeued_by_tier[idx] += 1;
+        Some(frame)
+    }
+
     pub fn next_frame(&mut self) -> Option<ScheduledFrame> {
         self.next_frame_at(0)
     }
 
-    /// Pop the next pre-encryption frame to hand to Noise encryption & WebSocket send,
-    /// applying CoDel-style sojourn AQM to expired droppable `P2Media` delta frames when `now_ms > 0`.
+    /// The standalone scheduler and shared writer both use the same per-tier FIFO.
     pub fn next_frame_at(&mut self, now_ms: u64) -> Option<ScheduledFrame> {
-        // P0 control (credit/reset/emergency-stop) ALWAYS preempts immediately.
-        if let Some(f) = self.tiers[PriorityTier::P0Control as usize].pop_round_robin() {
-            self.stats.dequeued_by_tier[0] += 1;
+        use PriorityTier::*;
+        if let Some(f) = self.pop_tier(P0Control, now_ms) {
             return Some(f);
         }
-
-        let has_p1 = !self.tiers[PriorityTier::P1Interactive as usize].is_empty();
-        let has_p2 = !self.tiers[PriorityTier::P2Media as usize].is_empty();
-        let has_p3 = !self.tiers[PriorityTier::P3Bulk as usize].is_empty();
-
-        // Anti-starvation fairness: after `fairness_burst_limit` consecutive P1/P2 frames,
-        // emit one 16–32 KiB P3 bulk slice so downloads maintain steady progress (<= 10% regression).
-        if has_p3 && (has_p1 || has_p2) && self.high_tier_streak >= self.fairness_burst_limit {
-            self.high_tier_streak = 0;
-            self.stats.fairness_grants += 1;
-            if let Some(f) = self.tiers[PriorityTier::P3Bulk as usize].pop_round_robin() {
-                self.stats.dequeued_by_tier[3] += 1;
+        let high = self.front_cost(P1Interactive).is_some() || self.front_cost(P2Media).is_some();
+        if high && self.high_tier_streak >= self.fairness_burst_limit {
+            if let Some(f) = self.pop_tier(P3Bulk, now_ms) {
+                self.high_tier_streak = 0;
+                self.stats.fairness_grants += 1;
                 return Some(f);
             }
         }
-
-        if let Some(f) = self.tiers[PriorityTier::P1Interactive as usize].pop_round_robin() {
-            self.high_tier_streak = self.high_tier_streak.saturating_add(1);
-            self.stats.dequeued_by_tier[1] += 1;
-            return Some(f);
-        }
-
-        let max_age = self.max_media_sojourn_ms;
-        let (p2_frame, aqm_dropped) = self.tiers[PriorityTier::P2Media as usize].pop_round_robin_filtered(|f| {
-            if now_ms == 0 || !f.droppable || f.enqueued_ms == 0 {
-                return true;
+        for tier in [P1Interactive, P2Media] {
+            if let Some(f) = self.pop_tier(tier, now_ms) {
+                self.high_tier_streak = self.high_tier_streak.saturating_add(1);
+                return Some(f);
             }
-            now_ms.saturating_sub(f.enqueued_ms) <= max_age
-        });
-        self.stats.media_aqm_drops += aqm_dropped;
-        if let Some(f) = p2_frame {
-            self.high_tier_streak = self.high_tier_streak.saturating_add(1);
-            self.stats.dequeued_by_tier[2] += 1;
-            return Some(f);
         }
-
-        if let Some(f) = self.tiers[PriorityTier::P3Bulk as usize].pop_round_robin() {
-            self.high_tier_streak = 0;
-            self.stats.dequeued_by_tier[3] += 1;
-            return Some(f);
-        }
-
-        None
+        let frame = self.pop_tier(P3Bulk, now_ms)?;
+        self.high_tier_streak = 0;
+        Some(frame)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_paths_cannot_inherit_priorities_from_user_content() {
+        use PriorityTier::*;
+        for (path, mime, expected) in [
+            (
+                "/api/workspaces/w/file-preview?path=/terminal/emergency-stop",
+                "image/jpeg",
+                P3Bulk,
+            ),
+            ("/api/attachments/emergency_stop", "text/event-stream", P3Bulk),
+            ("/api/events?cursor=/file-preview", "", P1Interactive),
+            ("/api/blob", "APPLICATION/octet-stream; name=file", P3Bulk),
+            ("/api/computer/sessions/c/stream", "video/mp4", P2Media),
+        ] {
+            assert_eq!(PriorityTier::classify_http_path(path, Some(mime), false), expected);
+        }
+    }
+
+    #[test]
+    fn session_budget_reclaims_drops_and_cancellation_before_failing_closed() {
+        let mut s = RelayPriorityScheduler::default();
+        s.enqueue_media_data(4, &[0; 128], 1, false).unwrap();
+        s.enqueue_data(7, PriorityTier::P3Bulk, &[1; 48000]).unwrap();
+        assert_eq!(s.pending_bytes(), 128 + 9 + 48000 + 18);
+        assert_eq!(s.cancel_stream(7), 2);
+        assert_eq!(s.pending_bytes(), 137);
+        assert!(s.next_frame_at(1000).is_none());
+        assert_eq!((s.pending_bytes(), s.pending_frames()), (0, 0));
+
+        let block = Bytes::from(vec![0; 32768]);
+        for i in 0..MAX_SESSION_QUEUE_BYTES / block.len() {
+            s.enqueue_wire(i as u32, PriorityTier::P3Bulk, block.clone());
+        }
+        assert_eq!(s.pending_bytes(), MAX_SESSION_QUEUE_BYTES);
+        assert!(!s.stats().overflowed);
+        assert!(s.enqueue_data(8, PriorityTier::P1Interactive, &[0]).is_err());
+        assert!(s.stats().overflowed);
+        assert_eq!(s.stats().peak_pending_bytes, MAX_SESSION_QUEUE_BYTES);
+        assert!(s.next_frame().is_none());
+        assert_eq!(s.cancel_stream(0), 1);
+        assert!(s.next_frame().is_none());
+    }
+
+    #[test]
+    fn many_small_control_frames_cannot_grow_the_metadata_queue() {
+        let mut s = RelayPriorityScheduler::default();
+        for i in 0..=MAX_SESSION_QUEUE_FRAMES {
+            s.enqueue_wire(i as u32, PriorityTier::P0Control, Bytes::from_static(&[0; 9]));
+        }
+        assert!(s.stats().overflowed);
+        assert_eq!(s.pending_frames(), MAX_SESSION_QUEUE_FRAMES);
+        assert_eq!(s.stats().peak_pending_frames, MAX_SESSION_QUEUE_FRAMES);
+        assert_eq!(s.pending_bytes(), MAX_SESSION_QUEUE_FRAMES * 9);
+    }
 
     /// Deterministic wire-time simulation under an 8 Mbps link with 4 MiB bulk download,
     /// 60 FPS media, and interactive click/control bursts, verifying T17 SLA

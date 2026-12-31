@@ -273,33 +273,21 @@ function RequestForm({
         ) : pending ? (
           <div className="lib-author-controls" role="status">
             <span>
-              {t(
-                send.authorityChanged
-                  ? "err.hostResourceMissing"
-                  : pending.sending
-                    ? "plans.waitingReceipt"
-                    : pending.checkingReceipt
-                      ? "composer.checkingSend"
-                      : send.unrecorded
-                        ? "host.receiptNotFound"
-                        : "host.operation.unknown",
-              )}
+              {!send.authorityChanged && !pending.checkingReceipt && send.error?.unknown
+                ? send.error.message
+                : t(
+                    send.authorityChanged
+                      ? "err.hostResourceMissing"
+                      : pending.sending
+                        ? "plans.waitingReceipt"
+                        : pending.checkingReceipt
+                          ? "composer.checkingSend"
+                          : "host.operation.unknown",
+                  )}
             </span>
             {!busy && !send.authorityChanged ? (
               <button type="button" className="btn sm" disabled={!send.live} onClick={() => void send.submit()}>
                 {t("queue.checkReceipt")}
-              </button>
-            ) : null}
-            {!send.authorityChanged && send.unrecorded && !pending.outcomeUnknown && !busy ? (
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => {
-                  send.discard();
-                  input.current?.focus();
-                }}
-              >
-                {t("common.edit")}
               </button>
             ) : null}
           </div>

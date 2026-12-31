@@ -68,6 +68,7 @@ import { FileChipHoverPeek } from "./workbench/FileChipPeek.tsx";
 import { renderInlineTokenSvgHtml } from "./workbench/inline-token-icons.tsx";
 import { CodeBlock } from "./workbench/rich/CodeBlock.tsx";
 import { useImageLightbox } from "./workbench/rich/ImageLightbox.tsx";
+import type { OpenDiffHandler } from "./workbench/rich/InlineGenui.tsx";
 import { ImageGallery, InlineImage, type InlineImageSource } from "./workbench/rich/InlineImage.tsx";
 import { ProtocolEnvelopeBlock } from "./workbench/rich/ProtocolEnvelopeBlock.tsx";
 
@@ -134,7 +135,15 @@ const inlineMathExt = createInlineMathExtension((tex) => {
   return `${INLINE_MATH_START}${activeInlineMathCollection.passId}:${idx}${INLINE_MATH_END}`;
 });
 
-const marked = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt);
+// The sanitizer strips all form controls. Retain GFM task state as inert text
+// for streamed and completed replies, including the clipboard representation.
+const marked = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt, {
+  renderer: {
+    checkbox({ checked }) {
+      return `<span class="md-task-mark">[${checked ? "x" : " "}]</span> `;
+    },
+  },
+});
 const genuiMarkdown = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt, {
   extensions: [genuiTokenizer],
 });
@@ -1746,6 +1755,9 @@ export function enhanceRenderedHtml(
           `data-file-path="${escapeHtmlAttr(target.path)}"`,
           `data-tip-file="${escapeHtmlAttr(target.path)}"`,
         ];
+        // Send encoded references through the same href handler as Markdown
+        // links. The loose path callback would reinterpret decoded delimiters.
+        if (decoded.includes("%")) attrs.push(`data-file-href="${escapeHtmlAttr(decoded)}"`);
         const location = fileTipLocation(target);
         if (location) attrs.push(`data-tip-location="${escapeHtmlAttr(location)}"`);
         if (target.crossWorkspace) {
@@ -2479,7 +2491,7 @@ interface BlockOptions {
   knownFiles: ReadonlySet<string> | null | undefined;
   allowFileLinks: boolean;
   onOpenFile: ((path: string, line?: number, opts?: FileOpenTargetOptions) => void) | undefined;
-  onOpenDiff: ((path: string) => void) | undefined;
+  onOpenDiff: OpenDiffHandler | undefined;
   onFillComposer: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer: ((text: string) => void) | undefined;
   onRamulusLink: ((href: string) => void) | undefined;
@@ -2895,7 +2907,102 @@ const MarkdownBlock = memo(
     prev.enter === next.enter,
 );
 
+// Turn destinations into inert labels before parsing the HTML, including local file links.
+const sharedMarkdown = createRamulusMarked({
+  gfm: true,
+  async: false,
+  renderer: {
+    html: ({ raw }) => escapeHtmlAttr(raw),
+    image: ({ text }) => escapeHtmlAttr(text),
+    link({ tokens }) {
+      return this.parser.parseInline(tokens);
+    },
+    checkbox: ({ checked }) => (checked ? "[x] " : "[ ] "),
+  },
+});
+
+function sanitizeInertHtml(value: string) {
+  return DOMPurify.sanitize(value, {
+    ALLOWED_TAGS: [
+      "p",
+      "pre",
+      "code",
+      "b",
+      "strong",
+      "em",
+      "i",
+      "del",
+      "ul",
+      "ol",
+      "li",
+      "blockquote",
+      "table",
+      "thead",
+      "tbody",
+      "tr",
+      "td",
+      "th",
+      "hr",
+      "br",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+    ],
+    ALLOWED_ATTR: [],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
+}
+function inertTableCell(value: string) {
+  return sanitizeInertHtml(sharedMarkdown.parseInline(value, { async: false }));
+}
+
+// Shared conversations get the same block layout, streaming, tables and code cards,
+// with no private workspace resolution, network media or executable previews.
+function InertMarkdownBody({ text, cls = "", streaming, onCopy }: MarkdownProps) {
+  const tokens = sharedMarkdown.lexer(streaming ? stabilizeStreamingMarkdown(text) : text);
+  let offset = 0;
+  return (
+    <div className={`md ${cls}`} dir="auto">
+      {tokens.map((token, i) => {
+        const key = offset;
+        offset += token.raw.length;
+        if (token.type === "space" || token.type === "def") return null;
+        const tail = !!streaming && i === tokens.length - 1;
+        if (token.type === "code") {
+          const code = token as Tokens.Code;
+          return (
+            <StableMdBlock key={key} enter={false}>
+              <CodeBlock code={code.text} lang={code.lang ?? ""} streaming={tail} onCopy={onCopy} />
+            </StableMdBlock>
+          );
+        }
+        if (token.type === "table")
+          return (
+            <StableMdBlock key={key} enter={false}>
+              <RichTable token={token as Tokens.Table} renderCellHtml={inertTableCell} onCopy={onCopy} />
+            </StableMdBlock>
+          );
+        const html = sanitizeInertHtml(sharedMarkdown.parser(Object.assign([token], { links: tokens.links })));
+        return (
+          <div
+            key={key}
+            className={tail ? "md-block md-tail" : "md-block"}
+            // biome-ignore lint/security/noDangerouslySetInnerHtml: restricted to inert formatting by DOMPurify
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 interface MarkdownProps {
+  /** Render formatting only. Never resolve files, links, embeds or interactive directives. */
+  inert?: boolean;
   /** Message-local media for static replies. Keep unmatched items in a final gallery. */
   media?: MarkdownMedia | undefined;
   text: string;
@@ -2922,7 +3029,7 @@ interface MarkdownProps {
   onLink?: ((href: string) => void) | undefined;
   onRamulusLink?: ((href: string) => void) | undefined;
   onOpenFile?: ((path: string, line?: number, opts?: FileOpenTargetOptions) => void) | undefined;
-  onOpenDiff?: ((path: string) => void) | undefined;
+  onOpenDiff?: OpenDiffHandler | undefined;
   onFillComposer?: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer?: ((text: string) => void) | undefined;
   onCopy?: ((text: string) => void) | undefined;
@@ -2936,7 +3043,7 @@ export const Markdown = memo(function Markdown(props: MarkdownProps) {
   const everStreamedRef = useRef(Boolean(props.streaming));
   if (props.streaming) everStreamedRef.current = true;
   if (everStreamedRef.current) return <StreamingMarkdownShell {...props} />;
-  return <MarkdownBody {...props} />;
+  return props.inert ? <InertMarkdownBody {...props} /> : <MarkdownBody {...props} />;
 });
 
 function StreamingMarkdownShell(props: MarkdownProps) {
@@ -2945,6 +3052,7 @@ function StreamingMarkdownShell(props: MarkdownProps) {
   // Treat the short post-stream smooth-reveal drain as still streaming so fences/Mermaid/HTML/Math/Images
   // never flash broken half-typed markup or churn iframes/fetches while draining.
   const effectiveStreaming = streaming || smoothed !== props.text;
+  if (props.inert) return <InertMarkdownBody {...props} text={smoothed} streaming={effectiveStreaming} />;
   return <MarkdownBody {...props} text={smoothed} streaming={effectiveStreaming} instant={instant} />;
 }
 
@@ -2981,35 +3089,24 @@ const MarkdownBody = memo(function MarkdownBody({
   );
   const prefix = useRef<MarkdownPrefix>({ source: "", blocks: [] });
   const blockScan = useRef<StreamingBlockState | null>(null);
-  const envelopeScanRef = useRef<{ source: string; hadEnvelope: boolean } | null>(null);
+  const withoutEnvelopes = useRef<string | null>(null);
 
   const envelopeSplit = useMemo(() => {
-    const raw = smoothed;
-    if (!raw || (!raw.includes("<") && !raw.includes("ramulus:human:"))) {
-      envelopeScanRef.current = { source: raw, hadEnvelope: false };
+    // Both XML and human-note closing delimiters end in ">". Only skip
+    // appends that cannot complete one. A closer can match an arbitrarily
+    // distant opener, so keep the entire prefix including its fence context.
+    const prev = withoutEnvelopes.current;
+    if (effectiveStreaming && prev !== null && smoothed.startsWith(prev) && !smoothed.includes(">", prev.length)) {
+      withoutEnvelopes.current = smoothed;
       return null;
     }
-    const prev = envelopeScanRef.current;
-    // Incremental O(1) check during streaming appends: if the prior prefix had zero protocol envelopes,
-    // only check the newly appended tail (+ 64-char overlap covering all opener tags) before scanning full text.
-    if (prev && !prev.hadEnvelope && raw.length >= prev.source.length && raw.startsWith(prev.source)) {
-      if (raw.length === prev.source.length) return null;
-      const tail = raw.slice(Math.max(0, prev.source.length - 64));
-      if (!tail.includes("<") && !tail.includes("ramulus:human:")) {
-        prev.source = raw;
-        return null;
-      }
-      const tailSegs = extractProtocolEnvelopes(tail);
-      if (!tailSegs.some((s) => s.kind === "envelope")) {
-        prev.source = raw;
-        return null;
-      }
-    }
-    const segs = extractProtocolEnvelopes(raw);
+    // Always run the authoritative scanner on completion, even when the last
+    // streaming frame already contained the entire message.
+    const segs = extractProtocolEnvelopes(smoothed);
     const hasEnvelope = segs.some((s) => s.kind === "envelope");
-    envelopeScanRef.current = { source: raw, hadEnvelope: hasEnvelope };
+    withoutEnvelopes.current = effectiveStreaming && !hasEnvelope ? smoothed : null;
     return hasEnvelope ? segs : null;
-  }, [smoothed]);
+  }, [effectiveStreaming, smoothed]);
 
   const { blocks, links, linksKey, settled, tailFenceSyntheticallyClosed } = useMemo(() => {
     const startedAt = workbenchPerfStart();

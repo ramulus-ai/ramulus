@@ -1,12 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   changeLibraryTarget,
+  InstructionComposition,
   LibraryBatchChange,
   type LibraryEntry,
   LibraryExecutor,
   LibraryInstructionSet,
   LibraryResource,
   LibrarySettings,
+  librarySkillCalls,
 } from "@ramulus/core";
 import { z } from "zod";
 import { flagBool, readJsonInput, readPayloadText } from "../framework/args.ts";
@@ -15,6 +17,7 @@ import { assertReceiptAccepted, CliError } from "../framework/envelope.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
 import { cliText as t } from "../i18n.ts";
 import { registerLibraryOperations } from "./library-operations.ts";
+import { reviewSelection, reviewTarget, revisionFlag } from "./library-review.ts";
 import {
   checked,
   checkVersion,
@@ -27,6 +30,16 @@ import {
   values,
 } from "./manage.ts";
 
+function invalidInput(action: string): never {
+  const command = `ramulus schema library ${action} --json`;
+  throw new CliError({
+    exitCode: 2,
+    code: "invalid_argument",
+    message: t("Invalid Library input. Check the command schema.", "资源库输入格式有误，请查阅命令结构。"),
+    hint: command,
+    nextAction: { command },
+  });
+}
 const one = (args: string[]) => (args.length === 1 && args[0] ? args[0] : invalid("entryId"));
 const revision = (s: string | undefined) => checked(z.coerce.number().int().positive(), s);
 const entryInput = z.strictObject({ entryId: z.string().min(1), revision: z.number().int().positive() });
@@ -62,6 +75,7 @@ function references(resource: LibraryResource) {
     for (const name of profile.optionalLibrarySkills ?? []) refs.add(`skill:${name}`);
     for (const name of profile.optionalLibraryMcp ?? []) refs.add(`mcp:${name}`);
   }
+  if (resource.kind === "skill") for (const call of resource.calls ?? []) refs.add(`skill:${call.name}`);
   if (resource.kind === "profile") fromProfile(resource);
   if (resource.kind === "suite") {
     for (const p of resource.profiles) fromProfile(p);
@@ -88,6 +102,13 @@ const admin = { ...op, ...write };
 export function registerLibraryManagement(registry: CommandRegistry) {
   registerLibraryOperations(registry);
   const add = management(registry, "library");
+  add(
+    "storage",
+    t("Inspect Skill archive counts and sizes against current history", "查看 Skill 快照数量、大小及当前历史引用"),
+    [],
+    async ({ client }) => ({ data: await requireHostMethod(client, "librarySkillStorage")() }),
+    { ...op, usage: "ramulus library storage --json" },
+  );
   add("show", t("Inspect one resource by ID", "查看指定资源"), [], async ({ client, args, env }) => {
     const id = one(args);
     const e = (await client.snapshot()).library.find((e) => e.id === id) ?? missing("entry");
@@ -111,11 +132,18 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       const byName = new Map(snapshot.library.map((e) => [`${e.resource.kind}:${e.resource.name}`, e]));
       const key = `${entry.resource.kind}:${entry.resource.name}`;
       const dependencies = Array.from(references(entry.resource), (ref) => {
-        const found = byName.get(ref);
+        const found =
+          entry.resource.kind === "skill"
+            ? librarySkillCalls(entry, snapshot.library).find((c) => `skill:${c.name}` === ref)?.target
+            : byName.get(ref);
         return { ref, entryId: found?.id ?? null, revision: found?.revision ?? null };
       });
       const referencedBy = snapshot.library
-        .filter((e) => references(e.resource).has(key))
+        .filter((e) =>
+          e.resource.kind === "skill"
+            ? librarySkillCalls(e, snapshot.library).some((c) => c.target?.id === entry.id)
+            : references(e.resource).has(key),
+        )
         .map((e) => ({ entryId: e.id, kind: e.resource.kind, name: e.resource.name, revision: e.revision }));
       return { data: { entryId: id, revision: entry.revision, dependencies, referencedBy, targets: entry.targets } };
     },
@@ -159,11 +187,14 @@ export function registerLibraryManagement(registry: CommandRegistry) {
     t("List resource versions", "查看历史版本"),
     [],
     async ({ client, args }) => ({
-      data: (await requireHostMethod(client, "libraryRevisions")(one(args))).map(({ revision, resource }) => ({
-        revision,
-        kind: resource.kind,
-        name: resource.name,
-      })),
+      data: (await requireHostMethod(client, "libraryRevisions")(one(args))).map(
+        ({ revision, resource, skillFiles }) => ({
+          revision,
+          ...(skillFiles ? { skillFiles } : {}),
+          kind: resource.kind,
+          name: resource.name,
+        }),
+      ),
     }),
     op,
   );
@@ -177,6 +208,7 @@ export function registerLibraryManagement(registry: CommandRegistry) {
           e = (await client.snapshot()).library.find((e) => e.id === id) ?? missing("entry");
         checkVersion(e.revision, value("if-revision"));
         let resource: LibraryResource;
+        let restoreRevision: number | undefined;
         if (action === "update") {
           if (value("revision")) invalid("revision");
           const patch = checked(z.record(z.string(), z.unknown()), readJsonInput(parsed));
@@ -190,11 +222,17 @@ export function registerLibraryManagement(registry: CommandRegistry) {
         } else {
           if (value("input")) invalid("input");
           const rev = revision(value("revision"));
-          resource =
-            (await requireHostMethod(client, "libraryRevisions")(id)).find((r) => r.revision === rev)?.resource ??
+          const historical =
+            (await requireHostMethod(client, "libraryRevisions")(id)).find((r) => r.revision === rev) ??
             missing("revision");
+          resource = historical.resource;
+          if (action === "restore" && resource.kind === "skill" && rev !== e.revision) {
+            if (!historical.skillFiles?.available) invalid("revision");
+            restoreRevision = rev;
+          }
         }
         const fields = delta(e.resource, resource);
+        if (restoreRevision) fields.push("skillFiles");
         const data = {
           ...view(e),
           fields,
@@ -205,7 +243,11 @@ export function registerLibraryManagement(registry: CommandRegistry) {
         if (dry || !fields.length) return { data };
         if (!value("if-revision")) invalid("if-revision");
         const receipt = assertReceiptAccepted(
-          await client.command("library.update", { entryId: id, revision: e.revision, resource }, commandId),
+          await client.command(
+            "library.update",
+            { entryId: id, revision: e.revision, resource, ...(restoreRevision ? { restoreRevision } : {}) },
+            commandId,
+          ),
           `library ${action}`,
         );
         return { data: { entryId: id, previousRevision: e.revision, fields, result: "committed" }, receipt };
@@ -221,34 +263,61 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       const id = one(args),
         workspaceId = value("workspace") ?? null;
       if (!!workspaceId === flagBool(parsed, "global")) invalid("workspace | global");
-      const items = checked(changes, readJsonInput(parsed));
+      const result = changes.safeParse(readJsonInput(parsed));
+      if (!result.success) invalidInput("assign");
+      const items = result.data;
       if (new Set(items.map((i) => i.executor)).size !== items.length) invalid("duplicate executor");
-      const e = (await client.snapshot()).library.find((e) => e.id === id) ?? missing("entry");
-      if (e.resource.kind === "hook" || e.resource.kind === "suite") invalid("kind");
-      checkVersion(e.revision, value("if-revision"));
-      const targets = items.reduce(
-        (current, item) =>
-          changeLibraryTarget(current, { executor: item.executor, workspaceId }, item.enabled, item.inherit),
-        e.targets,
-      );
-      const data = { entryId: id, revision: e.revision, workspaceId, changes: items, targets };
-      if (dry) return { data };
-      if (!value("if-revision")) invalid("if-revision");
+      if (workspaceId === null && items.some((i) => i.inherit)) invalid("workspace | inherit");
+      const expected = revisionFlag(parsed);
+      if (!dry && !expected) invalid("if-revision");
+      const snap = await client.snapshot();
+      const e = snap.library.find((e) => e.id === id);
+      const replay = await reviewSelection(client, [{ entry: e, revision: expected }], dry ? undefined : commandId);
+      if (e?.resource.kind === "hook" || e?.resource.kind === "suite") invalid("kind");
+      const revision = expected ?? e?.revision ?? missing("entry");
+      const data = { entryId: id, revision, workspaceId, changes: items };
+      const preview =
+        e && !replay
+          ? {
+              targets: items.reduce(
+                (current, item) =>
+                  changeLibraryTarget(current, { executor: item.executor, workspaceId }, item.enabled, item.inherit),
+                e.targets,
+              ),
+              effects: items.map((item) =>
+                reviewTarget(e, { executor: item.executor, workspaceId }, item.enabled, item.inherit, snap.executors),
+              ),
+            }
+          : { replay: true };
+      if (dry) return { data: { ...data, ...preview } };
       return {
-        data,
+        data: { ...data, ...preview },
         receipt: assertReceiptAccepted(
-          await client.command(
-            "library.assign",
-            { entryId: id, workspaceId, changes: items, revision: e.revision },
-            commandId,
-          ),
+          await client.command("library.assign", { entryId: id, workspaceId, changes: items, revision }, commandId),
           "library assign",
         ),
       };
     },
-    { ...write, inputSchema: changes },
+    {
+      ...write,
+      inputSchema: changes,
+      usage:
+        "ramulus library assign <entryId> (--workspace <wsId> | --global) --input <json> (--dry-run | --if-revision <n>)",
+      examples: [
+        `ramulus library assign <entryId> --workspace <wsId> --input '[{"executor":"codex","enabled":true},{"executor":"claude","enabled":false}]' --dry-run --json`,
+        "ramulus schema library assign --json",
+      ],
+    },
   );
   for (const action of ["target-batch", "edit-batch", "remove-batch"] as const) {
+    const example = {
+      entries: [{ entryId: "lib-demo", revision: 3 }],
+      ...(action === "target-batch"
+        ? { workspaceId: "w-demo", executor: "codex", enabled: true }
+        : action === "edit-batch"
+          ? { change: { kind: "disabled", value: true } }
+          : {}),
+    };
     const schema =
       action === "target-batch"
         ? z
@@ -271,15 +340,27 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       [...values("input"), ...switches("dry-run")],
       async ({ client, parsed, dry, commandId }) => {
         const parsedBatch = schema.safeParse(readJsonInput(parsed));
-        if (!parsedBatch.success) invalid("input");
+        if (!parsedBatch.success) invalidInput(action);
         const data = parsedBatch.data,
           entries = data.entries;
         if (new Set(entries.map((e) => e.entryId)).size !== entries.length) invalid("duplicate entry");
-        const byId = new Map((await client.snapshot()).library.map((e) => [e.id, e]));
-        for (const e of entries) {
-          const entry = byId.get(e.entryId) ?? missing("entry");
-          checkVersion(entry.revision, String(e.revision));
-          if (entry.resource.kind === "hook" && ("executor" in data || "change" in data)) invalid("hook");
+        if (data.mode === "target" && data.inherit && data.workspaceId === null) invalid("workspace | inherit");
+        const snap = await client.snapshot();
+        const byId = new Map(snap.library.map((e) => [e.id, e]));
+        const selection = entries.map((item) => ({ entry: byId.get(item.entryId), revision: item.revision }));
+        const replay = await reviewSelection(client, selection, dry ? undefined : commandId);
+        if (data.mode !== "remove" && selection.some(({ entry }) => entry?.resource.kind === "hook")) invalid("hook");
+        if (data.mode === "target" && !replay) {
+          const effects = selection.map(({ entry }) =>
+            reviewTarget(
+              entry ?? missing("entry"),
+              { workspaceId: data.workspaceId, executor: data.executor },
+              data.enabled,
+              data.inherit,
+              snap.executors,
+            ),
+          );
+          if (dry) return { data: { ...data, effects, changedCount: effects.filter((e) => e.changed).length } };
         }
         if (dry) return { data };
         const receipt =
@@ -301,7 +382,16 @@ export function registerLibraryManagement(registry: CommandRegistry) {
               : await client.command("library.removeBatch", { entries }, commandId);
         return { data: receipt.result, receipt: assertReceiptAccepted(receipt, `library ${action}`) };
       },
-      { ...write, operatorOnly: action === "edit-batch", inputSchema: schema.in },
+      {
+        ...write,
+        operatorOnly: action === "edit-batch",
+        inputSchema: schema.in,
+        usage: `ramulus library ${action} --input <json> [--dry-run] [--command-id <id>]`,
+        examples: [
+          `ramulus library ${action} --input '${JSON.stringify(example)}' --dry-run --json`,
+          `ramulus schema library ${action} --json`,
+        ],
+      },
     );
   }
   for (const action of ["list", "save", "remove"]) {
@@ -324,7 +414,11 @@ export function registerLibraryManagement(registry: CommandRegistry) {
             id === "default")
         )
           invalid("setId");
-        if (edit) sets.push(edit);
+        if (edit) {
+          const index = settings.instructionSets.findIndex((s) => s.id === id);
+          const current = settings.instructionSets[index];
+          sets.splice(index < 0 ? sets.length : index, 0, { ...current, ...edit });
+        }
         const next = checked(LibrarySettings, { ...settings, instructionSets: sets });
         const data = { version, id, sets };
         if (dry) return { data };
@@ -349,6 +443,60 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       { ...op, mutating: action !== "list" },
     );
   }
+  add(
+    "command scan",
+    t("Preview existing native commands", "预览已有原生命令"),
+    values("workspace"),
+    async ({ client, value, readWorkspace }) => ({
+      data: await requireHostMethod(
+        client,
+        "libraryCommandDiscovery",
+      )(value("workspace") ? await readWorkspace(value("workspace") ?? "") : null),
+    }),
+    op,
+  );
+  add(
+    "command import",
+    t("Import a reviewed command as a paused copy", "将已核对的命令导入为暂停的副本"),
+    values("workspace", "name", "if-version"),
+    async ({ client, value, readWorkspace, commandId }) => {
+      const workspaceId = value("workspace") ? await readWorkspace(value("workspace") ?? "") : null;
+      const version = value("if-version") ?? invalid("if-version");
+      const name = value("name");
+      const receipt = assertReceiptAccepted(
+        await client.command("library.importCommand", { workspaceId, version, ...(name ? { name } : {}) }, commandId),
+        "library command import",
+      );
+      return { data: receipt.result, receipt };
+    },
+    admin,
+  );
+  add(
+    "instruction-set compose",
+    t("Preview or apply ordered agent-specific instruction sets", "预览或应用按 Agent 组合的指令集"),
+    [...values("input"), ...previewFlags],
+    async ({ client, value, parsed, dry, commandId }) => {
+      const composition = checked(InstructionComposition, readJsonInput(parsed));
+      const setId = (await client.snapshot()).librarySettings?.activeInstructionSetId ?? missing("librarySettings");
+      if (!(await requireHostMethod(client, "libraryNativeStatus")()).supportsInstructionComposition)
+        missing("instructionComposition");
+      const data = await requireHostMethod(client, "libraryInstructionSetPreview")(setId, undefined, composition);
+      if (dry) return { data };
+      checkVersion(data.version, value("if-version") ?? invalid("if-version"));
+      return {
+        data: { setId, composition },
+        receipt: assertReceiptAccepted(
+          await client.command(
+            "library.switchInstructionSet",
+            { setId, composition, version: data.version },
+            commandId,
+          ),
+          "library instruction-set compose",
+        ),
+      };
+    },
+    { ...admin, inputSchema: InstructionComposition },
+  );
   add(
     "instruction-set preview",
     t("Preview instruction set impact", "预览指令集影响"),
@@ -407,6 +555,13 @@ export function registerLibraryManagement(registry: CommandRegistry) {
       };
     },
     admin,
+  );
+  add(
+    "sync diff",
+    t("Compare text files for a current project Skill conflict", "对比当前项目技能冲突中的文本文件"),
+    [],
+    async ({ client, args }) => ({ data: await requireHostMethod(client, "libraryProjectSkillComparison")(one(args)) }),
+    op,
   );
   add(
     "sync resolve",
@@ -497,10 +652,33 @@ export function registerLibraryManagement(registry: CommandRegistry) {
     { ...admin, usage: "ramulus library skill delete-file <entryId> --path <relative> (--dry-run | --hash <hash>)" },
   );
   add(
+    "skill export-revision",
+    t("Export a verified Skill directory under an existing folder", "将已核验的完整技能版本导出到已有目录下"),
+    values("revision", "out"),
+    async ({ client, args, value }) => ({
+      data: await requireHostMethod(client, "librarySkillRevisionExport")(
+        one(args),
+        revision(value("revision")),
+        value("out") ?? invalid("out"),
+      ),
+    }),
+    admin,
+  );
+  add(
     "skill update",
     t("Update a Skill without replacing local edits", "更新技能并保留本地修改"),
-    [],
-    async ({ client, args }) => ({ data: await requireHostMethod(client, "librarySkillsUpdate")(one(args)) }),
+    [...values("review", "if-revision"), ...switches("dry-run")],
+    async ({ client, args, value, dry }) => {
+      const reviewed = value("review"),
+        expected = value("if-revision");
+      return {
+        data: await requireHostMethod(client, "librarySkillsUpdate")(one(args), {
+          ...(dry ? { preview: true } : {}),
+          ...(reviewed ? { reviewVersion: reviewed } : {}),
+          ...(expected ? { expectedRevision: revision(expected) } : {}),
+        }),
+      };
+    },
     admin,
   );
   add(

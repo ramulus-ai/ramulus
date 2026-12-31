@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { renderMemoryFrontmatter } from "@ramulus/companion";
+import {
+  memoryArchiveEntries,
+  memoryArchiveEntryTarget,
+  normalizeMemoryFilePath,
+  renderMemoryFrontmatter,
+} from "@ramulus/companion";
 import { Command, CompanionRoutes, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHost } from "../../host.ts";
@@ -288,6 +293,95 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(memory.readFile(companionId, "memory/local.md").body).toBe("Draft");
   });
 
+  it("forgets one versioned archive entry, rejects stale or ambiguous targets and restores the exact month", async () => {
+    const { host, cmd } = await setup({ now: () => Date.UTC(2026, 11, 4) });
+    const { companionId, workspacePath } = host.repo.primaryCompanion()!;
+    const path = "memory/.archive/2026-12.md";
+    const read = () => readFileSync(join(workspacePath, path), "utf8");
+    const target = (index: number) => {
+      const result = host.companion.sync.inspectFiles(workspacePath, path);
+      if (result.kind !== "file") throw new Error("Expected archive file");
+      return memoryArchiveEntryTarget(path, index, result.file.version);
+    };
+    const forget = (relPath: string) => cmd("companion.memory.delete", { companionId, relPath });
+    for (const [topic, content] of [
+      ["style", "Be concise"],
+      ["meeting", "Friday\nBudget review"],
+    ] as const) {
+      await cmd("companion.memory.write", { companionId, topic, title: "Notes", content });
+      await cmd("companion.memory.archive", { companionId, relPath: `memory/${topic}.md` });
+    }
+    const original = read();
+    expect(memoryArchiveEntries(original)).toHaveLength(2);
+    const first = target(0);
+    expect(normalizeMemoryFilePath(first)).toBeNull(); // Older Hosts fail closed.
+    expect((await forget(target(2))).status).toBe("rejected");
+    const deleted = await forget(first);
+    expect(deleted.status).toBe("accepted");
+    expect(host.repo.companionMemoryRun(deleted.result!.runId!)?.restoreScope).toBe("archive_entry");
+    const survivor = read();
+    expect(survivor).not.toContain("Be concise");
+    expect(survivor).toContain("Friday\nBudget review");
+    expect((await forget(first)).status).toBe("rejected");
+    expect(read()).toBe(survivor);
+    const rollback = (runId: string) => cmd("companion.memory.rollback", { companionId, runId });
+    expect((await rollback(deleted.result!.runId!)).status).toBe("accepted");
+    expect(read()).toBe(original);
+    const second = await forget(target(1));
+    expect(read()).toContain("Be concise");
+    expect(read()).not.toContain("Budget review");
+    const last = await forget(target(0));
+    expect(existsSync(join(workspacePath, path))).toBe(false);
+    await rollback(last.result!.runId!);
+    await rollback(second.result!.runId!);
+    expect(read()).toBe(original);
+    const edited = original.replace("_source:", "Edited source:");
+    writeFileSync(join(workspacePath, path), edited);
+    expect((await forget(target(1))).status).toBe("rejected");
+    expect(read()).toBe(edited);
+    // Explicit whole-file requests still have their original meaning.
+    expect((await forget(path)).status).toBe("accepted");
+    expect(existsSync(join(workspacePath, path))).toBe(false);
+  });
+
+  it("undoes one forgotten entry without reverting later edits, additions or removals in its month", async () => {
+    const { host, cmd } = await setup({ now: () => Date.UTC(2026, 11, 4) });
+    const { companionId, workspacePath } = host.repo.primaryCompanion()!;
+    const path = "memory/.archive/2026-12.md";
+    const archive = async (topic: string) => {
+      await cmd("companion.memory.write", { companionId, topic, content: `Body of ${topic}` });
+      await cmd("companion.memory.archive", { companionId, relPath: `memory/${topic}.md` });
+    };
+    const remove = async (index: number) => {
+      const result = host.companion.sync.inspectFiles(workspacePath, path);
+      if (result.kind !== "file") throw new Error("Expected archive file");
+      const relPath = memoryArchiveEntryTarget(path, index, result.file.version);
+      const deletion = await cmd("companion.memory.delete", { companionId, relPath });
+      return deletion.result!.runId!;
+    };
+    const fullPath = join(workspacePath, path);
+    const read = () => readFileSync(fullPath, "utf8");
+    await archive("first");
+    await archive("second");
+    const runId = await remove(0);
+    await archive("third");
+    writeFileSync(fullPath, read().replace("Body of second", "Edited second"));
+    const newer = read();
+    const restored = await cmd("companion.memory.rollback", { companionId, runId });
+    expect(restored.status).toBe("accepted");
+    expect(read().startsWith(newer)).toBe(true);
+    expect(memoryArchiveEntries(read()).map((entry) => entry.body)).toEqual([
+      "Edited second",
+      "Body of third",
+      "Body of first",
+    ]);
+
+    const second = await remove(0);
+    await remove(0);
+    await cmd("companion.memory.rollback", { companionId, runId: second });
+    expect(memoryArchiveEntries(read()).map((entry) => entry.body)).toEqual(["Body of first", "Edited second"]);
+  });
+
   it("executes deterministic hard-expiry sweep + silent organize + atomic memory-snapshots rollback without changing runtimeRevision", async () => {
     const clockMs = Date.UTC(2026, 11, 4, 12, 0, 0);
     const { dir, host, cmd, http } = await setup({ now: () => clockMs });
@@ -479,6 +573,80 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     caps = (await capRes.json()) as typeof caps;
     expect(caps.discoveredSkills.find((s) => s.name === "custom-deploy")?.level).toBe("recently_used");
     expect(caps.discoveredSkills.find((s) => s.name === "user-extra-skill")?.level).toBe("native_discovered");
+  });
+
+  it("allocates distinct matter files for mixed and all-Chinese titles without starting work", async () => {
+    const { host, adapter, cmd } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    const root = host.repo.companion(companionId)!.workspacePath;
+    const save = (title: string) => cmd("companion.matter.create", { companionId, title, notes: `Notes for ${title}` });
+    const titles = ["Q4 周报", "Q4 预算", "整理周报", "整理预算", `${"x".repeat(63)} 预算 a`];
+    const ids = new Set<string>();
+    for (const title of titles) {
+      const saved = await save(title);
+      expect(saved.status).toBe("accepted");
+      ids.add(saved.result!.matterId!);
+      expect(saved.result!.slug).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    }
+    expect(ids.size).toBe(titles.length);
+    const conflict = await cmd("companion.matter.create", { companionId, title: "Explicit", slug: "q4" });
+    expect(conflict.error?.code).toBe("conflict");
+    const matters = host.repo.companionMatters(companionId);
+    expect(new Set(matters.map((m) => m.slug)).size).toBe(titles.length);
+    for (const m of matters) {
+      expect(readFileSync(join(root, m.fileRelPath), "utf8")).toContain(`Notes for ${m.title}`);
+      expect(m.linkedWorkerIds).toEqual([]);
+    }
+    expect(host.repo.companionTurns(companionId)).toEqual([]);
+    expect(adapter.sessions).toHaveLength(0);
+
+    const matterId = matters[0]!.matterId;
+    const blockingCount = () => host.repo.companionSummary(companionId)?.blockingCount;
+    expect(blockingCount()).toBe(0);
+    await cmd("companion.matter.update", { companionId, matterId, status: "blocked" });
+    expect(blockingCount()).toBe(1);
+    await cmd("companion.matter.resolve", { companionId, matterId });
+    expect(blockingCount()).toBe(0);
+
+    const recovered = join(root, "matters", "q4-3");
+    mkdirSync(recovered, { recursive: true });
+    writeFileSync(join(recovered, "MATTER.md"), "Keep these notes");
+    expect((await save("Q4 计划")).result?.slug).toBe("q4-4");
+    expect(readFileSync(join(recovered, "MATTER.md"), "utf8")).toBe("Keep these notes");
+  });
+
+  it("starts one manual task for a saved matter and continues that same idle task", async () => {
+    const { host, adapter, cmd, agentApp } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    const title = "整理周报";
+    const brief = "请把本周进展整理成一页提纲";
+    const saved = await cmd("companion.matter.create", { companionId, title, notes: brief });
+    const matterId = saved.result!.matterId!;
+    const start = () => cmd("companion.worker.start", { companionId, matterId, title, brief }, "assign-once");
+    const workerId = (await start()).result!.workerId!;
+    expect((await start()).result?.workerId).toBe(workerId);
+    const first = await adapter.waitForSend(1);
+    expect(first.sent[0]!.text).toContain(brief);
+    expect(host.repo.companionWorker(workerId)).toMatchObject({ matterId, title, brief });
+    expect(host.repo.companionWorker(workerId)?.originMessageId).toBeUndefined();
+    expect(host.repo.companionMatter(matterId)?.linkedWorkerIds).toEqual([workerId]);
+    const done = await appFetchCmd(host, agentApp, first.options.env!.RAMULUS_AGENT_TOKEN!, "companion.worker.report", {
+      companionId,
+      workerId,
+      status: "done",
+      summary: "Draft complete",
+    });
+    expect(done.status).toBe(200);
+    first.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => host.repo.companionWorker(workerId)?.status).toBe("idle");
+    const text = "再加上风险提示";
+    const followUp = await cmd("companion.worker.send", { companionId, workerId, text });
+    expect(followUp.result?.workerId).toBe(workerId);
+    expect(host.repo.companionTurn(followUp.result!.turnId!)?.inputPreview).toBe(text);
+    await adapter.waitForSend(1, 2);
+    expect(first.sent[1]!.text).toContain(text);
+    expect(host.repo.companionWorker(workerId)?.matterId).toBe(matterId);
+    expect(host.repo.companionMatter(matterId)?.linkedWorkerIds).toEqual([workerId]);
   });
 
   it("runs >= 2 concurrent Workers in isolated scratch/ dirs, coalesces P2 private_wake, and surfaces Companion nodes in coordinationId DAG", async () => {

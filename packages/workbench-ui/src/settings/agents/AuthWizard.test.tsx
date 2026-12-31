@@ -1,7 +1,13 @@
-import { type AgentAuthClient, createHostStore } from "@ramulus/client";
+import {
+  type AgentAuthClient,
+  createClientCacheStorage,
+  createHostStore,
+  type HostClient,
+  HostRequestError,
+} from "@ramulus/client";
 import type { AuthSessionEvent, AuthSessionView, ExecutorInfo } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../../fixtures/index.ts";
@@ -24,6 +30,7 @@ afterEach(() => {
 
 function makeHarness(opts: {
   agentAuth: AgentAuthClient;
+  client?: (base: HostClient) => Partial<HostClient>;
   platform?: WorkbenchPlatform;
   getStepUpStatus?: () => Promise<{ elevated: boolean; expiresAt: number | null; loopback: boolean }>;
   startStepUp?: () => Promise<{ challengeId: string; expiresAt: number; code?: string }>;
@@ -32,13 +39,17 @@ function makeHarness(opts: {
   }) => Promise<{ elevated: boolean; expiresAt: number | null; loopback: boolean }>;
 }) {
   const base = createFixtureClient({ latencyMs: 0, script: false });
-  const store = createHostStore({
-    ...base,
-    agentAuth: opts.agentAuth,
-    ...(opts.getStepUpStatus ? { getStepUpStatus: opts.getStepUpStatus } : {}),
-    ...(opts.startStepUp ? { startStepUp: opts.startStepUp } : {}),
-    ...(opts.verifyStepUp ? { verifyStepUp: opts.verifyStepUp } : {}),
-  });
+  const store = createHostStore(
+    {
+      ...base,
+      ...opts.client?.(base),
+      agentAuth: opts.agentAuth,
+      ...(opts.getStepUpStatus ? { getStepUpStatus: opts.getStepUpStatus } : {}),
+      ...(opts.startStepUp ? { startStepUp: opts.startStepUp } : {}),
+      ...(opts.verifyStepUp ? { verifyStepUp: opts.verifyStepUp } : {}),
+    },
+    opts.client ? { cache: createClientCacheStorage({ disableIdb: true }) } : undefined,
+  );
   const ui = createUiStore(null);
   const i18n = createI18n("zh-CN");
   const platform: WorkbenchPlatform = opts.platform ?? { kind: "desktop", openExternal: vi.fn() };
@@ -82,6 +93,22 @@ function makeHarness(opts: {
     getApi: () => apiRef,
   };
 }
+
+const seededCred = {
+  id: "cred-magpie",
+  provider: "magpie",
+  kind: "custom_gateway" as const,
+  label: "Magpie Local Gateway",
+  hint: "mp-***",
+  baseUrl: "http://127.0.0.1:3425/v1",
+  region: null,
+  headerNames: [],
+  verifyStatus: "ok" as const,
+  lastVerifiedAt: 1,
+  usedBy: [],
+  createdAt: 1,
+  updatedAt: 1,
+};
 
 const piExecutor: ExecutorInfo = {
   id: "pi",
@@ -231,6 +258,39 @@ function mockAuthClient(start: AgentAuthClient["start"]): AgentAuthClient {
 }
 
 describe("AuthWizard", () => {
+  it.each(["device", "key"])(
+    "keeps the reviewed login when submitting a %s method and reports drift",
+    async (method) => {
+      const choice = piExecutor.auth!.methods[method === "key" ? 2 : 1]!;
+      const executor = { ...piExecutor, auth: { ...piExecutor.auth!, methods: [choice] } };
+      const start = vi
+        .fn<AgentAuthClient["start"]>()
+        .mockRejectedValue(new HostRequestError(409, "account_changed", "Conflict"));
+      const h = makeHarness({ agentAuth: mockAuthClient(start) });
+      const expectedLogin = { bindingRevision: 123, profileRevision: null };
+      const view = h.renderWithTrigger((api) =>
+        openAuthWizard(api, { executor, settingsLogin: { expectedLogin, replacesCredential: true } }),
+      );
+      try {
+        const dlg = within(await screen.findByRole("dialog"));
+        expect(await dlg.findByText(/可能替换默认凭据/)).toBeTruthy();
+        expect(start).not.toHaveBeenCalled();
+        fireEvent.click(dlg.getByRole("button", { name: "继续" }));
+        if (method === "key") {
+          fireEvent.change(await dlg.findByLabelText("API Key / 令牌"), { target: { value: "example-value" } });
+          fireEvent.click(dlg.getByRole("button", { name: "验证并保存" }));
+        }
+        expect(await dlg.findByText("所选登录已变化，请先核对当前账号再重试。")).toBeTruthy();
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(start).toHaveBeenCalledWith(expect.objectContaining({ methodId: choice.id, expectedLogin }));
+      } finally {
+        view.unmount();
+        h.store.stop();
+        h.base.dispose();
+      }
+    },
+  );
+
   it("waits for deferred methods, offers retry and never starts a fallback sign-in", async () => {
     const start = vi.fn();
     const h = makeHarness({ agentAuth: mockAuthClient(start) });
@@ -253,6 +313,60 @@ describe("AuthWizard", () => {
       h.base.dispose();
     }
   });
+
+  it.each([
+    { error: null, requiresLogin: false, hint: "agy acp --login" },
+    { error: "Sign-in required", requiresLogin: true, hint: "agy acp --login" },
+    { error: "Could not verify the Antigravity sign-in.", requiresLogin: false, hint: "刷新账号状态" },
+  ])(
+    "explains a failed native Antigravity login ($error) without falling back to its label",
+    async ({ error, requiresLogin, hint }) => {
+      const method = {
+        ...piExecutor.auth!.methods[0]!,
+        id: "oauth-personal",
+        channel: "acp_authenticate" as const,
+        fields: [],
+      };
+      const executor = {
+        ...piExecutor,
+        id: "agy",
+        name: "Antigravity",
+        auth: {
+          ...piExecutor.auth!,
+          methods: [
+            method,
+            piExecutor.auth!.methods[2]!,
+            { ...piExecutor.auth!.methods[0]!, recommendedForLocal: false, fields: [] },
+          ],
+        },
+      };
+      const start = vi.fn<AgentAuthClient["start"]>().mockResolvedValue(
+        authView({
+          executor: "agy",
+          methodId: method.id,
+          channel: method.channel,
+          state: "failed",
+          error,
+          requiresLogin,
+        }),
+      );
+      const h = makeHarness({ agentAuth: mockAuthClient(start) });
+      const view = h.renderWithTrigger((api) => openAuthWizard(api, { executor }));
+      try {
+        const dlg = within(await screen.findByRole("dialog", { name: "登录 Antigravity" }));
+        fireEvent.click(dlg.getByRole("button", { name: "继续" }));
+        expect((await dlg.findByRole("alert")).textContent).toContain(hint);
+        const fallback = !error;
+        fireEvent.click(dlg.getByRole("button", { name: fallback ? "使用 Google 账号登录" : "重试" }));
+        await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+        expect(start.mock.calls[1]?.[0].methodId).toBe(fallback ? "auth_pty" : "oauth-personal");
+      } finally {
+        view.unmount();
+        h.store.stop();
+        h.base.dispose();
+      }
+    },
+  );
 
   it("keeps Antigravity sign-in and recovery scoped to the selected profile", async () => {
     const executor = {
@@ -374,6 +488,48 @@ describe("AuthWizard", () => {
       expect(attempts).toBe(2);
       expect(authClient.cancel).not.toHaveBeenCalled();
       expect(onSuccess).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
+      h.store.stop();
+      h.base.dispose();
+    }
+  });
+
+  it("retries only with the profile revision issued by this sign-in", async () => {
+    const method = { ...piExecutor.auth!.methods[1]!, channel: "protocol_device_code" as const, fields: [] };
+    const executor = { ...piExecutor, auth: { ...piExecutor.auth!, methods: [method] } };
+    const expectedLogin = { bindingRevision: 8, profileRevision: "initial" };
+    const loginUpdate = { bindingRevision: 8, profileRevision: "pending" };
+    const failed = authView({
+      channel: method.channel,
+      profileId: "reviewed",
+      state: "expired",
+      error: "Please retry",
+      loginUpdate,
+    });
+    const start = vi
+      .fn<AgentAuthClient["start"]>()
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValueOnce({ ...failed, id: "retry" });
+    const h = makeHarness({ agentAuth: mockAuthClient(start) });
+    const view = h.renderWithTrigger((api) =>
+      openAuthWizard(api, {
+        executor,
+        profileId: "reviewed",
+        profileName: "Review",
+        settingsLogin: { expectedLogin, replacesCredential: false },
+      }),
+    );
+    try {
+      const dlg = within(await screen.findByRole("dialog"));
+      fireEvent.click(await dlg.findByRole("button", { name: "继续" }));
+      fireEvent.click(await dlg.findByRole("button", { name: "重试" }));
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+      expect(start).toHaveBeenNthCalledWith(1, expect.objectContaining({ profileId: "reviewed", expectedLogin }));
+      expect(start).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ profileId: "reviewed", expectedLogin: loginUpdate }),
+      );
     } finally {
       view.unmount();
       h.store.stop();
@@ -523,81 +679,143 @@ describe("AuthWizard", () => {
     }
   });
 
-  it("saves Magpie models separately from Factory sign-in and returns to the native account flow", async () => {
-    const baseUrl = "http://127.0.0.1:3425/v1";
-    const executor: ExecutorInfo = {
-      ...piExecutor,
-      id: "factory-droid",
-      name: "Factory Droid",
-      protocol: "ACP",
-      auth: {
-        ...piExecutor.auth!,
-        manualCommand: "droid",
-        methods: [
-          { ...piExecutor.auth!.methods[0]!, fields: [], provider: "factory" },
-          {
-            id: "magpie_gateway",
-            label: "Magpie",
-            description: "Local gateway",
-            channel: "api_key",
-            provider: "magpie",
-            recommendedForLocal: false,
-            recommendedForRemote: false,
-            remoteCompatible: true,
-            fields: [
-              { key: "baseUrl", label: "URL", kind: "url", required: true, defaultValue: baseUrl },
-              { key: "factoryApiKey", label: "Factory", kind: "secret", required: false },
-            ],
+  it.each(["save", "bind", "recover"])(
+    "passes the confirmed Magpie binding revision to Factory sign-in after %s",
+    async (mode) => {
+      const baseUrl = "http://127.0.0.1:3425/v1";
+      const executor: ExecutorInfo = {
+        ...piExecutor,
+        id: "factory-droid",
+        name: "Factory Droid",
+        protocol: "ACP",
+        accountRoutingVersion: 1,
+        accountLifecycle: { reviewedBindings: true },
+        auth: {
+          ...piExecutor.auth!,
+          manualCommand: "droid",
+          methods: [
+            { ...piExecutor.auth!.methods[0]!, fields: [], provider: "factory" },
+            {
+              id: "magpie_gateway",
+              label: "Magpie",
+              description: "Local gateway",
+              channel: "api_key",
+              provider: "magpie",
+              recommendedForLocal: false,
+              recommendedForRemote: false,
+              remoteCompatible: true,
+              fields: [
+                { key: "baseUrl", label: "URL", kind: "url", required: true, defaultValue: baseUrl },
+                { key: "factoryApiKey", label: "Factory", kind: "secret", required: false },
+              ],
+            },
+          ],
+        },
+      };
+      const start = vi.fn().mockResolvedValue({
+        id: "auth-gw",
+        executor: executor.id,
+        methodId: "magpie_gateway",
+        channel: "api_key",
+        state: "succeeded",
+        requiresLogin: true,
+        loginUpdate: { bindingRevision: 902, profileRevision: null },
+        modelCount: 79,
+      });
+      const preview = {
+        status: "preview",
+        executor: executor.id,
+        action: "bind",
+        version: "b".repeat(64),
+        reviewProtocol: 1,
+      };
+      const receipt = { ...preview, status: "applied", binding: { id: "factory-default", updatedAt: 903 } };
+      const review = vi.fn().mockResolvedValueOnce(preview);
+      if (mode === "recover") review.mockRejectedValueOnce(new Error("Lost response"));
+      else review.mockResolvedValueOnce(receipt);
+      const recoverReview = vi.fn().mockResolvedValue(receipt);
+      const h = makeHarness({
+        client: (base) => ({
+          snapshot: async () => {
+            const snap = await base.snapshot();
+            return {
+              ...snap,
+              host: { ...snap.host, dataEpoch: `factory-${mode}` },
+              executors: [executor],
+              executorBindings: [],
+              vaultCredentials: mode === "save" ? [] : [seededCred],
+            };
           },
-        ],
-      },
-    };
-    const start = vi.fn().mockResolvedValue({
-      id: "auth-gw",
-      executor: executor.id,
-      methodId: "magpie_gateway",
-      channel: "api_key",
-      state: "succeeded",
-      requiresLogin: true,
-      modelCount: 79,
-    });
-    const h = makeHarness({
-      agentAuth: {
-        start,
-        get: vi.fn(),
-        events: async function* () {},
-        input: vi.fn(),
-        resize: vi.fn(),
-        callbackRelay: vi.fn(),
-        cancel: vi.fn(),
-        switchAccount: vi.fn(),
-        logout: vi.fn(),
-      },
-    });
-    const view = h.renderWithTrigger((api) => openAuthWizard(api, { executor }));
-    try {
-      const dlg = await screen.findByRole("dialog", { name: "登录 Factory Droid" });
-      fireEvent.click(within(dlg).getByRole("radio", { name: /Magpie/ }));
-      fireEvent.click(within(dlg).getByRole("button", { name: "继续" }));
-      expect(await within(dlg).findByLabelText(/Factory API Key/)).toBeTruthy();
-      fireEvent.click(within(dlg).getByRole("button", { name: "验证并保存" }));
-      expect(await within(dlg).findByText("已保存 Magpie 设置")).toBeTruthy();
-      expect(within(dlg).getByText(/模型目录（79）/)).toBeTruthy();
-      expect(within(dlg).getByText(/也需登录 Factory/)).toBeTruthy();
-      expect(start).toHaveBeenCalledWith(
-        expect.objectContaining({ verify: true, methodId: "magpie_gateway", inputs: { baseUrl } }),
+          bindings: { ...base.bindings!, review, recoverReview },
+          vault: { ...base.vault!, verify: vi.fn().mockResolvedValue({ ok: true, models: ["one"] }) },
+        }),
+        agentAuth: {
+          start,
+          get: vi.fn(),
+          events: async function* () {},
+          input: vi.fn(),
+          resize: vi.fn(),
+          callbackRelay: vi.fn(),
+          cancel: vi.fn(),
+          switchAccount: vi.fn(),
+          logout: vi.fn(),
+        },
+      });
+      h.store.start();
+      await vi.waitFor(() => expect(h.store.getState().connection).toBe("live"));
+      const view = h.renderWithTrigger((api) =>
+        openAuthWizard(api, {
+          executor,
+          settingsLogin: { expectedLogin: { bindingRevision: null, profileRevision: null }, replacesCredential: false },
+        }),
       );
-      fireEvent.click(within(dlg).getByRole("button", { name: "登录" }));
-      expect((await within(dlg).findByRole("radio", { name: /官方交互终端登录/ })).getAttribute("aria-checked")).toBe(
-        "true",
-      );
-      expect(start).toHaveBeenCalledTimes(1);
-    } finally {
-      view.unmount();
-      h.store.stop();
-      h.base.dispose();
-    }
-  });
+      try {
+        const dlg = await screen.findByRole("dialog", { name: "登录 Factory Droid" });
+        fireEvent.click(within(dlg).getByRole("radio", { name: /Magpie/ }));
+        fireEvent.click(within(dlg).getByRole("button", { name: "继续" }));
+        expect(await within(dlg).findByLabelText(/Factory API Key/)).toBeTruthy();
+        if (mode === "save") {
+          fireEvent.click(within(dlg).getByRole("button", { name: "验证并保存" }));
+        } else {
+          fireEvent.click(await within(dlg).findByRole("button", { name: /Magpie Local Gateway/ }));
+          fireEvent.click(await screen.findByRole("button", { name: "保存" }));
+          if (mode === "recover") {
+            fireEvent.click(await within(dlg).findByRole("button", { name: "核对结果" }));
+            await waitFor(() =>
+              expect(recoverReview).toHaveBeenCalledWith(review.mock.calls[1]![2], review.mock.calls[1]![0]),
+            );
+          }
+          await waitFor(() => expect(review).toHaveBeenCalledTimes(2));
+        }
+        expect(await within(dlg).findByText("已保存 Magpie 设置")).toBeTruthy();
+        expect(within(dlg).getByText(mode === "save" ? /模型目录（79）/ : /模型目录（1）/)).toBeTruthy();
+        expect(within(dlg).getByText(/也需登录 Factory/)).toBeTruthy();
+        if (mode === "save")
+          expect(start).toHaveBeenCalledWith(
+            expect.objectContaining({ verify: true, methodId: "magpie_gateway", inputs: { baseUrl } }),
+          );
+        fireEvent.click(within(dlg).getByRole("button", { name: "登录" }));
+        expect((await within(dlg).findByRole("radio", { name: /官方交互终端登录/ })).getAttribute("aria-checked")).toBe(
+          "true",
+        );
+        const priorStarts = mode === "save" ? 1 : 0;
+        expect(start).toHaveBeenCalledTimes(priorStarts);
+        fireEvent.click(within(dlg).getByRole("button", { name: "继续" }));
+        await waitFor(() => expect(start).toHaveBeenCalledTimes(priorStarts + 1));
+        expect(start).toHaveBeenNthCalledWith(
+          priorStarts + 1,
+          expect.objectContaining({
+            methodId: "auth_pty",
+            expectedLogin: { bindingRevision: mode === "save" ? 902 : 903, profileRevision: null },
+          }),
+        );
+      } finally {
+        view.unmount();
+        h.store.stop();
+        h.base.dispose();
+      }
+    },
+  );
 
   it("handles cli_device_code fetching -> code hero -> failed retry & switch method cleanly", async () => {
     let pushEvent!: (ev: AuthSessionEvent) => void;
@@ -682,16 +900,13 @@ describe("AuthWizard", () => {
     }
   });
 
-  it("folds secondary methods beyond top 3 into a Disclosure, offers 1-click Vault gateway bind, and supports enlarged PTY expand toggle", async () => {
-    const upsertBinding = vi.fn().mockResolvedValue({
-      id: "bind-1",
-      executor: "omp",
-      scope: { kind: "executor_default" },
-      target: { kind: "host_credential", credentialId: "cred-magpie" },
-      envOverrides: {},
-      customBinary: null,
-      updatedAt: 1,
-    });
+  it("folds secondary methods beyond top 3 into a Disclosure, reviews a saved Vault gateway binding, and supports enlarged PTY expand toggle", async () => {
+    const upsertBinding = vi.fn();
+    const preview = { status: "preview", executor: "omp", action: "bind", version: "a".repeat(64), reviewProtocol: 1 };
+    const review = vi
+      .fn()
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ ...preview, status: "applied" });
     const startMock = vi.fn<AgentAuthClient["start"]>().mockResolvedValue({
       id: "auth-pty-1",
       executor: "omp",
@@ -727,6 +942,8 @@ describe("AuthWizard", () => {
       ...piExecutor,
       id: "omp",
       name: "Oh My Pi",
+      accountRoutingVersion: 1,
+      accountLifecycle: { reviewedBindings: true },
       auth: {
         ...piExecutor.auth!,
         manualCommand: "omp login",
@@ -800,59 +1017,55 @@ describe("AuthWizard", () => {
     };
 
     const base = createFixtureClient({ latencyMs: 0, script: false });
-    const seededCred = {
-      id: "cred-magpie",
-      provider: "magpie",
-      kind: "custom_gateway" as const,
-      label: "Magpie Local Gateway",
-      hint: "mp-***",
-      baseUrl: "http://127.0.0.1:3425/v1",
-      region: null,
-      headerNames: [],
-      verifyStatus: "ok" as const,
-      lastVerifiedAt: 1,
-      usedBy: [],
-      createdAt: 1,
-      updatedAt: 1,
-    };
-    const store = createHostStore({
-      ...base,
-      snapshot: async () => {
-        const snap = await base.snapshot();
-        return { ...snap, vaultCredentials: [seededCred] };
+    const store = createHostStore(
+      {
+        ...base,
+        snapshot: async () => {
+          const snap = await base.snapshot();
+          return {
+            ...snap,
+            host: { ...snap.host, dataEpoch: "wizard-binding" },
+            executors: [manyMethodExec],
+            executorBindings: [],
+            vaultCredentials: [seededCred],
+          };
+        },
+        agentAuth,
+        bindings: {
+          list: vi.fn().mockResolvedValue([]),
+          upsert: upsertBinding,
+          review,
+          recoverReview: vi.fn(),
+          remove: vi.fn().mockResolvedValue(undefined),
+        },
+        vault: {
+          status: vi.fn().mockResolvedValue({
+            securityLevel: "keychain",
+            credentialCount: 1,
+            localServices: [
+              {
+                id: "local-ollama",
+                kind: "ollama",
+                name: "Ollama Local Models",
+                baseUrl: "http://127.0.0.1:11434/v1",
+                models: ["qwen2.5"],
+                healthy: true,
+                requiresAuth: false,
+                detail: "Running locally",
+              },
+            ],
+          }),
+          list: vi.fn().mockResolvedValue([seededCred]),
+          create: vi.fn(),
+          update: vi.fn(),
+          remove: vi.fn(),
+          verify: vi.fn(),
+        },
       },
-      agentAuth,
-      bindings: {
-        list: vi.fn().mockResolvedValue([]),
-        upsert: upsertBinding,
-        remove: vi.fn().mockResolvedValue(undefined),
-      },
-      vault: {
-        status: vi.fn().mockResolvedValue({
-          securityLevel: "keychain",
-          credentialCount: 1,
-          localServices: [
-            {
-              id: "local-ollama",
-              kind: "ollama",
-              name: "Ollama Local Models",
-              baseUrl: "http://127.0.0.1:11434/v1",
-              models: ["qwen2.5"],
-              healthy: true,
-              requiresAuth: false,
-              detail: "Running locally",
-            },
-          ],
-        }),
-        list: vi.fn().mockResolvedValue([seededCred]),
-        create: vi.fn(),
-        update: vi.fn(),
-        remove: vi.fn(),
-        verify: vi.fn(),
-      },
-    });
+      { cache: createClientCacheStorage({ disableIdb: true }) },
+    );
     store.start();
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
 
     const ui = createUiStore(null);
     const i18n = createI18n("zh-CN");
@@ -914,7 +1127,7 @@ describe("AuthWizard", () => {
       expect(ptyWrap?.getAttribute("data-expanded")).toBe("true");
       expect(within(dlg).getByRole("button", { name: "恢复大小" })).toBeTruthy();
 
-      // Return to Step 0, pick API Key / Custom Gateway, and 1-click bind saved Magpie gateway!
+      // Return to Step 0, pick API Key / Custom Gateway, and review the saved gateway before binding.
       await act(async () => {
         fireEvent.click(within(dlg).getByRole("button", { name: "上一步" }));
       });
@@ -925,12 +1138,23 @@ describe("AuthWizard", () => {
       await act(async () => {
         fireEvent.click(magpieChip);
       });
-      expect(upsertBinding).toHaveBeenCalledWith({
-        executor: "omp",
-        expectedRevision: null,
-        scope: { kind: "executor_default" },
-        target: { kind: "host_credential", credentialId: "cred-magpie" },
-      });
+      const edit = {
+        action: "bind",
+        input: {
+          executor: "omp",
+          expectedRevision: null,
+          scope: { kind: "executor_default" },
+          target: { kind: "host_credential", credentialId: "cred-magpie" },
+        },
+      };
+      const approve = await screen.findByRole("button", { name: "保存" });
+      expect(review.mock.calls).toEqual([[edit]]);
+      expect(upsertBinding).not.toHaveBeenCalled();
+      await act(async () => fireEvent.click(approve));
+      await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(2));
+      expect(review.mock.calls[1]?.[0]).toEqual({ ...edit, version: preview.version });
+      expect(review.mock.calls[1]?.[2]).toMatch(/^account-c-/);
+      expect(upsertBinding).not.toHaveBeenCalled();
       expect(await within(dlg).findByText("Oh My Pi 已就绪")).toBeTruthy();
     } finally {
       view.unmount();

@@ -555,6 +555,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
         clearPendingOutput(term);
         term.scrollback.reset();
         await spawnPtyInto(term, p);
+        term.info = { ...term.info, generation: (term.info.generation ?? 0) + 1, oscTitle: null, activity: null };
         return snapshotOf(term);
       }
       case "close": {

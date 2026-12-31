@@ -1,6 +1,6 @@
 // Static i18n governance gate: ensures production source files in @ramulus/workbench-ui,
 // @ramulus/agents, @ramulus/engine, and @ramulus/client contain zero hardcoded Han characters
-// (outside code comments and explicitly allowed bilingual search keyword tables in settings/registry.ts).
+// (excluding comments, Settings search keywords and Computer speech recognition input).
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,11 +44,21 @@ function collectFiles(rootDir: string, exts: readonly string[], skipFixtures: bo
   return out.sort();
 }
 
+const LIVE_SPEECH = "packages/workbench-ui/src/computer/live-speech.ts";
+
+// These tokens describe recognized input, independent of the UI language.
+// Match only at the current code position, never inside strings or comments.
+const speechInputTokens = [
+  /\/(?![*/])(?:\\.|[^/\\\n])+\/[gi]*u\b/y,
+  /const opposite = \{ (?:[上下左右]: "[上下左右]",? ){4}\} as const/y,
+  /phrase\.startsWith\("点击"\)/y,
+];
+
 /**
  * Strips `//` line comments and `/* ... *\/` block comments from TS/TSX source while
  * preserving line numbers and keeping string / template literals intact.
  */
-function stripCommentsPreservingLines(src: string): string {
+function stripCommentsPreservingLines(src: string, file?: string): string {
   const out: string[] = [];
   let i = 0;
   const n = src.length;
@@ -96,6 +106,17 @@ function stripCommentsPreservingLines(src: string): string {
     }
 
     // state === "code"
+    if (file === LIVE_SPEECH) {
+      const token = speechInputTokens.find((pattern) => {
+        pattern.lastIndex = i;
+        return pattern.test(src);
+      });
+      if (token) {
+        out.push(" ".repeat(token.lastIndex - i));
+        i = token.lastIndex;
+        continue;
+      }
+    }
     if (ch === "/" && next === "/") {
       out.push("  ");
       i += 2;
@@ -143,7 +164,7 @@ function scanForHardcodedHan(files: readonly string[], maskRegistryKeywords = fa
   for (const file of files) {
     const rel = relative(REPO_ROOT, file).replace(/\\/g, "/");
     const raw = readFileSync(file, "utf8");
-    let cleaned = stripCommentsPreservingLines(raw);
+    let cleaned = stripCommentsPreservingLines(raw, rel);
     if (maskRegistryKeywords && rel.endsWith("packages/workbench-ui/src/settings/registry.ts")) {
       cleaned = maskRegistryKeywordArrays(cleaned);
     }
@@ -164,7 +185,7 @@ function scanForLeakedCjkPunctuation(files: readonly string[]): string[] {
     const rel = relative(REPO_ROOT, file).replace(/\\/g, "/");
     if (ALLOWED_CJK_PUNCT_PARSER_FILES.has(rel)) continue;
     const raw = readFileSync(file, "utf8");
-    let cleaned = stripCommentsPreservingLines(raw);
+    let cleaned = stripCommentsPreservingLines(raw, rel);
     if (rel.endsWith("packages/workbench-ui/src/settings/registry.ts")) {
       cleaned = maskRegistryKeywordArrays(cleaned);
     }
@@ -194,6 +215,19 @@ describe("no hardcoded Han characters in production UI, agent, engine & client s
     expect(files.length).toBeGreaterThan(0);
     const violations = scanForLeakedCjkPunctuation(files);
     expect(violations).toEqual([]);
+  });
+
+  it("recognizes speech grammar only in the input parser and still checks adjacent UI strings", () => {
+    const pattern = "/不要|don['’]?t|[，、]/iu";
+    const prose = 'const label = "暂停，继续";';
+    const sample = [`const stop = ${pattern}; // 停止`, prose, `const help = "${pattern}";`].join("\n");
+    const lines = stripCommentsPreservingLines(sample, LIVE_SPEECH).split("\n");
+    expect(lines.map((line) => HAN_RE.test(line))).toEqual([false, true, true]);
+    expect(lines.map((line) => CJK_PUNCT_RE.test(line))).toEqual([false, true, true]);
+    expect(stripCommentsPreservingLines(sample, "other.ts")).toContain(pattern);
+    expect(stripCommentsPreservingLines('phrase.startsWith("点击") && warn("请重试")', LIVE_SPEECH)).toMatch(
+      /^ +&& warn\("请重试"\)$/,
+    );
   });
 
   it("detects hardcoded Han in strings and JSX while ignoring comments", () => {

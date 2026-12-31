@@ -2,8 +2,13 @@ import type { ComponentType } from "react";
 import { useEffect } from "react";
 import { useHostTree } from "../host.tsx";
 import { lazyModule, type PreloadableComponent, recoverableLazy } from "../ui/lazy-chunk.tsx";
+import { deviceHostKey } from "../workbench/device-selection.ts";
 import type { SettingPageId as PageId } from "./registry.ts";
 import type { NativeCliState } from "./use-native-cli-tools.ts";
+
+export function settingsHostKey(active: string | null | undefined) {
+  return active?.startsWith("devices:") ? deviceHostKey(active) : "local";
+}
 
 let settingsCssPromise: Promise<unknown> | null = null;
 export function preloadSettingsCss(): Promise<void> {
@@ -48,6 +53,7 @@ const NotificationsPage = settingsPage(() =>
 const DataPage = settingsPage(() => import("./DataPage.tsx").then((m) => ({ default: m.DataPage })));
 
 const hostSettingsPages = settingsModule(() => import("./HostSettingsPages.tsx"));
+const TeamsPage = settingsPage(() => import("./teams/TeamsPage.tsx"));
 const HostPage = hostSettingsPages.pick("HostPage");
 const Peers = hostSettingsPages.pick("Peers");
 
@@ -92,6 +98,7 @@ const PAGE_PRELOADERS: Record<PageId, () => Promise<void>> = {
   voice: VoiceSettingsPage.preload,
   computer: ComputerPage.preload,
   host: hostSettingsPages.preload,
+  teams: TeamsPage.preload,
   peers: hostSettingsPages.preload,
   systemPermissions: SystemPermissionsPage.preload,
   data: DataPage.preload,
@@ -170,6 +177,8 @@ export function SettingsPage({
       return <VoiceSettingsPage hostKey={hostKey} setHostKey={setHostKey} onNavigate={onNavigate} />;
     case "computer":
       return <ComputerPage hostKey={hostKey} setHostKey={setHostKey} />;
+    case "teams":
+      return <TeamsPage />;
     case "host":
       return <HostPage target={target} onConsumeTarget={onConsumeTarget} />;
     case "peers":

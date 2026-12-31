@@ -90,6 +90,14 @@ import { agentKey } from "./keys.ts";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
 import { formatCompactDuration, formatHumanDuration, formatWorkCounts, noteLabel, verbKey } from "./labels.ts";
 import {
+  AnswerActions,
+  AssistantMessage,
+  CopyButton,
+  LiveActivity,
+  MessageBubble,
+  TurnFooter,
+} from "./MessageParts.tsx";
+import {
   approvalGuidanceKey,
   approvalReason,
   approvalSummary,
@@ -98,7 +106,6 @@ import {
 import { isCodemodeToolCall } from "./model/codemode.ts";
 import {
   buildEntries,
-  diffCounts,
   type Entry,
   entryKey,
   formatToolInput,
@@ -107,6 +114,7 @@ import {
   planProgress,
   sameEntry,
   shouldShowTurnStatus,
+  sumDiffCounts,
   type ToolCallItem,
   tailLines,
   textExcerpt,
@@ -121,10 +129,10 @@ import {
   toWorkspaceCandidates,
 } from "./model/file-navigation.ts";
 import type { ThreadTasks } from "./model/native-tasks.ts";
+import { toolOutputPage } from "./model/tool-output.ts";
 import { PlanChecklist } from "./PlanDock.tsx";
-import { hasRichUserMarkdown, UserMessageContent } from "./UserMessageContent.tsx";
+import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
 import { useItemDetailHydration } from "./use-item-detail-hydration.ts";
-import { useMessageTap } from "./use-message-tap.ts";
 
 const orchestrationCardsMod = lazyModule(() => import("./OrchestrationCards.tsx"));
 const AgentReportCard = orchestrationCardsMod.pick("AgentReportCard", null);
@@ -159,6 +167,7 @@ import { CompletedWorkMotion } from "./CompletedWorkMotion.tsx";
 import { formatQuestionAnswerValue } from "./model/question-format.ts";
 import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
 import { FileActions } from "./rich/FileActions.tsx";
+import type { OpenDiffHandler } from "./rich/InlineGenui.tsx";
 import { ImageGallery, type InlineImageSource } from "./rich/InlineImage.tsx";
 import { formatImageBytes } from "./rich/image-format.ts";
 import { buildAttachmentMediaPreviewRequest, useMediaPreview } from "./rich/MediaPreviewOverlay.tsx";
@@ -185,7 +194,9 @@ import {
   readScrollMemory,
   rememberVirtualCorrection,
   THREAD_DISCLOSURE_SELECTOR,
+  THREAD_SETTLE_MS,
   type ThreadReadingAnchor,
+  threadReadingInset,
   threadScrollScale,
   useWorkFoldReady,
 } from "./use-thread-scroll.ts";
@@ -214,9 +225,10 @@ export type ThreadAgentIdentity = Pick<Agent, "id" | "workspaceId" | "executor" 
 /** Stable action callbacks passed through the thread without changing on every streaming delta. */
 export interface ThreadActions {
   agent: ThreadAgentIdentity;
+  paneId?: string;
   openFile: (path: string, line?: number, opts?: FileOpenTargetOptions) => void;
   focusPin?: (att: AttachmentRef) => void;
-  openDiff: (path: string, workspaceId?: string) => void;
+  openDiff: OpenDiffHandler;
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   answerPermission: (item: ItemOf<"permission_request">, optionId: string) => void;
   /** Host-wide Full autopilot or a conversation-level Auto fallback. */
@@ -232,11 +244,13 @@ export interface ThreadActions {
   restoreInput: (turnId: string) => void;
   reauthAndRetry?: (turnId: string) => void;
   resendTurn?: (turnId: string) => void | Promise<void>;
+  accountRecovery?: { turnId: string; ready: boolean; description: string } | undefined;
   editAndResend?: (turnId: string, text: string) => void | Promise<void>;
   switchBranch?: (agentId: string) => void;
   openAccountsSettings?: () => void;
   openAgentsSettings?: () => void;
   openSystemSettings?: () => void;
+  openAccountPicker?: (anchor: HTMLElement) => void;
   openAuthSwitcherForRetry?: (anchor: HTMLElement, turnId: string) => void;
   openModelPicker?: () => void;
   openLibrary?: () => void;
@@ -256,7 +270,7 @@ export interface ThreadActions {
   copy: (text: string) => void;
   copyRich?: (markdown: string) => void;
   quoteMessage?: (text: string) => void;
-  onLink: (href: string) => void;
+  onLink: (href: string, workspaceId?: string) => void;
   openAgent?: (agentId: string) => void;
   openGraph?: (coordinationId: string) => void;
   openWorkspace?: (workspaceId: string) => void;
@@ -288,7 +302,9 @@ export interface ThreadActions {
 
 interface ThreadEntryScrollOptions {
   instant?: boolean;
-  scrollToMatch?: (entry: HTMLElement) => boolean;
+  align?: "start" | "center";
+  /** Return true to handle a measured target instead of the default entry alignment. */
+  scrollTarget?: (entry: HTMLElement) => boolean;
 }
 
 /** Imperative handle exposed by ThreadView for virtualized & non-virtualized entry navigation. */
@@ -410,6 +426,11 @@ function itemAutoExpandKey(id: string, meta: ThreadMeta): string | null {
 }
 
 function findAutoExpandTargetInEntry(entry: Entry, meta: ThreadMeta): string | null {
+  // A turn jump also paints the prompt's focus ring. Only a text match
+  // needs to open it, or dismissing the ring would collapse it mid-read.
+  if (entry.k === "user") {
+    return meta.findMatchEntryIds?.has(entry.id) || meta.findAutoExpandEntryIds?.has(entry.id) ? entry.id : null;
+  }
   if (meta.activeFindEntryId && entryContainsId(entry, meta.activeFindEntryId)) {
     return meta.activeFindEntryId;
   }
@@ -487,46 +508,6 @@ function useFindAwareOpen(
   return [open, toggle];
 }
 
-/** Copy icon button that smoothly morphs into a spring checkmark on click for instant feedback. */
-function CopyButton({ text, label, onCopy }: { text: string; label: string; onCopy: (text: string) => void }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    },
-    [],
-  );
-
-  return (
-    <button
-      type="button"
-      className="ibtn copy-btn"
-      data-copied={copied ? "true" : undefined}
-      data-tip={label}
-      aria-label={label}
-      onClick={(e) => {
-        e.stopPropagation();
-        onCopy(text);
-        setCopied(true);
-        if (timerRef.current !== null) clearTimeout(timerRef.current);
-        timerRef.current = setTimeout(() => {
-          timerRef.current = null;
-          setCopied(false);
-        }, 1500);
-      }}
-    >
-      <span className="copy-ic is-copy" aria-hidden="true">
-        <Icon name="copy" />
-      </span>
-      <span className="copy-ic is-check" aria-hidden="true">
-        <Icon name="check" />
-      </span>
-    </button>
-  );
-}
-
 function clock(t: ReturnType<typeof useT>, ts: number): string {
   const d = new Date(ts);
   const now = new Date();
@@ -553,11 +534,12 @@ function stripLeadingVerb(title: string, verb: string): string {
 
 /** Inline diff summary chips shared by ProcessGroup headers. */
 function WorkBadges({ stats }: { stats: WorkStats }) {
+  const t = useT();
   const hasDiff = stats.diffStats.add > 0 || stats.diffStats.del > 0;
   if (!hasDiff) return null;
   return (
     <span className="work-badges">
-      <span className="diffn work-diff">
+      <span className="diffn work-diff" title={t("tool.diffTotals")}>
         {stats.diffStats.add > 0 ? <span className="p">+{stats.diffStats.add}</span> : null}
         {stats.diffStats.del > 0 ? <span className="m">−{stats.diffStats.del}</span> : null}
       </span>
@@ -722,6 +704,7 @@ function UserBubble({
   fresh,
   canRestore,
   findState,
+  revealMatch = false,
   branch,
   showBranch,
   forkingTurn,
@@ -731,6 +714,7 @@ function UserBubble({
   fresh: boolean;
   canRestore: boolean;
   findState?: "active" | "match" | undefined;
+  revealMatch?: boolean;
   branch?: TurnBranchInfo | undefined;
   showBranch?: boolean | undefined;
   forkingTurn?: boolean | undefined;
@@ -811,8 +795,6 @@ function UserBubble({
     }
     return index < 0 ? { sources: imageSources, index: clickedIndex } : { sources, index };
   };
-
-  const tap = useMessageTap(() => setActsOpen((v) => !v));
 
   if (e.turnOrigin === "auto_resume") {
     return (
@@ -926,31 +908,23 @@ function UserBubble({
       ) : (
         <>
           {e.item.text ? (
-            /* biome-ignore lint/a11y/useKeyWithClickEvents: reveals touch action bar when hovering is unavailable */
-            /* biome-ignore lint/a11y/noStaticElementInteractions: bubble tap toggles touch action bar without hijacking inner controls */
-            <div
-              className="bubble"
-              data-rich={hasRichMd && !rawMode ? "true" : undefined}
-              onPointerDown={tap.onPointerDown}
-              onClick={tap.onRelease}
-            >
-              <UserMessageContent
-                text={e.item.text}
-                mentions={e.item.mentions}
-                rawMode={rawMode}
-                goalCaption="none"
-                forceExpanded={findState === "active" || findState === "match"}
-                workspaceId={actions.agent?.workspaceId}
-                workspacePath={actions.agent?.workspacePath}
-                workspaces={actions.workspaces}
-                knownFiles={actions.knownFiles}
-                onOpenFile={actions.openFile}
-                onOpenAgent={actions.openAgent}
-                onOpenWorkspace={actions.openWorkspace}
-                onLink={actions.onLink}
-                onCopy={actions.copy}
-              />
-            </div>
+            <MessageBubble
+              rich={hasRichMd && !rawMode}
+              onToggleActions={() => setActsOpen((v) => !v)}
+              text={e.item.text}
+              mentions={e.item.mentions}
+              rawMode={rawMode}
+              forceExpanded={revealMatch}
+              workspaceId={actions.agent?.workspaceId}
+              workspacePath={actions.agent?.workspacePath}
+              workspaces={actions.workspaces}
+              knownFiles={actions.knownFiles}
+              onOpenFile={actions.openFile}
+              onOpenAgent={actions.openAgent}
+              onOpenWorkspace={actions.openWorkspace}
+              onLink={actions.onLink}
+              onCopy={actions.copy}
+            />
           ) : null}
           {imageSources.length > 0 || materialChips.length > 0 ? (
             <div className="message-materials">
@@ -1296,17 +1270,7 @@ const DiffRow = memo(function DiffRow({
     Boolean(open && detailOmitted && actions.loadItemDetail),
     actions.loadItemDetail,
   );
-  const counts = useMemo(() => {
-    const list = allDiffs && allDiffs.length > 1 ? allDiffs : [diff];
-    let add = 0;
-    let del = 0;
-    for (const d of list) {
-      const c = diffCounts(d);
-      add += c.add;
-      del += c.del;
-    }
-    return { add, del };
-  }, [allDiffs, diff]);
+  const counts = sumDiffCounts(allDiffs?.length ? allDiffs : [diff]);
   const resolvedTarget = useMemo(
     () => resolveToolPathTarget(diff.path, diff.external, actions.agent.workspaceId, workspaces),
     [actions.agent.workspaceId, diff.external, diff.path, workspaces],
@@ -1733,10 +1697,11 @@ const ToolRowBody = memo(function ToolRowBody({
     try {
       const chunk = await actions.readToolOutput(item.id, nextOffset, 65_536, ac.signal);
       if (ac.signal.aborted || !mountedRef.current) return;
+      const page = toolOutputPage(chunk);
       setFullOut((prev) => ({
-        text: (prev?.text ?? "") + chunk.text,
-        offset: nextOffset + new TextEncoder().encode(chunk.text).length,
-        hasMore: chunk.hasMore,
+        text: (prev?.text ?? "") + page.text,
+        offset: page.offset,
+        hasMore: page.hasMore,
         loading: false,
       }));
     } catch (err) {
@@ -1843,9 +1808,9 @@ const ToolRowBody = memo(function ToolRowBody({
         {argPreview ? <span className="tool-arg ell">{argPreview}</span> : null}
         {background}
         {running ? (
-          <Elapsed since={item.createdAt} cls="tm run" />
+          <Elapsed since={item.createdAt} cls="tool-status run" />
         ) : (
-          <span className={`tm ${failed ? "bad" : ""}`}>
+          <span className={`tool-status${failed ? " bad" : ""}`}>
             {failed
               ? item.exitCode !== null
                 ? t("tool.exitCompact", { code: item.exitCode })
@@ -2129,7 +2094,7 @@ function DeferredTool({
   );
 }
 
-function usePendingTools(steps: readonly ProcessStep[], agentId: string, active: boolean, open: boolean) {
+function usePendingTools(steps: readonly ProcessStep[], actions: ThreadActions, active: boolean, open: boolean) {
   const [queue] = useState(() => {
     if (
       active ||
@@ -2138,7 +2103,7 @@ function usePendingTools(steps: readonly ProcessStep[], agentId: string, active:
     ) {
       return null;
     }
-    const bookmark = readScrollMemory(agentId);
+    const bookmark = readScrollMemory(actions.agent.id, actions.paneId);
     const anchor = !bookmark?.pinned && bookmark?.anchor?.entryId;
     const start = anchor ? steps.findIndex((step) => step.id === anchor) : -1;
     // Only defer rows that were offscreen at mount. Do not introduce
@@ -2237,7 +2202,7 @@ function ProcessSteps({
   const tasks = meta.nativeTasks;
   const api = useShell();
   const hidden = useTabHidden();
-  const queue = usePendingTools(steps, actions.agent.id, active, open && !hidden);
+  const queue = usePendingTools(steps, actions, active, open && !hidden);
   const choices = queue && api.ui.getState().open;
   return (
     <div className="act-body proc-body">
@@ -2278,6 +2243,18 @@ function ProcessSteps({
             </DeferredTool>
           );
         }
+        if (step.k === "note") {
+          return (
+            <CompactNote
+              key={step.id}
+              id={step.id}
+              compact={step.compaction}
+              actions={actions}
+              findState={findState}
+              autoExpandKey={autoExpandKey}
+            />
+          );
+        }
         if (step.k === "prose") {
           return (
             <ProseEntry
@@ -2315,8 +2292,9 @@ function ProcessSteps({
   );
 }
 
-function isReadingProcess(steps: readonly ProcessStep[], agentId: string, choices: Record<string, boolean>) {
-  const bookmark = readScrollMemory(agentId);
+function isReadingProcess(steps: readonly ProcessStep[], actions: ThreadActions, choices: Record<string, boolean>) {
+  const agentId = actions.agent.id;
+  const bookmark = readScrollMemory(agentId, actions.paneId);
   const anchor = !bookmark?.pinned && bookmark?.anchor?.entryId;
   return steps.some((step) => step.id === anchor || isStepOpen(step, agentId, choices));
 }
@@ -2333,6 +2311,7 @@ function isStepOpen(step: ProcessStep, agentId: string, choices: Record<string, 
 }
 
 function isWorkOpen(entry: Entry, agentId: string, choices: Record<string, boolean>) {
+  if (entry.k === "note" && entry.compaction) return choices[threadOpenKey(agentId, `compact:${entry.id}`)];
   if (entry.k === "process") {
     // Closing the parent releases the group even if an inner choice is saved.
     return choices[threadOpenKey(agentId, entry.id)] ?? entry.steps.some((step) => isStepOpen(step, agentId, choices));
@@ -2354,11 +2333,9 @@ export function useReadingWork(
     const previous = shown.current;
     if (timeline === projected || previous?.agentId !== agentId) return null;
     const runs = new Map<string, Entry[]>();
-    for (const [i, entry] of timeline.entries()) {
-      const work = entry.k === "prose" && entry.completedWork;
-      if (!work || previous.ids.has(work.group.id)) continue;
-      const first = timeline[i - work.count];
-      if (first && previous.ids.has(first.id)) runs.set(work.group.id, timeline.slice(i - work.count, i));
+    for (const entry of projected) {
+      if (entry.k !== "process" || !entry.sourceRows || previous.ids.has(entry.id)) continue;
+      if (entry.sourceRows.some((row) => previous.ids.has(row.id))) runs.set(entry.id, entry.sourceRows);
     }
     return runs.size ? runs : null;
   }, [agentId, timeline, projected]);
@@ -2423,7 +2400,7 @@ function ProcessGroup({
     setMode("following");
   } else if (!follow && following) {
     if (e.active || !ui) setMode("idle");
-    else setMode(isReadingProcess(e.steps, actions.agent.id, ui.getState().open) ? "reading" : "folding");
+    else setMode(isReadingProcess(e.steps, actions, ui.getState().open) ? "reading" : "folding");
   } else if (open && mode === "folding") {
     setMode("idle");
   }
@@ -2443,7 +2420,8 @@ function ProcessGroup({
       })()
     : "";
   const isPureReasoning = e.reasoningCount === e.steps.length;
-  const countsDigest = formatWorkCounts(t, e.stats);
+  const countsDigest =
+    formatWorkCounts(t, e.stats) || (e.stats.stepCount ? t("live.stepsDone", { n: e.stats.stepCount }) : "");
   const workDigest = [countsDigest, planDigest].filter(Boolean).join(" · ");
   let primaryTitle: string;
   let secondaryDigest: string;
@@ -2932,7 +2910,7 @@ function QuestionEntry({
   );
 }
 
-/** A compaction is a chapter boundary, even if the runtime provided no summary. */
+/** Show the same token counts and optional summary in the timeline and inside completed work. */
 function CompactNote({
   id,
   compact,
@@ -3003,17 +2981,24 @@ function Live({
   reconnecting?: boolean;
 }) {
   const t = useT();
-  const a = useSettledActivity(e.activity);
+  const a = useSettledActivity(e.activity, "thread");
   const showReconnect = useDelayedPending(reconnecting, LIVE_MIN_DWELL_MS);
-  // A held phase may outlive its tool. Don't borrow the next phase's
-  // visibility flag and flash the old path again between calls.
-  const processId = e.detailProcessId;
+  // Keep an already visible command with its settled verb through short gaps.
+  // Its own group still controls disclosure, even after the next call arrives.
+  const current = a === e.activity;
+  const [visibleTool, setVisibleTool] = useState<{ processId: string | undefined } | null>(null);
+  const processId = current ? e.detailProcessId : visibleTool?.processId;
   const processOpen = useUi(
     (s) =>
       processId &&
       (s.open[threadOpenKey(e.turn.agentId, processId)] ?? (!e.computerLive && s.prefs.autoExpandToolGroups)),
   );
-  const showDetail = a === e.activity && !e.detailVisibleAbove && !processOpen;
+  const showDetail = !processOpen && (current ? !e.detailVisibleAbove : visibleTool !== null);
+  if (a.kind === "tool" && showDetail && !showReconnect) {
+    if (!visibleTool || visibleTool.processId !== processId) setVisibleTool({ processId });
+  } else if (visibleTool) {
+    setVisibleTool(null);
+  }
   const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
   const waiting = showReconnect || a.kind === "approval" || a.kind === "question";
   const replying = a.kind === "replying";
@@ -3083,7 +3068,8 @@ function Live({
     ariaLabel: verbLabel,
     render: (ctx) => (actions ? <LiveActivityHoverPeek entry={e} actions={actions} ctx={ctx} /> : null),
   });
-  const hasStats = !replying && !showReconnect && e.stats.stepCount > 0;
+  // Progress messages can stream between calls. The counters belong to the entire turn.
+  const hasStats = !showReconnect && e.stats.stepCount > 0;
   const hasDiff = e.stats.diffStats.add > 0 || e.stats.diffStats.del > 0;
 
   return (
@@ -3097,30 +3083,27 @@ function Live({
       aria-label={ariaLabel}
       {...liveHoverProps}
     >
-      <span className="live-mark">
-        <span key={phaseIcon} className="live-glyph">
-          <ThreadIcon kind={phaseIcon} live={!waiting} />
-        </span>
-      </span>
-      <span className="live-activity">
-        <b key={phaseIcon}>
-          <ActivityLabel active={!waiting && !replying && !e.optimistic}>{verbLabel}</ActivityLabel>
-        </b>
-        {detailText ? <span className={`live-detail${detailMono ? " mono" : ""}`}>{detailText}</span> : null}
-      </span>
+      <LiveActivity
+        phaseIcon={phaseIcon}
+        waiting={waiting}
+        active={!waiting && !replying && !e.optimistic}
+        verbLabel={verbLabel}
+        detailText={detailText}
+        detailMono={detailMono}
+      />
       {hasStats ? (
         <span className="live-digest" aria-hidden="true">
-          <span className="live-digest-sep">·</span>
           <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
           {hasDiff ? (
-            <span className="diffn">
+            <span className="diffn" title={t("tool.diffTotals")}>
               {e.stats.diffStats.add > 0 ? <span className="p">+{e.stats.diffStats.add}</span> : null}
               {e.stats.diffStats.del > 0 ? <span className="m">−{e.stats.diffStats.del}</span> : null}
             </span>
           ) : null}
+          <span className="live-digest-sep">·</span>
         </span>
       ) : null}
-      {replying || showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}
+      {showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}
     </div>
   );
 }
@@ -3228,6 +3211,7 @@ function ErrorEntryCard({
   const isRateLimited = item.code === "rate_limited";
 
   if ((isReauth || isRateLimited || isBilling) && authRecovered) {
+    const review = actions.accountRecovery?.turnId === item.turnId ? actions.accountRecovery : null;
     return (
       <div
         className="card recovered"
@@ -3241,15 +3225,27 @@ function ErrorEntryCard({
           </span>
           <div className="err-copy">
             <div className="err-title-row">
-              <h5>{isReauth ? t("flow.authRecoveredTitle") : t("flow.rateLimitRecoveredTitle")}</h5>
-              <span className="err-status-pill is-ok">{t("error.badge.recovered")}</span>
+              <h5>
+                {review
+                  ? t("accountAction.nextSend")
+                  : isReauth
+                    ? t("flow.authRecoveredTitle")
+                    : t("flow.rateLimitRecoveredTitle")}
+              </h5>
+              {!review && <span className="err-status-pill is-ok">{t("error.badge.recovered")}</span>}
               <span className="card-when">{clock(t, item.createdAt)}</span>
             </div>
-            <p className="err-guide">{isReauth ? t("flow.authRecoveredBody") : t("flow.rateLimitRecoveredBody")}</p>
+            <p className="err-guide" aria-live="polite">
+              {review?.description ?? (isReauth ? t("flow.authRecoveredBody") : t("flow.rateLimitRecoveredBody"))}
+            </p>
           </div>
         </div>
         <div className="acts err-recovery-bar">
-          {actions.resendTurn ? (
+          {review && !review.ready ? (
+            <button className="btn sm" type="button" onClick={() => actions.inspectTurn(item.turnId, false)}>
+              {t("recovery.record")}
+            </button>
+          ) : actions.resendTurn ? (
             <button
               type="button"
               className="btn sm primary"
@@ -3258,7 +3254,7 @@ function ErrorEntryCard({
               onClick={() => runAsync("resend", () => actions.resendTurn?.(item.turnId))}
             >
               {busyKey === "resend" ? <span className="spin" /> : <Icon name="reset" cls="xs" />}
-              <span>{t("flow.resendLastMessage")}</span>
+              <span>{t("accountAction.reviewResend")}</span>
             </button>
           ) : null}
           {canRestore ? (
@@ -3277,7 +3273,7 @@ function ErrorEntryCard({
     );
   }
 
-  const pres = buildErrorCardPresentation(item, t);
+  const pres = buildErrorCardPresentation(item, t, e.failedBeforeDispatch);
   const isCompact = item.recoveryAction === "compact" || item.code === "context_overflow";
   const isResetSession = !isCompact && (item.recoveryAction === "reset_session" || item.code === "session_expired");
   const isSwitchModel = !isRateLimited && (item.recoveryAction === "switch_model" || item.code === "model_unavailable");
@@ -3323,7 +3319,26 @@ function ErrorEntryCard({
   };
 
   // Curate at most 2 calm, high-signal visible actions per error type; secondary tools go to `⋯`.
-  if (pres.missingRuntime) {
+  if (pres.accountReview) {
+    if (e.failedBeforeDispatch && actions.openAccountPicker) {
+      pushVisible({
+        key: "choose_account",
+        label: t("accountChoice.reselect"),
+        icon: "key",
+        primary: true,
+        onClick: (anchor) => actions.openAccountPicker?.(anchor),
+      });
+    }
+    if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: visible.length === 0,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (pres.missingRuntime) {
     if (actions.openSystemSettings) {
       pushVisible({
         key: "open_system",
@@ -3887,7 +3902,9 @@ function LiveProseEntry(props: ProseEntryProps) {
   const item = useStreamingItem(props.e.item, props.e.item.streaming);
   const e = item === props.e.item ? props.e : { ...props.e, item };
   const hidden = useStreamHidden(item.streaming);
-  return <ProseEntryBody {...props} e={e} followLines={item.streaming && !hidden} />;
+  // The last buffered text may wrap after the Host has finished the turn.
+  const settled = useDelayedPending(!item.streaming, THREAD_SETTLE_MS);
+  return <ProseEntryBody {...props} e={e} followLines={!settled && !hidden} />;
 }
 
 const ProseEntry = memo(function ProseEntry(props: ProseEntryProps) {
@@ -3949,16 +3966,14 @@ const ProseEntryBody = memo(function ProseEntryBody({
   }, [api.host?.client, api.overlays, speechId, e.item.text, t]);
 
   return (
-    <div
-      className="m prose"
+    <AssistantMessage
       ref={followLines ? followReplyLines : undefined}
-      data-msg-turn-id={e.item.turnId}
+      turnId={e.item.turnId}
       data-msg-entry-id={e.id}
-      data-msg-role="assistant"
       data-find-entry={e.id}
       data-find-hit={findState}
-      data-has-foot={e.foot ? "true" : undefined}
-      data-streaming={e.item.streaming ? "true" : undefined}
+      hasFoot={!!e.foot}
+      streaming={e.item.streaming}
       data-stream-start={fresh && wasStreamingRef.current && !e.foot ? "true" : undefined}
       data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
       data-forking-turn={forkingTurn ? "true" : undefined}
@@ -3988,13 +4003,8 @@ const ProseEntryBody = memo(function ProseEntryBody({
         </Suspense>
       ) : null}
       {e.foot ? (
-        <div
-          className="turn-foot"
-          data-latest={e.foot.latest ? "true" : undefined}
-          data-fresh-foot={fresh || (e.foot.latest && wasStreamingRef.current) ? "true" : undefined}
-        >
-          <fieldset className="msg-acts" aria-label={t("msg.answerActions")}>
-            <CopyButton text={e.item.text} label={t("msg.copyAnswer")} onCopy={actions.copyRich ?? actions.copy} />
+        <TurnFooter latest={e.foot.latest} fresh={fresh || (e.foot.latest && wasStreamingRef.current)}>
+          <AnswerActions text={e.item.text} onCopy={actions.copyRich ?? actions.copy}>
             {ttsEnabled ? (
               <button
                 type="button"
@@ -4048,7 +4058,7 @@ const ProseEntryBody = memo(function ProseEntryBody({
                 </button>
               )
             ) : null}
-          </fieldset>
+          </AnswerActions>
           {completedGoal ? (
             <button
               type="button"
@@ -4077,9 +4087,9 @@ const ProseEntryBody = memo(function ProseEntryBody({
           {!e.foot.suppressStatus ? (
             <TurnStatus status={e.foot.status} message={e.foot.message} interruptionKind={e.foot.interruptionKind} />
           ) : null}
-        </div>
+        </TurnFooter>
       ) : null}
-    </div>
+    </AssistantMessage>
   );
 });
 
@@ -4175,6 +4185,7 @@ const EntryView = memo(
             fresh={fresh}
             canRestore={canRestore}
             findState={findState}
+            revealMatch={findAutoExpandKey !== null}
             branch={branch}
             showBranch={showBranchOnUser}
             forkingTurn={forkingTurn}
@@ -4340,6 +4351,7 @@ const EntryView = memo(
         return (
           <div
             className="decided turn-end-row"
+            data-find-entry={e.id}
             data-outcome={e.turn.status === "failed" ? "fail" : "stop"}
             data-fresh={fresh ? "true" : undefined}
           >
@@ -4846,12 +4858,12 @@ const ThreadUnitContent = memo(
 );
 
 function scrollDomTargetIntoView(targetEl: HTMLElement, opts?: ThreadEntryScrollOptions): void {
-  if (opts?.scrollToMatch?.(targetEl)) return;
+  if (opts?.scrollTarget?.(targetEl)) return;
   if (typeof targetEl.scrollIntoView !== "function") return;
   const reduced =
     opts?.instant ||
     (typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
-  targetEl.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+  targetEl.scrollIntoView({ block: opts?.align ?? "center", behavior: reduced ? "auto" : "smooth" });
 }
 
 function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor): number | undefined {
@@ -4862,7 +4874,7 @@ function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor):
   const viewport = scroller.getBoundingClientRect();
   const scale = threadScrollScale(scroller, viewport.height);
   const offset = Math.max(anchor.offset, 1 - rect.height / scale);
-  return scroller.scrollTop + (rect.top - viewport.top) / scale - offset;
+  return scroller.scrollTop + (rect.top - viewport.top) / scale - threadReadingInset(scroller) - offset;
 }
 
 interface VirtualThreadWindow {
@@ -4912,6 +4924,7 @@ const VirtualizedThreadUnits = forwardRef<
   const refineRafRef = useRef<number | null>(null);
   const agentIdRef = useRef(actions.agent.id);
   agentIdRef.current = actions.agent.id;
+  const paneId = actions.paneId;
 
   useEffect(() => {
     if (scrollRef.current !== mountedScrollEl) {
@@ -5045,26 +5058,35 @@ const VirtualizedThreadUnits = forwardRef<
   const previousFirstKey = useRef(firstKey);
   const observedTop = useRef<number | null>(null);
   const pendingTravel = useRef(0);
-  const observeOffset = useCallback<typeof observeElementOffset>((instance, notify) => {
-    observedTop.current = null;
-    pendingTravel.current = 0;
-    // The tab may have hidden between a native scroll and its event. Seed
-    // the last confirmed reading position before attachment writes a stale
-    // offset. A collapsed viewport or cold mount still uses the saved anchor.
-    const scroller = instance.scrollElement;
-    if (scroller?.getAttribute("data-pin") === "reading") {
-      const top = scroller.scrollTop;
-      if (top !== instance.scrollOffset) {
-        const saved = readScrollMemory(agentIdRef.current);
-        if (saved && !saved.pinned && saved.scrollTop === top) notify(top, false);
-      }
-    }
-    return observeElementOffset(instance, (top, scrolling) => {
-      observedTop.current = top;
+  const observeOffset = useCallback<typeof observeElementOffset>(
+    (instance, notify) => {
+      observedTop.current = null;
       pendingTravel.current = 0;
-      notify(top, scrolling);
-    });
-  }, []);
+      const scroller = instance.scrollElement;
+      const mode = scroller?.getAttribute("data-pin");
+      if (mode === "latest" && instance.getVirtualIndexes().at(-1) !== instance.options.count - 1) {
+        // A hidden tab can gain more rows than the overscan covers. Seed
+        // the new range on attachment, before the column observer pins the
+        // viewport. Otherwise the first paint shows only the bottom spacer.
+        const height = instance.scrollRect?.height || instance.options.initialRect.height;
+        notify(Math.max(0, instance.getTotalSize() + instance.options.scrollMargin - height), false);
+      } else if (scroller && mode === "reading") {
+        // The tab may have hidden between a native scroll and its event.
+        // Preserve that last gesture before attachment writes a stale offset.
+        const top = scroller.scrollTop;
+        if (top !== instance.scrollOffset) {
+          const saved = readScrollMemory(agentIdRef.current, paneId);
+          if (saved && !saved.pinned && saved.scrollTop === top) notify(top, false);
+        }
+      }
+      return observeElementOffset(instance, (top, scrolling) => {
+        observedTop.current = top;
+        pendingTravel.current = 0;
+        notify(top, scrolling);
+      });
+    },
+    [paneId],
+  );
   const scrollToFn = useCallback<typeof elementScroll>(
     (offset, options, instance) => {
       const scroller = scrollRef.current;
@@ -5224,7 +5246,7 @@ const VirtualizedThreadUnits = forwardRef<
     // A tab evicted from the keep-alive pool has no mounted rows. Start
     // around the saved message so the first layout can anchor its real DOM
     // position, even when the pane width or loaded history has changed.
-    const saved = readScrollMemory(agentIdRef.current);
+    const saved = readScrollMemory(agentIdRef.current, paneId);
     if (!saved || saved.pinned) return 0;
     const anchor = saved.anchor;
     if (anchor) {
@@ -5232,11 +5254,11 @@ const VirtualizedThreadUnits = forwardRef<
       if (index >= 0) {
         let top = 0;
         for (let i = 0; i < index; i++) top += estimateUnit(i);
-        return Math.max(0, top - Math.max(anchor.offset, 1 - estimateUnit(index)));
+        return Math.max(0, top - (el ? threadReadingInset(el) : 0) - Math.max(anchor.offset, 1 - estimateUnit(index)));
       }
     }
     return saved.scrollTop;
-  }, [computeEstimatedTailOffset, estimateUnit, initialPinned, mountedScrollEl, scrollRef, units]);
+  }, [computeEstimatedTailOffset, estimateUnit, initialPinned, mountedScrollEl, paneId, scrollRef, units]);
 
   // Retain the mounted rows only while they cover the viewport. A stale
   // minimum height would hide a shrinking fold from the column observer,
@@ -5328,7 +5350,7 @@ const VirtualizedThreadUnits = forwardRef<
         const index = units.findIndex((unit) => unitContainsId(unit, anchor.entryId));
         if (index < 0) return undefined;
         const offset = virtualizer.getOffsetForIndex(index, "start")?.[0];
-        return offset === undefined ? undefined : offset - anchor.offset;
+        return offset === undefined ? undefined : offset - threadReadingInset(scroller) - anchor.offset;
       },
       scrollToEntry(entryId: string, opts?: ThreadEntryScrollOptions): boolean {
         const unitIndex = units.findIndex((u) => unitContainsId(u, entryId));
@@ -5337,9 +5359,21 @@ const VirtualizedThreadUnits = forwardRef<
           cancelAnimationFrame(refineRafRef.current);
           refineRafRef.current = null;
         }
-        virtualizer.scrollToIndex(unitIndex, { align: "center" });
         const selector = `[data-find-entry="${escapeFindAttr(entryId)}"]`;
-        const refine = (remainingAttempts: number) => {
+        // Measuring a newly exposed row above a jump writes scrollTop, which
+        // cancels native smooth scrolling. Include the destination's leading
+        // overscan even if the target itself is already on screen.
+        const mounted =
+          opts?.align === "start" && !opts.instant && scrollRef.current?.querySelector<HTMLElement>(selector);
+        // The prompt's scroll margin exposes the preceding row as well.
+        const first = Math.max(0, unitIndex - 1 - virtualizer.options.overscan);
+        if (mounted && units.slice(first, unitIndex + 1).every((unit) => virtualizer.itemSizeCache.has(unit.key))) {
+          virtualizer.cancelScroll();
+          scrollDomTargetIntoView(mounted, opts);
+          return true;
+        }
+        virtualizer.scrollToIndex(unitIndex, { align: opts?.align ?? "center" });
+        const refine = (remainingAttempts: number, measured = false) => {
           refineRafRef.current = null;
           const scroller = scrollRef.current;
           if (!scroller) return;
@@ -5347,7 +5381,13 @@ const VirtualizedThreadUnits = forwardRef<
           if (targetEl) {
             // The mounted text can now take over from the estimated virtual row.
             virtualizer.cancelScroll();
-            scrollDomTargetIntoView(targetEl, opts);
+            // ResizeObserver corrects the estimated offset after this frame.
+            // Apply the header inset once those writes have settled.
+            if (opts?.align === "start" && !measured && typeof requestAnimationFrame === "function") {
+              refineRafRef.current = requestAnimationFrame(() => refine(remainingAttempts, true));
+              return;
+            }
+            scrollDomTargetIntoView(targetEl, opts?.align === "start" ? { ...opts, instant: true } : opts);
             return;
           }
           if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
@@ -5404,7 +5444,7 @@ const VirtualizedThreadUnits = forwardRef<
   const first = vItems[0];
   const last = vItems.at(-1);
   const tail = units.at(-1);
-  const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
+  const alignTail = (pinned || !!meta.activeFindEntryId) && last?.index === units.length - 1;
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
   // The final reply replaces the live row before the group finishes
@@ -5474,12 +5514,10 @@ const VirtualizedThreadUnits = forwardRef<
         }
       }}
       style={{
-        // Live previews and closing disclosures shrink between virtual measurements.
-        // Let the mounted tail set the bottom while the thread follows it.
-        minHeight:
-          liveTail || indexes === foldWindow || (foldWindow && pinned && last?.index === units.length - 1)
-            ? undefined
-            : minHeight,
+        // A mounted tail supplies its exact bottom. During a jump the old
+        // page's deferred floor would make a short last turn look scrollable,
+        // then clamp it after alignment and leave follow mode detached.
+        minHeight: alignTail || indexes === foldWindow ? undefined : minHeight,
         paddingTop: Math.max(0, before),
         paddingBottom: after,
       }}

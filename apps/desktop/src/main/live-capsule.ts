@@ -62,6 +62,9 @@ export interface LiveCapsuleState {
   canSelectAgent?: boolean;
   canTalk?: boolean;
   micOpen?: boolean;
+  micPending?: boolean;
+  micMetered?: boolean;
+  captionSource?: "user" | "assistant" | "status" | "warning";
   status: LiveCapsuleStatus;
   subMode: LiveCapsuleSubMode;
   voiceLevel: number;
@@ -153,7 +156,7 @@ export function sanitizeLiveCapsuleStatePatch(raw: unknown): LiveCapsuleStatePat
   if (rec.liveRunId === null) patch.liveRunId = null;
   else if (typeof rec.liveRunId === "string" && rec.liveRunId.length <= 128)
     patch.liveRunId = rec.liveRunId.trim() || null;
-  for (const k of ["canSubmit", "canSelectAgent", "canTalk", "micOpen"] as const)
+  for (const k of ["canSubmit", "canSelectAgent", "canTalk", "micOpen", "micPending", "micMetered"] as const)
     if (typeof rec[k] === "boolean") patch[k] = rec[k];
 
   if (rec.sessionId === null) {
@@ -192,6 +195,9 @@ export function sanitizeLiveCapsuleStatePatch(raw: unknown): LiveCapsuleStatePat
     patch.label = trimmed || null;
   }
 
+  const source = rec.captionSource;
+  if (source === "user" || source === "assistant" || source === "status" || source === "warning")
+    patch.captionSource = source;
   if (rec.transcript === null) {
     patch.transcript = null;
   } else if (typeof rec.transcript === "string") {
@@ -394,7 +400,14 @@ ${capsuleCss}</style>
 <body>
   <div id="shell" role="region" aria-label="${escapeHtmlAttr(copy.regionAria)}">
     <div class="glass caption" id="caption" data-visible="${!!initTranscript}" role="status">
-      <span id="caption-text">${escapeHtmlText(initTranscript)}</span>
+      <div id="caption-content">
+        <span id="caption-icon" aria-hidden="true">
+          <svg class="user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0"/></svg>
+          <svg class="assistant" viewBox="0 0 24 24"><path d="M12 3l1.9 5.8a2 2 0 0 1 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 1-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 1-1.3-1.3L3 12l5.8-1.9a2 2 0 0 1 1.3-1.3z"/></svg>
+          <svg class="warning" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 8h.01M12 11v5"/></svg>
+        </span>
+        <span id="caption-text" dir="auto">${escapeHtmlText(initTranscript)}</span>
+      </div>
     </div>
     <div id="controls" class="glass" role="group" aria-label="${escapeHtmlAttr(copy.modeGroupAria)}" hidden inert>
       <div class="dock-row">
@@ -422,9 +435,11 @@ ${capsuleCss}</style>
           </button>
         </div>
       </div>
-      <button type="button" class="icon" id="btn-mic" aria-pressed="${Boolean(initialSanitized.micOpen)}" aria-label="${escapeHtmlAttr(initialSanitized.micOpen ? copy.mute : copy.unmute)}">
-        <svg viewBox="0 0 24 24">
-          <g class="mic-off"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M9 22h6"/></g>
+      <button type="button" class="icon" id="btn-mic" aria-pressed="${Boolean(initialSanitized.micOpen)}" aria-label="${escapeHtmlAttr(initialSanitized.micPending ? copy.cancelMic : initialSanitized.micOpen ? copy.mute : copy.unmute)}">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path class="mic-off" d="M3 3l18 18M9 5V4a3 3 0 0 1 6 0v7M9 9v3a3 3 0 0 0 5 2.24M5 10v2a7 7 0 0 0 11.9 5M19 10v2q0 1.2-.4 2.2M12 19v3M8 22h8"/>
+          <path class="mic-on" d="M9 4a3 3 0 0 1 6 0v8a3 3 0 0 1-6 0zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>
+          <path class="mic-cancel" d="M8 8l8 8M8 16l8-8"/>
         </svg>
         <span id="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
       </button>
@@ -1040,6 +1055,9 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       canSubmit: false,
       canTalk: false,
       micOpen: false,
+      micPending: false,
+      micMetered: false,
+      captionSource: "status",
       voiceActive: false,
       voiceLevel: 0,
       transcript: null,

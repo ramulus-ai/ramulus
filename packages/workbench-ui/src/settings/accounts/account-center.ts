@@ -62,10 +62,11 @@ export function accountRows(
   executors: readonly ExecutorInfo[],
   profiles: readonly AgentProfile[],
   credentials: readonly HostCredential[],
-  quotas: readonly UsageExecutorQuota[],
+  readings: readonly UsageExecutorQuota[] | null,
   now = Date.now(),
 ) {
   const rows: AccountRow[] = [];
+  const quotas = readings ?? [];
   const magpieOrigin = safeEndpoint(getProviderCatalogEntry("magpie")?.defaultBaseUrl);
   const consumed = new Set<UsageExecutorQuota>();
   const profileQuotas = new Map(
@@ -122,7 +123,7 @@ export function accountRows(
       quota?.gateway?.key ?? quota?.gatewayLabel,
     ]);
     const paid = credential?.kind === "api_key" || account?.authKind === "api_key" || quota?.authKind === "api_key";
-    const limits = accountLimits(account, quota);
+    const limits = accountLimits(account, readings === null ? null : quota, profile);
     const login = accountStatus(account, profile, now);
     const status = limits === quota ? (quota?.status ?? login) : login;
     const headroom = quotaHeadroom(limits ?? null, now);
@@ -149,7 +150,10 @@ export function accountRows(
       incorrect,
       exhausted,
       attention,
-      active: Boolean((account?.isActive && !profile) || credential?.usedBy.length),
+      active: Boolean(
+        (account?.isActive && !profile) ||
+          credential?.usedBy.some((ref) => ref.dependency === "running" || (!ref.dependency && ref.kind !== "mcp")),
+      ),
     });
   };
   for (const profile of profiles) {
@@ -160,7 +164,7 @@ export function accountRows(
       profile,
       executor: byExecutor.get(profile.executor),
       account: profile.lastAccountSummary ?? undefined,
-      quota: quota && matchesProfileAccount(quota, profile.lastAccountSummary) ? quota : undefined,
+      quota: quota && matchesProfileAccount(quota, profile.lastAccountSummary, profile) ? quota : undefined,
     });
   }
   for (const executor of external) {

@@ -179,7 +179,18 @@ it("drops live and disk tool inventories when the selected credential changes or
     expect(host.mcpRouter.status().toolCount).toBe(0);
     expect(host.mcpHealth.getAllHealth().find((x) => x.entryId === id)?.status).toBe("unchecked");
     expect(await list()).toContain("selected__second");
-    host.vault.remove(key.id, { force: true });
+    expect(() => host.vault.remove(key.id, { force: true })).toThrow(
+      expect.objectContaining({ code: "account_referenced" }),
+    );
+    expect(await list()).toContain("selected__second");
+    const detached = await executeCommand(host, {
+      type: "library.remove",
+      commandId: "detach-router",
+      entryId: id,
+      revision: host.repo.libraryEntry(id)?.revision ?? 0,
+    });
+    expect(detached.status).toBe("accepted");
+    host.vault.remove(key.id);
     expect(await list()).not.toContain("selected__second");
     expect(host.mcpRouter.status().activeBackends).toEqual([]);
   } finally {
@@ -197,7 +208,11 @@ it("prunes only pooled backends and stops the timer after the last one expires",
     await executeCommand(host, {
       type: "library.add",
       commandId: "idle-add",
-      resource: { kind: "mcp", name: "local", server: { transport: "http", url: server.url, bearerTokenEnv: null } },
+      resource: {
+        kind: "mcp",
+        name: "local",
+        server: { transport: "http", url: server.url, bearerTokenEnv: null, idleTimeoutSec: 30, callTimeoutSec: 7 },
+      },
       targets: [{ workspaceId: null, executor: "opencode" }],
     });
     await executeCommand(host, {
@@ -226,13 +241,17 @@ it("prunes only pooled backends and stops the timer after the last one expires",
       expect(prune).not.toHaveBeenCalled();
       expect(await call("tools/list")).toContain("local__echo");
       scan.mockClear();
-      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
       expect(prune).toHaveBeenCalled();
       expect(scan).not.toHaveBeenCalled();
       prune.mockClear();
       vi.advanceTimersByTime(24 * 60 * 60_000);
       expect(prune).not.toHaveBeenCalled();
+      const timeout = vi.spyOn(AbortSignal, "timeout");
       expect(await call("tools/call")).toContain("reconnected");
+      expect(timeout).toHaveBeenCalledWith(7000);
+      timeout.mockRestore();
+      expect(router.status().usage).toMatchObject([{ name: "local", via: "router", calls: 1 }]);
       vi.advanceTimersByTime(15_000);
       expect(prune).toHaveBeenCalledOnce();
     } finally {

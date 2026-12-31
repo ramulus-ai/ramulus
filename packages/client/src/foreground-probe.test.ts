@@ -71,6 +71,9 @@ describe("Client store foreground liveness probe & catch-up exponential backoff"
     try {
       await vi.waitFor(() => expect(store.getState().connection).toBe("live"), { timeout: 3_000 });
       expect(observeStarts).toBe(1);
+      // A compact snapshot without a library still yields an indexable, empty collection.
+      expect(store.getState().library).toEqual([]);
+      expect(store.getState().libraryIndex).toEqual([]);
 
       // 1. Background and foreground with healthy liveness probe -> preserves existing SSE stream!
       visibilityState = "hidden";

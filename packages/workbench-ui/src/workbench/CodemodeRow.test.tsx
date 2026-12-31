@@ -168,7 +168,7 @@ describe("CodemodeRow thread rendering", () => {
     expect(row?.textContent).toContain("codemode");
     expect(row?.textContent).toContain("bash · edit");
     expect(row?.textContent).toContain("2 次调用");
-    expect(row?.textContent).toContain("0.6s");
+    expect(row?.querySelector(".tool-status")?.textContent).toContain("0.6s");
     expect(row?.textContent).toContain("+1");
     expect(row?.textContent).toContain("−1");
     expect(row?.textContent).not.toContain("Script completed");

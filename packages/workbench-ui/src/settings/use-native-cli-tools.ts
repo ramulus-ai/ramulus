@@ -9,7 +9,7 @@ type Result = NativeCliReport | "forbidden" | "legacy";
 export type NativeCliState = ReturnType<typeof useNativeCliTools>;
 
 // The navigation badge and the details page share one Settings-scoped read.
-export function useNativeCliTools(hostKey: string) {
+export function useNativeCliTools(hostKey: string, inspecting: boolean) {
   const { host } = useShell();
   const sources = useHostTree((s) => s.hostSources);
   const connected = useHostTree((s) => s.connection === "live");
@@ -39,7 +39,14 @@ export function useNativeCliTools(hostKey: string) {
         throw error;
       }
     },
-    { staleTimeMs: 30_000, gcTimeMs: 120_000, tags: ["library:skills", `nativeCli:${key}`] },
+    {
+      // A device grant alone cannot read the operator inventory. Reuse any
+      // cached badge and check with the Host when the tools page opens.
+      enabled: inspecting || !source?.authorization,
+      staleTimeMs: 30_000,
+      gcTimeMs: 120_000,
+      tags: ["library:skills", `nativeCli:${key}`],
+    },
   );
   const reason =
     !online || !client

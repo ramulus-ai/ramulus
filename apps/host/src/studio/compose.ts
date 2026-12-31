@@ -9,7 +9,9 @@ import {
   studioCameraChannels,
   type studioCameraSquare,
   studioCaptionPosition,
+  studioClickFrames,
   studioCropPixels,
+  studioCursorMotion,
   studioCursorSize,
   studioEffectPointer,
   studioFrameAt,
@@ -52,8 +54,24 @@ export interface Plan extends MediaJob {
   segments: Segment[];
   warnings: Set<string>;
   tracks: Map<string, Awaited<ReturnType<typeof readPointer>>>;
+  pointer?: ReturnType<typeof clipPointerPlan>;
   layers: Set<string>;
 }
+
+// Sections are composed in order. Retain just the current clip's verified
+// trajectory, built after the source picture windows have been resolved.
+function clipPointerPlan(plan: Plan, { authored, clipIndex, take }: Segment) {
+  const { timeline } = plan;
+  const samples = plan.tracks.get(take.id) ?? [];
+  const track = studioEffectPointer(samples, authored, timeline);
+  const sample =
+    !authored.cursorHidden && take.cursorEmbedded === false && track.events.length
+      ? studioCursorMotion(samples, track, authored, timeline, take.width, take.height, clipIndex)
+      : undefined;
+  return { authored, timeline, track, sample };
+}
+
+type Clicks = ReturnType<typeof studioClickFrames>;
 
 // FFmpeg sees only numeric expressions, fixed identifiers and local inputs.
 // Keep text and all user paths outside the filter graph.
@@ -108,26 +126,31 @@ async function ringImage(plan: Plan, size: number, lens: boolean) {
   return path;
 }
 
-async function pointer(g: Graph, plan: Plan, src: string, segment: Segment, track: ClipPointer) {
+async function pointer(g: Graph, plan: Plan, src: string, segment: Segment, clicks: Clicks) {
   const { timeline } = plan;
-  const { clip, take } = segment;
-  if (clip.cursorHidden || !timeline.clickEffect || timeline.clickEffect === "none") return src;
-  const { clicks } = track;
+  const { take } = segment;
   if (!clicks.length) return src;
-  if (clicks.length > studioRipple.limit) plan.warnings.add("clicks_limited");
   const size = even(Math.max(12, Math.min(take.width, take.height) * 0.06));
   const path = await ringImage(plan, size, false);
   const ring = g.input(path);
-  for (const click of clicks.slice(0, studioRipple.limit)) {
-    const t = (click.ms - clip.startMs) / clip.rate / 1000;
+  for (const { click, from, to, age } of clicks) {
     let effect = `${ring}:v`;
     if (timeline.clickEffect === "ripple") {
+      // Scale and fade on the original click clock, then align these
+      // pictures to local integer frames without rounding a negative PTS.
+      const { seconds, fadeSeconds } = studioRipple;
       effect = g.add(
         effect,
-        `loop=loop=${Math.ceil(timeline.fps * 0.42)}:size=1:start=0,settb=AVTB,setpts=N/(${timeline.fps}*TB),format=rgba,fade=t=out:alpha=1:st=0.08:d=0.32,scale=w='2*trunc(${size}*(1.3-0.95*pow(1-clip(t/0.4,0,1),2))/2)':h=-2:eval=frame,setpts=PTS+${t}/TB`,
+        [
+          `loop=loop=${to - from - 1}:size=1:start=0`,
+          `settb=AVTB,setpts=(N/${timeline.fps}+${age})/TB`,
+          `format=rgba,fade=t=out:alpha=1:st=${(seconds - fadeSeconds).toFixed(3)}:d=${fadeSeconds}`,
+          `scale=w='2*trunc(${size}*(1.3-0.95*pow(1-clip(t/${seconds},0,1),2))/2)':h=-2:eval=frame`,
+          `settb=1/${timeline.fps},setpts=N+${from}`,
+        ].join(","),
       );
     }
-    src = g.combine(src, effect, `overlay=x=W*${click.x}-w/2:y=H*${click.y}-h/2:enable='between(t,${t},${t + 0.4})'`);
+    src = g.combine(src, effect, `overlay=x=W*${click.x}-w/2:y=H*${click.y}-h/2:enable='between(n,${from},${to - 1})'`);
   }
   return src;
 }
@@ -137,26 +160,21 @@ async function redraw(
   plan: Plan,
   src: string,
   segment: Segment,
-  track: ClipPointer,
+  { track, sample }: ReturnType<typeof clipPointerPlan>,
+  clicks: Clicks,
   box: Box,
   delta: string | undefined,
-  index: number,
 ) {
-  const { take, clip, frames } = segment;
-  if (clip.cursorHidden || take.cursorEmbedded !== false || !track.events.length) return src;
+  const { take, authored, frameOffset, frames } = segment;
+  if (!sample) return src;
   const size = studioCursorSize(take.width, take.height, box.w, plan.timeline.cursorScale);
   const { positions, transforms, tile, slots, rotating, blurring } = pointerLayers(
     track,
-    clip,
-    plan.timeline.fps,
+    authored,
+    plan.timeline,
+    sample,
+    frameOffset,
     frames,
-    take.width,
-    take.height,
-    plan.segments.length === plan.timeline.clips.length
-      ? plan.timeline
-      : { ...plan.timeline, clips: plan.segments.map((s) => s.clip) },
-    plan.tracks.get(take.id) ?? [],
-    index,
     size,
   );
   if (!positions) return src;
@@ -198,17 +216,16 @@ async function redraw(
 
   const presses =
     plan.timeline.clickEffect === "ripple" && plan.timeline.motion !== "instant"
-      ? track.clicks.slice(0, studioRipple.limit)
+      ? clicks.filter(({ age }) => age < studioRipple.pressSeconds)
       : [];
   if (delta || presses.length) {
     // Resize the texture about its hotspot. The screen-space position
     // remains independent of zoom and click feedback.
     const counterZoom = delta ? `/(1+${delta.replaceAll("on", `(t*${fps})`)})` : "";
     // Same bounded sine envelope as studioPressScale, in output seconds.
-    const pulses = presses.map((click) => {
-      const t = (click.ms - clip.startMs) / clip.rate / 1000;
-      return `pow(sin(PI*clip((t-${t})/${studioRipple.pressSeconds},0,1)),2)`;
-    });
+    const pulses = presses.map(
+      ({ seconds }) => `pow(sin(PI*clip((t+${frameOffset}/${fps}-${seconds})/${studioRipple.pressSeconds},0,1)),2)`,
+    );
     const press = pulses.length ? `*(1-${studioRipple.shrink}*min(1,${pulses.join("+")}))` : "";
     arrow = g.add(
       arrow,
@@ -275,7 +292,14 @@ async function addZoom(
 
 // Preserve explicit manual placements. For an unlocked default corner, move
 // once at the cut if it would obscure a focus point or a confirmed click.
-function safeCamera(plan: Plan, segment: Segment, box: Box, size: number, margin: number, track: ClipPointer) {
+function safeCamera(
+  plan: Plan,
+  segment: Segment,
+  box: Box,
+  size: number,
+  margin: number,
+  clicks: ClipPointer["clicks"],
+) {
   const { clip } = segment;
   const target = clip.camera;
   if (!target) throw new Error("studio_camera_unavailable");
@@ -283,16 +307,17 @@ function safeCamera(plan: Plan, segment: Segment, box: Box, size: number, margin
   const index = plan.segments.indexOf(segment);
   const previous = plan.segments[index - 1];
   const { authored } = segment;
-  const points = track.clicks.flatMap(({ x, y, ms }) => {
+  const points = clicks.flatMap(({ x, y, ms }) => {
     // Also test the location the audience actually sees after the crop.
+    const at = Math.max(ms, clip.startMs);
     const active = plan.timeline.effects
-      ? studioFrameAt(plan.timeline, segment.startMs + (ms - clip.startMs) / clip.rate)
+      ? studioFrameAt(plan.timeline, segment.startMs + (at - clip.startMs) / clip.rate)
       : undefined;
     const focus =
       active?.zoom ??
       studioZoomAt(
         authored,
-        (ms - authored.startMs) / authored.rate,
+        (at - authored.startMs) / authored.rate,
         plan.timeline.motion,
         plan.timeline.clips[segment.clipIndex - 1],
         plan.timeline.clips[segment.clipIndex + 1],
@@ -358,6 +383,7 @@ async function cameraGraph(
   box: Box,
   progress: string,
   track: ClipPointer,
+  clicks: Clicks,
 ) {
   const { clip, take } = segment,
     { canvas, timeline } = plan;
@@ -436,7 +462,11 @@ async function cameraGraph(
       layer = g.add(layer, `scale=w='max(2,2*round(${outer / 2}*(1-${shrink}*${curve})))':h=-2:eval=frame`);
     }
     const margin = even(0.025 * Math.min(canvas.w, canvas.h));
-    const anchor = safeCamera(plan, segment, box, size, margin, track);
+    // Keep camera placement local to the visible actions, including a
+    // ring still active from a preceding section.
+    const visible = new Set(clicks.map(({ click }) => click));
+    const points = track.clicks.filter((c) => visible.has(c) || (c.ms >= clip.startMs && c.ms < clip.endMs));
+    const anchor = safeCamera(plan, segment, box, size, margin, points);
     x = `${margin}+(W-w-${margin * 2})*${anchor.x}+w*(${((anchor.x * 2 - 1) * gap) / outer})`;
     y = `${margin}+(H-h-${margin * 2})*${anchor.y}+h*(${((anchor.y * 2 - 1) * gap) / outer})`;
   }
@@ -522,11 +552,16 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
       ...covers,
     ].join(","),
   );
-  const track = studioEffectPointer(plan.tracks.get(take.id) ?? [], clip, timeline);
-  src = await pointer(g, plan, src, segment, track);
-  src = await redraw(g, plan, src, segment, track, box, classic?.delta, index);
+  if (!index || !plan.pointer || plan.pointer.authored !== segment.authored || plan.pointer.timeline !== timeline)
+    plan.pointer = clipPointerPlan(plan, segment);
+  const { track } = plan.pointer;
+  const clicks = studioClickFrames(track, segment.authored, timeline, segment.frameOffset, frames);
+  if (clicks.length && track.clicks.length > studioRipple.limit) plan.warnings.add("clicks_limited");
+  const screen = src;
+  src = await pointer(g, plan, src, segment, clicks);
+  src = await redraw(g, plan, src, segment, plan.pointer, clicks, box, classic?.delta);
   // Reapply covers over cursor tails before the lens samples the source.
-  if (covers.length && track.events.length) src = g.add(src, covers.join(","));
+  if (covers.length && src !== screen) src = g.add(src, covers.join(","));
   if (clip.crop) src = g.add(src, `crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1`);
   if (!lenses.length || classic) src = await addZoom(g, plan, src, segment, box, classic);
   for (const [j, lens] of lenses.entries()) src = await addZoom(g, plan, src, segment, box, lens.curve, lens.scale, j);
@@ -539,7 +574,7 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
     }
     src = g.combine(src, `${g.input(path)}:v`, "overlay");
   }
-  src = await cameraGraph(g, plan, segment, src, faceArea, box, progress, track);
+  src = await cameraGraph(g, plan, segment, src, faceArea, box, progress, track, clicks);
   const width = even(Math.min(w * 0.84, h * 0.9));
   const firstCaption = segment.cards[0];
   if (firstCaption) {
@@ -580,13 +615,7 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
   // screen input, but mix sound once for the full clip, including only
   // clicks that survive the same source protection as the picture.
   const { audio } = segment;
-  if (audio) {
-    const clicks =
-      audio.clip === clip
-        ? track.clicks
-        : studioEffectPointer(plan.tracks.get(take.id) ?? [], audio.clip, timeline).clicks;
-    audio.status = audioGraph(g, audio, take, timeline, clicks, plan.audioFiles);
-  }
+  if (audio) audio.status = audioGraph(g, audio, take, timeline, track.clicks, plan.audioFiles);
   const stripMetadata = ["-map_metadata", "-1", "-map_chapters", "-1"];
   await encode(plan, [
     ...g.args,

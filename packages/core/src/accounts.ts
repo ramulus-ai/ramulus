@@ -17,8 +17,51 @@ export const AuthKind = z.enum([
 ]);
 export type AuthKind = z.infer<typeof AuthKind>;
 
-export const RateLimitWindowView = z.object({
+/** A heading is presentation only. Adapters must identify the applicable models separately. */
+export const QuotaWindowMetadata = z.object({
   modelIds: z.array(z.string().min(1)).optional(),
+  modelFamily: z.enum(["spark", "gemini", "claude_gpt", "claude_opus", "claude_sonnet"]).optional(),
+  scope: z.enum(["global", "ordinary", "unknown"]).optional(),
+  notReadSince: z.number().int().nonnegative().optional(),
+  aside: z.boolean().optional(),
+  credits: z.boolean().optional(),
+  unlimited: z.boolean().optional(),
+  amount: z.number().optional(),
+  limit: z.number().optional(),
+  unit: z.string().optional(),
+  pool: z.string().optional(),
+  balance: z.number().optional(),
+});
+export type QuotaWindowMetadata = z.infer<typeof QuotaWindowMetadata>;
+
+/** Claude can report a distinct subscription limit for each of these model families. */
+export const ClaudeSubscriptionWindow = z.enum(["seven_day_opus", "seven_day_sonnet"]);
+export type ClaudeSubscriptionWindow = z.infer<typeof ClaudeSubscriptionWindow>;
+
+/** In-process Claude adapter evidence. Never reconstruct a native reset from a relative retry hint. */
+export const ClaudeSubscriptionEvidence = z.object({
+  model: z.string().min(1),
+  window: ClaudeSubscriptionWindow,
+  observedAt: z.number().int().positive(),
+  resetsAt: z.number().int().positive(),
+  isUsingOverage: z.literal(false),
+  nativeTurnId: z.string().min(1).optional(),
+});
+export type ClaudeSubscriptionEvidence = z.infer<typeof ClaudeSubscriptionEvidence>;
+
+/** Native notices can precede successful turns. Only a positive rejection is blocking evidence. */
+export const RateLimitNotice = z.object({
+  // An allowed reading is evidence for a later review, never an instruction to clear a cooldown.
+  rateLimitStatus: z.enum(["allowed", "allowed_warning", "rejected"]),
+  rateLimitType: z.string().optional(),
+  claudeSubscription: ClaudeSubscriptionEvidence.optional(),
+  usedPercent: z.number().min(0).max(100).optional(),
+});
+export type RateLimitNotice = z.infer<typeof RateLimitNotice>;
+
+export const RateLimitWindowView = QuotaWindowMetadata.extend({
+  /** Distinguish a new denial from a previous observation with the same reset time. */
+  rejectedAt: z.number().int().nonnegative().optional(),
   id: z.string(),
   label: z.string(),
   /** Optional model-group or lane heading (e.g. "Gemini Models", "Claude and GPT models"). */
@@ -33,6 +76,11 @@ export const RateLimitWindowView = z.object({
 export type RateLimitWindowView = z.infer<typeof RateLimitWindowView>;
 
 export const RateLimitSummary = z.object({
+  /** When supplied by the reader, these must match the selected identity before attribution. */
+  accountId: z.string().min(1).optional(),
+  workspaceAccountId: z.string().min(1).optional(),
+  organizationId: z.string().min(1).optional(),
+  stale: z.boolean().optional(),
   /** Backend authority flag; null means unavailable (never infer recovery from percent/reset time). */
   ordinaryUsageAllowed: z.boolean().nullable(),
   windows: z.array(RateLimitWindowView),
@@ -44,6 +92,15 @@ export const RateLimitSummary = z.object({
   updatedAt: z.number().int(),
 });
 export type RateLimitSummary = z.infer<typeof RateLimitSummary>;
+
+/** Absence of a declared subject still requires the caller to verify the login generation. */
+export function quotaSubjectMatches(limits: RateLimitSummary, account: AccountSummary) {
+  return (
+    (!limits.accountId || limits.accountId === account.id) &&
+    (!limits.workspaceAccountId || limits.workspaceAccountId === account.workspaceAccountId) &&
+    (!limits.organizationId || limits.organizationId === account.organizationId)
+  );
+}
 
 export const AccountSummary = z.object({
   id: z.string(),
@@ -117,6 +174,45 @@ export const ExecutorAuthInfo = z.object({
 });
 export type ExecutorAuthInfo = z.infer<typeof ExecutorAuthInfo>;
 
+/** A label or an array position cannot disambiguate two connections. */
+export function uniqueActiveAccount(auth: ExecutorAuthInfo | null | undefined): AccountSummary | null {
+  if (!auth || auth.state !== "authenticated" || !auth.activeAccountId) return null;
+  const active = auth.accounts.filter((item) => item.isActive);
+  const account = active[0];
+  return active.length === 1 &&
+    account?.id === auth.activeAccountId &&
+    account.stableIdentity !== false &&
+    auth.accounts.filter((item) => item.provider === account.provider && item.id === account.id).length === 1
+    ? account
+    : null;
+}
+
+export function sameLoginIdentity(a: AccountSummary | null, b: AccountSummary | null): boolean {
+  return (
+    a?.id === b?.id &&
+    a?.provider === b?.provider &&
+    a?.organizationId === b?.organizationId &&
+    a?.workspaceAccountId === b?.workspaceAccountId &&
+    a?.authKind === b?.authKind &&
+    a?.endpoint === b?.endpoint &&
+    a?.stableIdentity === b?.stableIdentity
+  );
+}
+
+/** The reviewed login location, separate from the executor's mutable default. */
+export const LoginReview = z.strictObject({
+  activeAccountId: z.string().min(1),
+  activeProvider: z.string().min(1),
+  targetOrganizationId: z.string().nullable().optional(),
+  targetWorkspaceAccountId: z.string().nullable().optional(),
+  expectedBindingRevision: z.number().int().nullable(),
+  expectedProfileRevision: z.string().nullable(),
+  expectedCredentialRevision: z.string().nullable().optional(),
+  organizationId: z.string().nullable(),
+  workspaceAccountId: z.string().nullable(),
+});
+export type LoginReview = z.infer<typeof LoginReview>;
+
 /** Readback of the requested native action, separate from the adapter acknowledgement. */
 export const AccountReadback = z.enum(["observed", "mismatch", "unknown"]);
 export type AccountReadback = z.infer<typeof AccountReadback>;
@@ -143,6 +239,8 @@ export type HostCredentialKind = z.infer<typeof HostCredentialKind>;
 
 export const CredentialUsageRef = z.object({
   kind: z.enum(["executor", "project", "workspace", "mcp", "builtin_engine"]),
+  /** Host-owned dependencies retain a wire kind recognized by earlier clients. */
+  dependency: z.enum(["pool", "session", "running", "webhook", "notification"]).optional(),
   id: z.string(),
   label: z.string(),
 });
@@ -161,6 +259,8 @@ const safeBaseUrl = z
   );
 
 export const HostCredential = z.object({
+  /** Host observation only. The opaque subject is issued by the billing adapter for this revision. */
+  billingEvidence: z.object({ kind: z.literal("metered"), subject: z.string().min(1), revision: Id }).optional(),
   organizationId: z.string().min(1).optional(),
   /** Opaque identity of the launch configuration. Verification and label changes preserve it. */
   configRevision: z.string().optional(),
@@ -179,6 +279,7 @@ export const HostCredential = z.object({
   lastVerifiedAt: z.number().int().nullable(),
   lastVerifyError: z.string().nullable().optional(),
   usedBy: z.array(CredentialUsageRef).default([]),
+  referenceVersion: z.string().length(64).optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -199,6 +300,7 @@ export const HostCredentialInput = z.object({
 export type HostCredentialInput = z.infer<typeof HostCredentialInput>;
 
 export const HostCredentialUpdate = z.object({
+  expectedRevision: z.string().nullable().optional(),
   label: z.string().trim().min(1).max(120).optional(),
   provider: z.string().trim().min(1).max(64).optional(),
   secrets: z.record(z.string().min(1).max(64), z.string().min(1).max(8192)).optional(),
@@ -209,6 +311,8 @@ export const HostCredentialUpdate = z.object({
 export type HostCredentialUpdate = z.infer<typeof HostCredentialUpdate>;
 
 export const VaultStatus = z.object({
+  state: z.enum(["empty", "ready", "recovery", "fault"]).optional(),
+  canRestore: z.boolean().optional(),
   securityLevel: VaultSecurityLevel,
   credentialCount: z.number().int().nonnegative(),
   localServices: z.array(DiscoveredLocalService),
@@ -231,6 +335,14 @@ export type AgentProfileOrigin = z.infer<typeof AgentProfileOrigin>;
 
 export const AgentProfile = z.object({
   loginUnconfirmed: z.boolean().optional(),
+  /** Only opaque journal references travel in events. The Host owns the private recovery files. */
+  importRecovery: z
+    .object({
+      id: Id,
+      phase: z.enum(["prepared", "published", "restoring"]),
+      canRollback: z.boolean(),
+    })
+    .optional(),
   /** Opaque identity of the launch configuration. Verification and label changes preserve it. */
   configRevision: z.string().optional(),
   id: Id,
@@ -276,6 +388,8 @@ export const AgentProfileCreateInput = z.discriminatedUnion("mode", [
 export type AgentProfileCreateInput = z.infer<typeof AgentProfileCreateInput>;
 
 export const AgentProfileUpdateInput = z.object({
+  /** Undo a specific pending overwrite. A subsequent import cannot reuse this operation ID. */
+  rollbackImport: Id.optional(),
   name: z.string().trim().min(1).max(80).optional(),
   envOverrides: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(4096)).optional(),
 });
@@ -323,12 +437,50 @@ export const ExecutorBindingScope = z.discriminatedUnion("kind", [
 ]);
 export type ExecutorBindingScope = z.infer<typeof ExecutorBindingScope>;
 
+/** The Host projects the same dependencies it checks before profile removal. */
+export const AgentProfileReferences = z.object({
+  id: Id,
+  kind: z.literal("profile"),
+  bindings: z.array(z.object({ bindingId: Id, scope: ExecutorBindingScope, executor: ExecutorId })),
+  memberships: z.array(z.object({ poolId: Id, memberId: z.string(), enabled: z.boolean(), executor: ExecutorId })),
+  visibleSessions: z.array(
+    z.object({
+      agentId: Id,
+      leased: z.boolean(),
+      archived: z.boolean(),
+      source: z.enum(["session", "executor_default", "project", "workspace", "lease", "retained"]),
+    }),
+  ),
+  /** Also true if only a hidden reference is blocking removal. */
+  blocked: z.boolean(),
+});
+export type AgentProfileReferences = z.infer<typeof AgentProfileReferences>;
+
+export const AccountTransferCategory = z.enum(["conversation", "attachments", "tools", "orchestration"]);
+export type AccountTransferCategory = z.infer<typeof AccountTransferCategory>;
 export const AccountPoolPolicy = z
   .object({
     scope: ExecutorBindingScope,
     allowUnknownQuota: z.boolean(),
     paidFallbacks: z.array(z.object({ credentialId: Id, revision: Id.nullable() }).strict()).max(32),
-    contextTransfer: z.array(z.object({ targetKey: Id, revision: Id.nullable() }).strict()).max(32),
+    contextTransfer: z
+      .array(
+        z
+          .object({
+            targetKey: Id,
+            revision: Id.nullable(),
+            /** Absent on a legacy grant, which covers messages only. */
+            categories: z
+              .array(AccountTransferCategory)
+              .min(1)
+              .max(4)
+              .refine((list) => list.includes("conversation") && new Set(list).size === list.length)
+              .optional(),
+          })
+          .strict(),
+      )
+      .max(32)
+      .refine((entries) => new Set(entries.map((entry) => entry.targetKey)).size === entries.length),
   })
   .strict();
 export type AccountPoolPolicy = z.infer<typeof AccountPoolPolicy>;
@@ -346,12 +498,45 @@ export const AccountPool = z.object({
   maxSwitchesPerTurn: z.number().int().min(1).max(10).default(2),
   /** Persisted runtime health/cooldown records keyed by memberId. */
   health: z.record(z.string(), AccountPoolMemberHealth).optional(),
+  /** Host-observed denials survive transport separately from account-wide health. */
+  modelCooldowns: z
+    .array(
+      z.object({
+        memberId: Id,
+        model: z.string().nullable(),
+        revision: Id.nullable(),
+        cooldownUntil: z.number().int(),
+        updatedAt: z.number().int(),
+        /** Only the Host can bind a native reading to a particular member denial. */
+        claude: z
+          .object({
+            window: ClaudeSubscriptionWindow,
+            rejectedAt: z.number().int().nonnegative(),
+            resetsAt: z.number().int().positive(),
+            poolRevision: Id,
+            identity: z.string().min(1),
+            reading: z
+              .object({
+                startedAt: z.number().int().nonnegative(),
+                observedAt: z.number().int().positive(),
+                completedAt: z.number().int().nonnegative(),
+                resetsAt: z.number().int().positive(),
+                usedPercent: z.number().min(0).lt(100),
+              })
+              .optional(),
+          })
+          .optional(),
+      }),
+    )
+    .optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
 export type AccountPool = z.infer<typeof AccountPool>;
 
 export const AccountPoolCreateInput = z.object({
+  /** Validate initial switch coverage for this model. It never pins or overrides a model at dispatch. */
+  previewModel: z.string().trim().min(1).max(512).optional(),
   policy: AccountPoolPolicy.optional(),
   executor: ExecutorId,
   name: z.string().trim().min(1).max(80),
@@ -375,6 +560,8 @@ export const AccountPoolCreateInput = z.object({
 export type AccountPoolCreateInput = z.input<typeof AccountPoolCreateInput>;
 
 export const AccountPoolUpdateInput = z.object({
+  /** Validate initial switch coverage for this model. It never pins or overrides a model at dispatch. */
+  previewModel: z.string().trim().min(1).max(512).optional(),
   expectedRevision: Id.nullable().optional(),
   policy: AccountPoolPolicy.optional(),
   name: z.string().trim().min(1).max(80).optional(),
@@ -418,6 +605,8 @@ export const ExecutorBinding = z.object({
   executor: ExecutorId,
   scope: ExecutorBindingScope,
   target: ExecutorBindingTarget,
+  /** A launch-only row. Resolve authentication from its parent, including after a parent edit. */
+  inheritAuth: z.literal(true).optional(),
   /** Non-secret runtime overrides (e.g. HTTP_PROXY, HTTPS_PROXY, custom endpoints). */
   envOverrides: z.record(z.string(), z.string()).default({}),
   /** Optional explicit binary path override for this executor. */
@@ -425,6 +614,64 @@ export const ExecutorBinding = z.object({
   updatedAt: z.number().int(),
 });
 export type ExecutorBinding = z.infer<typeof ExecutorBinding>;
+
+/** Only an explicit Host capability authorizes a targeted login mutation. */
+export function supportsTargetedLogin(
+  executor: { id: string; accountLifecycle?: { targetedLogin?: boolean | undefined } | undefined } | undefined,
+): boolean {
+  return executor?.accountLifecycle?.targetedLogin === true;
+}
+
+/** Resolve the currently displayed login without falling back across stores. */
+export function displayedLogin(
+  account: AccountSummary,
+  binding: ExecutorBinding | undefined,
+  profiles: readonly AgentProfile[],
+  credentials: readonly HostCredential[],
+  explicitProfile?: AgentProfile,
+) {
+  if (!account.isActive || account.stableIdentity !== true) return null;
+  const target = binding?.target;
+  const profile =
+    explicitProfile ??
+    (target?.kind === "isolated_profile" ? profiles.find((p) => p.id === target.profileId) : undefined);
+  const credential =
+    !explicitProfile && target?.kind === "host_credential"
+      ? credentials.find((c) => c.id === target.credentialId)
+      : undefined;
+  if (profile) {
+    if (
+      profile.vaultSecretBacked ||
+      profile.importRecovery ||
+      profile.loginUnconfirmed ||
+      !profile.configRevision ||
+      !sameLoginIdentity(account, profile.lastAccountSummary)
+    )
+      return null;
+  } else if (credential) {
+    if (
+      account.source !== "host_vault" ||
+      account.provider !== "magpie" ||
+      credential.provider !== "magpie" ||
+      account.id !== credential.id
+    )
+      return null;
+  } else if (
+    (target && target.kind !== "native_default" && target.kind !== "native_account") ||
+    account.source !== "native_store"
+  )
+    return null;
+  const review: LoginReview = {
+    activeAccountId: account.id,
+    activeProvider: account.provider,
+    expectedBindingRevision: binding?.updatedAt ?? null,
+    expectedProfileRevision: profile?.configRevision ?? null,
+    expectedCredentialRevision: credential?.configRevision ?? null,
+    organizationId: account.organizationId ?? null,
+    workspaceAccountId: account.workspaceAccountId ?? null,
+  };
+  return { profile, localOnly: Boolean(credential), review };
+}
 
 export const AccountBindingPreview = z.object({
   bindingId: Id.nullable(),
@@ -434,51 +681,165 @@ export const AccountBindingPreview = z.object({
 });
 export type AccountBindingPreview = z.infer<typeof AccountBindingPreview>;
 
+const launchVariable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const launchValue = z.string().max(4096);
 export const ExecutorBindingUpsertInput = z.object({
+  /** Required to replace existing values. Null asserts that the scope has no binding. */
   expectedRevision: z.number().int().nullable().optional(),
   executor: ExecutorId,
   scope: ExecutorBindingScope,
   target: ExecutorBindingTarget,
-  envOverrides: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(4096)).optional(),
+  /** Explicit false distinguishes a native login choice from an older editor round-tripping launch options. */
+  inheritAuth: z.boolean().optional(),
+  envOverrides: z.record(launchVariable, launchValue).optional(),
   customBinary: z.string().trim().max(4096).nullable().optional(),
 });
 export type ExecutorBindingUpsertInput = z.infer<typeof ExecutorBindingUpsertInput>;
 
+/** A launch editor never supplies an authentication target. Null clears just the named setting. */
+export const ExecutorBindingLaunchUpdate = ExecutorBindingUpsertInput.pick({
+  executor: true,
+  scope: true,
+  customBinary: true,
+})
+  .extend({
+    expectedRevision: z.number().int().nullable(),
+    envPatch: z.record(launchVariable, launchValue.nullable()).optional(),
+  })
+  .strict()
+  .refine((input) => input.customBinary !== undefined || Object.keys(input.envPatch ?? {}).length > 0);
+export type ExecutorBindingLaunchUpdate = z.infer<typeof ExecutorBindingLaunchUpdate>;
+
+/** Only a single enabled native member makes a pool probe a shared login observation. */
+export function probesSharedLogin(
+  target: ExecutorBindingTarget | undefined,
+  getPool: (id: string) => AccountPool | null | undefined,
+): boolean {
+  if (!target || target.kind === "native_default" || target.kind === "native_account") return true;
+  if (target.kind !== "account_pool") return false;
+  const pool = getPool(target.poolId);
+  const member = pool?.members[0];
+  return pool?.members.length === 1 && member?.enabled === true && member.target.kind === "native_default";
+}
+
 /** Ordered binding lookup shared by execution, operator inspection and impact previews. */
-export function selectExecutorBinding(
+export function orderedExecutorBindings(
   bindings: readonly ExecutorBinding[],
   executor: ExecutorBinding["executor"],
   workspaceId?: string | null,
   projectId?: string | null,
 ) {
   const eligible = bindings.filter((b) => b.executor === executor);
-  return (
-    eligible.find((b) => b.scope.kind === "workspace" && b.scope.workspaceId === workspaceId) ??
-    eligible.find((b) => b.scope.kind === "project" && b.scope.projectId === projectId) ??
-    eligible.find((b) => b.scope.kind === "executor_default") ??
-    null
-  );
+  return [
+    eligible.find((b) => b.scope.kind === "workspace" && b.scope.workspaceId === workspaceId),
+    eligible.find((b) => b.scope.kind === "project" && b.scope.projectId === projectId),
+    eligible.find((b) => b.scope.kind === "executor_default"),
+  ];
 }
 
-const reviewedVersion = z.string().length(64).optional();
+export function selectExecutorBinding(
+  bindings: readonly ExecutorBinding[],
+  executor: ExecutorBinding["executor"],
+  workspaceId?: string | null,
+  projectId?: string | null,
+) {
+  const ordered = orderedExecutorBindings(bindings, executor, workspaceId, projectId);
+  const launch = ordered.find((row) => row !== undefined);
+  if (!launch?.inheritAuth) return launch ?? null;
+  const account = ordered.find((row) => row && !row.inheritAuth);
+  // Keep the identity and revision of the effective rule for default previews, CLI and dispatch.
+  return account ? { ...account, customBinary: launch.customBinary, envOverrides: launch.envOverrides } : launch;
+}
+
+const reviewFields = {
+  version: z.string().length(64).optional(),
+  // Older Hosts use strict request objects and must refuse a write that requires receipt support.
+  reviewProtocol: z.literal(1).optional(),
+};
 export const AccountChange = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("resolve"), executor: ExecutorId, workspaceId: Id }),
-  z.strictObject({ action: z.literal("bind"), input: ExecutorBindingUpsertInput.strict(), version: reviewedVersion }),
-  z.strictObject({ action: z.literal("unbind"), id: Id, version: reviewedVersion }),
+  z.strictObject({ action: z.literal("bind"), input: ExecutorBindingUpsertInput.strict(), ...reviewFields }),
+  z.strictObject({
+    action: z.literal("unbind"),
+    id: Id,
+    expectedRevision: z.number().int().optional(),
+    ...reviewFields,
+  }),
   z.strictObject({
     action: z.literal("updatePool"),
     id: Id,
     input: AccountPoolUpdateInput.strict(),
-    version: reviewedVersion,
+    ...reviewFields,
   }),
-  z.strictObject({ action: z.literal("removePool"), id: Id, version: reviewedVersion }),
+  z.strictObject({ action: z.literal("removePool"), id: Id, ...reviewFields }),
 ]);
 export type AccountChange = z.input<typeof AccountChange>;
-export const BindingSummary = ExecutorBinding.pick({ id: true, scope: true, target: true }).extend({
+
+// Conflict details are display-only. No paths, identifiers, variable names, values or comparison tokens.
+const bindingAuthState = z.enum([
+  "inherited",
+  "native_default",
+  "native_account",
+  "host_credential",
+  "isolated_profile",
+  "account_pool",
+]);
+const parentSource = z.enum(["implicit", "executor_default", "project"]);
+const bindingSettingState = z.enum(["unset", "set"]);
+export const BindingReviewConflict = z
+  .strictObject({
+    kind: z.literal("binding_review_conflict"),
+    reason: z.enum(["revision", "version"]),
+    baseline: z.enum(["preview", "revision", "unknown"]),
+    changes: z
+      .array(
+        z.union([
+          z
+            .strictObject({
+              field: z.enum(["authentication", "parent"]),
+              before: bindingAuthState,
+              current: bindingAuthState,
+            })
+            .refine((row) => row.before !== row.current || !["inherited", "native_default"].includes(row.before)),
+          z
+            .strictObject({
+              field: z.literal("parentSource"),
+              before: parentSource,
+              current: parentSource,
+            })
+            .refine((row) => row.before !== row.current),
+          z
+            .strictObject({
+              field: z.enum(["customBinary", "httpProxy", "httpsProxy", "environment"]),
+              before: bindingSettingState,
+              current: bindingSettingState,
+            })
+            .refine((row) => row.before !== "unset" || row.current !== "unset"),
+        ]),
+      )
+      .max(7),
+  })
+  .refine(
+    ({ baseline, changes }) =>
+      (baseline === "preview" || !changes.some((row) => row.field === "parentSource")) &&
+      (baseline !== "unknown" || changes.length === 0) &&
+      new Set(changes.map((row) => row.field)).size === changes.length &&
+      changes.every(
+        (row) =>
+          row.field !== "parent" ||
+          (baseline === "preview" && row.before !== "inherited" && row.current !== "inherited"),
+      ),
+  );
+export type BindingReviewConflict = z.infer<typeof BindingReviewConflict>;
+
+export const BindingSummary = ExecutorBinding.pick({ id: true, scope: true, target: true, inheritAuth: true }).extend({
+  updatedAt: z.number().int().optional(),
   customBinary: z.boolean(),
   environmentKeys: z.array(z.string()),
 });
 export const AccountImpact = z.object({
+  /** Reviewed writes support atomic receipts and authentication-only removal. */
+  reviewProtocol: z.literal(1).optional(),
   action: z.enum(["resolve", "bind", "unbind", "updatePool", "removePool"]),
   executor: ExecutorId,
   status: z.enum(["resolved", "unchanged", "preview", "applied"]),
@@ -504,6 +865,23 @@ export const AccountImpact = z.object({
     .optional(),
 });
 export type AccountImpact = z.infer<typeof AccountImpact>;
+
+/** Call only after checking the receipt against this exact request and its authority. */
+export function readAccountReviewImpact(record: string, request: AccountChange): AccountImpact {
+  const stored = JSON.parse(record);
+  if (request.action === "bind" && request.input.target.kind === "native_account" && stored?.binding)
+    stored.binding.target = request.input.target;
+  const impact = AccountImpact.parse(stored);
+  if (
+    !("version" in request && request.version) ||
+    impact.version !== request.version ||
+    impact.reviewProtocol !== 1 ||
+    impact.action !== request.action ||
+    (impact.status !== "applied" && impact.status !== "unchanged")
+  )
+    throw new Error("Unexpected account review result");
+  return impact;
+}
 
 // ── Local Multi-Account Discovery & Safe Credential / RT Import ──
 
@@ -598,6 +976,14 @@ export const ProfileImportPreviewResponse = z.object({
   credentialHint: z.string().max(64).nullable().default(null),
   matchedProfileId: Id.nullable(),
   matchedProfileName: z.string().nullable(),
+  overwriteReview: z
+    .object({
+      version: z.string(),
+      bindings: z.number().int(),
+      pools: z.number().int(),
+      conversations: z.number().int(),
+    })
+    .optional(),
   isOlderThanExisting: z.boolean().default(false),
   warnings: z.array(AccountImportWarning).default([]),
   errorCode: z.string().nullable().default(null),
@@ -612,6 +998,7 @@ export const ProfileImportRequest = z.discriminatedUnion("kind", [
     mode: z.enum(["external", "managed"]).optional(),
     name: z.string().trim().min(1).max(80).optional(),
     targetProfileId: Id.nullable().optional(),
+    overwriteVersion: z.string().optional(),
     forceOverwrite: z.boolean().default(false),
     /** Must be true to explicitly authorize reading macOS Keychain for Keychain-only `agy` login. */
     allowKeychainRead: z.boolean().default(false),
@@ -625,6 +1012,7 @@ export const ProfileImportRequest = z.discriminatedUnion("kind", [
     rawPayload: z.string().min(1).max(262_144),
     name: z.string().trim().min(1).max(80).optional(),
     targetProfileId: Id.nullable().optional(),
+    overwriteVersion: z.string().optional(),
     forceOverwrite: z.boolean().default(false),
     cloneBaseConfig: z.boolean().default(true),
     skipProbe: z.boolean().default(false),
@@ -642,6 +1030,7 @@ export type ProfileImportResult = z.infer<typeof ProfileImportResult>;
 
 export const AccountVaultRoutes = {
   vaultStatus: "/api/vault/status",
+  vaultRecovery: "/api/vault/recovery",
   vaultCredentials: "/api/vault/credentials",
   vaultCredential: (id: string) => `/api/vault/credentials/${encodeURIComponent(id)}`,
   vaultVerify: (id: string) => `/api/vault/credentials/${encodeURIComponent(id)}/verify`,
@@ -650,13 +1039,17 @@ export const AccountVaultRoutes = {
   profileImportPreview: "/api/agent-profiles/import/preview",
   profileImport: "/api/agent-profiles/import",
   profile: (id: string) => `/api/agent-profiles/${encodeURIComponent(id)}`,
+  profileReferences: (id: string) => `/api/agent-profiles/${encodeURIComponent(id)}/references`,
   profileProbe: (id: string) => `/api/agent-profiles/${encodeURIComponent(id)}/probe`,
   bindings: "/api/executor-bindings",
+  bindingLaunch: "/api/executor-bindings/launch",
   accountChange: "/api/executor-bindings/review",
   binding: (id: string) => `/api/executor-bindings/${encodeURIComponent(id)}`,
   pools: "/api/account-pools",
   pool: (id: string) => `/api/account-pools/${encodeURIComponent(id)}`,
   poolProbe: (id: string) => `/api/account-pools/${encodeURIComponent(id)}/probe`,
+  poolMemberProbe: (id: string, memberId: string) =>
+    `/api/account-pools/${encodeURIComponent(id)}/members/${encodeURIComponent(memberId)}/probe`,
   poolClearCooldown: (id: string, memberId: string) =>
     `/api/account-pools/${encodeURIComponent(id)}/members/${encodeURIComponent(memberId)}/clear-cooldown`,
   executorAccountSwitch: (executor: string) => `/api/executors/${encodeURIComponent(executor)}/account/switch`,

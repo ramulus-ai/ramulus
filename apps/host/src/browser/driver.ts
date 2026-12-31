@@ -28,6 +28,7 @@ import {
 import { resolveRamulusHome } from "@ramulus/host-service/paths";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
 import { findHeadlessBrowserExecutable } from "./executable.ts";
+import { headlessScreencast } from "./headless-screencast.ts";
 import { buildBrowserActScript, buildBrowserSnapshotScript, buildBrowserWaitCheckScript } from "./snapshot-script.ts";
 import { resolveViewportPixels } from "./viewport.ts";
 
@@ -164,7 +165,13 @@ export interface BrowserDriver {
   dispatchRawInput?(sessionId: string, action: BrowserRawInputAction, signal?: AbortSignal): Promise<void>;
   subscribeScreencast?(
     sessionId: string,
-    options: { maxWidth?: number; maxHeight?: number; quality?: number; displayHz?: () => 60 | 90 | 120 },
+    options: {
+      maxWidth?: number;
+      maxHeight?: number;
+      quality?: number;
+      displayHz?: () => 60 | 90 | 120;
+      remote?: boolean;
+    },
     onFrame: (frame: BrowserScreencastFrame) => boolean | undefined,
     signal?: AbortSignal,
   ): Promise<() => void>;
@@ -764,11 +771,16 @@ class CdpConnection {
     cdpSessionId?: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP connection closed"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.pending.delete(id)) reject(new Error(`CDP call ${method} timed out`));
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          entry.reject(new Error(`CDP call ${method} timed out`));
+        }
       }, 20_000);
       timer.unref?.();
       const onAbort = () => {
@@ -804,6 +816,24 @@ class CdpConnection {
     return this.closed;
   }
 
+  // Nothing consumes the empty CDP reply. Avoid a pending promise and a
+  // 20-second timeout per image, including acks sent after backpressure.
+  acknowledgeFrame(sessionId: string, frameId: number) {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(
+        JSON.stringify({
+          id: this.nextId++,
+          method: "Page.screencastFrameAck",
+          params: { sessionId: frameId },
+          sessionId,
+        }),
+      );
+    } catch {
+      // A pending ack may race the connection closing.
+    }
+  }
+
   close(): void {
     this.closed = true;
     try {
@@ -822,9 +852,8 @@ interface HeadlessPageHandle {
   consoleEntries: BrowserConsoleEntry[];
   networkEntries: BrowserNetworkEntry[];
   networkByReqId: Map<string, BrowserNetworkEntry>;
-  screencastListeners: Set<(frame: BrowserScreencastFrame) => boolean | undefined>;
-  screencastActive: boolean;
-  screencastStart?: Promise<unknown>;
+  screencastListeners: Map<(frame: BrowserScreencastFrame) => boolean | undefined, boolean>;
+  screencast?: ReturnType<typeof headlessScreencast>;
   screencastSeed?: { cancel: () => void; pending: Set<(frame: BrowserScreencastFrame) => void> };
   consoleSeq: number;
   networkSeq: number;
@@ -1278,8 +1307,15 @@ export class HeadlessCdpDriver implements BrowserDriver {
           const ackId = typeof params.sessionId === "number" ? params.sessionId : null;
           const data = typeof params.data === "string" ? params.data : "";
           const meta = (params.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number; timestamp?: number };
-          let allBackpressured = page.screencastListeners.size > 0;
-          if (data && page.screencastListeners.size > 0 && data.length <= Math.ceil(BROWSER_FRAME_LIMIT / 3) * 4) {
+          const timestamp = typeof meta.timestamp === "number" ? Math.round(meta.timestamp * 1000) : Date.now();
+          let allBackpressured = false;
+          if (
+            data &&
+            page.screencastListeners.size > 0 &&
+            data.length <= Math.ceil(BROWSER_FRAME_LIMIT / 3) * 4 &&
+            page.screencast?.accept(timestamp, data.length * 0.75)
+          ) {
+            allBackpressured = true;
             page.screencastSeed?.cancel();
             let jpeg: Buffer | undefined;
             const frame: BrowserScreencastFrame = {
@@ -1292,9 +1328,9 @@ export class HeadlessCdpDriver implements BrowserDriver {
               mime: "image/jpeg",
               width: Math.round(meta.deviceWidth || page.viewportWidth || 1440),
               height: Math.round(meta.deviceHeight || page.viewportHeight || 900),
-              timestamp: typeof meta.timestamp === "number" ? Math.round(meta.timestamp * 1000) : Date.now(),
+              timestamp,
             };
-            for (const listener of page.screencastListeners) {
+            for (const listener of page.screencastListeners.keys()) {
               try {
                 if (listener(frame) !== false) allBackpressured = false;
               } catch {
@@ -1303,15 +1339,13 @@ export class HeadlessCdpDriver implements BrowserDriver {
             }
           }
           if (ackId !== null) {
-            const sendAck = () => {
-              void cdp.send("Page.screencastFrameAck", { sessionId: ackId }, cdpSid).catch(() => {});
-            };
             if (allBackpressured) {
+              page.screencast?.backpressure();
               // Pace Chrome's screencast capture when downstream WebSocket buffer is congested.
-              const t = setTimeout(sendAck, 60);
+              const t = setTimeout(() => cdp.acknowledgeFrame(cdpSid, ackId), 60);
               t.unref?.();
             } else {
-              sendAck();
+              cdp.acknowledgeFrame(cdpSid, ackId);
             }
           }
           return;
@@ -1437,6 +1471,8 @@ export class HeadlessCdpDriver implements BrowserDriver {
     }
     for (const [sid, p] of [...this.pages.entries()]) {
       if (p.profileId === profileId) {
+        p.screencastSeed?.cancel();
+        void p.screencast?.close();
         this.pages.delete(sid);
         this.pagesByCdpSessionId.delete(p.cdpSessionId);
       }
@@ -1448,6 +1484,8 @@ export class HeadlessCdpDriver implements BrowserDriver {
     if (!page) throw new Error(`Headless browser page ${sessionId} is not active`);
     const proc = this.browsers.get(page.profileId);
     if (!proc) throw new Error(`Headless browser process for profile ${page.profileId} is not active`);
+    // Keep later input, navigation and reads behind a briefly deferred wheel.
+    page.screencast?.flushWheel();
     return { page, proc };
   }
 
@@ -1536,8 +1574,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
         consoleEntries: [],
         networkEntries: [],
         networkByReqId: new Map(),
-        screencastListeners: new Set(),
-        screencastActive: false,
+        screencastListeners: new Map(),
         consoleSeq: 0,
         networkSeq: 0,
       };
@@ -1866,15 +1903,18 @@ export class HeadlessCdpDriver implements BrowserDriver {
         });
         return;
       }
-      case "wheel":
-        await send("Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x: Math.round(action.nx * vw),
-          y: Math.round(action.ny * vh),
-          deltaX: action.deltaX,
-          deltaY: action.deltaY,
-        });
+      case "wheel": {
+        const dispatch = () =>
+          send("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: Math.round(action.nx * vw),
+            y: Math.round(action.ny * vh),
+            deltaX: action.deltaX,
+            deltaY: action.deltaY,
+          });
+        await (page.screencast ? page.screencast.wheel(dispatch, signal) : dispatch());
         return;
+      }
       case "key_press": {
         const modifiers = cdpModifiersBitmask(action.modifiers);
         const special = CDP_SPECIAL_KEYS[action.key];
@@ -1911,7 +1951,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
 
   async subscribeScreencast(
     sessionId: string,
-    options: { maxWidth?: number; maxHeight?: number; quality?: number },
+    options: { maxWidth?: number; maxHeight?: number; quality?: number; remote?: boolean },
     onFrame: (frame: BrowserScreencastFrame) => boolean | undefined,
     signal?: AbortSignal,
   ): Promise<() => void> {
@@ -1922,30 +1962,32 @@ export class HeadlessCdpDriver implements BrowserDriver {
       hasLiveFrame = true;
       return onFrame(frame);
     };
-    page.screencastListeners.add(live);
-    if (!page.screencastActive) {
-      page.screencastActive = true;
-      // Startup belongs to the shared page, not the first subscriber's signal.
-      page.screencastStart = proc.cdp
-        .send(
+    page.screencastListeners.set(live, options.remote === true);
+    // Startup and motion adaptation belong to the page, not a subscriber's signal.
+    page.screencast ??= headlessScreencast(
+      {
+        maxWidth: Math.max(320, Math.min(1920, options.maxWidth ?? page.viewportWidth ?? 1280)),
+        maxHeight: Math.max(240, Math.min(1200, options.maxHeight ?? page.viewportHeight ?? 900)),
+      },
+      (size) =>
+        proc.cdp.send(
           "Page.startScreencast",
           {
             format: "jpeg",
             quality: Math.max(40, Math.min(92, options.quality ?? 78)),
-            maxWidth: Math.max(320, Math.min(1920, options.maxWidth ?? page.viewportWidth ?? 1280)),
-            maxHeight: Math.max(240, Math.min(1200, options.maxHeight ?? page.viewportHeight ?? 900)),
+            ...size,
             everyNthFrame: 1,
           },
           page.cdpSessionId,
-        )
-        .catch((error) => {
-          page.screencastActive = false;
-          throw error;
-        });
-    }
+        ),
+      () => proc.cdp.send("Page.stopScreencast", {}, page.cdpSessionId),
+    );
+    const cast = page.screencast;
+    cast.setRemoteOnly([...page.screencastListeners.values()].every(Boolean));
     try {
-      await page.screencastStart;
+      await cast.started;
     } catch (error) {
+      if (page.screencast === cast) delete page.screencast;
       page.screencastListeners.delete(live);
       throw error;
     }
@@ -1995,9 +2037,11 @@ export class HeadlessCdpDriver implements BrowserDriver {
       if (!page.screencastListeners.delete(live)) return;
       const seed = page.screencastSeed;
       if (seed?.pending.delete(live) && !seed.pending.size) seed.cancel();
-      if (page.screencastListeners.size === 0 && page.screencastActive) {
-        page.screencastActive = false;
-        void proc.cdp.send("Page.stopScreencast", {}, page.cdpSessionId).catch(() => {});
+      if (page.screencastListeners.size === 0 && page.screencast === cast) {
+        delete page.screencast;
+        void cast.close();
+      } else if (page.screencast === cast) {
+        cast.setRemoteOnly([...page.screencastListeners.values()].every(Boolean));
       }
     };
     if (signal?.aborted) close();
@@ -2014,9 +2058,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
     this.pagesByCdpSessionId.delete(page.cdpSessionId);
     const proc = this.browsers.get(page.profileId);
     if (proc) {
-      if (page.screencastActive) {
-        await proc.cdp.send("Page.stopScreencast", {}, page.cdpSessionId).catch(() => {});
-      }
+      await page.screencast?.close();
       await proc.cdp.send("Target.closeTarget", { targetId: page.targetId }).catch(() => {});
       const hasRemaining = [...this.pages.values()].some((p) => p.profileId === page.profileId);
       if (!hasRemaining) {
@@ -2069,6 +2111,10 @@ export class HeadlessCdpDriver implements BrowserDriver {
     const inflight = [...this.launching.values()];
     if (inflight.length > 0) {
       await Promise.allSettled(inflight);
+    }
+    for (const page of this.pages.values()) {
+      page.screencastSeed?.cancel();
+      void page.screencast?.close();
     }
     this.pages.clear();
     this.pagesByCdpSessionId.clear();

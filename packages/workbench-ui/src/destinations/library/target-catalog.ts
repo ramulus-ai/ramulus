@@ -1,6 +1,7 @@
 import {
   type AgentProfile,
   type ExecutorInfo,
+  instructionSetOrder,
   type LibraryEntry,
   type LibraryResource,
   libraryNativeHookEvent,
@@ -11,6 +12,10 @@ import {
   sortByExecutorOrder,
 } from "@ramulus/core";
 import type { T } from "../../i18n.tsx";
+
+export function assignedWorkspaceCount(entry: LibraryEntry) {
+  return new Set(entry.targets.filter((t) => t.workspaceId && t.mode !== "disable").map((t) => t.workspaceId)).size;
+}
 
 export interface LibraryAgent {
   id: string;
@@ -147,6 +152,7 @@ export function targetDetails(
   status?: NativeSyncStatus | null,
   entry?: LibraryEntry,
   activeSetId?: string,
+  instructionSets: import("@ramulus/core").LibraryInstructionSet[] = [],
 ) {
   const issue = targetEligibility(agent, resource, workspaceId, status);
   const native = agent?.native;
@@ -163,14 +169,23 @@ export function targetDetails(
   const localId = entry ? rawLibraryId(entry.id) : null;
   const slot = resolved?.source === "global" || !workspaceId ? null : rawLibraryId(workspaceId);
   const instructionSet = entry?.resource.kind === "instruction" ? (entry.resource.setId ?? "default") : undefined;
-  const currentSet = !instructionSet || activeSetId === undefined || instructionSet === activeSetId;
+  const currentSet =
+    !instructionSet ||
+    activeSetId === undefined ||
+    instructionSetOrder({ activeInstructionSetId: activeSetId, instructionSets }, agent?.id).ids.includes(
+      instructionSet,
+    );
   const projectPath = slot ? status?.projects?.find((p) => p.workspaceId === slot)?.path : undefined;
   const primaryPath = (path: string) =>
     !projectPath || path.replaceAll("\\", "/").startsWith(`${projectPath.replaceAll("\\", "/").replace(/\/$/, "")}/`);
   const instructionFile =
     agent && enabled && currentSet && instructionSet
       ? status?.instructionFiles?.find(
-          (f) => f.executor === agent.id && f.workspaceId === slot && f.setId === instructionSet && primaryPath(f.path),
+          (f) =>
+            f.executor === agent.id &&
+            f.workspaceId === slot &&
+            f.setId === (activeSetId ?? instructionSet) &&
+            primaryPath(f.path),
         )
       : undefined;
   const problem =
@@ -195,7 +210,9 @@ export function targetDetails(
             item.syncedAt >= entry.createdAt &&
             item.kind === entry.resource.kind &&
             item.workspaceId === slot &&
-            (item.entryId === localId || (!item.entryId && item.entryKey === (instructionSet ?? entry.resource.name))),
+            (item.entryId === localId ||
+              (!item.entryId &&
+                item.entryKey === (instructionSet ? (activeSetId ?? instructionSet) : entry.resource.name))),
         )
       : undefined;
   const written = !!receipt;

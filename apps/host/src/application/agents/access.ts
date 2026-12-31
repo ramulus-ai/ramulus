@@ -11,6 +11,7 @@ import {
   type AgentProjectScope,
   type AgentReport,
   type AgentScopeFence,
+  type Assignment,
   BrowserRoutes,
   type Command,
   type CompanionGrantCap,
@@ -231,6 +232,7 @@ export class AgentAccessService {
   private readonly repo: CommandStore;
   private readonly hostId: string;
   private readonly hostName: string;
+  private readonly dataEpoch: string | undefined;
   private readonly hostOrigin: () => string;
   private readonly agentSocketPath: () => string | null;
   private readonly cliShimPath: string | null;
@@ -269,6 +271,7 @@ export class AgentAccessService {
     repo: CommandStore;
     hostId: string;
     hostName: string;
+    dataEpoch?: string;
     hostOrigin: () => string;
     agentSocketPath?: () => string | null;
     cliShimPath?: string;
@@ -282,6 +285,7 @@ export class AgentAccessService {
     this.projectScope = this.repo.permissionSettings?.().prefs.agentProjectScope ?? "all_projects";
     this.hostId = options.hostId;
     this.hostName = options.hostName;
+    this.dataEpoch = options.dataEpoch;
     this.hostOrigin = options.hostOrigin;
     this.agentSocketPath = options.agentSocketPath ?? (() => null);
     this.cliShimPath = options.cliShimPath ?? null;
@@ -972,6 +976,7 @@ export class AgentAccessService {
     if (cmd.type === "library.editBatch")
       return deny("human_only", "Editing Library metadata in bulk requires a human operator");
     if (
+      cmd.type === "library.importCommand" ||
       cmd.type === "library.switchInstructionSet" ||
       cmd.type === "library.settings.update" ||
       cmd.type === "library.setOffHere"
@@ -2039,6 +2044,107 @@ export class AgentAccessService {
     return Boolean(wsId && this.companionWorkspaceAccessFor(principal, wsId) === "workspace");
   }
 
+  /** A remote Agent ID is never a local workspace capability. Recheck the creation
+   * receipt and the current pairing for each assignment, including replayed events. */
+  remoteCompanionOrigin(assignment: Assignment) {
+    return this.checkedRemoteOrigin(assignment, this.repo.assignmentCompanionOrigin(assignment));
+  }
+
+  private checkedRemoteOrigin(assignment: Assignment, origin: ReturnType<CommandStore["assignmentCompanionOrigin"]>) {
+    const { fromAgent, toAgent, targetHostId, targetWorkspaceId } = assignment;
+    if (
+      !origin ||
+      (assignment.fromCompanionId && assignment.fromCompanionId !== origin.companionId) ||
+      targetHostId === this.hostId ||
+      fromAgent.agentId !== "operator" ||
+      fromAgent.hostId !== this.hostId ||
+      fromAgent.dataEpoch !== this.dataEpoch ||
+      !toAgent ||
+      toAgent.hostId !== targetHostId ||
+      toAgent.workspaceId !== targetWorkspaceId ||
+      !this.repo.companionDefaults()?.allowCrossHostDelegation
+    )
+      return null;
+    const peer = this.repo.peerHost(targetHostId);
+    if (
+      !peer?.enabled ||
+      peer.paired === false ||
+      peer.connection !== "live" ||
+      peer.expiresAt <= this.now() ||
+      peer.dataEpoch !== toAgent.dataEpoch ||
+      !peer.capabilities.includes("read") ||
+      !peer.capabilities.includes("dispatch") ||
+      (peer.scope === "selected_workspaces" && !peer.allowedWorkspaceIds.includes(targetWorkspaceId)) ||
+      (peer.delegationWorkspaceIds?.length && !peer.delegationWorkspaceIds.includes(targetWorkspaceId))
+    )
+      return null;
+    const pet = this.repo.companion(origin.companionId);
+    const source = this.repo.companionTurn(origin.turnId);
+    if (
+      pet?.status !== "active" ||
+      pet.hostId !== this.hostId ||
+      pet.dataEpoch !== this.dataEpoch ||
+      source?.companionId !== pet.companionId ||
+      source.sourceKind === "internal_wake" ||
+      source.untrustedSource ||
+      source.grantCap === "readonly_triage"
+    )
+      return null;
+    return origin;
+  }
+
+  private ownsRemoteAssignment(
+    principal: CompanionTokenPrincipal,
+    assignment: Assignment,
+    origins?: ReturnType<CommandStore["assignmentOrigins"]>,
+  ): boolean {
+    return (
+      principal.role === "main" &&
+      principal.allowCrossHostDelegation &&
+      !isCompanionPrincipalReadOnly(principal) &&
+      this.activeCompanionToken(principal.turnId)?.principal === principal &&
+      !this.isCompanionMemoryReview(principal.turnId) &&
+      (!assignment.fromCompanionId || assignment.fromCompanionId === principal.companionId) &&
+      this.checkedRemoteOrigin(
+        assignment,
+        origins ? (origins.get(assignment.id) ?? null) : this.repo.assignmentCompanionOrigin(assignment),
+      )?.companionId === principal.companionId
+    );
+  }
+
+  private companionAssignmentVisible(
+    principal: CompanionTokenPrincipal,
+    assignment: Assignment,
+    origins?: ReturnType<CommandStore["assignmentOrigins"]>,
+    agentIds?: ReadonlySet<string>,
+  ): boolean {
+    if (assignment.targetHostId !== this.hostId && assignment.fromAgent.agentId === "operator") {
+      return this.ownsRemoteAssignment(principal, assignment, origins);
+    }
+    const visible = (id: string) => (agentIds ? agentIds.has(id) : this.companionAgentVisible(principal, id));
+    return (
+      (assignment.fromAgent.hostId === this.hostId && visible(assignment.fromAgent.agentId)) ||
+      (assignment.toAgent?.hostId === this.hostId && visible(assignment.toAgent.agentId))
+    );
+  }
+
+  companionReportVisible(
+    principal: CompanionTokenPrincipal,
+    report: AgentReport,
+    origins?: ReturnType<CommandStore["assignmentOrigins"]>,
+  ): boolean {
+    const assignment = report.assignmentId && this.repo.assignment(report.assignmentId);
+    if (report.assignmentId && !assignment) return false;
+    if (assignment && assignment.targetHostId !== this.hostId) {
+      return (
+        report.coordinationId === assignment.coordinationId &&
+        report.agentId === assignment.toAgent?.agentId &&
+        this.ownsRemoteAssignment(principal, assignment, origins)
+      );
+    }
+    return this.companionAgentVisible(principal, report.agentId);
+  }
+
   private companionSpecVisible(principal: CompanionTokenPrincipal, specId: string): boolean {
     if (principal.role !== "main") return false;
     const spec = this.repo.spec(specId);
@@ -2110,6 +2216,7 @@ export class AgentAccessService {
       cmd.type === "computer.settings.update" ||
       cmd.type === "browser.handoff.resume" ||
       cmd.type === "spec.delete" ||
+      cmd.type === "library.importCommand" ||
       cmd.type === "library.switchInstructionSet" ||
       cmd.type === "library.settings.update" ||
       cmd.type === "library.editBatch" ||
@@ -2380,10 +2487,27 @@ export class AgentAccessService {
           return deny("agent_scope_forbidden", "Managing assignments requires a writable Companion Main turn");
         }
         const assignment = this.repo.assignment(cmd.assignmentId);
+        if (assignment && assignment.targetHostId !== this.hostId && assignment.fromAgent.agentId === "operator") {
+          if (
+            cmd.type === "assignment.cancel" &&
+            !cmd.cascade &&
+            !cmd.cleanupWorktree &&
+            this.ownsRemoteAssignment(principal, assignment) &&
+            this.repo.peerHost(assignment.targetHostId)?.capabilities.includes("operate")
+          )
+            return null;
+          return deny("companion_workspace_forbidden", "Remote assignment is outside this Companion's control");
+        }
         if (
           !assignment ||
-          (!this.companionCanWriteAgent(principal, assignment.fromAgent.agentId) &&
-            !(assignment.toAgent && this.companionCanWriteAgent(principal, assignment.toAgent.agentId)))
+          (!(
+            assignment.fromAgent.hostId === this.hostId &&
+            this.companionCanWriteAgent(principal, assignment.fromAgent.agentId)
+          ) &&
+            !(
+              assignment.toAgent?.hostId === this.hostId &&
+              this.companionCanWriteAgent(principal, assignment.toAgent.agentId)
+            ))
         ) {
           return deny(
             "companion_workspace_forbidden",
@@ -2819,6 +2943,16 @@ export class AgentAccessService {
     const agents = isMain ? snapshot.agents.filter((a) => wsIds.has(a.workspaceId)).map(agentWithoutAccounts) : [];
     const agentIds = new Set(agents.map((a) => a.id));
     const canComputer = this.computerEnabled && isMainWritable && Boolean(principal.computerScope);
+    // Resolve creation receipts once for this snapshot, never cache across grants or turns.
+    const remote = new Map<string, Assignment>();
+    if (isMainWritable) {
+      for (const assignment of snapshot.assignments ?? []) {
+        if (assignment.targetHostId !== this.hostId && assignment.fromAgent.agentId === "operator") {
+          remote.set(assignment.id, assignment);
+        }
+      }
+    }
+    const origins = remote.size ? this.repo.assignmentOrigins(remote) : undefined;
     const { computerSettings, ...rest } = snapshot;
     return {
       ...rest,
@@ -2838,13 +2972,9 @@ export class AgentAccessService {
           }
         : {}),
       assignments: isMain
-        ? (snapshot.assignments ?? []).filter(
-            (a) => agentIds.has(a.fromAgent.agentId) || (!!a.toAgent && agentIds.has(a.toAgent.agentId)),
-          )
+        ? (snapshot.assignments ?? []).filter((a) => this.companionAssignmentVisible(principal, a, origins, agentIds))
         : [],
-      reports: isMain
-        ? visibleReports(snapshot.reports ?? [], (id) => agentIds.has(id) || this.companionAgentVisible(principal, id))
-        : [],
+      reports: isMain ? (snapshot.reports ?? []).filter((r) => this.companionReportVisible(principal, r, origins)) : [],
       crossQuestions: isMain
         ? (snapshot.crossQuestions ?? []).filter(
             (q) => agentIds.has(q.fromAgent.agentId) || agentIds.has(q.toAgent.agentId),
@@ -2922,9 +3052,9 @@ export class AgentAccessService {
       case "companion.triggerRun.created":
         return event.run.companionId === principal.companionId;
       case "companion.delegation.upserted":
-        return (
-          event.delegation.fromCompanion.companionId === principal.companionId ||
-          event.delegation.toCompanion.companionId === principal.companionId
+        return [event.delegation.fromCompanion, event.delegation.toCompanion].some(
+          (ref) =>
+            ref.hostId === this.hostId && ref.dataEpoch === this.dataEpoch && ref.companionId === principal.companionId,
         );
       case "companion.memory.run.upserted":
         return event.run.companionId === principal.companionId;
@@ -2959,12 +3089,9 @@ export class AgentAccessService {
       case "item.removed":
         return this.companionAgentVisible(principal, event.agentId);
       case "assignment.upserted":
-        return (
-          this.companionAgentVisible(principal, event.assignment.fromAgent.agentId) ||
-          Boolean(event.assignment.toAgent && this.companionAgentVisible(principal, event.assignment.toAgent.agentId))
-        );
+        return this.companionAssignmentVisible(principal, event.assignment);
       case "report.created":
-        return this.companionAgentVisible(principal, event.report.agentId);
+        return this.companionReportVisible(principal, event.report);
       case "crossQuestion.upserted":
         return (
           this.companionAgentVisible(principal, event.question.fromAgent.agentId) ||

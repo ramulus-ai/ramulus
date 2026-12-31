@@ -3743,6 +3743,32 @@
     min-height: 44px;
   }
 }
+/* The viewport, editor tools and file transfers also live in the More menu. */
+@container pane (max-width: 460px) {
+  .fv-head:has(> .fv-open-html):has(> .fv-save, > .fv-saved-pill) > .fv-slot,
+  .fv-head:has(> .fv-save, > .fv-saved-pill) > .fv-open-html ~ .file-quick-action {
+    display: none;
+  }
+  .fv-open-html ~ .preview-mode {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+  .fv-open-html ~ .preview-mode > button {
+    flex-basis: auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+@container pane (max-width: 380px) {
+  .fv-head:has(> .fv-open-html) > .fv-slot,
+  .fv-head > .fv-open-html ~ .file-quick-action,
+  .fv-head:has(> .fv-open-html):has(> .fv-save, > .fv-saved-pill) > .fv-path {
+    display: none;
+  }
+  .fv-open-html {
+    margin-inline-start: auto;
+  }
+}
 @container pane (max-width: 560px) {
   .file-preview .fv-head {
     gap: 5px;

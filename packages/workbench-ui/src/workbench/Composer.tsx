@@ -112,6 +112,7 @@ import {
   composerControlVisible,
   openComposerAttachMenu,
 } from "./ComposerAttachMenu.tsx";
+import { QueueButton, SendButton, StopButton } from "./ComposerButtons.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
@@ -181,13 +182,13 @@ import { useMediaPicker } from "./rich/use-media-picker.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
 import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
+import { useComposerDictation } from "./use-composer-dictation.ts";
 import { type LinkedControlState, type TriggerCandidate, useComposerTriggers } from "./use-composer-triggers.ts";
-import { useDraftSubmission } from "./use-draft-submission.ts";
+import { type SubmitMeta, useDraftSubmission } from "./use-draft-submission.ts";
 import { useEffortShortcut } from "./use-effort-shortcut.ts";
 import { useActiveExecutorCatalog, useExecutorInventory } from "./use-executor-catalog.ts";
 import { useNow } from "./use-now.ts";
 import { useSlashCommands } from "./use-slash-commands.ts";
-import { useVoiceDictation } from "./use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "./VoiceDictationBar.tsx";
 
 const ComposerOrchChip = deferredSurface(
@@ -301,6 +302,9 @@ export interface ComposerProps {
   isolatedProfileName?: string | null;
   accountNotice?: ReactNode;
   accountProfile?: AgentProfile | undefined;
+  independentCredential?: boolean;
+  reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
+  reviewAccountSend?: SubmitMeta["reviewAccountSend"];
   onCompact?: (instructions?: string) => Promise<void> | void;
   nativeGoal?: Agent["nativeGoal"];
   agentState?: Agent["state"];
@@ -664,9 +668,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const execId = p.fixedExecutor ?? p.current?.executor ?? prefs.executor;
   const exec = executors.find((e) => e.id === execId);
   const gates = composerGates(exec, { running: p.running, accountProfile: p.accountProfile });
+  const sendReady =
+    gates.send.enabled || (exec?.readiness.status === "needs-login" && p.independentCredential === true);
   const probing = exec?.readiness.status === "probing";
   const showProbe = useDelayedPending(probing);
-  const showReadiness = !gates.send.enabled && !!exec && (!probing || showProbe);
+  const showReadiness = !sendReady && !!exec && (!probing || showProbe);
   // Preserve the stored selection (including native nulls). Catalog values are presentation only.
   const selection = p.current ?? prefs;
   const model = resolveModel(exec, selection.model, selection.effort);
@@ -932,8 +938,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     foldedCaretLock.onExpand();
   }, [foldedCaretLock]);
   const { box, compact, expanded } = useCompactComposer(
-    !hidden && (!p.newDraft || openingConversation) && materials.length === 0,
-    { compactOnNarrow: !isTabletWeb, forceExpanded: editorExpanded, onExpand: handleCompactExpand },
+    (!p.newDraft || openingConversation) && materials.length === 0,
+    { hidden, compactOnNarrow: !isTabletWeb, forceExpanded: editorExpanded, onExpand: handleCompactExpand },
   );
   const captureExpandMotion = useExpandedSurfaceMotion(box, editorExpanded);
   const toggleEditorExpanded = useCallback(() => {
@@ -1045,7 +1051,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         submission.live &&
         !submission.pending &&
         !p.blocked &&
-        gates.send.enabled));
+        sendReady));
 
   // ── Attachment ingestion: images (with hash dedupe + LQIP + high-DPI thumb) & files ──
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -1073,7 +1079,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     };
   }, [p.target, ui, updateMaterials]);
 
-  const LOCAL_HASH_DEDUPE_MIN_BYTES = 4 * 1024 * 1024;
   type UploadMaterial = Extract<DraftMaterial, { kind: "image" | "file" | "capture" }>;
   const uploadMaterial = useCallback(
     async (mat: UploadMaterial, picked?: File) => {
@@ -1200,12 +1205,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         }
         if (!connected()) return;
         let ref: AttachmentRef | null = null;
-        // The Host deduplicates on POST. Avoid the extra serial probe on small local media.
-        if (
-          mat.kind === "image" &&
-          (!isLocal || processed.size > LOCAL_HASH_DEDUPE_MIN_BYTES) &&
-          api.host.client.checkAttachmentByHash
-        ) {
+        // POST verifies and deduplicates the bytes. Only probe first to avoid a remote transfer.
+        if (mat.kind === "image" && !isLocal && api.host.client.checkAttachmentByHash) {
           ref = await api.host.client.checkAttachmentByHash(p.workspaceId, processed.sha256, signal).catch(() => null);
         }
         if (!active() || !connected()) return;
@@ -1610,28 +1611,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   };
 
   // ── Shared Multi-Host Voice Dictation (Host offline Sherpa/Whisper STT + Web fallback) ──
-  const appendDictatedText = useCallback(
-    (incoming: string) => {
-      const trimmed = incoming.trim();
-      if (!trimmed) return;
-      const cur = ui.getState().drafts[p.target] ?? "";
-      const spacer = cur.length > 0 && !/\s$/.test(cur) ? " " : "";
-      if (editorRef.current) {
-        editorRef.current.focus();
-        editorRef.current.insertText(`${spacer}${trimmed}`);
-      } else {
-        setDraft(`${cur}${spacer}${trimmed}`);
-      }
-    },
-    [p.target, setDraft, ui],
-  );
-
-  const voiceDictation = useVoiceDictation({
+  const voiceDictation = useComposerDictation(editorRef, {
     targetKey: p.target,
     workspaceId: p.workspaceId,
-    disabled: hardBlocked,
+    disabled: hardBlocked || hidden,
     prewarm: !hidden,
-    onCommitText: appendDictatedText,
   });
 
   const [launchingLive, setLaunchingLive] = useState(false);
@@ -1689,6 +1673,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 computerSessionId: _session,
                 attachments: _attachments,
                 carriedContext: _context,
+                carriedContextConsent: _consent,
                 ...rest
               }) => rest)(template)
             : null;
@@ -1730,17 +1715,17 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 
   // ── Send flow (routes Host actions & linked UI controls, or submits text + mentions + attachments) ──
   const send = async (override?: "queue" | "steer") => {
+    if (voiceDictation.phase === "listening") {
+      voiceDictation.finish();
+      return;
+    }
+    if (voiceDictation.phase !== "idle" || voiceDictation.justFinished()) return;
+
     if (preparing) {
       if (hasSendablePayload) setAttemptedTarget(p.target);
       return;
     }
     if (!canSend || !execId || preparingTarget.current) return;
-    if (voiceDictation.phase === "listening") {
-      voiceDictation.finish();
-      return;
-    }
-    if (voiceDictation.phase === "starting" || voiceDictation.phase === "transcribing") return;
-
     const draft = ui.getState().drafts[p.target] ?? "";
     const trimmedSlash = draft.trim();
     // Native command-only runtimes accept different stop verbs. Staging never sends
@@ -2015,14 +2000,16 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 
     for (const mat of materials) {
       if (mat.kind === "context_bundle") {
-        if (!carriedContext) {
-          carriedContext = {
-            sourceAgentId: mat.sourceAgentId,
-            upToTurnId: mat.upToTurnId ?? null,
-            preset: mat.preset,
-            markdownOverride: mat.markdown,
-          };
+        if (carriedContext) {
+          submission.setError({ message: t("carriedCreate.multiple"), unknown: false });
+          return;
         }
+        carriedContext = {
+          sourceAgentId: mat.sourceAgentId,
+          upToTurnId: mat.upToTurnId ?? null,
+          preset: mat.preset,
+          markdownOverride: mat.markdown,
+        };
       } else if (mat.kind === "capture") {
         if (mat.url || mat.selector || mat.note) {
           const parts = [
@@ -2038,6 +2025,36 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       }
     }
 
+    // Quoted messages already appear in composedText. Preserve their provenance
+    // without attaching any additional transcript to a quote-only first message.
+    if (p.newDraft) {
+      for (const mat of materials) {
+        if (mat.kind !== "snippet") continue;
+        if (!mat.sourceAgentId) {
+          if (mat.sourceKind !== "conversation" && mat.sourceKind !== "history") continue;
+          submission.setError({ message: t("carriedCreate.blocked"), unknown: false });
+          return;
+        }
+        if (
+          carriedContext &&
+          (carriedContext.sourceAgentId !== mat.sourceAgentId ||
+            carriedContext.upToTurnId !== (mat.sourceTurnId ?? null))
+        ) {
+          submission.setError({ message: t("carriedCreate.multiple"), unknown: false });
+          return;
+        }
+        carriedContext ??= {
+          sourceAgentId: mat.sourceAgentId,
+          upToTurnId: mat.sourceTurnId ?? null,
+          preset: "compact",
+          markdownOverride: "",
+        };
+      }
+      if (carriedContext && exec?.accountLifecycle?.carriedCreate !== true) {
+        submission.setError({ message: t("carriedCreate.upgrade"), unknown: false });
+        return;
+      }
+    }
     const composedText = [rawText, ...snippetBlocks].filter(Boolean).join("\n\n");
     const knownSlash = slash.commands.map((c) => ({
       name: c.name,
@@ -2138,7 +2155,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           },
           commandId,
         ),
-      { rawDraft: rawText, materialIds, beforeAccept: p.beforeAccept },
+      {
+        rawDraft: rawText,
+        materialIds,
+        beforeAccept: p.beforeAccept,
+        reviewCarriedCreate: p.reviewCarriedCreate,
+        reviewAccountSend: p.reviewAccountSend,
+      },
     );
   };
 
@@ -2537,6 +2560,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     !goalMode &&
     !controls.hasReference &&
     voiceDictation.phase === "idle" &&
+    !voiceDictation.undo &&
     !hasBlockedBanner &&
     materials.length === 0;
   compactExpandStateRef.current = {
@@ -2692,7 +2716,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           data-armed-command={armedCommand ? armedCommand.name : undefined}
           data-goal-mode={goalMode ? "true" : undefined}
           data-start={p.startLabel ? "label" : undefined}
-          data-compact={compact && !goalMode && voiceDictation.phase === "idle" ? "auto" : "off"}
+          data-compact={
+            compact && !goalMode && voiceDictation.phase === "idle" && !voiceDictation.undo ? "auto" : "off"
+          }
           data-expanded={compact && (expanded || controls.hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
           data-has-draft={controls.hasText ? "true" : undefined}
@@ -3082,7 +3108,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             />
           ) : null}
 
-          {editorExpanded && previewMode ? (
+          {editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
             <div className="composer-preview-pane composer-pane-in">
               <UserMessageContent
                 text={[
@@ -3110,8 +3136,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             selectionTarget={api.platform.desktop?.windows ? p.target : undefined}
             workspaceId={p.workspaceId}
             tokens={editorMentions}
-            className={editorExpanded && previewMode ? "is-hidden" : undefined}
-            placeholder={goalMode && !hardBlocked ? t("goal.placeholder") : placeholder}
+            className={editorExpanded && previewMode && voiceDictation.phase === "idle" ? "is-hidden" : undefined}
+            placeholder={
+              voiceDictation.phase !== "idle"
+                ? voiceDictation.placeholder
+                : goalMode && !hardBlocked
+                  ? t("goal.placeholder")
+                  : placeholder
+            }
             ariaLabel={t("composer.input")}
             disabled={hardBlocked}
             expanded={editorExpanded}
@@ -3246,6 +3278,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               // Configurable Enter vs ⌘Enter send (virtual keyboards always insert newline on Enter)
               if (e.key === "Enter") {
                 if (isVirtualKb) return false;
+                if (e.repeat && voiceDictation.undo) {
+                  e.preventDefault();
+                  return true;
+                }
                 const mod = e.metaKey || e.ctrlKey;
                 if (sendKeyPref === "mod-enter") {
                   if (!mod) return false; // Enter inserts newline in mod-enter mode
@@ -3581,26 +3617,56 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 {...(p.onCompact ? { onCompact: p.onCompact } : {})}
               />
             );
+            const stopButton = p.running ? (
+              <StopButton
+                stopping={stopping}
+                disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
+                data-tip={
+                  stopping
+                    ? t("composer.stopping")
+                    : preparing
+                      ? t("composer.preparing")
+                      : gates.stop.enabled
+                        ? t("composer.stop")
+                        : t(gates.stop.reason ?? "composer.stop.unsupported")
+                }
+                aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
+                onClick={() => {
+                  if (stopping || !p.onStop) return;
+                  triggerHaptic(api.platform, api.ui, "light");
+                  setStopping(true);
+                  void Promise.resolve(p.onStop()).then(
+                    (ok) => {
+                      if (ok === false && mountedRef.current) setStopping(false);
+                    },
+                    () => {
+                      if (mountedRef.current) setStopping(false);
+                    },
+                  );
+                }}
+              />
+            ) : null;
             const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
             const runningPrimarySend = (
-              <button
-                type="button"
-                className="send queue-send"
-                data-how={how}
+              <QueueButton
+                mode={how}
+                sending={!!sending}
+                label={how === "steer" ? t("composer.steer") : t("composer.queue")}
                 disabled={!canSend}
                 aria-label={how === "steer" ? t("composer.steerAria") : t("composer.queueAria")}
                 data-tip={how === "steer" ? t("composer.steerTip") : t("composer.queueTip")}
                 data-kbd={isVirtualKb ? undefined : primaryKbd}
                 onClick={() => void send()}
-              >
-                {sending ? <span className="spin" /> : <Icon name={how === "steer" ? "bolt" : "up"} />}
-                <span>{how === "steer" ? t("composer.steer") : t("composer.queue")}</span>
-              </button>
+              />
             );
             return (
               <>
-                <VoiceDictationBar voice={voiceDictation} compact={isMobile} />
-                <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
+                <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
+                <div
+                  className="cbar"
+                  hidden={voiceDictation.phase !== "idle"}
+                  data-mobile={isMobile ? "true" : undefined}
+                >
                   <div className="l">
                     {attachNode}
                     {isMobile ? (
@@ -3682,67 +3748,20 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                             runningPrimarySend
                           )
                         ) : null}
-                        <button
-                          type="button"
-                          className="stopb"
-                          data-stopping={stopping ? "true" : undefined}
-                          disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
-                          data-tip={
-                            stopping
-                              ? t("composer.stopping")
-                              : preparing
-                                ? t("composer.preparing")
-                                : gates.stop.enabled
-                                  ? t("composer.stop")
-                                  : t(gates.stop.reason ?? "composer.stop.unsupported")
-                          }
-                          aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-                          onClick={() => {
-                            if (stopping || !p.onStop) return;
-                            triggerHaptic(api.platform, api.ui, "light");
-                            setStopping(true);
-                            void Promise.resolve(p.onStop()).then(
-                              (ok) => {
-                                if (ok === false && mountedRef.current) setStopping(false);
-                              },
-                              () => {
-                                if (mountedRef.current) setStopping(false);
-                              },
-                            );
-                          }}
-                        >
-                          {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
-                        </button>
+                        {stopButton}
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        className="send morph"
+                      <SendButton
+                        sending={!!sending && !preparation}
+                        progress={preparation && showPreparation ? <Icon name={preparation.icon} /> : null}
+                        startLabel={p.newDraft ? (p.startLabel ?? t("composer.start")) : undefined}
                         disabled={!canSend}
                         aria-busy={preparation ? true : undefined}
                         aria-label={preparation?.label ?? sendLabel}
                         data-tip={preparation ? undefined : sendLabel}
                         data-kbd={isVirtualKb ? undefined : primaryKbd}
                         onClick={() => void send()}
-                      >
-                        {preparation && showPreparation ? (
-                          <span className="send-progress" aria-hidden="true">
-                            <Icon name={preparation.icon} />
-                          </span>
-                        ) : sending && !preparation ? (
-                          <span className="spin" />
-                        ) : (
-                          <span className="sg">
-                            <Icon name="up" />
-                            <Icon name="play" />
-                          </span>
-                        )}
-                        {p.newDraft ? (
-                          <span className="send-l">
-                            <span>{p.startLabel ?? t("composer.start")}</span>
-                          </span>
-                        ) : null}
-                      </button>
+                      />
                     )}
                   </div>
                 </div>
@@ -3791,15 +3810,15 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             <div className="blocked-note" role="status">
               <Icon name="info" cls="xs" />
               <span>
-                {t(
-                  submission.authorityChanged
-                    ? "err.hostResourceMissing"
-                    : submission.pending.outcomeUnknown
-                      ? "turn.unknownBadge"
-                      : submission.unrecorded
-                        ? "host.receiptNotFound"
-                        : "composer.checkingSend",
-                )}
+                {!submission.authorityChanged && !submission.pending.checkingReceipt && submission.error?.unknown
+                  ? submission.error.message
+                  : t(
+                      submission.authorityChanged
+                        ? "err.hostResourceMissing"
+                        : submission.pending.outcomeUnknown && !submission.pending.checkingReceipt
+                          ? "turn.unknownBadge"
+                          : "composer.checkingSend",
+                    )}
               </span>
               {!submission.authorityChanged && !submission.pending.checkingReceipt && (
                 <button
@@ -3809,11 +3828,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   onClick={() => void submission.submit()}
                 >
                   {t("queue.checkReceipt")}
-                </button>
-              )}
-              {!submission.authorityChanged && submission.unrecorded && (
-                <button type="button" className="link-btn" onClick={() => submission.discard()}>
-                  {t("common.cancel")}
                 </button>
               )}
             </div>

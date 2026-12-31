@@ -69,6 +69,8 @@ export interface GestureCursorHandle {
   pushPose(pose: CursorPoseBinary | Extract<ComputerControlEnvelope, { type: "cursor.pose" }>): void;
   /** Clears all rendered Agent cursors (e.g. on session switch or Emergency Stop). */
   clearAgentCursors(): void;
+  /** End held input while the current control grant is still usable. */
+  releaseHeldInput(): void;
   /** Updates cached hit_test result for native cursor morphing & target magnetism. */
   pushHitResult(result: CursorHitResult): void;
   /** Focuses the hidden IME / virtual keyboard input. */
@@ -694,10 +696,14 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
       [onZoomPanChange],
     );
     useLayoutEffect(() => {
-      if (autoZoomedRef.current && (!touchInput || !smartFocusZoom || !mobileSettings.followAgentCamera)) {
+      // Follow the Agent only while watching. A manual zoom belongs to the user.
+      if (
+        autoZoomedRef.current &&
+        (interactive || !touchInput || !smartFocusZoom || !mobileSettings.followAgentCamera)
+      ) {
         updateCamera(1, 0, 0);
       }
-    }, [mobileSettings.followAgentCamera, smartFocusZoom, touchInput, updateCamera]);
+    }, [interactive, mobileSettings.followAgentCamera, smartFocusZoom, touchInput, updateCamera]);
     const keyboardPanRestoreRef = useRef<{ zoom: number; panX: number; panY: number } | null>(null);
 
     const scheduleTimeout = useCallback((fn: () => void, ms: number) => {
@@ -1095,6 +1101,10 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
           actorDirectoryRef.current.clear();
           setAgentCursors([]);
         },
+        releaseHeldInput() {
+          releasePressedKeys();
+          releaseActiveLivePress();
+        },
         pushHitResult(result) {
           lastHitResultRef.current = result;
           setCursorShape(result.shape);
@@ -1160,6 +1170,8 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
       [
         cursorSettings.rotate,
         moveView,
+        releaseActiveLivePress,
+        releasePressedKeys,
         retireCursor,
         scheduleIdle,
         ensureLoopRunning,
@@ -2101,7 +2113,7 @@ export const GestureCursorEngine = forwardRef<GestureCursorHandle, GestureCursor
           return;
         }
         if (!interactive) return;
-        notifyActivity();
+        // Moving toward the controls must not tuck them before the click.
         if (point.inside) {
           const nowMs = performance.now();
           cursorPredictorRef.current.updateLocalPointer(point.nx, point.ny, nowMs);

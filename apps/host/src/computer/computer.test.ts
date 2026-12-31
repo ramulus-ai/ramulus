@@ -33,7 +33,7 @@ import { executeCommand } from "../application/commands.ts";
 import type { HostConfig } from "../config.ts";
 import { createHost, type HostInstance } from "../host.ts";
 import { attachServerUpgrade, createApp } from "../server.ts";
-import { encodeControlRpcFrame, PersistentIpcClient } from "./ipc-client.ts";
+import { encodeControlRpcFrame, IpcCallTimeout, PersistentIpcClient } from "./ipc-client.ts";
 import { ComputerLoopTelemetryStore } from "./telemetry.ts";
 
 const cleanup: (() => Promise<void> | void)[] = [];
@@ -225,6 +225,8 @@ async function startFakeDaemon(
                 const forbidden = ["targetId", "geometryEpoch", "display_id", "code", "output_path"].filter(
                   (k) => k in toolArgs,
                 );
+                if (toolName !== "run_steps" && "foreground_fallback" in toolArgs)
+                  forbidden.push("foreground_fallback");
                 if (forbidden.length > 0) {
                   result = {
                     isError: true,
@@ -535,6 +537,11 @@ describe("PersistentIpcClient", () => {
     ac.abort(new Error("user_aborted"));
     await expect(pending).rejects.toThrow("user_aborted");
     await vi.waitFor(() => expect(daemon.rpcCalls.some((c) => c.method === "$/cancel")).toBe(true));
+
+    const read = ipc.agentTool({ name: "get_window_state", args: {} }, undefined, 25);
+    await expect(read).rejects.toBeInstanceOf(IpcCallTimeout);
+    await expect(read).rejects.toThrow("Control RPC 'agent.tool' timed out after 25ms");
+    await vi.waitFor(() => expect(daemon.rpcCalls.filter((c) => c.method === "$/cancel")).toHaveLength(2));
 
     // Media Binary Pipe receives 32B RMC2 frames
     const receivedFrames: { seq: number; payload: Uint8Array }[] = [];
@@ -1956,7 +1963,7 @@ describe("ComputerCoordinator, MediaBroker & HTTP/WS/WebRTC", () => {
     const first = click(one.id, a);
     try {
       await vi.waitFor(() => expect(tool).toHaveBeenCalledOnce());
-      expect(tool.mock.calls[0]?.[0].args).toMatchObject({ delivery_mode: "background", foreground_fallback: false });
+      expect(tool.mock.calls[0]?.[0].args).toEqual({ pid: 100, element_token: "el_1", delivery_mode: "background" });
       await expect(click(two.id, b)).rejects.toMatchObject({ code: "control_busy" });
       await expect(
         computer.act(
@@ -3141,6 +3148,38 @@ describe("ComputerCoordinator, MediaBroker & HTTP/WS/WebRTC", () => {
     await h2.host.computer.act(winSess.id, { token: "el_1", op: "click" }, agentActor);
     const leaseAudits = h2.host.repo.computerAuditEvents(winSess.id).filter((e) => e.eventType === "lease.acquired");
     expect(leaseAudits).toHaveLength(1);
+  });
+
+  it("sends only native tool arguments for background window clicks and menus", async () => {
+    const daemon = await startFakeDaemon();
+    const { host } = await startHostServer(daemon);
+    const { agent, principal } = createAgentSession(host);
+    const actor = { kind: "agent" as const, actorId: agent.id, agentPrincipal: principal };
+    const session = await host.computer.openSession(
+      { targetId: SAMPLE_TARGET.id, agentId: agent.id, isolationMode: "background_only" },
+      actor,
+    );
+    const token = "s00000001:0";
+    for (const op of ["click", "double-click", "right-click"] as const) {
+      await host.computer.act(session.id, { op, token }, actor);
+    }
+    await host.computer.act(session.id, { op: "menu", token, menuPath: "View > Zoom In" }, actor);
+    const calls = daemon.rpcCalls.filter((call) => call.method === "agent.tool");
+    const args = { pid: SAMPLE_TARGET.pid, element_token: token, delivery_mode: "background" };
+    expect(calls.map(({ params: { name, args } }) => ({ name, args }))).toEqual([
+      { name: "click", args },
+      { name: "double_click", args },
+      { name: "right_click", args },
+      {
+        name: "invoke_menu",
+        args: {
+          pid: SAMPLE_TARGET.pid,
+          window_id: SAMPLE_TARGET.windowId,
+          path: ["View", "Zoom In"],
+          delivery_mode: "background",
+        },
+      },
+    ]);
   });
 
   it("enforces isolationMode in batch() and script() and forwards actorKind on keyboard/text input", async () => {

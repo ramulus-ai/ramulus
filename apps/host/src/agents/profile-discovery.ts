@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { runCommand } from "@ramulus/agents";
+import { agyHome, runCommand } from "@ramulus/agents";
 import type {
   AccountImportWarning,
   AgentProfile,
@@ -273,12 +273,12 @@ export class ProfileDiscoveryService {
     const rawHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
     const now = this.#now();
 
-    let homeReal: string;
-    try {
-      homeReal = await realpath(rawHome);
-    } catch {
-      return { candidates: [], scannedAt: now };
-    }
+    // A shell's POSIX-style HOME can be unusable by native Windows processes.
+    const nativeHome = agyHome(env);
+    const homeReal = await realpath(rawHome).catch(() =>
+      process.platform === "win32" && nativeHome !== rawHome ? realpath(nativeHome).catch(() => null) : null,
+    );
+    if (!homeReal) return { candidates: [], scannedAt: now };
 
     const existingProfiles = this.#repo.agentProfiles();
     const found: InternalDiscoveredCandidate[] = [];
@@ -501,21 +501,23 @@ export class ProfileDiscoveryService {
     }
 
     // 4. Current Antigravity (agy) login state (file-first, non-prompting macOS Keychain presence fallback)
+    const agyRoot = nativeHome === rawHome ? homeReal : await realpath(nativeHome).catch(() => null);
     const agyFileCandidates = [
-      join(homeReal, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-      join(homeReal, ".gemini", "jetski-standalone-oauth-token"),
-      join(homeReal, ".gemini", "antigravity-cli", "auth.json"),
-      join(homeReal, ".gemini", "oauth_creds.json"),
+      "antigravity-cli/antigravity-oauth-token",
+      "jetski-standalone-oauth-token",
+      "antigravity-cli/auth.json",
+      "oauth_creds.json",
     ];
     let foundAgyFile = false;
-    for (const filePath of agyFileCandidates) {
-      if (signal?.aborted) break;
-      const raw = await readBoundedTextUnderHome(homeReal, filePath);
+    for (const file of agyFileCandidates) {
+      if (!agyRoot || signal?.aborted) break;
+      const filePath = join(agyRoot, ".gemini", file);
+      const raw = await readBoundedTextUnderHome(agyRoot, filePath);
       if (!raw) continue;
       const parsed = parseAgyImportPayload(raw, { allowOpaqueTokenBlob: true });
       if (!parsed.ok) continue;
       foundAgyFile = true;
-      const pathHint = toHomeHint(homeReal, filePath);
+      const pathHint = toHomeHint(agyRoot, filePath);
       const match = findExistingProfileMatch(existingProfiles, "agy", {
         email: parsed.email,
         sourceHint: pathHint,

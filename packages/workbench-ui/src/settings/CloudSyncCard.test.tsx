@@ -1,13 +1,16 @@
 // @vitest-environment happy-dom
 import {
+  cloudSyncStorageKey,
   createCloudClient,
   createHostStore,
+  decryptSyncPayload,
   deriveSyncKeyMaterial,
   generateSyncSalt,
   type HostState,
   type HostStore,
   loadLocalSyncState,
   loadStoredCloudSession,
+  loadStoredSyncKey,
   saveLocalSyncState,
   saveStoredCloudSession,
   saveStoredSyncKey,
@@ -38,7 +41,9 @@ import { I18nProvider } from "../i18n.tsx";
 import { ensureFreshCloudSession, isCloudE2eePreferencesActive } from "../model/use-cloud-account.ts";
 import {
   clearPortableSyncSnapshot,
+  observeHostAssets,
   readPortableSyncSnapshot,
+  restoreCloudAliases,
   runWorkbenchCloudE2eeSync,
 } from "../model/use-cloud-e2ee-sync.ts";
 import { webPlatform } from "../platform.ts";
@@ -117,6 +122,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  clearPortableSyncSnapshot();
+  localStorage.removeItem("ramulus.cloud.sync.portable.v1");
+  localStorage.removeItem(`ramulus.cloud.sync.portable.v2:nightly:${TEST_USER_ID}`);
   saveStoredCloudSession(null);
   saveStoredSyncKey(TEST_USER_ID, null);
   saveLocalSyncState(TEST_USER_ID, null);
@@ -125,7 +133,6 @@ afterEach(() => {
   saveStoredSyncKey(MULTIHOST_USER_ID, null);
   saveLocalSyncState(MULTIHOST_USER_ID, null);
   saveLocalSyncState(MULTIHOST_USER_ID, null, { distribution: "nightly" });
-  clearPortableSyncSnapshot();
   vi.restoreAllMocks();
 });
 
@@ -466,7 +473,7 @@ describe("CloudSyncCard (Zero-Knowledge E2EE Sync UI)", () => {
     const client = createCloudClient();
     const rotated = { ...makeSession(), refreshToken: "rmr_rotated_for_local_test_only" };
     vi.spyOn(client, "refreshSession").mockImplementation(async () => {
-      saveStoredCloudSession(rotated);
+      saveStoredCloudSession({ ...rotated, loginId: loadStoredCloudSession()?.loginId });
       return rotated;
     });
     expect((await ensureFreshCloudSession(client))?.user.id).toBe(TEST_USER_ID);
@@ -483,89 +490,300 @@ describe("CloudSyncCard (Zero-Knowledge E2EE Sync UI)", () => {
     expect(loadStoredCloudSession()?.user.id).toBe(MULTIHOST_USER_ID);
   });
 
-  it("keeps portable snapshots separate by Nightly account and application", () => {
-    const platform = { distribution: "nightly" } as const;
-    saveStoredCloudSession(makeSession());
-    const key = "ramulus.cloud.sync.portable.v1";
-    localStorage.setItem(key, JSON.stringify({ host_aliases: { alpha: "original" } }));
-    localStorage.setItem(
-      `ramulus.cloud.sync.portable.v2:nightly:${TEST_USER_ID}`,
-      JSON.stringify({ host_aliases: { alpha: "nightly" } }),
-    );
-    expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({ alpha: "nightly" });
-    saveStoredCloudSession(makeSession(MULTIHOST_USER_ID));
-    expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({});
-    saveStoredCloudSession(makeSession());
-    clearPortableSyncSnapshot(platform);
-    expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({});
-    expect(readPortableSyncSnapshot().host_aliases).toEqual({ alpha: "original" });
-  });
-
-  it.each(["pause", "account", "lock", "categories", "unsupported"])(
-    "stops a Nightly pull before any upload after a %s change",
-    async (change) => {
+  it.each(["stable", "beta", "nightly"] as const)(
+    "partitions %s portable assets and aliases by owner and normalized service",
+    (distribution) => {
+      const platform = { distribution };
+      const legacy = "ramulus.cloud.sync.portable.v1";
+      const marker = JSON.stringify({ library: { item: { id: "private" } }, host_aliases: { alpha: "A" } });
+      localStorage.setItem(legacy, marker);
+      localStorage.setItem(`ramulus.cloud.sync.portable.v2:nightly:${TEST_USER_ID}`, marker);
       saveStoredCloudSession(makeSession());
-      const salt = generateSyncSalt();
-      const derived = await deriveSyncKeyMaterial("nightly-pause", salt, 100_000);
-      saveStoredSyncKey(
+      const key = {
+        rawKeyB64: "k".repeat(43),
+        kdfSalt: "x".repeat(24),
+        kdfIterations: 100_000,
+        keyCheck: "test",
+        vaultVersion: 1,
+        unlockedAt: 1,
+      };
+      saveStoredSyncKey(TEST_USER_ID, key, platform);
+      const allowed = loadLocalSyncState(TEST_USER_ID, platform);
+      allowed.syncEnabled = true;
+      allowed.enabledNamespaces.library = true;
+      allowed.enabledNamespaces.host_aliases = true;
+      saveLocalSyncState(TEST_USER_ID, allowed, platform);
+      const storedKey = cloudSyncStorageKey("portable", TEST_USER_ID, platform);
+      localStorage.removeItem(storedKey);
+      expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({});
+      localStorage.setItem(storedKey, marker);
+      expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({ alpha: "A" });
+      saveStoredCloudSession(makeSession(MULTIHOST_USER_ID));
+      saveStoredSyncKey(MULTIHOST_USER_ID, key, platform);
+      expect(readPortableSyncSnapshot(platform).library).toEqual({});
+      expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({});
+      const other = { controlPlaneUrl: "https://other.invalid" };
+      saveStoredCloudSession({ ...makeSession(), ...other });
+      saveStoredSyncKey(TEST_USER_ID, key, { ...platform, ...other });
+      expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({});
+      saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://API.ramulus.app:443/" });
+      expect(readPortableSyncSnapshot(platform).library.item?.id).toBe("private");
+      saveLocalSyncState(
         TEST_USER_ID,
-        {
-          rawKeyB64: derived.rawKeyB64,
-          kdfSalt: salt,
-          kdfIterations: 100_000,
-          keyCheck: derived.keyCheck,
-          vaultVersion: 1,
-          unlockedAt: Date.now(),
-        },
-        { distribution: "nightly" },
+        { ...allowed, enabledNamespaces: { ...allowed.enabledNamespaces, library: false } },
+        platform,
       );
-      const platform = { distribution: "nightly" } as const;
-      const state = loadLocalSyncState(TEST_USER_ID, platform);
-      state.enabledNamespaces.preferences = true;
-      state.syncEnabled = true;
-      state.pushEnabled = true;
-      saveLocalSyncState(TEST_USER_ID, state, platform);
-      const requests: string[] = [];
+      expect(readPortableSyncSnapshot(platform).library).toEqual({});
+      saveLocalSyncState(TEST_USER_ID, { ...allowed, syncEnabled: false }, platform);
+      expect(readPortableSyncSnapshot(platform).host_aliases).toEqual({});
+      saveLocalSyncState(TEST_USER_ID, allowed, platform);
+      saveStoredSyncKey(TEST_USER_ID, null, platform);
+      expect(readPortableSyncSnapshot(platform).library).toEqual({});
+      clearPortableSyncSnapshot(platform);
+      expect(localStorage.getItem(legacy)).toEqual(marker);
+      expect(localStorage.getItem(storedKey)).toBeNull();
+      saveLocalSyncState(TEST_USER_ID, null, platform);
+      saveStoredSyncKey(MULTIHOST_USER_ID, null, platform);
+      saveStoredSyncKey(TEST_USER_ID, null, { ...platform, ...other });
+    },
+  );
+
+  it.each(["stable", "beta", "nightly"] as const)(
+    "never reads a legacy binding or imports another user's manual alias on %s",
+    async (distribution) => {
+      const platform = { distribution };
+      const { key, ...material } = await deriveSyncKeyMaterial("fixture-alias-key", generateSyncSalt(), 100_000);
+      const legacy = vi.fn(() => "legacy-A");
+      let display: Readonly<Record<string, string>> | null = null;
+      let edit: (id: string, value: string | null) => void = () => {
+        throw new Error("no editor");
+      };
+      const directory = {
+        setCloudAliases(values: Readonly<Record<string, string>> | null, writer?: typeof edit) {
+          display = values;
+          if (writer) edit = writer;
+        },
+      };
+      const host = {
+        directory,
+        getState: () => ({
+          hostSources: [
+            {
+              local: false,
+              key: "studio",
+              get alias() {
+                return legacy();
+              },
+            },
+          ],
+        }),
+      } as unknown as HostStore;
+      const ui = createUiStore(null);
+      const uploads: unknown[] = [];
+      let onPull: (() => void) | undefined;
       const cloudClient = createCloudClient({
-        distribution: "nightly",
-        controlPlaneUrl: "https://api.ramulus.app",
-        fetch: async (input) => {
-          const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-          requests.push(url.pathname);
-          if (change === "unsupported")
-            return Response.json({ error: { code: "not_found", message: "Unsupported API" } }, { status: 404 });
-          if (change === "pause")
-            saveLocalSyncState(TEST_USER_ID, { ...state, syncEnabled: false, pushEnabled: false }, platform);
-          if (change === "account") saveStoredCloudSession(makeSession(MULTIHOST_USER_ID));
-          if (change === "lock") saveStoredSyncKey(TEST_USER_ID, null, platform);
-          if (change === "categories")
-            saveLocalSyncState(
-              TEST_USER_ID,
-              { ...state, enabledNamespaces: { ...state.enabledNamespaces, preferences: false } },
-              platform,
-            );
-          return Response.json({ cursor: 7, hasMore: false, records: [] });
+        ...(distribution === "nightly" && { distribution }),
+        fetch: async (input, init) => {
+          if (String(input).includes("/pull")) {
+            onPull?.();
+            return Response.json({ records: [], hasMore: false, cursor: 0 });
+          }
+          const { items } = JSON.parse(String(init?.body)) as {
+            items: (CloudSyncEnvelope & { baseVersion: number })[];
+          };
+          const accepted = [];
+          for (const item of items) {
+            const version = item.baseVersion + 1;
+            const result = await decryptSyncPayload(key, loadStoredCloudSession()!.user.id, { ...item, version });
+            if (!result.ok) throw new Error("wrong upload owner");
+            uploads.push(result.value);
+            accepted.push({
+              namespace: item.namespace,
+              syncId: item.syncId,
+              version,
+              cursor: version,
+              updatedAt: Date.now(),
+            });
+          }
+          return Response.json({ accepted, conflicts: [], cursor: accepted[0]?.cursor ?? 0 });
         },
       });
-      const client = createFixtureClient({ latencyMs: 0, script: false });
-      const host = createHostStore(client);
+      const sync = () => runWorkbenchCloudE2eeSync(host, ui, { platform, cloudClient, reconcileRoutes: false });
+      const select = (accountId: string) => {
+        saveStoredCloudSession(makeSession(accountId));
+        saveStoredSyncKey(accountId, { ...material, vaultVersion: 1, unlockedAt: Date.now() }, platform);
+        const state = loadLocalSyncState(accountId, platform);
+        for (const namespace of ALL_CLOUD_SYNC_NAMESPACES)
+          state.enabledNamespaces[namespace] = namespace === "host_aliases";
+        saveLocalSyncState(accountId, { ...state, syncEnabled: true, pushEnabled: true }, platform);
+        restoreCloudAliases(host, platform);
+      };
       try {
-        await expect(
-          runWorkbenchCloudE2eeSync(host, createUiStore(null), { platform, cloudClient, reconcileRoutes: false }),
-        ).rejects.toMatchObject(change === "unsupported" ? { status: 404 } : { name: "AbortError" });
-        expect(requests).toEqual(["/v1/nightly/sync/pull"]);
-        expect(loadLocalSyncState(TEST_USER_ID, platform)).toMatchObject({
-          syncEnabled: change !== "pause" && change !== "unsupported",
-          pushEnabled: change !== "pause" && change !== "unsupported",
-          cursor: 0,
-        });
-        expect(isCloudE2eePreferencesActive(true)).toBe(change === "lock");
+        select(TEST_USER_ID);
+        expect(display).toEqual({});
+        await sync();
+        expect(uploads).toEqual([]);
+        edit("studio", "manual-A");
+        expect(display).toEqual({ studio: "manual-A" });
+        const stale = edit;
+        select(MULTIHOST_USER_ID);
+        expect(() => stale("studio", "late-A")).toThrow();
+        expect(display).toEqual({});
+        await sync();
+        expect(display).toEqual({});
+        expect(uploads).toEqual([]);
+        edit("studio", "manual-B");
+        await sync();
+        expect(uploads).toEqual([expect.objectContaining({ aliases: { studio: "manual-B" } })]);
+        expect(legacy).not.toHaveBeenCalled();
+        saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://other.invalid" });
+        restoreCloudAliases(host, platform);
+        expect(display).toEqual({});
+        select(TEST_USER_ID);
+        expect(display).toEqual({ studio: "manual-A" });
+        onPull = () => edit("studio", "new-A");
+        await expect(sync()).rejects.toMatchObject({ name: "AbortError" });
+        expect(uploads).toHaveLength(1);
+        onPull = undefined;
+        await sync();
+        expect(uploads[1]).toMatchObject({ aliases: { studio: "new-A" } });
+        edit("studio", null);
+        await sync();
+        expect(uploads[2]).toMatchObject({ aliases: {} });
+        expect(display).toEqual({});
+        select(MULTIHOST_USER_ID);
+        expect(display).toEqual({ studio: "manual-B" });
+        expect(legacy).not.toHaveBeenCalled();
+
+        const preferencesOnly = (user: string) => {
+          select(user);
+          const state = loadLocalSyncState(user, platform);
+          state.enabledNamespaces.host_aliases = false;
+          state.enabledNamespaces.preferences = true;
+          saveLocalSyncState(user, state, platform);
+        };
+        uploads.length = 0;
+        preferencesOnly(TEST_USER_ID);
+        await sync();
+        expect(uploads).toHaveLength(1);
+        preferencesOnly(MULTIHOST_USER_ID);
+        await sync();
+        expect(uploads).toHaveLength(1);
       } finally {
-        host.stop();
-        client.dispose();
+        for (const user of [TEST_USER_ID, MULTIHOST_USER_ID]) {
+          for (const kind of ["key", "state", "aliases", "portable"] as const)
+            localStorage.removeItem(cloudSyncStorageKey(kind, user, platform));
+        }
       }
     },
   );
+
+  it.each(
+    (["stable", "beta", "nightly"] as const).flatMap((distribution) =>
+      [
+        "pause",
+        "resume",
+        "reunlock",
+        "after-upload",
+        "account",
+        "login",
+        "service",
+        "signout",
+        "lock",
+        "categories",
+        "push",
+        ...(distribution === "nightly" ? ["unsupported"] : []),
+      ].map((change) => ({ distribution, change })),
+    ),
+  )("discards a stale $distribution sync after a $change change", async ({ distribution, change }) => {
+    saveStoredCloudSession(makeSession());
+    const salt = generateSyncSalt();
+    const derived = await deriveSyncKeyMaterial("nightly-pause", salt, 100_000);
+    saveStoredSyncKey(
+      TEST_USER_ID,
+      {
+        rawKeyB64: derived.rawKeyB64,
+        kdfSalt: salt,
+        kdfIterations: 100_000,
+        keyCheck: derived.keyCheck,
+        vaultVersion: 1,
+        unlockedAt: Date.now(),
+      },
+      { distribution },
+    );
+    const platform = { distribution };
+    const state = loadLocalSyncState(TEST_USER_ID, platform);
+    for (const ns of Object.keys(state.enabledNamespaces) as (keyof typeof state.enabledNamespaces)[]) {
+      state.enabledNamespaces[ns] = ns === "preferences";
+    }
+    state.syncEnabled = true;
+    state.pushEnabled = true;
+    saveLocalSyncState(TEST_USER_ID, state, platform);
+    const requests: string[] = [];
+    const cloudClient = createCloudClient({
+      ...(distribution === "nightly" && { distribution }),
+      controlPlaneUrl: "https://api.ramulus.app",
+      fetch: async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        requests.push(url.pathname);
+        if (change === "after-upload" && url.pathname.endsWith("/push")) {
+          saveStoredCloudSession(makeSession(MULTIHOST_USER_ID));
+          return Response.json({ cursor: 8, accepted: [], conflicts: [] });
+        }
+        if (change === "unsupported")
+          return Response.json({ error: { code: "not_found", message: "Unsupported API" } }, { status: 404 });
+        if (change === "pause")
+          saveLocalSyncState(TEST_USER_ID, { ...state, syncEnabled: false, pushEnabled: false }, platform);
+        if (change === "resume") {
+          saveLocalSyncState(TEST_USER_ID, { ...state, syncEnabled: false }, platform);
+          saveLocalSyncState(TEST_USER_ID, state, platform);
+        }
+        if (change === "reunlock") {
+          const sameKey = loadStoredSyncKey(TEST_USER_ID, platform);
+          saveStoredSyncKey(TEST_USER_ID, null, platform);
+          saveStoredSyncKey(TEST_USER_ID, sameKey, platform);
+        }
+        if (change === "account") saveStoredCloudSession(makeSession(MULTIHOST_USER_ID));
+        if (change === "login") saveStoredCloudSession(makeSession());
+        if (change === "service")
+          saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://other.invalid" });
+        if (change === "signout") saveStoredCloudSession(null);
+        if (change === "push") saveLocalSyncState(TEST_USER_ID, { ...state, pushEnabled: false }, platform);
+        if (change === "lock") saveStoredSyncKey(TEST_USER_ID, null, platform);
+        if (change === "categories")
+          saveLocalSyncState(
+            TEST_USER_ID,
+            { ...state, enabledNamespaces: { ...state.enabledNamespaces, preferences: false } },
+            platform,
+          );
+        return Response.json({ cursor: 7, hasMore: false, records: [] });
+      },
+    });
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const host = createHostStore(client);
+    try {
+      await expect(
+        runWorkbenchCloudE2eeSync(host, createUiStore(null), { platform, cloudClient, reconcileRoutes: false }),
+      ).rejects.toMatchObject(change === "unsupported" ? { status: 404 } : { name: "AbortError" });
+      const route = distribution === "nightly" ? "/v1/nightly/sync" : "/v1/sync";
+      expect(requests).toEqual([`${route}/pull`, ...(change === "after-upload" ? [`${route}/push`] : [])]);
+      if (change === "after-upload") {
+        expect(loadLocalSyncState(MULTIHOST_USER_ID, platform).cursor).toBe(0);
+        expect(loadStoredCloudSession()?.user.id).toBe(MULTIHOST_USER_ID);
+      }
+      expect(loadLocalSyncState(TEST_USER_ID, platform)).toMatchObject({
+        syncEnabled: change !== "pause" && change !== "unsupported",
+        pushEnabled: change !== "push" && change !== "pause" && change !== "unsupported",
+        cursor: 0,
+      });
+      if (distribution === "nightly" && change === "lock") expect(isCloudE2eePreferencesActive(true)).toBe(true);
+    } finally {
+      saveStoredSyncKey(TEST_USER_ID, null, platform);
+      localStorage.removeItem(cloudSyncStorageKey("state", TEST_USER_ID, platform));
+      host.stop();
+      client.dispose();
+    }
+  });
 
   it("does not offer a shared vault reset on Nightly", async () => {
     saveStoredCloudSession(makeSession());
@@ -632,9 +850,9 @@ describe("CloudSyncCard (Zero-Knowledge E2EE Sync UI)", () => {
       JSON.stringify([tabletHostId, "1de851d2-4444-4444-8888-111122223333", "dg-remote-grant-1234567890abcdef"]),
     );
 
-    // Seed pre-existing malformed portable cache key (from pre-fix version) to verify self-healing on load
+    // Malformed record IDs are still normalized inside an owned partition.
     globalThis.localStorage.setItem(
-      "ramulus.cloud.sync.portable.v1",
+      cloudSyncStorageKey("portable", MULTIHOST_USER_ID),
       JSON.stringify({
         library: {},
         companion_personas: {},
@@ -794,7 +1012,74 @@ describe("CloudSyncCard (Zero-Knowledge E2EE Sync UI)", () => {
 
     const fakeHostStore = {
       getState: () => currentHostState as HostState,
+      client: createFixtureClient(),
     } as unknown as HostStore;
+    const stop = observeHostAssets(fakeHostStore, webPlatform());
+    const { captureAssetCreation } = await import("@ramulus/client");
+    const created = (id: string) => ({
+      commandId: `create-${id}`,
+      status: "accepted" as const,
+      result: { entryId: id, companionId: id, workspaceId: id },
+      error: null,
+      at: 1,
+    });
+    for (const [type, hostId, id] of [
+      ["library.add", macHostId, "lib-b2fq08kvptdj"],
+      ["library.add", tabletHostId, "lib-tablet-skill"],
+      ["library.add", macHostId, "lib-local-only"],
+      ["companion.create", macHostId, "companion-mochi"],
+      ["workspace.create", macHostId, "w-0snv9naqtvip"],
+      ["workspace.create", tabletHostId, "w-tablet999999"],
+    ] as const) {
+      const record = captureAssetCreation(fakeHostStore.client, type, hostId)!;
+      await record(created(id));
+    }
+    const local = captureAssetCreation(fakeHostStore.client, "library.add", macHostId)!;
+    await local(created("lib-edited"));
+    const delayed = captureAssetCreation(fakeHostStore.client, "library.add", macHostId)!;
+    saveStoredCloudSession(makeSession(TEST_USER_ID));
+    await delayed(created("lib-late"));
+    // Shared Host, same workspace, a different Cloud login creates a schedule.
+    currentHostState.schedules = [
+      {
+        workspaceId: currentHostState.workspaces![0]!.id,
+        id: "schedule-other",
+        title: "OTHER_SCHEDULE",
+        cadence: { kind: "hourly", minute: 5 },
+        target: { kind: "agent", text: "OTHER_PROMPT" },
+        enabled: true,
+      },
+    ] as unknown as NonNullable<HostState["schedules"]>;
+    const replay = captureAssetCreation(fakeHostStore.client, "library.add", macHostId)!;
+    await replay(created("lib-b2fq08kvptdj"));
+    await replay(created("lib-other"));
+    await captureAssetCreation(fakeHostStore.client, "library.update", macHostId, {
+      entryId: "lib-edited",
+      revision: 1,
+    })!(created("lib-edited"));
+    saveStoredCloudSession(makeSession(MULTIHOST_USER_ID));
+    await captureAssetCreation(fakeHostStore.client, "library.update", macHostId, {
+      entryId: "lib-b2fq08kvptdj",
+      revision: 1,
+    })!(created("lib-b2fq08kvptdj"));
+    macLibraryEntry.revision = 2;
+    const hidden = ["lib-late", "lib-other", "lib-unassigned", "lib-edited"].map((id) => ({
+      ...macLibraryEntry,
+      revision: id === "lib-edited" ? 2 : 1,
+      id: `${macSource}~${id}`,
+      get resource(): LibraryEntry["resource"] {
+        throw new Error("Unassigned entry read");
+      },
+    }));
+    currentHostState.library!.push(...hidden);
+    currentHostState.workspaces!.unshift(
+      ...Array.from({ length: 26 }, (_, i) => ({
+        ...currentHostState.workspaces![0]!,
+        id: `${macSource}~w-unowned-${i}`,
+      })),
+    );
+    currentHostState.libraryIndex = currentHostState.library!.map(({ id, revision }) => ({ id, revision }));
+    stop();
     const ui = createUiStore(null);
 
     const res1 = await runWorkbenchCloudE2eeSync(fakeHostStore, ui, {
@@ -806,7 +1091,6 @@ describe("CloudSyncCard (Zero-Knowledge E2EE Sync UI)", () => {
     expect([...records.keys()].sort()).toEqual(
       [
         "preferences:global",
-        "host_aliases:aliases",
         `library:${macHostId}:lib-b2fq08kvptdj`,
         `library:${tabletHostId}:lib-tablet-skill`,
         `companion_personas:${macHostId}:companion-mochi`,
@@ -814,10 +1098,17 @@ describe("CloudSyncCard (Zero-Knowledge E2EE Sync UI)", () => {
         `workspace_blueprints:${tabletHostId}:w-tablet999999`,
       ].sort(),
     );
-    expect(res1!.pushed).toBe(7);
+    expect(res1!.pushed).toBe(6);
+    const blueprint = records.get(`workspace_blueprints:${macHostId}:w-0snv9naqtvip`)!;
+    const decrypted = await decryptSyncPayload(derived.key, MULTIHOST_USER_ID, blueprint);
+    expect(decrypted).toMatchObject({ ok: true, value: { schedules: [] } });
+    expect(JSON.stringify(decrypted)).not.toMatch(/OTHER_SCHEDULE|OTHER_PROMPT/);
+    expect(records.has("host_aliases:aliases")).toBe(false);
 
     // Every persisted portable snapshot key is valid against CLOUD_SYNC_ID_RE (no raw `%` / `~`)
     const snap = readPortableSyncSnapshot();
+    expect(JSON.stringify(snap.workspace_blueprints)).not.toMatch(/OTHER_SCHEDULE|OTHER_PROMPT/);
+    expect(snap.workspace_blueprints[`${macHostId}:w-0snv9naqtvip`]?.schedules).toEqual([]);
     for (const key of [
       ...Object.keys(snap.workspace_blueprints),
       ...Object.keys(snap.library),
@@ -836,6 +1127,7 @@ describe("CloudSyncCard (Zero-Knowledge E2EE Sync UI)", () => {
         { ...currentHostState.hostSources![1]!, connection: "reconnecting" },
       ],
       library: [],
+      libraryIndex: [],
     };
     const res2 = await runWorkbenchCloudE2eeSync(fakeHostStore, ui, {
       platform: webPlatform(),

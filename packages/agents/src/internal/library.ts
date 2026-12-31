@@ -136,6 +136,7 @@ export async function stageLibrary(
       stageSkillsWithRouter({
         executor: options.executor ?? "generic",
         skills: userSkills,
+        skillDirectories: library.skillDirectories,
         skillsRoot,
         ...(options.claudeCommandsDir ? { claudeCommandsDir: options.claudeCommandsDir } : {}),
         generateSlashStubs: library.skillRouter.generateSlashStubs ?? true,
@@ -162,7 +163,9 @@ export async function stageLibrary(
       const stale = existing.filter((name) => !activeNames.has(name));
       await stageInputs([
         ...stale.map((name) => rm(join(skillsRoot, name), { recursive: true, force: true })),
-        ...userSkills.map((skill) => writeSkillDir(join(skillsRoot, skill.name), skill)),
+        ...userSkills.map((skill) =>
+          writeSkillDir(join(skillsRoot, skill.name), skill, library.skillDirectories?.[skill.name]),
+        ),
       ]);
     })(),
   ]);

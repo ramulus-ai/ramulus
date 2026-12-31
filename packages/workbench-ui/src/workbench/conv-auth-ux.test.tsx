@@ -1,5 +1,13 @@
-import { createHostStore } from "@ramulus/client";
-import type { AccountPool, Agent, AgentProfile, ExecutorBinding, HostCredential } from "@ramulus/core";
+import { createHash } from "node:crypto";
+import { CommandOutcomeUnknownError, createHostStore, HostRequestError } from "@ramulus/client";
+import type {
+  AccountPool,
+  Agent,
+  AgentProfile,
+  ExecutorBinding,
+  HostCredential,
+  TurnAccountAttempt,
+} from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { translate } from "@ramulus/i18n/runtime";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -10,16 +18,24 @@ import { webPlatform } from "../platform.ts";
 import { quotaResetTime, quotaSummary } from "../settings/accounts/account-quotas.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { Workbench } from "../Workbench.tsx";
+import { AccountLabel } from "./AccountLabel.tsx";
+import { agentMenuItems } from "./actions.tsx";
+import { confirmAccountSend } from "./Conversation.tsx";
 import {
   accountMenuItems,
   accountRulePreview,
   choiceLabel,
+  choiceQuota,
   draftProfileOption,
   switchSharedLogin,
 } from "./model/account-choice.ts";
 import {
+  accountAttemptItems,
+  accountHistoryMenuItem,
+  agentAccountMenuItem,
   applyAgentAuthOverride,
   buildAgentAuthMenuItems,
+  nativeAccountSubject,
   resolveAgentAuth,
   resolveAgentAuthFromApi,
 } from "./model/agent-auth.ts";
@@ -33,6 +49,63 @@ function createTestT(): T {
   const i18n = createI18n("zh-CN");
   return (key, values) => translate(i18n, key, values);
 }
+
+describe("account handoff at send time", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "shows the destination and exact scope with an explicit choice in %s",
+    async (locale) => {
+      const i18n = createI18n(locale);
+      const t: T = (key, values) => translate(i18n, key, values);
+      const newAgent = vi.fn();
+      const api: Parameters<typeof confirmAccountSend>[0] = {
+        t,
+        actions: { newAgent },
+        overlays: {
+          dialog(body, options) {
+            const close = () => options.onClose?.();
+            render(
+              <div>
+                {body(close)}
+                {options.foot?.(close)}
+              </div>,
+            );
+            return close;
+          },
+        },
+      };
+      const billing = t("accountChoice.cost");
+      const ask = (skipContext: boolean) =>
+        confirmAccountSend(api, "workspace", "Team B", billing, {
+          through: 4,
+          skipContext,
+          files: 1,
+          mentions: 2,
+        });
+      const initial = ask(false);
+      expect(screen.getByText(/Team B/)).toBeTruthy();
+      expect(screen.getByText(t("accountAction.sendBilling", { billing }))).toBeTruthy();
+      expect(screen.getByText(t("accountAction.sendThrough", { through: 4 }))).toBeTruthy();
+      expect(screen.getByText(locale === "en" ? "1 attachment · 2 mentions" : "1 个附件 · 2 个提及")).toBeTruthy();
+      const cancel = screen.getByRole("button", { name: t("common.cancel") });
+      expect(cancel.hasAttribute("data-dialog-autofocus")).toBe(true);
+      fireEvent.click(cancel);
+      await expect(initial).resolves.toBe(false);
+      expect(newAgent).not.toHaveBeenCalled();
+      cleanup();
+      const skipped = ask(true);
+      expect(screen.getByText(t("accountAction.sendSkipped"))).toBeTruthy();
+      expect(screen.queryByText(t("accountAction.sendThrough", { through: 4 }))).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: t("accountAction.sendOnce") }));
+      await expect(skipped).resolves.toBe(true);
+      expect(newAgent).not.toHaveBeenCalled();
+      cleanup();
+      const blank = ask(false);
+      fireEvent.click(screen.getByRole("button", { name: t("accountChoice.newChat") }));
+      await expect(blank).resolves.toBe(false);
+      expect(newAgent).toHaveBeenCalledWith("workspace", { blank: true });
+    },
+  );
+});
 
 describe("resolveAgentAuth", () => {
   it("pins the selected rule once and keeps account management reachable above long lists", () => {
@@ -94,7 +167,10 @@ describe("resolveAgentAuth", () => {
       const snapshot = await client.snapshot();
       const profile = snapshot.agentProfiles![0]!;
       const account = profile.lastAccountSummary!;
-      const executor = snapshot.executors.find((item) => item.id === profile.executor)!;
+      const executor = {
+        ...snapshot.executors.find((item) => item.id === profile.executor)!,
+        accountLifecycle: { reviewedBindings: true },
+      };
       const agent = {
         ...snapshot.agents[0]!,
         executor: executor.id,
@@ -131,6 +207,42 @@ describe("resolveAgentAuth", () => {
         const valid = item.id === "current" || item.id === "unknown";
         expect(entry.disabled).toBe(!valid);
         expect(entry.sub?.includes("推荐")).toBe(item.id === "current");
+        if (item.id === "current") {
+          expect(entry.sub).toContain("5 小时窗口 · 剩余 39%");
+          expect(entry.sub).toContain("7 天窗口 · 剩余 72%");
+          const [hour, week] = account.rateLimits!.windows;
+          const locale = document.documentElement.lang || "en";
+          for (const window of [hour!, week!]) {
+            expect(entry.sub).toContain(quotaResetTime(locale, window.resetsAt!));
+          }
+          const read = (windows: NonNullable<typeof account.rateLimits>["windows"]) =>
+            choiceQuota(
+              translateText,
+              locale,
+              { ...account, rateLimits: { ...account.rateLimits!, windows } },
+              "standard",
+            );
+          const ordinary = { ...week!, scope: "ordinary" as const };
+          const extra = { ...week!, id: "extra", usedPercent: 100, resetsAt: 1 };
+          const paired = read([hour!, ordinary]);
+          expect(paired).toContain("7 天窗口 · 剩余 72%");
+          expect(paired).toContain(quotaResetTime(locale, week!.resetsAt!));
+          for (const side of [
+            { aside: true },
+            { credits: true },
+            { textOnly: true },
+            { aside: true, modelIds: ["standard"] },
+          ]) {
+            const additional = { ...extra, ...side };
+            expect(read([hour!, additional, ordinary])).toBe(paired);
+            expect(read([hour!, ordinary, additional])).toBe(paired);
+            expect(read([hour!, additional])).toBe(read([hour!]));
+          }
+          expect(read([{ ...hour!, modelIds: ["standard"] }, ordinary])).not.toContain("7 天窗口");
+          expect(read([hour!, { ...week!, modelIds: ["pro"] }])).not.toContain("7 天窗口");
+          expect(read([hour!, { ...week!, resetsAt: 1 }])).not.toContain("剩余");
+          expect(read([hour!, { ...week!, usedPercent: 90 }])).toMatch(/7 天窗口 · 剩余 10%.*5 小时窗口 · 剩余 39%/);
+        }
         expect(choiceLabel(translateText, target, executor, profiles, [], [])).toBe(valid ? label : null);
       }
     } finally {
@@ -144,24 +256,57 @@ describe("resolveAgentAuth", () => {
       const snapshot = await base.snapshot();
       const workspace = snapshot.workspaces[0]!;
       const executor = snapshot.executors.find((item) => item.id === "codex")!;
-      const primary = { ...executor.auth!.accounts[0]!, isActive: true, stableIdentity: true };
-      const alternate = { ...primary, id: "second", isActive: false, organizationId: "east" };
-      const auth = { ...executor.auth!, canSwitchAccount: true, accounts: [primary, alternate] };
+      const primary = {
+        ...executor.auth!.accounts[0]!,
+        isActive: true,
+        stableIdentity: true,
+        workspaceAccountId: "W1",
+        orgOrWorkspace: "W1",
+        organizationId: "east",
+      };
+      const alternate = {
+        ...primary,
+        id: "second",
+        isActive: false,
+        orgOrWorkspace: "Other",
+        workspaceAccountId: undefined,
+      };
+      const auth = {
+        ...executor.auth!,
+        state: "authenticated" as const,
+        activeAccountId: primary.id,
+        canSwitchAccount: true,
+        accounts: [primary, alternate],
+      };
       const active = { ...alternate, isActive: true };
-      const switchAccount = vi.fn(async () => ({
-        ok: true,
-        executor: { ...executor, auth: { ...auth, accounts: [active] } },
-      }));
+      const observed = { ...auth, activeAccountId: active.id, accounts: [active] };
+      const switchAccount = vi
+        .fn<NonNullable<NonNullable<ShellApi["host"]["client"]["agentAuth"]>["switchAccount"]>>()
+        .mockResolvedValue({
+          ok: true,
+          readback: "observed",
+          executor: { ...executor, auth: observed },
+        });
       const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
       const toast = vi.fn();
+      const refreshExecutorModels = vi.fn().mockResolvedValue({ ...executor, auth: observed });
       const api = {
         t: createTestT(),
         overlays: { confirm, toast },
         host: {
           client: { agentAuth: { switchAccount } },
+          refreshExecutorModels,
+          scopeForResource: () => ({ hostId: snapshot.host.id, dataEpoch: "one" }),
           getState: () => ({
+            connection: "live",
             workspaces: [workspace],
             executorBindings: [
+              {
+                executor: executor.id,
+                scope: { kind: "executor_default" },
+                target: { kind: "native_default" },
+                updatedAt: 52,
+              },
               {
                 executor: executor.id,
                 scope: { kind: "workspace", workspaceId: workspace.id },
@@ -172,22 +317,164 @@ describe("resolveAgentAuth", () => {
           }),
         },
       } as unknown as ShellApi;
-      const select = () => switchSharedLogin(api, "local", { ...executor, auth }, executor.id, alternate, workspace.id);
+      const select = () =>
+        switchSharedLogin(
+          api,
+          "local",
+          { ...executor, accountLifecycle: { targetedLogin: true }, auth },
+          executor.id,
+          alternate,
+          workspace.id,
+        );
       expect(await select()).toBe(false);
       expect(switchAccount).not.toHaveBeenCalled();
+      expect(confirm.mock.calls[0]?.[0].body.match(/W1/g)).toHaveLength(1);
       expect(await select()).toBe(true);
       expect(toast).toHaveBeenLastCalledWith(expect.stringContaining("Studio"), { kind: "ok" });
+      expect(switchAccount).toHaveBeenCalledWith(
+        executor.id,
+        expect.objectContaining({
+          expectedActiveAccountId: primary.id,
+          expectedActiveProvider: primary.provider,
+          expectedActiveOrganizationId: "east",
+          expectedActiveWorkspaceAccountId: "W1",
+          workspaceAccountId: null,
+          organizationId: "east",
+          profileId: null,
+          review: expect.objectContaining({
+            activeAccountId: primary.id,
+            activeProvider: primary.provider,
+            workspaceAccountId: "W1",
+            organizationId: "east",
+            expectedBindingRevision: 52,
+            expectedProfileRevision: null,
+          }),
+        }),
+      );
       switchAccount.mockResolvedValueOnce({
         ok: true,
-        executor: { ...executor, auth: { ...auth, accounts: [active, active] } },
+        readback: "observed",
+        executor: { ...executor, auth: { ...observed, accounts: [active, active] } },
+      });
+      confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      expect(await select()).toBe(false);
+      expect(confirm).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ok: api.t("accounts.profileProbe"), body: api.t("accountChoice.unconfirmed") }),
+      );
+      expect(refreshExecutorModels).not.toHaveBeenCalled();
+      switchAccount.mockRejectedValueOnce(new HostRequestError(409, "account_changed", "changed"));
+      expect(await select()).toBe(false);
+      expect(toast).toHaveBeenLastCalledWith(api.t("accounts.profileAction.changed"), { kind: "err" });
+      switchAccount.mockResolvedValueOnce({
+        ok: false,
+        readback: "mismatch",
+        actual: { ...primary, workspaceAccountId: "W2" },
       });
       expect(await select()).toBe(false);
-      expect(toast).toHaveBeenLastCalledWith(expect.any(String), { kind: "err" });
-      expect(switchAccount).toHaveBeenCalledTimes(2);
+      expect(confirm).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ok: api.t("accounts.profileProbe"), body: expect.stringContaining("W1 · W2") }),
+      );
+      expect(refreshExecutorModels.mock.calls).toEqual([[executor.id]]);
+      expect(toast).toHaveBeenLastCalledWith(expect.stringContaining(api.t("accountChoice.sharedLogin")), {
+        kind: "info",
+      });
+      expect(switchAccount).toHaveBeenCalledTimes(4);
     } finally {
       base.dispose();
     }
   });
+
+  it.each(["unknown", "lost", "409", "mismatch", "grant", "client", "binding", "missing", "late", "failed"])(
+    "checks only the original shared login after an unconfirmed switch (%s)",
+    async (scenario) => {
+      const base = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await base.snapshot();
+      base.dispose();
+      const executor = snapshot.executors.find((item) => item.id === "codex")!;
+      const first = { ...executor.auth!.accounts[0]!, stableIdentity: true, isActive: true };
+      const target = { ...first, id: "target", workspaceAccountId: "expected", isActive: false };
+      const auth = {
+        ...executor.auth!,
+        state: "authenticated" as const,
+        activeAccountId: first.id,
+        accounts: [first, target],
+        canSwitchAccount: true,
+      };
+      const observed = { ...target, isActive: true, workspaceAccountId: "other" };
+      const info = { ...executor, auth: { ...auth, activeAccountId: target.id, accounts: [observed] } };
+      const switchAccount = vi.fn().mockResolvedValue({ ok: false, readback: "unknown" });
+      if (scenario === "lost") switchAccount.mockRejectedValueOnce(new CommandOutcomeUnknownError("switch", null));
+      if (scenario === "409") switchAccount.mockRejectedValueOnce(new HostRequestError(409, "outcome_unknown", ""));
+      if (scenario === "mismatch")
+        switchAccount.mockResolvedValueOnce({ ok: true, readback: "observed", executor: info });
+      const client = { agentAuth: { switchAccount } };
+      const source = {
+        key: "peer",
+        reference: "original",
+        host: snapshot.host,
+        enabled: true,
+        local: false,
+        connection: "live",
+        capabilities: ["read", "operate", "admin"],
+      };
+      let owner = client;
+      const binding = {
+        id: "default",
+        executor: executor.id,
+        scope: { kind: "executor_default" },
+        target: { kind: "native_default" },
+        updatedAt: 7,
+      };
+      const refreshExecutor = vi.fn(async () => {
+        if (scenario === "late") source.reference = "replacement";
+        if (scenario === "failed") throw new Error("offline");
+        return info;
+      });
+      const refreshExecutorModels = vi.fn();
+      const confirm = vi
+        .fn()
+        .mockResolvedValueOnce(true)
+        .mockImplementationOnce(() => {
+          expect(refreshExecutor).not.toHaveBeenCalled();
+          if (scenario === "grant") source.reference = "replacement";
+          if (scenario === "client") owner = { agentAuth: { switchAccount } };
+          if (scenario === "binding") binding.updatedAt++;
+          return true;
+        });
+      const toast = vi.fn();
+      const api = {
+        t: createTestT(),
+        overlays: { confirm, toast },
+        host: {
+          getState: () => ({ hostSources: [source] }),
+          refreshExecutorModels,
+          directory: {
+            clientForHost: (key: string) => (key === source.key ? owner : undefined),
+            hostState: () => ({ connection: "live", executorBindings: [binding] }),
+            refreshExecutor: scenario === "missing" ? undefined : refreshExecutor,
+          },
+        },
+      } as unknown as ShellApi;
+      const scoped = { ...executor, id: "peer~codex", accountLifecycle: { targetedLogin: true }, auth };
+      expect(await switchSharedLogin(api, source.key, scoped, executor.id, target)).toBe(false);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(confirm).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          ok: api.t("accounts.profileProbe"),
+          body: scenario === "mismatch" ? expect.stringContaining("other") : api.t("accountChoice.unconfirmed"),
+        }),
+      );
+      expect(switchAccount).toHaveBeenCalledOnce();
+      expect(refreshExecutorModels).not.toHaveBeenCalled();
+      const skipped = ["grant", "client", "binding", "missing"].includes(scenario);
+      expect(refreshExecutor.mock.calls).toEqual(skipped ? [] : [["peer", "codex"]]);
+      if (skipped || scenario === "late" || scenario === "failed") {
+        expect(toast).toHaveBeenLastCalledWith(expect.not.stringContaining("other"), { kind: "err" });
+      } else {
+        expect(toast).toHaveBeenLastCalledWith(expect.stringContaining("other"), { kind: "info" });
+      }
+    },
+  );
 
   it("resolves workspace > project > executor default bindings cleanly across host-scoped IDs", async () => {
     const t = createTestT();
@@ -349,23 +636,30 @@ describe("resolveAgentAuth", () => {
         ],
       },
     };
-    const poolAuth = resolveAgentAuth({
-      agent: scopedAgent,
-      workspace: scopedWs,
-      exec: execWithPool,
-      profiles,
-      credentials,
-      bindings,
-      hostKey: "remote",
-      canRun: true,
-      t,
-    });
+    const recoveryAuth = (defaults: ExecutorBinding[]) =>
+      resolveAgentAuth({
+        agent: scopedAgent,
+        workspace: scopedWs,
+        exec: execWithPool,
+        profiles,
+        credentials,
+        bindings: defaults,
+        hostKey: "remote",
+        canRun: true,
+        t,
+      });
     const fakeApi = {
       t,
       host: { client, getState: () => snap },
       overlays: { toast: vi.fn() },
     } as unknown as Parameters<typeof buildAgentAuthMenuItems>[0];
-    const recItems = buildAgentAuthMenuItems(fakeApi, scopedAgent, poolAuth, { forRecovery: true });
+    // The executor default determines the directory that supplied this roster, even on an older Host.
+    const isolated = buildAgentAuthMenuItems(fakeApi, scopedAgent, recoveryAuth(bindings), { forRecovery: true });
+    expect(isolated.some((item) => "label" in item && /^(healthy|limited)@example\.com$/.test(item.label))).toBe(false);
+    // Removing only the executor default restores shared switching while the workspace keeps its gateway.
+    const recItems = buildAgentAuthMenuItems(fakeApi, scopedAgent, recoveryAuth(bindings.slice(1)), {
+      forRecovery: true,
+    });
     const current = recItems.find((entry) => entry.checked);
     expect(current?.sub).toContain(resolved.defaultScope);
     expect(current?.sub).toContain(t("accountChoice.gateway"));
@@ -399,6 +693,7 @@ describe("Conversation billing and account assignments", () => {
       provider: "openai",
       organizationId: "acme",
       configRevision: "key-1",
+      billingEvidence: { kind: "metered", subject: "key-owner", revision: "key-1" },
     };
     const pool: AccountPool = {
       id: "studio",
@@ -450,7 +745,10 @@ describe("Conversation billing and account assignments", () => {
       poolLease: lease,
       accountHistory: {
         subject: "key-owner",
-        organization: "acme",
+        organization: createHash("sha256")
+          .update(JSON.stringify(["openai", "acme"]))
+          .digest("hex")
+          .slice(0, 24),
         executor: profile.executor,
         lease,
         reference: credential.id,
@@ -466,14 +764,20 @@ describe("Conversation billing and account assignments", () => {
       customBinary: null,
       updatedAt: 1,
     };
-    const command = vi.fn();
+    const command = vi.fn().mockResolvedValue({ status: "accepted", error: null });
     const confirm = vi.fn<ShellApi["overlays"]["confirm"]>().mockResolvedValue(false);
+    const executors = snapshot.executors.map((executor) => ({
+      ...executor,
+      accountLifecycle: { reviewedBindings: true },
+    }));
     const api = {
       t: createTestT(),
       host: {
         client: { command },
+        command,
         getState: () => ({
           ...snapshot,
+          executors,
           agents: [agent],
           accountPools: [pool],
           executorBindings: [binding],
@@ -484,12 +788,363 @@ describe("Conversation billing and account assignments", () => {
     } as unknown as ShellApi;
     const resolve = () => resolveAgentAuthFromApi(api, agent);
     const menu = () => buildAgentAuthMenuItems(api, agent, resolve());
-    return { api, agent, binding, command, confirm, credential, lease, menu, pool, profile, resolve };
+    return { api, agent, binding, command, confirm, credential, executors, lease, menu, pool, profile, resolve };
   }
+
+  const gatewayAttempt: TurnAccountAttempt = {
+    route: "gateway",
+    source: "workspace",
+    reference: "removed-route",
+    revision: "previous",
+    subject: "opaque-route",
+    poolId: null,
+    memberId: null,
+    billing: "unknown",
+    outcome: "completed",
+    at: 1,
+  };
+
+  it("keeps gateway history read-only in the topbar and Inspector with no remaining target", async () => {
+    const { api, agent, command } = await setup();
+    const t = api.t;
+    agent.state = "done";
+    agent.poolLease = null;
+    agent.accountHistory = undefined;
+    const turn = { id: "last", agentId: agent.id, status: "completed", accountAttempts: [gatewayAttempt] };
+    const view = { turns: [turn], hasNewer: false };
+    const state = {
+      ...api.host.getState(),
+      conversations: { [agent.id]: view },
+      executorBindings: [],
+      accountPools: [],
+      agentProfiles: [],
+      vaultCredentials: [],
+    };
+    const shell = {
+      ...api,
+      platform: webPlatform(),
+      host: { ...api.host, getState: () => state },
+      ui: { getState: () => ({ prefs: { sidebarOrder: { agents: {} } } }) },
+    } as unknown as ShellApi;
+    const auth = resolveAgentAuthFromApi(shell, agent);
+    expect(auth.canSwitch).toBe(false);
+    for (const surface of ["topbar", "inspector"] as const) {
+      const items = agentMenuItems(shell, agent, { surface });
+      expect(items.some((item) => item.label === t("newAgent.authOverride"))).toBe(false);
+      const entry = items.find((item) => item.label === t("accountChoice.history"));
+      expect(entry?.run).toBeUndefined();
+      const rows = typeof entry?.submenu === "function" ? entry.submenu() : entry?.submenu;
+      expect(rows).toHaveLength(1);
+      expect(rows?.[0]).toMatchObject({
+        label: [t("accountChoice.gateway"), t("accountChoice.complete")].join(" · "),
+        sub: expect.stringContaining(t("accountChoice.hidden")),
+        disabled: true,
+      });
+      expect(rows?.[0]?.sub).toContain(t("accounts.scopeWorkspace"));
+      expect(rows?.[0]?.run).toBeUndefined();
+      expect(JSON.stringify(rows)).not.toMatch(/opaque-route|removed-route/);
+    }
+
+    // An older window or a fresh turn without a dispatch must not inherit the previous route.
+    view.hasNewer = true;
+    expect(accountHistoryMenuItem(shell, agent, auth)).toBeNull();
+    expect(accountHistoryMenuItem(shell, agent, auth, turn.id)?.sub).toContain(t("accountChoice.gateway"));
+    view.hasNewer = false;
+    view.turns.push({ ...turn, id: "next", accountAttempts: [] });
+    expect(accountHistoryMenuItem(shell, agent, auth)).toBeNull();
+    expect(accountHistoryMenuItem(shell, agent, auth, "missing")).toBeNull();
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it("keeps only the recorded gateway boundary when account management access is withdrawn", async () => {
+    const { api, agent, credential } = await setup();
+    credential.kind = "custom_gateway";
+    const attempt = { ...gatewayAttempt, reference: credential.id, revision: credential.configRevision! };
+    const state = api.host.getState();
+    const source = { key: "local", local: true, capabilities: ["read", "operate", "admin"] };
+    Object.assign(api.host, {
+      getState: () => ({
+        ...state,
+        conversations: { [agent.id]: { turns: [{ agentId: agent.id, accountAttempts: [attempt] }] } },
+      }),
+      directory: { sourceForWorkspace: () => source },
+    });
+    const entry = () => agentAccountMenuItem(api, agent, resolveAgentAuthFromApi(api, agent));
+    expect(entry()?.label).toBe(api.t("newAgent.authOverride"));
+    source.capabilities = ["read", "operate"];
+    const history = entry();
+    expect(history?.label).toBe(api.t("accountChoice.history"));
+    expect(history?.sub).toContain(api.t("accountChoice.gateway"));
+    expect(JSON.stringify(history)).not.toContain(credential.label);
+  });
+
+  it("only names a gateway route at its recorded revision and distinguishes an unsubmitted launch", async () => {
+    const { api, credential, profile, resolve } = await setup();
+    const t = api.t;
+    credential.kind = "custom_gateway";
+    credential.id = profile.id;
+    credential.configRevision = profile.configRevision;
+    const attempt = { ...gatewayAttempt, reference: credential.id, revision: credential.configRevision! };
+    const [same, changed, opening] = accountAttemptItems(
+      [attempt, { ...attempt, revision: "previous" }, { ...attempt, submitted: false, outcome: "interrupted" }],
+      resolve(),
+      t,
+      "zh-CN",
+    );
+    expect(same?.label).toContain(t("accountChoice.gateway"));
+    expect(same?.label).toContain(t("newAgent.authOverrideCred", { name: credential.label }));
+    expect(same?.sub).toContain(t("accountChoice.hidden"));
+    expect(JSON.stringify(same)).not.toContain(profile.name);
+    expect(changed?.label).toContain(t("accountChoice.gateway"));
+    expect(JSON.stringify(changed)).not.toContain(credential.label);
+    expect(opening?.label).toContain(t("accountChoice.messageNotSent"));
+    expect(JSON.stringify(opening)).not.toContain(t("accountChoice.gateway"));
+  });
+
+  it("never changes the selection through a Host without reviewed bindings", async () => {
+    const { agent, api, command, executors, menu, profile } = await setup();
+    for (const exec of executors) exec.accountLifecycle.reviewedBindings = false;
+    expect(menu().some((entry) => entry.label === api.t("accountChoice.upgrade"))).toBe(true);
+    const poolChoice = menu().find((entry) => entry.label === "Team C");
+    expect(poolChoice?.disabled).toBe(true);
+    await poolChoice?.run?.();
+    expect(
+      await applyAgentAuthOverride(api, agent, { kind: "isolated_profile", profileId: profile.id }, profile.name),
+    ).toBe(false);
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it("keeps direct, metered and pool switches independent from sending and respects cancelled consent", async () => {
+    const { agent, api, command, confirm, credential, profile, resolve } = await setup();
+    const switched = vi.fn();
+    const member = () =>
+      buildAgentAuthMenuItems(api, agent, resolve(), { forRecovery: true, onSwitched: switched }).find(
+        (entry) => entry.label === "Team C",
+      )!;
+    expect(member().disabled).toBe(false);
+    await member().run?.();
+    expect(command).not.toHaveBeenCalled();
+    expect(switched).not.toHaveBeenCalled();
+    confirm.mockResolvedValue(true);
+    command.mockResolvedValueOnce({ status: "accepted", commandId: "reviewed-pool", error: null });
+    await member().run?.();
+    expect(switched).toHaveBeenCalledWith("reviewed-pool");
+    expect(command.mock.calls.map(([type]) => type)).toEqual(["agent.switchAccount"]);
+    agent.poolLease = null;
+    agent.accountHistory = undefined;
+    for (const target of [
+      { kind: "isolated_profile" as const, profileId: profile.id },
+      { kind: "host_credential" as const, credentialId: credential.id },
+    ]) {
+      expect(await applyAgentAuthOverride(api, agent, target, "Choice", { onSwitched: switched })).toBe(true);
+    }
+    expect(switched).toHaveBeenCalledTimes(3);
+    expect(switched).toHaveBeenLastCalledWith(undefined);
+    expect(command.mock.calls.map(([type]) => type)).toEqual([
+      "agent.switchAccount",
+      "agent.configure",
+      "agent.configure",
+    ]);
+  });
+
+  it("requires independent profile proof only on capable executors and keeps account recovery actionable", async () => {
+    const { agent, api, binding, command, executors, profile, resolve } = await setup();
+    const exec = executors.find((item) => item.id === agent.executor)!;
+    exec.accountRoutingVersion = 1;
+    agent.poolLease = null;
+    agent.accountHistory = undefined;
+    const fixed = { kind: "isolated_profile" as const, profileId: profile.id };
+    binding.target = fixed;
+    const label = api.t("newAgent.authOverrideProfile", { name: profile.name });
+    const onOpenAccounts = vi.fn();
+    const menu = () => buildAgentAuthMenuItems(api, agent, resolve(), { forRecovery: true, onOpenAccounts });
+    const account = profile.lastAccountSummary!;
+    const revision = profile.configRevision!;
+    profile.lastAccountSummary = null;
+    expect(menu().find((item) => item.label === label)?.disabled).toBe(false);
+    expect(menu().filter((item) => item.checked)).toHaveLength(1);
+
+    Object.assign(exec.accountLifecycle, { pooledReadiness: true });
+    for (const change of [
+      { lastAccountSummary: null, configRevision: revision },
+      { lastAccountSummary: { ...account, stableIdentity: false }, configRevision: revision },
+      { lastAccountSummary: account, configRevision: undefined },
+    ]) {
+      Object.assign(profile, change);
+      for (const override of [null, fixed]) {
+        agent.authBindingOverride = override;
+        expect(resolve()).toMatchObject({ reviewRequired: true, invalidDefault: true });
+        const rows = menu();
+        expect(rows.some((row) => row.checked)).toBe(false);
+        const row = rows.find((item) => item.label === label)!;
+        expect(row.disabled).toBe(true);
+        expect(row.sub).toContain(api.t("accounts.profileUnconfirmed"));
+        expect(row.sub).not.toContain(api.t("accounts.statusRecommended"));
+        const manage = rows.find((item) => item.sheetAutoFocus)!;
+        expect(manage.label).toBe(api.t("hostAccess.cap.manage_auth"));
+        expect(manage.disabled).toBeFalsy();
+        manage.run?.();
+        expect(await applyAgentAuthOverride(api, agent, override, label)).toBe(false);
+      }
+    }
+    expect(onOpenAccounts).toHaveBeenCalledTimes(6);
+    expect(command).not.toHaveBeenCalled();
+    profile.configRevision = revision;
+    profile.lastAccountSummary = { ...account, rateLimits: null };
+    expect(resolve().reviewRequired).toBe(false);
+    expect(
+      menu()
+        .filter((item) => item.checked)
+        .map((item) => item.label),
+    ).toEqual([label]);
+    expect(menu().find((item) => item.label === label)?.disabled).toBe(false);
+  });
+
+  it("distinguishes repeated organization names and recommends only one alternate sharing the pin ID", async () => {
+    const { agent, api, executors, profile, resolve } = await setup();
+    const exec = executors.find((item) => item.id === agent.executor)!;
+    const account = {
+      ...profile.lastAccountSummary!,
+      displayName: "Team",
+      orgOrWorkspace: "Studio",
+      source: "native_store" as const,
+      organizationId: "east",
+      workspaceAccountId: "one",
+      status: "available" as const,
+    };
+    const west = { ...account, organizationId: "west" };
+    const second = { ...account, workspaceAccountId: "two" };
+    exec.auth = {
+      ...exec.auth!,
+      state: "authenticated",
+      canPinAccount: true,
+      activeAccountId: null,
+      accounts: [account, west, second],
+    };
+    agent.poolLease = null;
+    agent.accountHistory = undefined;
+    agent.authBindingOverride = {
+      kind: "native_account",
+      accountId: account.id,
+      provider: account.provider,
+      organizationId: account.organizationId,
+      workspaceAccountId: account.workspaceAccountId,
+    };
+    const auth = resolve();
+    const rows = buildAgentAuthMenuItems(api, agent, auth, { forRecovery: true });
+    const pins = rows.filter((item) => item.label?.startsWith("Team · Studio"));
+    expect(pins.map((item) => item.label)).toEqual([
+      "Team · Studio · east · one",
+      "Team · Studio · west",
+      "Team · Studio · east · two",
+    ]);
+    expect(auth.activeLabel).toBe(pins[0]?.label);
+    expect(rows.filter((item) => item.checked)).toEqual([pins[0]]);
+    expect(pins.filter((item) => item.sub?.includes(api.t("accounts.statusRecommended")))).toEqual([pins[1]]);
+    exec.auth.accounts = [account];
+    expect(resolve().activeLabel).toBe("Team · Studio");
+  });
+
+  it("keeps an independent native pin ready on subsequent turns only for the verified subject", async () => {
+    const { agent, api, executors, profile } = await setup();
+    const exec = executors.find((entry) => entry.id === agent.executor)!;
+    Object.assign(exec.accountLifecycle, { pooledReadiness: true });
+    exec.accountRoutingVersion = 1;
+    exec.readiness.status = "needs-login";
+    const account = {
+      ...profile.lastAccountSummary!,
+      id: "pinned",
+      provider: "example",
+      source: "native_store" as const,
+      organizationId: "team",
+      workspaceAccountId: "studio",
+      status: "available" as const,
+      isActive: false,
+      stableIdentity: true,
+      expiresAt: null,
+      rateLimits: null,
+    };
+    exec.auth = {
+      ...exec.auth!,
+      state: "authenticated",
+      canPinAccount: true,
+      accounts: [account],
+      activeAccountId: null,
+    };
+    agent.poolLease = null;
+    agent.authBindingOverride = {
+      kind: "native_account",
+      provider: account.provider,
+      accountId: account.id,
+      organizationId: account.organizationId,
+      workspaceAccountId: account.workspaceAccountId,
+    };
+    const subject = (await nativeAccountSubject(agent.executor, account, true))!;
+    agent.accountHistory = { ...agent.accountHistory!, subject, lease: null, reference: null, revision: null };
+    const check = (nativeSubject: string | null) => resolveAgentAuthFromApi(api, agent, { nativeSubject });
+    expect(check(subject)).toMatchObject({ independentCredential: true, reviewRequired: false });
+    expect(check("other")).toMatchObject({ independentCredential: false, reviewRequired: true });
+    expect(check(null).independentCredential).toBe(false);
+    exec.auth.accounts = [{ ...account, status: "rate_limited" }];
+    expect(check(subject).independentCredential).toBe(false);
+    exec.auth.accounts = [account, account];
+    expect(check(subject).independentCredential).toBe(false);
+    exec.auth.accounts = [account];
+    exec.auth.canPinAccount = false;
+    expect(check(subject).independentCredential).toBe(false);
+  });
+
+  it("checks the shared Host subject before sending, including same-name replacement, organization and workspace drift", async () => {
+    const { agent, api, binding, command, confirm, executors, profile } = await setup();
+    const exec = executors.find((entry) => entry.id === agent.executor)!;
+    const original = {
+      ...profile.lastAccountSummary!,
+      source: "native_store" as const,
+      id: "a",
+      stableIdentity: true,
+      isActive: true,
+      workspaceAccountId: "workspace-a",
+      organizationId: "org-a",
+    };
+    exec.auth = { ...exec.auth!, state: "authenticated", accounts: [original], activeAccountId: original.id };
+    agent.poolLease = null;
+    binding.target = { kind: "native_default" };
+    const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
+    const tuple = [original.provider, original.id, original.workspaceAccountId, original.organizationId];
+    const subject = hash([agent.executor, "native_default", null, hash(tuple)]);
+    agent.accountHistory = { ...agent.accountHistory!, subject, lease: null, reference: null, revision: null };
+    expect(await nativeAccountSubject(agent.executor, original, true)).toBe(
+      hash([agent.executor, `native:${JSON.stringify(tuple)}`, null, null]),
+    );
+    const evaluate = async (accounts: (typeof original)[]) => {
+      exec.auth = { ...exec.auth!, accounts, activeAccountId: accounts[0]!.id };
+      const auth = resolveAgentAuthFromApi(api, agent);
+      const nativeSubject = await nativeAccountSubject(auth.execRawId, auth.nativeSelection, auth.pinnedNative);
+      return resolveAgentAuthFromApi(api, agent, { nativeSubject });
+    };
+    expect((await evaluate([original])).handoffRequired).toBe(false);
+    expect(resolveAgentAuthFromApi(api, agent).handoffRequired).toBe(false);
+    for (const changes of [
+      { id: "b" },
+      { organizationId: "org-b" },
+      { workspaceAccountId: "workspace-b" },
+      { stableIdentity: false },
+    ]) {
+      expect((await evaluate([{ ...original, ...changes }])).handoffRequired).toBe(true);
+    }
+    expect((await evaluate([original, original])).handoffRequired).toBe(true);
+    const newAgent = vi.fn();
+    Object.assign(api, { actions: { newAgent } });
+    confirm.mockResolvedValue(true);
+    expect(await applyAgentAuthOverride(api, agent, null, null)).toBe(false);
+    expect(newAgent).toHaveBeenCalledWith(agent.workspaceId, { blank: true });
+    expect(command).not.toHaveBeenCalled();
+  });
 
   it("shows a short notice only for an actual limit on the chosen model or a possible charge", async () => {
     const { api, pool, profile, credential } = await setup();
     const account = profile.lastAccountSummary!;
+    account.stableIdentity = true;
     account.rateLimits = {
       windows: [
         { id: "pro", label: "Pro", usedPercent: 100, modelIds: ["pro"], resetsAt: null },
@@ -509,7 +1164,14 @@ describe("Conversation billing and account assignments", () => {
       accountRulePreview(api.t, "zh-CN", null, target, [pool], { ...context, model });
     const fixed = { kind: "isolated_profile" as const, profileId: profile.id };
     expect(preview(fixed).notice).toBeNull();
-    expect(preview(fixed, "pro").notice).toBe(api.t("accountChoice.exhausted"));
+    expect(preview(fixed, "pro")).toMatchObject({ available: false, notice: api.t("accountChoice.exhausted") });
+    expect(draftProfileOption(api.t, "zh-CN", profile, "pro").available).toBe(false);
+    expect(draftProfileOption(api.t, "zh-CN", profile, "base").available).toBe(true);
+    expect(preview(fixed).available).toBe(true);
+    expect(preview(fixed, "unobserved").available).toBe(true);
+    account.stableIdentity = false;
+    expect(preview(fixed, "pro").available).toBe(true);
+    account.stableIdentity = true;
     expect(preview({ kind: "host_credential", credentialId: credential.id }).notice).toBe(api.t("accountChoice.cost"));
     expect(preview({ kind: "account_pool", poolId: pool.id }, "pro").notice).toBe(api.t("accountChoice.cost"));
     account.status = "rate_limited";
@@ -557,9 +1219,18 @@ describe("Conversation billing and account assignments", () => {
     expect(confirm).toHaveBeenCalledOnce();
     expect(command).not.toHaveBeenCalled();
     expect(resolve().handoffRequired).toBe(true);
-    agent.accountTransfer = { from: "key-owner", to: "profile-owner", poolRevision: null };
+    agent.accountTransfer = {
+      from: "key-owner",
+      to: "profile-owner",
+      poolRevision: null,
+      commandId: "switch",
+      toRevision: profile.configRevision ?? null,
+    };
     expect(resolve().handoffRequired).toBe(false);
     expect(resolve().activeLabel).toBe(api.t("accountChoice.pendingHandoff", { name: profile.name }));
+    expect(resolve().sendDestination).toBe(profile.name);
+    agent.accountTransfer.toRevision = "replaced";
+    expect(resolve().handoffRequired).toBe(true);
     agent.accountTransfer = null;
     expect(resolve().handoffRequired).toBe(true);
     binding.target = { kind: "host_credential", credentialId: credential.id };
@@ -569,6 +1240,38 @@ describe("Conversation billing and account assignments", () => {
     expect(resolve().billingNotice).toBeTruthy();
     binding.target = { kind: "native_default" };
     expect(resolve().handoffRequired).toBe(true);
+  });
+
+  it("checks only the selected rule when an inherited or explicit pool leases the same isolated account", async () => {
+    const { agent, api, command, lease, menu, pool, profile, resolve } = await setup();
+    const assigned = {
+      ...lease,
+      memberId: "first",
+      targetKey: `profile:${profile.id}`,
+      revision: profile.configRevision!,
+    };
+    agent.poolLease = assigned;
+    agent.accountHistory = {
+      ...agent.accountHistory!,
+      subject: "team-c",
+      reference: profile.id,
+      revision: assigned.revision,
+      lease: assigned,
+    };
+    const fixed = api.t("newAgent.authOverrideProfile", { name: profile.name });
+    const explicit = api.t("newAgent.authOverridePool", { name: pool.name });
+    const inherited = api.t("newAgent.authEffectiveDefault", { detail: resolve().defaultDetail });
+    const selected = () => menu().filter((entry) => entry.checked);
+    expect(resolve().assignedMemberId).toBe("first");
+    expect(selected().map((entry) => entry.label)).toEqual([inherited]);
+    expect(menu().find((entry) => entry.label === fixed)?.checked).toBe(false);
+    agent.authBindingOverride = { kind: "account_pool", poolId: pool.id };
+    expect(selected().map((entry) => entry.label)).toEqual([explicit]);
+    expect(menu().find((entry) => entry.label === fixed)?.checked).toBe(false);
+    agent.authBindingOverride = { kind: "isolated_profile", profileId: profile.id };
+    agent.poolLease = null;
+    expect(selected().map((entry) => entry.label)).toEqual([fixed]);
+    expect(command).not.toHaveBeenCalled();
   });
 
   it("keeps authorized pool routing available while checking changes to the inherited pool", async () => {
@@ -585,8 +1288,70 @@ describe("Conversation billing and account assignments", () => {
     expect(resolve().effectivePool?.id).toBe(pool.id);
   });
 
+  it.each(["highest_headroom", "round_robin"] as const)(
+    "shows the pool rather than a speculative member for a %s tie",
+    async (strategy) => {
+      const { api, agent, pool, profile, resolve, menu, command, confirm } = await setup();
+      const other: AgentProfile = {
+        ...profile,
+        id: "other",
+        name: "Team D",
+        configRevision: "other-rev",
+        lastAccountSummary: {
+          ...profile.lastAccountSummary!,
+          id: "other-account",
+          rateLimits: null,
+        },
+      };
+      profile.lastAccountSummary!.rateLimits = null;
+      pool.policy!.allowUnknownQuota = true;
+      pool.policy!.paidFallbacks = [];
+      const state = api.host.getState();
+      vi.spyOn(api.host, "getState").mockReturnValue({ ...state, agentProfiles: [profile, other] });
+      pool.strategy = strategy;
+      pool.members.push({
+        id: "second",
+        target: { kind: "isolated_profile", profileId: other.id },
+        label: other.name,
+        enabled: true,
+        priority: 2,
+      });
+      agent.poolLease = null;
+      const rule = { kind: "account_pool" as const, poolId: pool.id };
+      expect(await applyAgentAuthOverride(api, agent, rule, pool.name)).toBe(false);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(command).not.toHaveBeenCalled();
+      agent.accountHistory = undefined;
+      const display = resolve();
+      expect(display.assignedMemberId).toBeNull();
+      expect(display.reviewRequired).toBe(false);
+      expect(display.activeLabel).toBe(api.t("conv.poolBadgeUnleased", { pool: pool.name }));
+      expect(display.sendDestination).toBe(display.activeLabel);
+      const option = menu().find((item) => item.checked);
+      expect(option?.sub).toContain(api.t("accountPoolRecovery.initial", { count: 2 }));
+      expect(option?.sub).not.toMatch(/Team C|Team D/);
+      expect(option?.disabled).toBe(false);
+      agent.poolLease = {
+        poolId: pool.id,
+        memberId: "second",
+        targetKey: "profile:other",
+        revision: "other-rev",
+        pinnedAt: 10,
+      };
+      expect(resolve().assignedMemberId).toBe("second");
+      expect(resolve().activeLabel).toContain("Team D");
+    },
+  );
+
   it("separates a paid assignment from a fresh pool preview and offers a return to subscription", async () => {
-    const { agent, api, menu, pool, resolve } = await setup();
+    const { agent, api, menu, pool, profile, resolve } = await setup();
+    // A subscription excluded only by missing transfer consent cannot justify continuing automatic spending.
+    expect(resolve().reviewRequired).toBe(true);
+    expect(menu().some((entry) => entry.checked)).toBe(false);
+    pool.policy!.contextTransfer = [
+      { targetKey: "cred:studio-key", revision: "key-1" },
+      { targetKey: `profile:${profile.id}`, revision: profile.configRevision! },
+    ];
     const current = menu().filter((entry) => entry.checked);
     expect(current).toHaveLength(1);
     expect(current[0]?.sub).toContain("按工作区覆盖 · 当前分配 · Studio K");
@@ -606,6 +1371,35 @@ describe("Conversation billing and account assignments", () => {
     const running = menu();
     expect(running.some((entry) => entry.label === api.t("accountChoice.waitForTurn"))).toBe(true);
     expect(running.filter((entry) => entry.checked !== undefined).every((entry) => entry.disabled)).toBe(true);
+  });
+
+  it("keeps the current turn's charge visible when subscription recovery blocks the next automatic assignment", async () => {
+    const { agent, api, pool, profile, resolve } = await setup();
+    pool.autoSwitchOnRateLimit = false;
+    pool.autoSwitchOnAuthFailure = false;
+    const limits = profile.lastAccountSummary!.rateLimits!;
+    limits.ordinaryUsageAllowed = false;
+    agent.state = "running";
+    const cost = api.t("accountChoice.cost");
+    const { container, rerender } = render(<AccountLabel auth={resolve()} pending={false} />);
+    const notice = () => container.querySelector(".conv-account-risk")?.textContent;
+    expect(notice()).toBe(cost);
+    limits.ordinaryUsageAllowed = true;
+    for (const state of ["running", "waiting"] as const) {
+      agent.state = state;
+      const current = resolve();
+      expect(current.reviewRequired).toBe(true);
+      expect(current.billingNotice).toBe(cost);
+      rerender(<AccountLabel auth={current} pending={false} />);
+      expect(notice()).toBe(cost);
+    }
+    const history = agent.accountHistory!;
+    agent.accountHistory = { ...history, revision: "another-revision" };
+    expect(resolve().billingNotice).toBeNull();
+    agent.accountHistory = history;
+    agent.state = "idle";
+    rerender(<AccountLabel auth={resolve()} pending={false} />);
+    expect(notice()).toBeUndefined();
   });
 
   it("keeps a pool without eligible members out of inherited and explicit choices", async () => {
@@ -708,8 +1502,10 @@ describe("Conversation billing and account assignments", () => {
       expect(confirm).toHaveBeenCalledTimes(1);
       const options = confirm.mock.calls[0]![0];
       expect(options.focusCancel).toBe(true);
+      expect(options.ok).toBe(api.t("accountAction.prepare"));
       const { container } = render(<div>{options.body}</div>);
       expect(container.textContent).toContain("Studio K");
+      expect(container.textContent).toContain("最终确认");
       expect(container.textContent).toContain("计划任务不能使用");
       expect(container.querySelector(".conv-account-risk")?.textContent).toContain(api.t("accountChoice.cost"));
       expect(command).not.toHaveBeenCalled();
@@ -718,8 +1514,132 @@ describe("Conversation billing and account assignments", () => {
 });
 
 describe("Conversation account stream hygiene & non-stream switching", () => {
+  async function openStructure(container: HTMLElement) {
+    const toggleRight = container.querySelector<HTMLButtonElement>('[data-act="toggle-right"]');
+    if (toggleRight && toggleRight.getAttribute("aria-pressed") !== "true") {
+      fireEvent.click(toggleRight);
+    }
+    const structTab = await waitFor(() => {
+      const el = Array.from(container.querySelectorAll<HTMLButtonElement>('.hd-right [data-act="rtab"]')).find((btn) =>
+        /Agent 结构|Structure/i.test(btn.getAttribute("aria-label") ?? btn.textContent ?? ""),
+      );
+      if (!el) throw new Error("structure tab not found");
+      return el;
+    });
+    fireEvent.click(structTab);
+  }
+
+  it("opens read-only history without treating a single shared login as the execution identity", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    const agent = snapshot.agents.find((a) => a.id === "a-theme")!;
+    const exec = snapshot.executors.find((item) => item.id === agent.executor)!;
+    const auth = exec.auth!;
+    const login = { ...auth.accounts[0]!, stableIdentity: true, displayName: "Current login" };
+    exec.auth = { ...auth, accounts: [login], activeAccountId: login.id };
+    exec.accountLifecycle = { reviewedBindings: true };
+    snapshot.agentProfiles = [];
+    snapshot.vaultCredentials = [];
+    // The fixture must not pre-verify the account object used by the Workbench.
+    const subject = (await nativeAccountSubject(exec.id, { ...login }, false))!;
+    agent.accountHistory = {
+      subject,
+      executor: exec.id,
+      reference: null,
+      revision: null,
+      organization: null,
+      lease: null,
+    };
+    vi.spyOn(client, "snapshot").mockResolvedValue(snapshot);
+    const conversation = client.conversation.bind(client);
+    vi.spyOn(client, "conversation").mockImplementation(async (...args) => {
+      const view = await conversation(...args);
+      const turn = view.turns.at(-1);
+      if (view.agentId === agent.id && turn) {
+        turn.accountAttempts = [
+          {
+            route: "native_default",
+            source: "native",
+            reference: null,
+            revision: null,
+            poolId: null,
+            memberId: null,
+            subject,
+            billing: "subscription",
+            at: turn.startedAt,
+            outcome: "completed",
+          },
+        ];
+      }
+      return view;
+    });
+    const command = vi.spyOn(client, "command");
+    const switchLogin = vi.spyOn(client.agentAuth!, "switchAccount");
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      const { container } = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText(agent.title, { selector: ".row.agent .t" }));
+      const message = await waitFor(() => {
+        const el = container.querySelector<HTMLElement>('.m.user[data-msg-turn-id="a-theme-t1"]');
+        if (!el) throw new Error("Completed message missing");
+        return el;
+      });
+      const conv = message.closest<HTMLElement>(".conv")!;
+      await waitFor(() => expect(conv.querySelector(".conv-auth-pill")).toBeNull());
+      fireEvent.contextMenu(conv);
+      const menu = await screen.findByRole("menu");
+      expect(within(menu).queryByText("账号")).toBeNull();
+      fireEvent.click(within(menu).getByText("本轮账号记录"));
+      const rows = within(menu).getAllByRole("menuitem");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.getAttribute("aria-disabled")).toBe("true");
+      expect(rows[0]?.textContent).toContain("共享登录 · 已完成");
+      expect(rows[0]?.textContent).toContain("实际账号不可见");
+      expect(menu.textContent).not.toContain(login.displayName);
+      expect(within(menu).queryByRole("menuitemradio")).toBeNull();
+      fireEvent.click(rows[0]!);
+      expect(within(menu).getByRole("menuitem")).toBe(rows[0]);
+      fireEvent.click(within(menu).getByRole("button", { name: "返回" }));
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+      fireEvent.contextMenu(message);
+      const messageMenu = await screen.findByRole("menu");
+      expect(within(messageMenu).getByText("本轮账号记录")).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+      await openStructure(container);
+      await waitFor(() =>
+        expect(container.querySelector(".struct-account-val")?.textContent).toContain(login.displayName),
+      );
+      expect(container.querySelector(".right-auth-pill")).toBeNull();
+      fireEvent.click(container.querySelector(".struct-hero-more")!);
+      const inspector = await screen.findByRole("menu");
+      expect(within(inspector).queryByText("账号")).toBeNull();
+      fireEvent.click(within(inspector).getByText("本轮账号记录"));
+      expect(inspector.textContent).toContain("实际账号不可见");
+      expect(inspector.textContent).not.toContain(login.displayName);
+      expect(switchLogin).not.toHaveBeenCalled();
+      expect(command.mock.calls.map(([name]) => name)).not.toContain("agent.configure");
+      expect(command.mock.calls.map(([name]) => name)).not.toContain("agent.switchAccount");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  }, 15_000);
+
   it("hides the default account line from the conversation stream while keeping Inspector and topbar menu switching", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = client.snapshot.bind(client);
+    vi.spyOn(client, "snapshot").mockImplementation(async (...args) => {
+      const data = await snapshot(...args);
+      return {
+        ...data,
+        executors: data.executors.map((exec) => ({ ...exec, accountLifecycle: { reviewedBindings: true } })),
+      };
+    });
     const commandSpy = vi.spyOn(client, "command");
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     const { container } = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
@@ -758,18 +1678,7 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
     expect(convEl.querySelector(".conv-auth-pill")).toBeNull();
 
     // Open Right Inspector › Structure tab and switch to an explicit credential/profile from there
-    const toggleRight = container.querySelector<HTMLButtonElement>('[data-act="toggle-right"]');
-    if (toggleRight && toggleRight.getAttribute("aria-pressed") !== "true") {
-      fireEvent.click(toggleRight);
-    }
-    const structTab = await waitFor(() => {
-      const el = Array.from(container.querySelectorAll<HTMLButtonElement>('.hd-right [data-act="rtab"]')).find((btn) =>
-        /Agent 结构|Structure/i.test(btn.getAttribute("aria-label") ?? btn.textContent ?? ""),
-      );
-      if (!el) throw new Error("structure tab not found");
-      return el;
-    });
-    fireEvent.click(structTab);
+    await openStructure(container);
     await waitFor(() => expect(container.querySelector(".right-auth-pill")).not.toBeNull());
 
     const rightAuthBtn = container.querySelector<HTMLButtonElement>(".right-auth-pill")!;
@@ -959,6 +1868,7 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
           };
           return {
             ...snap,
+            executors: snap.executors.map((exec) => ({ ...exec, accountLifecycle: { reviewedBindings: true } })),
             accountPools: [pool],
             agentProfiles: ["primary", "prof-codex-work"].map((id) => ({
               ...template,
@@ -991,7 +1901,13 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
                       revision: "primary",
                     },
                     accountTransfer: pending
-                      ? { from: "first", to: "second", poolRevision: null, commandId: "approved" }
+                      ? {
+                          from: "first",
+                          to: "second",
+                          poolRevision: null,
+                          commandId: "approved",
+                          toRevision: "prof-codex-work",
+                        }
                       : null,
                     poolLease: pending
                       ? {
@@ -1046,14 +1962,14 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
       );
       expect(backupItem).toBeDefined();
       fireEvent.click(backupItem!);
-      const approval = await screen.findByRole("dialog", { name: "允许同组织账号交接" });
+      const approval = await screen.findByRole("dialog", { name: "准备同组织账号交接" });
       expect(approval.textContent).toContain("Backup Work");
       expect(approval.textContent).toContain("下次你手动发送消息");
       expect(approval.textContent).toContain("计划任务不能使用");
       expect(document.activeElement).toBe(within(approval).getByRole("button", { name: "取消" }));
       expect(document.getElementById(approval.getAttribute("aria-describedby")!)?.textContent).toContain("Backup Work");
       expect(commandSpy.mock.calls.some(([name]) => name === "agent.switchAccount")).toBe(false);
-      fireEvent.click(within(approval).getByRole("button", { name: "仅允许一次" }));
+      fireEvent.click(within(approval).getByRole("button", { name: "准备交接" }));
 
       await waitFor(() =>
         expect(commandSpy).toHaveBeenCalledWith(
@@ -1072,6 +1988,7 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
           expect.any(String),
         ),
       );
+      expect(commandSpy.mock.calls.some(([type]) => type === "agent.send")).toBe(false);
 
       store.stop();
       base.dispose();

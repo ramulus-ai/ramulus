@@ -164,14 +164,32 @@ export function isRelayPublicHookId(value: string): boolean {
   return RELAY_PUBLIC_HOOK_ID_RE.test(value);
 }
 
-export function encodeSessionFrame(sid: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+function sessionFrame(sid: number, length: number) {
   if (!isRelaySessionId(sid)) throw new TypeError("Invalid Relay session ID");
-  if (payload.byteLength === 0 || payload.byteLength > RELAY_FRAME_BYTES) {
+  if (!Number.isInteger(length) || length <= 0 || length > RELAY_FRAME_BYTES) {
     throw new RangeError("Relay session payload out of bounds");
   }
-  const out = new Uint8Array(4 + payload.byteLength);
+  const out = new Uint8Array(4 + length);
   new DataView(out.buffer).setUint32(0, sid >>> 0, false);
+  return out;
+}
+
+export function encodeSessionFrame(sid: number, payload: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = sessionFrame(sid, payload.byteLength);
   out.set(payload, 4);
+  return out;
+}
+
+// The Host receives an ordered list from the message stream. Copy its
+// views straight into one owned frame, including when it must wait for drain.
+export function encodeSessionParts(sid: number, parts: Iterable<Uint8Array> & { readonly byteLength: number }) {
+  const out = sessionFrame(sid, parts.byteLength);
+  let offset = 4;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  if (offset !== out.byteLength) throw new RangeError("Relay session payload length mismatch");
   return out;
 }
 

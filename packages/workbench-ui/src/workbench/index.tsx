@@ -27,7 +27,7 @@ import { buildWorktreeForest, findWorktreeParent, formatWorkspacePath } from "..
 import { draftKey, type ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
-import type { DestDef, PaletteItem, TabInfo } from "../shell/types.ts";
+import type { DestDef, PaletteItem, RightDef, TabInfo } from "../shell/types.ts";
 import { activeKey, allKeys, findPane } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { type UiState, useShortcutChord, useUi } from "../state/ui-store.ts";
@@ -78,6 +78,8 @@ import {
   GraphView,
   NewAgentDraft,
   ProjectDetail,
+  TeamInspector,
+  TeamTab,
   TerminalView,
   WorkbenchRight,
   WorktreeDiffView,
@@ -97,6 +99,7 @@ import {
 } from "./model/runtime-sessions.ts";
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
+import { canStartThread, newTeamTab, teamDirectoryFor, teamTarget, useTeamSource } from "./teams/sessions.ts";
 
 function seedFor(host: HostState, ws: string | null): string[] {
   if (!ws) return [];
@@ -190,6 +193,15 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   const t = useT();
   const type = keyType(key);
   const arg = keyArg(key);
+  const team = useTeamSource(key);
+  // The focused workspace is already named in the Workbench header.
+  const teamContext = useUi((s) => {
+    if (type !== "team") return null;
+    const target = teamTarget(key);
+    const focused = teamTarget(activeKey(api.group(s)));
+    if (focused.id !== target.id) return "host";
+    return focused.workspace !== target.workspace ? "workspace" : null;
+  });
   const label = useAgentLabel();
   const agent = useStableAgent(type === "agent" ? arg : undefined);
   const awaitingAgentSnapshot = useHostTree(
@@ -213,10 +225,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   );
   const term = useUi((s) => (type === "term" ? s.terms[arg] : undefined));
   const hostTerm = useHostTree((s) =>
-    type === "term"
-      ? (s.terminals?.find((item) => item.id === (term?.terminalId ?? arg)) ??
-        s.terminals?.find((item) => item.id === arg))
-      : undefined,
+    type === "term" ? s.terminals?.find((item) => item.id === (term ? term.terminalId : arg)) : undefined,
   );
   const termWsId = term?.workspaceId ?? hostTerm?.workspaceId;
   const termWs = useHostTree((s) => (termWsId ? s.workspaces.find((w) => w.id === termWsId) : undefined));
@@ -292,6 +301,56 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
     return owner ? agentCopyItems(api, owner) : [];
   };
   switch (type) {
+    case "team": {
+      const { workspace, item, file } = teamTarget(key);
+      const session = team?.session;
+      const ws = session?.view.workspaces.find((w) => w.id === workspace);
+      const thread = ws && session?.view.threads.find((th) => th.workspaceId === ws.id && th.threadId === item);
+      const title = file
+        ? session?.paths.get(key)?.split("/").at(-1)
+        : thread?.turns[0]?.text
+          ? titleFromText(thread.turns[0].text)
+          : ws && !item
+            ? session?.view.level === "read"
+              ? ws.name
+              : t("team.thread")
+            : team?.host.name;
+      return {
+        title: title || t(file ? "right.files" : "team.title"),
+        icon: file ? "file" : "agent",
+        badge:
+          teamContext === "host" && title !== team?.host.name
+            ? team?.host.name
+            : teamContext === "workspace" && title !== ws?.name
+              ? ws?.name
+              : undefined,
+        location: [
+          team?.connecting
+            ? t("team.loading")
+            : session && !team?.offline
+              ? t(`team.${session.view.level}`)
+              : t("team.disconnected"),
+          team?.team ?? t("team.title"),
+          team?.host.name,
+          ws?.name === title ? undefined : ws?.name,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        menu: (shell) => [
+          { label: t("team.title"), icon: "sliders", run: () => shell.openSettings("teams") },
+          ...(team && session
+            ? [
+                {
+                  label: t("team.disconnect"),
+                  icon: "x" as const,
+                  run: () => teamDirectoryFor(shell).disconnect(team.id),
+                },
+              ]
+            : []),
+        ],
+        tip: [team?.team, team?.host.name, ws?.name, title].filter(Boolean).join(" · "),
+      };
+    }
     case "agent": {
       if (agent) {
         const wsSrc = api.host.directory?.sourceForWorkspace(agent.workspaceId);
@@ -525,7 +584,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         title,
         tip,
         mark: <TerminalMark state={markState} label={statusText ? `${title} · ${statusText}` : title} />,
-        menu: (api) => terminalMenuItems(api, arg, { surface: "tab" }),
+        menu: (api, paneId) => terminalMenuItems(api, arg, { surface: "tab", paneId }),
         onDoubleClick: (api) => renameTerminal(api, arg),
       };
     }
@@ -618,6 +677,8 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   const contextDirectWs = useHostTree((s) => (type === "context" ? s.workspaces.find((w) => w.id === arg) : undefined));
   const activeUiWs = useUi((s) => (type === "context" ? s.ws : null));
   switch (type) {
+    case "team":
+      return <TeamTab key={tabKey} tabKey={tabKey} />;
     case "agent":
       return <Conversation agentId={arg} paneId={paneId} />;
     case "new":
@@ -710,6 +771,7 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
     tabKey && keyType(tabKey) === "project" ? s.projects.find((p) => p.id === keyArg(tabKey)) : undefined,
   );
   if (!tabKey) return null;
+  if (keyType(tabKey) === "team") return <TeamCrumb tabKey={tabKey} />;
   if (keyType(tabKey) === "project") {
     return (
       <span className="cur crumb-cur-with-av" title={info.title}>
@@ -854,14 +916,34 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
   );
 }
 
+function TeamCrumb({ tabKey }: { tabKey: string }) {
+  const t = useT();
+  const source = useTeamSource(tabKey);
+  const { workspace } = teamTarget(tabKey);
+  const name = source?.session?.view.workspaces.find((w) => w.id === workspace)?.name;
+  return (
+    <span className="cur crumb-cur-with-av" title={source?.host.origin}>
+      <Icon name="server" cls="sm" />
+      <span className="crumb-label">
+        {[source?.team ?? t("team.title"), source?.host.name, name].filter(Boolean).join(" / ")}
+      </span>
+      {source?.session ? <span className="tag">{t(`team.${source.session.view.level}`)}</span> : null}
+    </span>
+  );
+}
+
 function TerminalTopActions({ localId }: { localId: string }) {
   const api = useShell();
   const t = useT();
   const tier = useFormTier();
   const isMobile = tier === "mobile";
   const term = useUi((s) => s.terms[localId]);
-  const ws = useHostTree((s) => (term ? s.workspaces.find((w) => w.id === term.workspaceId) : undefined));
-  const runtime = useTerminalRuntime(localId);
+  const paneId = useUi((s) => api.group(s, "workbench").focus);
+  const ws = useHostTree((s) => {
+    const workspaceId = term?.workspaceId ?? s.terminals?.find((item) => item.id === localId)?.workspaceId;
+    return s.workspaces.find((w) => w.id === workspaceId);
+  });
+  const runtime = useTerminalRuntime(localId, paneId);
   const ctrl = runtime.controller;
   const canGive = !!ctrl && (runtime.hasSelection || runtime.hasOutput) && !!ws && !ws.archived;
   const giveTip = runtime.hasSelection ? t("term.giveSelection") : t("term.giveOutput");
@@ -912,6 +994,7 @@ function TerminalTopActions({ localId }: { localId: string }) {
           api.overlays.menu(
             e.currentTarget,
             terminalMenuItems(api, localId, {
+              paneId,
               includeClipboard: true,
               surface: "topbar",
               hideGive: !isMobile,
@@ -1211,6 +1294,10 @@ function useTerminalCommands() {
   return [...sessionItems, ...wtCommands];
 }
 
+const sharedInspector: RightDef = {
+  tabs: [{ id: "shared-files", title: "right.files", icon: "file" }],
+  Render: TeamInspector,
+};
 export function workbenchDest(): DestDef {
   return {
     id: "workbench",
@@ -1218,6 +1305,7 @@ export function workbenchDest(): DestDef {
     railLabel: "rail.workbench.short",
     icon: "panels",
     tree: "rails",
+    rightForTab: (key) => (key?.startsWith("team:") ? sharedInspector : undefined),
     SidebarTop: WorkbenchSidebarTop,
     SidebarBody: WorkbenchSidebarBody,
     tabs: {
@@ -1256,6 +1344,30 @@ export function workbenchDest(): DestDef {
       newTabItems: (api: ShellApi, paneId: string) => {
         const t = api.t;
         const shortcuts = api.ui.getState().prefs.shortcuts;
+        const activePane = findPane(api.group(api.ui.getState(), "workbench"), paneId);
+        const active = activePane?.tabs[activePane.act];
+        if (active?.startsWith("team:")) {
+          const source = teamDirectoryFor(api)
+            .store.getState()
+            .find((r) => r.id === teamTarget(active).id);
+          return [
+            ...(canStartThread(source, active)
+              ? [
+                  {
+                    label: t("team.thread"),
+                    icon: "edit" as const,
+                    run: () => {
+                      newTeamTab(api, active, paneId);
+                    },
+                  },
+                ]
+              : []),
+            ...(source?.session
+              ? [{ label: t("right.files"), icon: "file" as const, run: () => api.setRight(true) }]
+              : []),
+            { label: t("team.title"), icon: "sliders", run: () => api.openSettings("teams") },
+          ];
+        }
         // Also used by the phone tab switcher. Each action opens content in this pane.
         return [
           {

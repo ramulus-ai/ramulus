@@ -5,11 +5,13 @@ import { join } from "node:path";
 import { createHostClient } from "@ramulus/client";
 import { AgentFailure, type CommandInput, deviceProofPayload } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { assertForkIdentity } from "./application/agents/account-handoff.ts";
 import { resolveForkPlan } from "./application/agents/fork.ts";
 import { CommandError } from "./application/command-error.ts";
 import { createHost, type HostInstance } from "./host.ts";
+import { hostText } from "./i18n.ts";
 import { createApp } from "./server.ts";
-import { createControlledAdapter } from "./testing/controlled-adapter.ts";
+import { createHandoffAdapter, handoffAccount } from "./testing/handoff-account.ts";
 import { removeGitWorktree } from "./workspace/worktree.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -50,7 +52,7 @@ async function setupHostWithGitRepo() {
   git(repoDir, ["add", "."]);
   git(repoDir, ["commit", "-m", "initial commit"]);
 
-  const adapter = createControlledAdapter();
+  const adapter = createHandoffAdapter();
   const host: HostInstance = createHost(
     {
       host: "127.0.0.1",
@@ -248,6 +250,131 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     return { host, client, session, parentId, delegate, root, parent, adapter };
   }
 
+  it("queues an existing-target handoff only when the source turn and active worker have verified owners", async () => {
+    const { host, client, session, parentId, delegate, adapter } = await setupWake();
+    const { agentId } = await delegate(false);
+    const worker = await adapter.waitForSend(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.agent(parentId)?.state).toBe("idle"));
+    const source = host.repo.latestTurn(parentId)!;
+    const target = host.repo.agent(agentId)!;
+    const owner = handoffAccount("fake").accountHistory;
+    expect(source.accountAttempts?.[0]?.subject).toBe(owner.subject);
+    expect(target.accountHistory).toEqual(owner);
+    const handoff = (summary: string) =>
+      client.command("agent.handoff", {
+        fromAgentId: parentId,
+        targetWorkspaceId: target.workspaceId,
+        targetAgentId: agentId,
+        summary,
+        files: [],
+      });
+
+    host.repo.write(() => host.repo.saveTurn({ ...source, accountAttempts: undefined }));
+    expect(await handoff("Unverified source")).toMatchObject({
+      status: "rejected",
+      error: { code: "handoff_blocked" },
+    });
+    expect(host.repo.pendingFollowUps(agentId)).toHaveLength(0);
+    expect(worker.sent).toHaveLength(1);
+
+    host.repo.write(() => host.repo.saveTurn(source));
+    expect(await handoff("Verified summary")).toMatchObject({
+      status: "accepted",
+      result: { agentId, queued: "true" },
+    });
+    const pending = host.repo.pendingFollowUps(agentId);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.text).toContain("Verified summary");
+    expect(pending[0]?.accountProvenance?.sources).toMatchObject([{ agentId: parentId, throughTurnId: source.id }]);
+    expect(worker.sent).toHaveLength(1);
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(worker.sent[1]?.text).toContain("Verified summary"), { timeout: 4000 });
+    expect(host.repo.pendingFollowUps(agentId)).toHaveLength(0);
+    expect(worker.sent).toHaveLength(2);
+  });
+
+  it("rechecks a queued handoff before steering and again on continuation after a source is archived", async () => {
+    const { host, client, parent, parentId, delegate, adapter } = await setupWake();
+    const { agentId } = await delegate(false);
+    const worker = await adapter.waitForSend(2);
+    const handoff = await parent.command("agent.handoff", {
+      fromAgentId: parentId,
+      targetWorkspaceId: host.repo.agent(agentId)!.workspaceId,
+      targetAgentId: agentId,
+      summary: "Queued private summary",
+      files: [],
+    });
+    expect(handoff.status, handoff.error?.message).toBe("accepted");
+    const item = host.repo.pendingFollowUps(agentId)[0]!;
+    expect(item.accountProvenance?.callerAgentId).toBe(parentId);
+    const visibility = vi.spyOn(host.agentAccess, "agentVisible").mockReturnValue(false);
+    try {
+      const denied = await client.command("agent.followUp.steer", {
+        agentId,
+        itemId: item.id,
+        revision: item.revision,
+      });
+      expect(denied.status).toBe("rejected");
+      expect(worker.steered).toHaveLength(0);
+      expect(host.repo.latestTurn(agentId)).not.toHaveProperty("steering.0");
+    } finally {
+      visibility.mockRestore();
+    }
+    await client.command("agent.followUp.pause", { agentId, paused: true });
+    worker.emit({ type: "turn.done", status: "completed", message: null });
+    await vi.waitFor(() => expect(host.repo.agent(agentId)?.state).toBe("idle"));
+    const source = host.repo.agent(parentId)!;
+    host.repo.write(() => host.repo.saveAgent({ ...source, archived: true }));
+    const held = await client.command("agent.followUp.continue", { agentId, itemId: item.id });
+    expect(held.status).toBe("rejected");
+    expect(host.repo.pendingFollowUps(agentId)[0]?.accountProvenance).toEqual(item.accountProvenance);
+    expect(worker.sent).toHaveLength(1);
+  });
+
+  it("retains the reply author's cutoff and refuses delivery after the author loses access", async () => {
+    const { host, parent, parentId, delegate, adapter, client } = await setupWake();
+    const child = await delegate(false);
+    const worker = await adapter.waitForSend(2);
+    const questionId = await child.ask();
+    const steer = worker.steer;
+    delete worker.steer;
+    const result = await parent.command("agent.reply", { questionId, reply: "Withhold this answer" });
+    expect(result.status, result.error?.message).toBe("accepted");
+    const item = host.repo.pendingFollowUps(child.agentId)[0]!;
+    expect(item.accountProvenance?.questionId).toBe(questionId);
+    expect(item.accountProvenance?.sources).toContainEqual(
+      expect.objectContaining({
+        agentId: parentId,
+        throughTurnId: host.repo.latestTurn(parentId)!.id,
+      }),
+    );
+    worker.steer = steer!;
+    host.repo.write(() => host.repo.saveItem({ ...item, accountProvenance: undefined }));
+    const missing = await client.command("agent.followUp.steer", {
+      agentId: child.agentId,
+      itemId: item.id,
+      revision: item.revision,
+    });
+    expect(missing.status).toBe("rejected");
+    expect(worker.steered).toHaveLength(0);
+    host.repo.write(() => host.repo.saveItem(item));
+    const visibility = vi.spyOn(host.agentAccess, "agentVisible").mockReturnValue(false);
+    try {
+      const denied = await client.command("agent.followUp.steer", {
+        agentId: child.agentId,
+        itemId: item.id,
+        revision: item.revision,
+      });
+      expect(denied.status).toBe("rejected");
+      expect(worker.steered).toHaveLength(0);
+      expect(worker.sent).toHaveLength(1);
+      expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(1);
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it("batches asynchronous reports into one idle parent turn with scoped references and skips inline waits", async () => {
     const { host, session, parentId, delegate } = await setupWake();
     const first = await delegate();
@@ -362,7 +489,8 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(answer.status).toBe("accepted");
     expect(host.repo.pendingFollowUps(child.agentId)[0]?.afterTurnId).toBeNull();
     worker.emit({ type: "turn.done", status: "completed", message: null });
-    await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
+    await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("unknown"));
+    expect(host.repo.latestTurn(child.agentId)?.status).toBe("unknown");
     expect(host.repo.assignment(child.id)?.status).toBe("blocked");
     await host.orchestration.prepareReconcileAssignment(child.id)();
     expect(host.repo.assignment(child.id)?.status).toBe("blocked");
@@ -384,7 +512,11 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       const questionId = await child.ask();
       await parent.command("agent.reply", { questionId, reply: "Check first" });
       expect(host.repo.assignment(child.id)?.parentWake).toBe("armed");
-      await vi.advanceTimersByTimeAsync(30_001);
+      worker.emit({ type: "turn.done", status: "completed", message: null });
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(host.repo.latestTurn(child.agentId)?.status).toBe("running");
+      await vi.advanceTimersByTimeAsync(2);
+      expect(host.repo.latestTurn(child.agentId)?.status).toBe("unknown");
       expect(host.repo.pendingFollowUps(child.agentId)).toMatchObject([
         { afterTurnId: null, replyToQuestionId: questionId },
       ]);
@@ -393,8 +525,8 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     } finally {
       vi.useRealTimers();
     }
-    worker.emit({ type: "turn.done", status: "completed", message: null });
-    await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(host.repo.agent(child.agentId)?.state).toBe("unknown");
     expect(host.repo.assignment(child.id)?.status).toBe("blocked");
     expect(worker.sent).toHaveLength(1);
     expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(1);
@@ -420,8 +552,9 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       expect(steer).toHaveBeenCalledTimes(1);
       await client.command("agent.send", { agentId: child.agentId, text: "Afterwards", mentions: [], mode: "queue" });
       worker.emit({ type: "turn.done", status: "completed", message: null });
-      await vi.waitFor(() => expect(host.repo.agent(child.agentId)?.state).toBe("idle"));
-      expect(host.repo.assignment(child.id)?.status).toBe("blocked");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(host.repo.latestTurn(child.agentId)?.status).toBe("running");
+      expect(host.repo.assignment(child.id)?.status).not.toBe("completed");
       expect(host.repo.pendingFollowUps(child.agentId)).toHaveLength(2);
       expect(worker.sent).toHaveLength(1);
       finish();
@@ -429,6 +562,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
         await vi.waitFor(() =>
           expect(host.repo.pendingFollowUps(child.agentId).map((i) => i.afterTurnId)).toEqual([null, null]),
         );
+        expect(host.repo.latestTurn(child.agentId)?.status).toBe("unknown");
         expect(host.repo.assignment(child.id)?.status).toBe("blocked");
         expect(worker.sent).toHaveLength(1);
         return;
@@ -441,6 +575,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
         await vi.waitFor(() => expect(host.repo.assignment(child.id)?.status).toBe("completed"));
       }
       await vi.waitFor(() => expect(worker.sent.at(-1)?.text).toBe("Afterwards"));
+      expect(host.repo.turns(child.agentId)[0]?.status).toBe("completed");
       expect(
         host.repo.items(child.agentId).filter((i) => i.kind === "user_message" && i.text.includes("Violet")),
       ).toHaveLength(1);
@@ -610,7 +745,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     const report = await child.report();
     expect(host.repo.assignment(child.id)?.parentWake).toBe("pending");
     await host.close();
-    const adapter = createControlledAdapter();
+    const adapter = createHandoffAdapter();
     const home = join(root, "home");
     const reopened = createHost(
       {
@@ -1300,11 +1435,15 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     // 3. Simulate child A crashing mid-turn (`transport_lost`) -> Assignment A becomes `unknown`, downstream B becomes `blocked`
     expect(host.repo.assignment(asgnA)?.toAgent?.agentId).toBeTruthy();
     const childASession = await adapter.waitForSend(2);
-    childASession.emit({ type: "session.ref", ref: { executor: "fake", nativeId: "native-child-a" } });
+    const childARef = childASession.nativeRef()!;
+    childASession.emit({ type: "session.ref", ref: childARef });
+    childASession.emit({ type: "turn.nativeAnchor", nativeTurnId: "explore-turn" });
     childASession.emit({ type: "error", code: "transport_lost", message: "Child process crashed", retryable: true });
 
     await expect.poll(() => host.repo.assignment(asgnA)?.status).toBe("unknown");
-    expect(host.repo.assignment(asgnA)?.reason).toContain("Child process crashed");
+    expect(host.repo.assignment(asgnA)?.reason).toBe(
+      hostText("Connection to the Agent was lost", "与智能体的连接已断开"),
+    );
     expect(host.repo.assignment(asgnB)?.status).toBe("blocked");
     expect(host.repo.assignment(asgnB)?.reason).toContain("Explore module");
     // Parent delegation card updated IN PLACE (still exactly 1 item per assignment)
@@ -1313,10 +1452,27 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(delegItems().find((i) => i.assignmentId === asgnB)?.status).toBe("blocked");
 
     // 4. Reconcile Assignment A with native transcript backfill -> settles A as `completed` and unlocks B!
-    adapter.readNativeHistory = async () => [
-      { userText: "Explore", assistantText: "Recovered exploration result", status: "completed", timestamp: null },
-    ];
+    const prompt = childASession.sent[0]!.text;
+    expect(prompt).toContain(`[Ramulus Assignment · id=${asgnA}`);
+    expect(prompt).toContain("Objective: Explore");
+    const record = {
+      nativeTurnId: "explore-turn",
+      nativeTerminal: "completed" as const,
+      assistantText: "Recovered exploration result",
+      status: "completed" as const,
+      timestamp: null,
+    };
+    // An objective alone does not identify the dispatched assignment.
+    adapter.readNativeHistory = async () => [{ ...record, userText: "Explore" }];
+    const incomplete = await client.command("assignment.reconcile", { assignmentId: asgnA });
+    expect(incomplete).toMatchObject({ status: "accepted", result: { status: "unknown" } });
+    expect(host.repo.assignment(asgnB)?.status).toBe("blocked");
+    adapter.readNativeHistory = async (ref) =>
+      ref.executor === childARef.executor && ref.nativeId === childARef.nativeId
+        ? [{ ...record, userText: prompt }]
+        : [];
     const recRes = await client.command("assignment.reconcile", { assignmentId: asgnA });
+    expect(recRes.commandId).not.toBe(incomplete.commandId);
     expect(recRes.status).toBe("accepted");
     expect(recRes.result?.status).toBe("completed");
     expect(host.repo.assignment(asgnA)?.status).toBe("completed");
@@ -1328,6 +1484,8 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     // 5. Stop child B (`agent.stop` -> interrupted) -> Assignment B becomes `cancelled`, then `assignment.retry` launches fresh child B2 in place!
     const childB1Id = host.repo.assignment(asgnB)!.toAgent!.agentId;
     const childBSession1 = await adapter.waitForSend(3);
+    expect(childBSession1.sent[0]?.text).toContain(record.assistantText);
+    expect(childASession.sent).toHaveLength(1);
     await client.command("agent.stop", { agentId: childB1Id, cascade: false });
     childBSession1.emit({ type: "turn.done", status: "interrupted", message: "User stopped" });
     await expect.poll(() => host.repo.assignment(asgnB)?.status).toBe("cancelled");
@@ -1371,7 +1529,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
 
     // Close Host while C is still running, then reopen a fresh Host on the same dataDir
     await host.close();
-    const adapter2 = createControlledAdapter();
+    const adapter2 = createHandoffAdapter();
     const reopened = createHost(
       {
         host: "127.0.0.1",
@@ -1662,6 +1820,19 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       provider: "openai",
       secrets: { apiKey: "fixture-coordinator" },
     });
+    host.repo.write(() =>
+      host.repo.saveVaultCredential({
+        ...credential,
+        verifyStatus: "ok",
+        lastVerifiedAt: Date.now(),
+        organizationId: "org-1",
+        billingEvidence: {
+          kind: "metered",
+          subject: "fixture-coordinator-owner",
+          revision: credential.configRevision!,
+        },
+      }),
+    );
     const parentRes = await client.command("agent.create", {
       workspaceId,
       executor: "fake",
@@ -1809,6 +1980,14 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     });
     expect(handoffRes.status).toBe("accepted");
     const handoffAgent = host.repo.agent(handoffRes.result!.agentId!)!;
+    await vi.waitFor(() =>
+      expect(host.repo.latestTurn(handoffAgent.id)?.accountAttempts?.[0]).toMatchObject({
+        route: "host_credential",
+        reference: credential.id,
+        revision: credential.configRevision,
+        subject: host.repo.agent(parentId)!.accountHistory!.subject,
+      }),
+    );
     expect(handoffAgent).toMatchObject({
       executor: "fake",
       model: "gpt-6.2-sol",
@@ -2065,6 +2244,9 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(host.repo.agent(handoffAgentId)?.title).toBe("Backend Handoff");
     expect(host.orchestration.agentContext(handoffAgentId).adoption?.systemRouter).toBe(true);
     expect(host.repo.items(handoffAgentId).some((i) => i.kind === "carried_context")).toBe(true);
+    await vi.waitFor(() =>
+      expect(host.repo.agent(handoffAgentId)?.accountHistory).toEqual(handoffAccount("fake").accountHistory),
+    );
 
     // 7. Agent-initiated worktree.create emits real `worktree_op` item into caller's turn, AND rejects existing branch when --from is specified!
     const wtCreate = await agentClient.command("worktree.create", {
@@ -2177,7 +2359,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
         personalDir: join(root, "home", "personal"),
         webDist: null,
       },
-      { adapters: [createControlledAdapter()], probeOnStart: false },
+      { adapters: [createHandoffAdapter()], probeOnStart: false },
     );
     cleanups.push(async () => {
       await reopened.close();
@@ -3191,6 +3373,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
         },
       ],
     });
+    expect(dag1.status, dag1.error?.message).toBe("accepted");
     const [aId, bId] = dag1.result!.assignmentIds!.split(",") as [string, string];
     const cordId = dag1.result!.coordinationId!;
     const aSession1 = await adapter.waitForSend(2);
@@ -3217,6 +3400,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       options: ["Yes", "No"],
       blocking: true,
     });
+    expect(askRes.status, askRes.error?.message).toBe("accepted");
     const qId = askRes.result!.questionId!;
     // Worker finishes Turn 1 while question is open -> assignment stays blocked; simulate settled "done" state
     aSession2.emit({ type: "turn.done", status: "completed", message: null });
@@ -3226,10 +3410,14 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     host.repo.write(() => host.repo.saveAgent({ ...doneChild, state: "done" }));
 
     // Coordinator replies -> wakes the "done" worker immediately on its warm session with the reply text!
-    const replyRes = await client.command("agent.reply", { questionId: qId, reply: "Yes, ESM" });
-    expect(replyRes.status).toBe("accepted");
+    const reply = { questionId: qId, reply: "Yes, ESM" };
+    const replyRes = await client.command("agent.reply", reply);
+    expect(replyRes.status, replyRes.error?.message).toBe("accepted");
+    expect(replyRes.result).toMatchObject({ questionId: qId, status: "answered" });
+    expect(await client.command("agent.reply", reply, replyRes.commandId)).toEqual(replyRes);
     await vi.waitFor(() => expect(aSession2.sent.length).toBe(2));
-    expect(aSession2.sent[1]?.text).toContain("Yes, ESM");
+    expect(aSession2.sent[1]?.text).toContain(`question=${qId}`);
+    expect(aSession2.sent[1]?.text).toContain("Question: Use ESM?\nReply: Yes, ESM");
     aSession2.emit({
       type: "text.delta",
       key: "answer",
@@ -3237,7 +3425,35 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     });
     aSession2.emit({ type: "turn.done", status: "completed", message: null });
 
-    const bSession = await adapter.waitForSend(4);
+    await expect.poll(() => host.repo.assignment(aId)?.status).toBe("completed");
+    const worker = host.repo.agent(aChild2)!;
+    const turns = host.repo.turns(aChild2).filter((turn) => turn.index > 0);
+    expect(turns).toHaveLength(2);
+    expect(host.repo.report(host.repo.assignment(aId)!.latestReportId!)).toMatchObject({
+      agentId: aChild2,
+      assignmentId: aId,
+      turnId: turns[1]!.id,
+      summary: "Stage A completed with ESM",
+    });
+    // The coordinator mirrors both the question and the report. A cutoff
+    // before the report cannot certify that report via the question.
+    const reviewThrough = (turnId: string) =>
+      assertForkIdentity(
+        host.repo,
+        host.executors,
+        host.executors.info(worker.executor),
+        worker,
+        host.repo.agent(coordId)!,
+        turnId,
+        false,
+      );
+    expect(() => reviewThrough(turns[0]!.id)).toThrow(/verify/);
+    expect(() => reviewThrough(turns[1]!.id)).not.toThrow();
+    await expect
+      .poll(() => adapter.sessions[3]?.sent[0]?.text, { timeout: 4000 })
+      .toContain("Stage A completed with ESM");
+    const bSession = adapter.sessions[3]!;
+    expect(aSession2.sent).toHaveLength(2);
     expect(host.repo.assignment(bId)?.status).toBe("running");
     bSession.emit({
       type: "text.delta",

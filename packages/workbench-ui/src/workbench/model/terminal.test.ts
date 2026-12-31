@@ -4,15 +4,14 @@ import { createFixtureClient } from "../../fixtures/index.ts";
 import { createUiStore } from "../../state/ui-store.ts";
 import {
   buildTerminalTheme,
-  clearTerminalRuntime,
   displayTerminalTitle,
   ensureTerminal,
   formatOscTitle,
   getTerminalRuntime,
+  registerTerminalRuntime,
   resolveXtermColor,
   TERMINAL_FONT_FAMILY,
   terminalDisconnectStatus,
-  updateTerminalRuntime,
 } from "./terminal.ts";
 
 it("recovers a dropped output stream quietly but preserves creation, permission and closed-session outcomes", () => {
@@ -111,6 +110,19 @@ describe("terminal theme, fonts and runtime registry", () => {
     expect(resolveXtermColor("color-mix(in oklab, #276952 66%, #ffffff)", "#84cfa8")).toMatch(/^(?:#|rgba?\()/);
   });
 
+  it.each([
+    ["#123", "#1230"],
+    ["#abcdef", "#abcdef00"],
+    ["rgb(120, 30, 72)", "rgba(120, 30, 72, 0)"],
+    ["rgba(120, 30, 72, 0.9)", "rgba(120, 30, 72, 0)"],
+  ])("retains the RGB channels of %s for contrast and inverse video", (fill, transparent) => {
+    const read = (name: string, fallback: string) => (name === "--terminal-fill" ? fill : fallback);
+    const grid = buildTerminalTheme("dark", read, { transparentGrid: true });
+    expect(grid.background).toBe(transparent);
+    expect(grid.cursorAccent).toBe(fill);
+    expect(buildTerminalTheme("dark", read).background).toBe(fill);
+  });
+
   it("keeps the terminal background transparent when the stage owns the glass surface", () => {
     const theme = buildTerminalTheme("dark", (name, fallback) =>
       name === "--terminal-fill" ? "transparent" : fallback,
@@ -118,11 +130,23 @@ describe("terminal theme, fonts and runtime registry", () => {
     expect(theme.background).toBe("rgba(0, 0, 0, 0)");
   });
 
-  it("tracks and clears runtime status per local terminal id", () => {
-    updateTerminalRuntime("t-test", { status: { kind: "running" }, hasOutput: true });
-    expect(getTerminalRuntime("t-test").status).toEqual({ kind: "running" });
-    expect(getTerminalRuntime("t-test").hasOutput).toBe(true);
-    clearTerminalRuntime("t-test");
-    expect(getTerminalRuntime("t-test").status).toEqual({ kind: "starting" });
+  it("scopes viewer state by pane, including overlapping registrations during a move", () => {
+    const localId = "t-test";
+    const running = { ...getTerminalRuntime(localId), status: { kind: "running" as const }, hasOutput: true };
+    const selected = { ...running, hasSelection: true };
+    const closeLeft = registerTerminalRuntime(localId, "left", running);
+    const closeRight = registerTerminalRuntime(localId, "right", selected);
+    expect(getTerminalRuntime(localId, "left")).toBe(running);
+    expect(getTerminalRuntime(localId, "right")).toBe(selected);
+    expect(getTerminalRuntime(localId, "other").hasOutput).toBe(false);
+    expect(getTerminalRuntime(localId).hasOutput).toBe(false);
+    const closeReplacement = registerTerminalRuntime(localId, "right", running);
+    closeRight();
+    expect(getTerminalRuntime(localId, "right")).toBe(running);
+    closeLeft();
+    expect(getTerminalRuntime(localId)).toBe(running);
+    expect(getTerminalRuntime(localId, "left").status).toEqual({ kind: "starting" });
+    closeReplacement();
+    expect(getTerminalRuntime(localId).status).toEqual({ kind: "starting" });
   });
 });

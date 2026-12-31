@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useUnmanagedNativeSummary } from "../destinations/library/bring-in.ts";
 import { useLibrarySectionCounts } from "../destinations/library/counts.ts";
+import { useBuiltinSkills } from "../destinations/library/use-builtin-skills.ts";
 import { HostProvider, useHostStore } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
@@ -67,9 +68,10 @@ it("shares the allowed catalog without requesting or retrying operator resources
   const denied = vi.fn(async () => {
     throw new HostRequestError(403, "forbidden", "local operator");
   });
-  const listSkills = vi.fn(async () =>
-    Array.from({ length: 17 }, (_, n) => ({ name: `skill-${n}`, source: "builtin" })),
-  );
+  const listSkills = vi.fn(async () => [
+    ...Array.from({ length: 17 }, (_, n) => ({ name: `skill-${n}`, source: "builtin" })),
+    { name: "managed", source: "library" },
+  ]);
   const client = {
     deviceGrant: vi.fn(),
     libraryNativeInventory: denied,
@@ -83,6 +85,7 @@ it("shares the allowed catalog without requesting or retrying operator resources
     () => ({
       sidebar: useLibrarySectionCounts(),
       toolbar: useLibrarySectionCounts(),
+      builtins: useBuiltinSkills({ visible: true }),
       summary: useUnmanagedNativeSummary(),
       store: useHostStore(),
     }),
@@ -90,6 +93,12 @@ it("shares the allowed catalog without requesting or retrying operator resources
   );
   await waitFor(() => expect(result.current.sidebar.skills?.builtin).toBe(17));
   expect(result.current.toolbar.skills?.total).toBe(17);
+  expect(result.current.builtins).toHaveLength(17);
+  expect(result.current.builtins.every((skill) => skill.source === "builtin")).toBe(true);
+  act(() => result.current.store.resources.invalidate("library:skills"));
+  expect(listSkills).toHaveBeenCalledOnce();
+  act(() => result.current.store.resources.invalidate("library:builtinSkills"));
+  await waitFor(() => expect(listSkills).toHaveBeenCalledTimes(2));
   expect(result.current.toolbar.plugins).toBeNull();
   expect(result.current.sidebar.connectors).toBeNull();
   expect(result.current.store.client.libraryEffective).toBe(client.libraryEffective);
@@ -99,7 +108,7 @@ it("shares the allowed catalog without requesting or retrying operator resources
   });
   await pending;
   expect(result.current.summary.error).toBeFalsy();
-  expect(listSkills).toHaveBeenCalledOnce();
+  expect(listSkills).toHaveBeenCalledTimes(2);
   expect(denied).not.toHaveBeenCalled();
   expect(client.libraryNativeInventory).toBe(denied);
 });

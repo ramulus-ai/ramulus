@@ -2626,7 +2626,6 @@ const GENUI_TABLE_RUNTIME_JS = `
     var escapeAttr = ctx.escapeAttr;
     var isStreamOpen = typeof ctx.isStreamOpen === "function" ? ctx.isStreamOpen : function() { return false; };
     var computeNodeSig = typeof ctx.computeNodeSig === "function" ? ctx.computeNodeSig : function() { return ""; };
-    var tableSeq = 0;
 
     function parseSortNumeric(text) {
       var cleaned = String(text || "")
@@ -2739,14 +2738,22 @@ const GENUI_TABLE_RUNTIME_JS = `
       return lines.join("\\n");
     }
 
-    function hydrateSmartTables(rootEl) {
+    function hydrateSmartTables(rootEl, sourceRoot) {
       var scope = rootEl || document;
       if (!scope || !scope.querySelectorAll) return;
-      var hosts = scope.querySelectorAll("[data-rm-table]:not([data-rm-table-ready])");
+      // Number implicit tables in document order, including those already hydrated.
+      // A replaced node must use the same slot as a freshly opened copy of this card.
+      var hosts = scope.querySelectorAll("[data-rm-table]");
+      var sourceTables = null;
+      var implicitIndex = 0;
       for (var i = 0; i < hosts.length; i++) {
-        (function(host) {
-          if (isStreamOpen(host)) return;
-          var origSig = computeNodeSig(host);
+        var host = hosts[i];
+        var stateKey = host.getAttribute("data-state-key") || (++implicitIndex);
+        if (host.hasAttribute("data-rm-table-ready") || isStreamOpen(host)) continue;
+        // Compare against the pristine patch before entry animations or nested widgets change the markup.
+        if (sourceRoot && !sourceTables) sourceTables = sourceRoot.querySelectorAll("[data-rm-table]");
+        (function(host, tblKey) {
+          var origSig = computeNodeSig((sourceTables && sourceTables[i]) || host);
           if (origSig) host.__rmOrigSig = origSig;
           host.setAttribute("data-rm-table-ready", "1");
           var table = host.tagName === "TABLE" ? host : host.querySelector("table");
@@ -2772,7 +2779,6 @@ const GENUI_TABLE_RUNTIME_JS = `
             headerTexts.push((ths[hi].textContent || "").replace(/\\s+/g, " ").trim());
           }
 
-          var tblKey = "__rm_tbl_" + (host.getAttribute("data-state-key") || (++tableSeq));
           var saved = stateApi.get(tblKey, null);
           var query = saved && typeof saved.q === "string" ? saved.q : "";
           var sortCol = (!isComplex && saved && typeof saved.sortCol === "number") ? saved.sortCol : -1;
@@ -2861,6 +2867,10 @@ const GENUI_TABLE_RUNTIME_JS = `
             scroll.classList.add("is-sticky-y");
           }
           if (host === table && table.parentNode) {
+            if (origSig) {
+              wrap.__rmOrigSig = origSig;
+              wrap.setAttribute("data-rm-morph-wrap", "TABLE");
+            }
             table.parentNode.insertBefore(wrap, table);
             scroll.appendChild(table);
           } else {
@@ -3122,7 +3132,7 @@ const GENUI_TABLE_RUNTIME_JS = `
           });
           apply();
           if (typeof requestAnimationFrame === "function") requestAnimationFrame(syncResponsiveMode);
-        })(hosts[i]);
+        })(host, "__rm_tbl_" + stateKey);
       }
     }
 
@@ -6157,6 +6167,9 @@ function buildGenuiBridgeScript(
   // ── Declarative Unified Diff Card ([data-rm-diff]) ──
   function renderDiffCardInto(el, patch, opts) {
     var path = opts.path || "";
+    function openDiff() {
+      if (global.ramulus) global.ramulus.openDiff(path, opts);
+    }
     var title = opts.title || path || lbl("diff", "Diff");
     var rawLines = String(patch || "").replace(/\\r\\n?/g, "\\n").split("\\n");
     var addCount = 0;
@@ -6201,7 +6214,7 @@ function buildGenuiBridgeScript(
     fileLbl.className = "rm-diff-file" + (path ? " is-link" : "");
     fileLbl.textContent = title;
     if (path) {
-      fileLbl.addEventListener("click", function() { if (global.ramulus) global.ramulus.openDiff(path); });
+      fileLbl.addEventListener("click", openDiff);
     }
     hl.appendChild(fileLbl);
     if (addCount > 0) {
@@ -6225,7 +6238,7 @@ function buildGenuiBridgeScript(
       odBtn.type = "button";
       odBtn.className = "rm-btn is-ghost is-sm";
       odBtn.innerHTML = renderIconSvg("compare", { size: 12 }) + "<span>" + escapeAttr(lbl("openDiff", "Open Diff")) + "</span>";
-      odBtn.addEventListener("click", function() { if (global.ramulus) global.ramulus.openDiff(path); });
+      odBtn.addEventListener("click", openDiff);
       acts.appendChild(odBtn);
     }
     head.appendChild(acts);
@@ -6295,14 +6308,16 @@ function buildGenuiBridgeScript(
         var title = String(el.getAttribute("data-title") || "").trim();
         var inlinePatch = (el.textContent || "").trim();
         if (inlinePatch) {
-          renderDiffCardInto(el, inlinePatch, { path: path, title: title });
+          renderDiffCardInto(el, inlinePatch, { path: path, area: area, title: title });
         } else if (path) {
           el.classList.add("rm-diff-card");
           el.innerHTML = '<div class="rm-media-status"></div>';
           showLoadingDots(el.firstElementChild, lbl("loadingDiff", "Loading diff…"));
           readDiffViaHost(path, { area: area }).then(function(res) {
             if (!el.isConnected) return;
-            renderDiffCardInto(el, res.patch || "", { path: res.path || path, title: title });
+            renderDiffCardInto(el, res.patch || "", {
+              path: res.path || path, sourcePath: path, workspaceId: res.workspaceId, area: res.area || area, title: title
+            });
           }).catch(function(err) {
             if (!el.isConnected) return;
             el.innerHTML = '<div class="rm-callout is-err">' + escapeAttr((err && err.message) || lbl("unableReadDiff", "Unable to read diff")) + "</div>";
@@ -6326,8 +6341,8 @@ function buildGenuiBridgeScript(
     isStreamOpen: isStreamOpen,
     computeNodeSig: computeNodeSig,
   });
-  function hydrateSmartTables(rootEl) {
-    tableRuntime.hydrateSmartTables(rootEl);
+  function hydrateSmartTables(rootEl, sourceRoot) {
+    tableRuntime.hydrateSmartTables(rootEl, sourceRoot);
     tableRuntime.hydratePlainTables(rootEl);
   }
 
@@ -6456,9 +6471,14 @@ function buildGenuiBridgeScript(
       if (typeof path !== "string" || !path.trim()) return;
       sendAction("openFile", { path: path.trim(), line: typeof line === "number" ? line : undefined, endLine: typeof endLine === "number" ? endLine : undefined });
     },
-    openDiff: function(path) {
+    openDiff: function(path, opts) {
       if (typeof path !== "string" || !path.trim()) return;
-      sendAction("openDiff", { path: path.trim() });
+      sendAction("openDiff", {
+        path: path.trim(),
+        area: opts && opts.area === "staged" ? "staged" : "unstaged",
+        workspaceId: opts && typeof opts.workspaceId === "string" ? opts.workspaceId : undefined,
+        sourcePath: opts && typeof opts.sourcePath === "string" ? opts.sourcePath : undefined
+      });
     },
     openUri: function(uri) {
       if (typeof uri !== "string" || !uri.trim()) return;
@@ -7020,7 +7040,7 @@ function buildGenuiBridgeScript(
     }
   }
 
-  function hydrateAllWidgets(scope) {
+  function hydrateAllWidgets(scope, sourceRoot) {
     hydrateIcons(scope);
     hydrateDeclarativeMermaid();
     hydrateShowcases(scope);
@@ -7028,7 +7048,7 @@ function buildGenuiBridgeScript(
     hydrateDisclosures(scope);
     hydrateCodeBlocks(scope);
     hydrateDiffBlocks(scope);
-    hydrateSmartTables(scope);
+    hydrateSmartTables(scope, sourceRoot);
     hydrateMediaPlayers(scope);
     if (cfg.streamMode || scope === document) reportVideoLayout();
     hydrateLocalImages(scope);
@@ -7097,7 +7117,7 @@ function buildGenuiBridgeScript(
     } finally {
       streamMorphing = false;
     }
-    hydrateAllWidgets(root);
+    hydrateAllWidgets(root, tpl.content);
     var h = measure();
     if (needsHeightUpdate(h)) {
       lastH = h;

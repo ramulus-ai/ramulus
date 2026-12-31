@@ -27,6 +27,7 @@ import { resolveShortcutEvent } from "../../state/shortcuts.ts";
 import { foldSubmenu, type MenuItem } from "../../ui/overlays.tsx";
 import { writeClipboardText } from "../actions.tsx";
 import { openWorkspaceFileLink, toWorkspaceCandidates } from "../model/file-navigation.ts";
+import { getFileSession } from "../model/file-sessions.ts";
 import {
   deliverSelectionToTarget,
   type FileSelectionPayload,
@@ -1740,8 +1741,22 @@ export default function DocumentPreview({
                 const target = event.target as Element;
                 const checkbox = target.closest<HTMLInputElement>('input[type="checkbox"][data-task-index]');
                 if (checkbox && onToggleTaskRef.current) {
-                  const idx = Number(checkbox.getAttribute("data-task-index"));
-                  if (Number.isInteger(idx)) onToggleTaskRef.current(idx);
+                  // Split mode debounces the preview. Never apply an index from an
+                  // older render to a draft that has already changed in the editor.
+                  const session = getFileSession(ws, path);
+                  const idx = Number(checkbox.dataset.taskIndex);
+                  if (
+                    !Number.isSafeInteger(idx) ||
+                    idx < 0 ||
+                    !session ||
+                    session.truncated ||
+                    session.locked ||
+                    session.draftText !== rawSource
+                  ) {
+                    event.preventDefault();
+                    return;
+                  }
+                  onToggleTaskRef.current(idx);
                   return;
                 }
                 const imgEl = target.closest<HTMLImageElement>('img[data-lightbox-ready="true"]');

@@ -1,7 +1,7 @@
 // Regression & integration tests for file link parsing, Markdown rendering, FileView jumps,
 // cross-worktree file navigation/images/tool-locations, and WorktreeDiffView.
 // @vitest-environment happy-dom
-import { createHostStore } from "@ramulus/client";
+import { createHostStore, HostRequestError } from "@ramulus/client";
 import { companionFsWorkspaceId, type FileContent, type Workspace, type WorktreeDiffResult } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -19,7 +19,13 @@ import { OverlayLayer, OverlayProvider } from "../ui/overlays.tsx";
 import { FileView } from "./FileView.tsx";
 import { workbenchDest } from "./index.tsx";
 import { openWorkspaceFileLink, resolveToolPathTarget, toWorkspaceCandidates } from "./model/file-navigation.ts";
-import { getFileSession, resetFileSessionsForTest, setFileDraft, takePreloadLine } from "./model/file-sessions.ts";
+import {
+  getFileSession,
+  resetFileSessionsForTest,
+  saveFileSession,
+  setFileDraft,
+  takePreloadLine,
+} from "./model/file-sessions.ts";
 import DocumentPreview from "./preview/DocumentPreview.tsx";
 import {
   isNonFileUriScheme,
@@ -34,6 +40,7 @@ import { WorktreeDiffView } from "./WorktreeDiffView.tsx";
 afterEach(() => {
   cleanup();
   resetFileSessionsForTest();
+  vi.unstubAllGlobals();
 });
 
 const SAMPLE_WORKSPACES: WorkspacePathCandidate[] = [
@@ -384,6 +391,136 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     return { client, store, ui, api, i18n, openTab, replaceKey, confirm, toast, menu };
   }
 
+  describe("HTML file toolbar", () => {
+    const path = "reports/Review.HTM";
+    let ctx: ReturnType<typeof makeTestShell>;
+    afterEach(() => {
+      ctx.store.stop();
+      ctx.client.dispose();
+    });
+
+    async function showHtml(
+      kind: "desktop" | "web",
+      local: boolean,
+      preview: "small" | "complete" | "relay" = "small",
+    ) {
+      const openHtmlFile = vi.fn(async () => true);
+      const blob = new Blob(["<p>complete report</p>"]);
+      const readFilePreview = vi.fn(async () => blob);
+      if (preview === "relay")
+        readFilePreview.mockRejectedValueOnce(new HostRequestError(413, "relay_large_media", "Relay"));
+      ctx = makeTestShell({
+        readFile: async () => ({
+          path,
+          text: preview === "small" ? "<p>disk" : "<p>complete",
+          size: preview === "small" ? 7 : blob.size,
+          truncated: preview !== "small",
+          ...(preview === "complete" ? { previewTail: " report</p>" } : {}),
+          version: "v1",
+        }),
+      });
+      Object.assign(ctx.api.platform, { kind, ...(kind === "desktop" ? { openHtmlFile } : {}) });
+      Object.assign(ctx.store, { isLocalResource: () => local });
+      Object.assign(ctx.client, { readFilePreview });
+      ctx.store.start();
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = local ? "hostfs_root" : ctx.store.getState().workspaces[0]!.id;
+      render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <FileView ws={ws} path={path} />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
+      const name = ctx.i18n.t(kind === "web" ? "links.newTab" : "browser.openExternal");
+      const button = await screen.findByRole("button", { name });
+      return { ws, button, openHtmlFile, readFilePreview };
+    }
+
+    it("opens a saved Host file in place, then opens the unsaved source without writing it to disk", async () => {
+      const { ws, button, openHtmlFile, readFilePreview } = await showHtml("desktop", true);
+      fireEvent.click(button);
+      expect(openHtmlFile).toHaveBeenCalledExactlyOnceWith({
+        kind: "local",
+        hostId: ctx.store.getState().host!.id,
+        workspaceId: ws,
+        path,
+      });
+      await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+      fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("file.source") }));
+      act(() => setFileDraft(ws, path, "<p>new draft</p>"));
+      fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("browser.openExternal") }));
+      await waitFor(() =>
+        expect(openHtmlFile).toHaveBeenLastCalledWith({
+          kind: "snapshot",
+          html: expect.stringContaining("<p>new draft</p>"),
+        }),
+      );
+      expect(getFileSession(ws, path)?.dirty).toBe(true);
+      expect(readFilePreview).not.toHaveBeenCalled();
+      expect(ctx.api.platform.openExternal).not.toHaveBeenCalled();
+    });
+
+    it("reuses a complete remote preview and can retry a failed browser launch without downloading it", async () => {
+      const { button, openHtmlFile, readFilePreview } = await showHtml("desktop", false, "complete");
+      openHtmlFile.mockResolvedValueOnce(false);
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(ctx.toast).toHaveBeenCalledWith(ctx.i18n.t("file.openBrowserFailed"), { kind: "err" }),
+      );
+      fireEvent.click(button);
+      expect(openHtmlFile).toHaveBeenCalledTimes(2);
+      expect(openHtmlFile).toHaveBeenLastCalledWith({
+        kind: "snapshot",
+        html: expect.stringMatching(/Content-Security-Policy.*<p>complete report<\/p>$/),
+      });
+      expect(readFilePreview).not.toHaveBeenCalled();
+    });
+
+    it("waits for Relay consent and opens the verified revision without another read", async () => {
+      const { button, openHtmlFile, readFilePreview } = await showHtml("desktop", false, "relay");
+      const consent = await screen.findByRole("button", { name: ctx.i18n.t("preview.relayLargeMediaLoad") });
+      expect(button.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(button);
+      expect(openHtmlFile).not.toHaveBeenCalled();
+      expect(readFilePreview).toHaveBeenCalledTimes(1);
+      fireEvent.click(consent);
+      await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+      fireEvent.click(button);
+      expect(openHtmlFile).toHaveBeenCalledExactlyOnceWith({
+        kind: "snapshot",
+        html: expect.stringContaining("<p>complete report</p>"),
+      });
+      expect(readFilePreview).toHaveBeenCalledTimes(2);
+    });
+
+    it("reports blocked popups and opens complete text in an isolated browser tab without another read", async () => {
+      const { button, readFilePreview } = await showHtml("web", true);
+      const tab = { document: document.implementation.createHTMLDocument(), opener: window, close: vi.fn() };
+      const open = vi
+        .spyOn(globalThis, "open")
+        .mockReturnValueOnce(null)
+        .mockReturnValue(tab as unknown as Window);
+      try {
+        fireEvent.click(button);
+        await waitFor(() => expect(ctx.toast).toHaveBeenCalledTimes(1));
+        fireEvent.click(button);
+        expect(open).toHaveBeenLastCalledWith("about:blank", "_blank");
+        expect(tab.opener).toBeNull();
+        await waitFor(() => expect(tab.document.querySelector("iframe")?.srcdoc).toContain("<p>disk"));
+        expect(tab.document.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
+        expect(tab.document.title).toBe("Review.HTM");
+        expect(readFilePreview).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+      }
+    });
+  });
+
   it("reveals the scoped Companion source from the file header, its menu and a Markdown link", async () => {
     const path = "exports/video.mp4";
     const owner = "local~companion-ramulus";
@@ -477,7 +614,7 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
       const ticket = vi.fn(async () => null);
       const raw = new Blob([new Uint8Array([0, 255, 1])]);
       const readFilePreview = vi.fn(async () => raw);
-      Object.assign(ctx.api.platform, { kind: "desktop", device: { saveFile } });
+      Object.assign(ctx.api.platform, { kind: "desktop", device: { saveFile }, openHtmlFile: vi.fn() });
       Object.assign(ctx.store, { isLocalResource: () => local, isLocalWorkspace: () => local });
       Object.assign(ctx.client, { createFileStreamTicket: ticket, readFilePreview });
       ctx.store.start();
@@ -496,6 +633,7 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
           </I18nProvider>,
         );
         const download = await screen.findByRole("button", { name: ctx.i18n.t("preview.download") });
+        expect(screen.queryByRole("button", { name: ctx.i18n.t("browser.openExternal") })).toBeNull();
         expect(ticket).not.toHaveBeenCalled();
         expect(readFilePreview).not.toHaveBeenCalled();
         fireEvent.click(download, { altKey: true });
@@ -568,6 +706,293 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
       });
       const pending = takePreloadLine(wsId, "packages/engine/src/index.ts");
       expect(pending?.line).toBe(181);
+    } finally {
+      ctx.store.stop();
+      ctx.client.dispose();
+    }
+  });
+
+  it.each([
+    ["notes.mdx", "# Start\n\n## Fin", "al", "Final"],
+    ["rows.csv", 'id,name\n1,"a', 'b"\n2,Final', "Final"],
+    ["rows.tsv", 'id\tname\n1\t"a', 'b"\n2\tFinal', "Final"],
+    ["data.json", '{"result":"Fi', 'nal"}', "Final"],
+  ])("renders %s from a complete revision and keeps its prefix read-only", async (path, text, previewTail, end) => {
+    const readFile = vi.fn(async () => ({ path, text, previewTail, truncated: true, size: 3_000_000, version: "v1" }));
+    const ctx = makeTestShell({ readFile });
+    const write = vi.spyOn(ctx.client, "writeFile");
+    const original = vi.spyOn(ctx.client, "readFilePreview");
+    ctx.store.start();
+    try {
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = ctx.store.getState().workspaces[0]!.id;
+      const { container } = render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <FileView ws={ws} path={path} />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
+      if (path.endsWith(".json")) {
+        await waitFor(() => expect(container.querySelector(".preview-source")).toBeTruthy());
+        expect(container.querySelector(".preview-json-pill")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("preview.tree") }));
+      }
+      await waitFor(() => expect(container.textContent).toContain(end));
+      expect(container.textContent).not.toContain(ctx.i18n.t("preview.csvWarning"));
+      expect(original).not.toHaveBeenCalled();
+      expect(readFile).toHaveBeenCalledOnce();
+      act(() => setFileDraft(ws, path, "must not replace original"));
+      expect(getFileSession(ws, path)).toMatchObject({ truncated: true, dirty: false, draftText: text });
+      expect((await saveFileSession(ctx.store, ws, path, { force: true })).ok).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      ctx.store.stop();
+      ctx.client.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    "defers a source-only JSON read until Tree opens and enforces the size cap (over limit %s)",
+    async (overLimit) => {
+      const path = "older.json";
+      const blob = new Blob(['{"result":"Finished"}']);
+      const file = {
+        path,
+        text: '{"result":"',
+        truncated: true,
+        size: overLimit ? 8 * 1024 * 1024 + 1 : blob.size,
+        version: "v1",
+      };
+      const ctx = makeTestShell({ readFile: async () => file });
+      const original = vi.spyOn(ctx.client, "readFilePreview").mockResolvedValue(blob);
+      ctx.store.start();
+      try {
+        await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+        const ws = ctx.store.getState().workspaces[0]!.id;
+        const { container } = render(
+          <I18nProvider i18n={ctx.i18n}>
+            <UiContext.Provider value={ctx.ui}>
+              <HostProvider store={ctx.store}>
+                <ShellContext.Provider value={ctx.api}>
+                  <FileView ws={ws} path={path} />
+                </ShellContext.Provider>
+              </HostProvider>
+            </UiContext.Provider>
+          </I18nProvider>,
+        );
+        await waitFor(() => expect(container.querySelector(".preview-source")).toBeTruthy());
+        expect(container.querySelector(".preview-json-pill")).toBeNull();
+        expect(original).not.toHaveBeenCalled();
+        const tree = () => fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("preview.tree") }));
+        tree();
+        if (overLimit) {
+          await screen.findByText(ctx.i18n.t("preview.fileLimit", { size: "8.0 MB" }));
+          expect(original).not.toHaveBeenCalled();
+        } else {
+          await waitFor(() => expect(container.textContent).toContain("Finished"));
+          fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("file.source") }));
+          tree();
+          await waitFor(() => expect(container.textContent).toContain("Finished"));
+          expect(original).toHaveBeenCalledOnce();
+        }
+        expect(getFileSession(ws, path)?.draftText).toBe(file.text);
+      } finally {
+        ctx.store.stop();
+        ctx.client.dispose();
+      }
+    },
+  );
+
+  it("runs complete HTML in an isolated preview and preserves the overflow menu's static setting on updates", async () => {
+    const path = "slides.html";
+    const file = {
+      path,
+      text: "<script>init(",
+      previewTail: ")</script><p>End</p>",
+      truncated: true,
+      size: 42,
+      version: "v1",
+    };
+    const readFile = vi.fn(async () => file);
+    const ctx = makeTestShell({ readFile });
+    const original = vi.spyOn(ctx.client, "readFilePreview");
+    ctx.store.start();
+    try {
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = ctx.store.getState().workspaces[0]!.id;
+      render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <FileView ws={ws} path={path} />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
+      const frame = () => screen.getByTitle<HTMLIFrameElement>(path);
+      await screen.findByTitle(path);
+      expect(frame().srcdoc).toContain("<script>init()</script><p>End</p>");
+      expect(frame().getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+      expect(frame().srcdoc).toContain("script-src 'unsafe-inline'");
+      expect(frame().srcdoc).toContain("connect-src 'none'");
+      expect(frame().srcdoc).toContain("form-action 'none'");
+      expect(frame().srcdoc).toContain("base-uri 'none'");
+      expect(original).not.toHaveBeenCalled();
+      expect(readFile).toHaveBeenCalledTimes(1);
+      expect(getFileSession(ws, path)).toMatchObject({ draftText: file.text, truncated: true });
+      const runMenuItem = (label: string) => {
+        expect(screen.queryByRole("button", { name: label })).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: ctx.i18n.t("file.actions") }));
+        const items = ctx.menu.mock.calls.at(-1)?.[1] as Array<{ label?: string; run?: () => void }>;
+        const item = items.find((item) => item.label === label);
+        expect(item?.run).toBeDefined();
+        act(() => item?.run?.());
+      };
+      const initial = frame();
+      const id = initial.srcdoc.match(/ramulusFileDownload: "([^"]+)"/)?.[1];
+      expect(id).toBeTruthy();
+      const send = (source: Window | null, token = id) =>
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source,
+            data: { ramulusFileDownload: token, name: "ticket.png", data: "data:image/png;base64,YWJj" },
+          }),
+        );
+      ctx.confirm.mockResolvedValue(false);
+      send(window);
+      send(null);
+      send(initial.contentWindow, "other-frame");
+      expect(ctx.confirm).not.toHaveBeenCalled();
+      send(initial.contentWindow);
+      send(initial.contentWindow);
+      expect(ctx.confirm).toHaveBeenCalledOnce();
+      expect(ctx.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ focusCancel: true, body: expect.stringContaining("ticket.png") }),
+      );
+      await act(async () => {});
+      runMenuItem(ctx.i18n.t("rich.html.disableScripts"));
+      expect(frame()).not.toBe(initial);
+      expect(frame().getAttribute("sandbox")).toBe("");
+      expect(frame().srcdoc).not.toContain("ramulusFileDownload");
+      send(frame().contentWindow);
+      expect(ctx.confirm).toHaveBeenCalledOnce();
+      expect(frame().srcdoc).not.toContain("script-src 'unsafe-inline'");
+      readFile.mockResolvedValue({ ...file, previewTail: "2)</script>", version: "v2" });
+      act(() => ctx.store.invalidateWorkspaceFiles?.(ws, [path]));
+      await waitFor(() => expect(frame().srcdoc).toContain("init(2)"));
+      expect(frame().getAttribute("sandbox")).toBe("");
+      runMenuItem(ctx.i18n.t("rich.html.enableScripts"));
+      expect(frame().getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+    } finally {
+      ctx.store.stop();
+      ctx.client.dispose();
+    }
+  });
+
+  it.each(["current", "legacy"])(
+    "refreshes stale metadata before retrying a changed original on a %s Host",
+    async (hostKind) => {
+      const path = "changed.html";
+      const original = new Blob(["<p>new</p>"]);
+      const file = { path, text: "<p>old", version: "v1", truncated: true, size: original.size };
+      const readFile = vi
+        .fn()
+        .mockResolvedValueOnce(file)
+        .mockResolvedValue({ ...file, text: "<p>new", version: "v2" });
+      const ctx = makeTestShell({ readFile });
+      const read = vi.spyOn(ctx.client, "readFilePreview").mockResolvedValue(original);
+      if (hostKind === "current") read.mockRejectedValueOnce(new HostRequestError(409, "file_changed", "Changed"));
+      ctx.store.start();
+      try {
+        await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+        const ws = ctx.store.getState().workspaces[0]!.id;
+        render(
+          <I18nProvider i18n={ctx.i18n}>
+            <UiContext.Provider value={ctx.ui}>
+              <HostProvider store={ctx.store}>
+                <ShellContext.Provider value={ctx.api}>
+                  <FileView ws={ws} path={path} />
+                </ShellContext.Provider>
+              </HostProvider>
+            </UiContext.Provider>
+          </I18nProvider>,
+        );
+        const retry = await screen.findByRole("button", { name: ctx.i18n.t("common.retry") });
+        expect(screen.getByText(ctx.i18n.t("err.conflict"))).toBeTruthy();
+        expect(screen.queryByTitle(path)).toBeNull();
+        fireEvent.click(retry);
+        expect((await screen.findByTitle<HTMLIFrameElement>(path)).srcdoc).toContain("<p>new</p>");
+        expect(readFile).toHaveBeenCalledTimes(2);
+        expect(read.mock.calls.map((call) => call[4]?.expectedVersion)).toEqual(["v1", "v2"]);
+      } finally {
+        ctx.store.stop();
+        ctx.client.dispose();
+      }
+    },
+  );
+
+  it("never renders an editor prefix, waits for Relay consent and retries an incomplete original", async () => {
+    const path = "report.htm";
+    const blob = new Blob(["<p>Whole report</p>"]);
+    const file = { path, text: "<p>Who", truncated: true, size: blob.size, version: "v1" };
+    const ctx = makeTestShell({ readFile: async () => file });
+    const original = vi
+      .spyOn(ctx.client, "readFilePreview")
+      .mockRejectedValueOnce(new HostRequestError(413, "relay_large_media", "Relay"))
+      .mockResolvedValueOnce(new Blob(["partial"]))
+      .mockResolvedValue(blob);
+    ctx.store.start();
+    try {
+      await waitFor(() => expect(ctx.store.getState().connection).toBe("live"));
+      const ws = ctx.store.getState().workspaces[0]!.id;
+      const open = () =>
+        render(
+          <I18nProvider i18n={ctx.i18n}>
+            <UiContext.Provider value={ctx.ui}>
+              <HostProvider store={ctx.store}>
+                <ShellContext.Provider value={ctx.api}>
+                  <FileView ws={ws} path={path} />
+                </ShellContext.Provider>
+              </HostProvider>
+            </UiContext.Provider>
+          </I18nProvider>,
+        );
+      const opened = open();
+      const consent = await screen.findByRole("button", { name: ctx.i18n.t("preview.relayLargeMediaLoad") });
+      expect(original).toHaveBeenCalledTimes(1);
+      expect(original.mock.calls[0]?.[4]).toEqual({
+        download: true,
+        allowLarge: false,
+        expectedSize: file.size,
+        expectedVersion: file.version,
+      });
+      expect(screen.queryByTitle(path)).toBeNull();
+      expect(screen.getByText(`${path} · ${blob.size} B`)).toBeTruthy();
+      fireEvent.click(consent);
+      const retry = await screen.findByRole("button", { name: ctx.i18n.t("common.retry") });
+      expect(original.mock.calls[1]?.[4]).toEqual({
+        download: true,
+        allowLarge: true,
+        expectedSize: file.size,
+        expectedVersion: file.version,
+      });
+      expect(screen.queryByTitle(path)).toBeNull();
+      fireEvent.click(retry);
+      const frame = await screen.findByTitle<HTMLIFrameElement>(path);
+      expect(frame.srcdoc).toContain("<p>Whole report</p>");
+      expect(frame.getAttribute("sandbox")).toBe("");
+      expect(screen.queryByRole("button", { name: ctx.i18n.t("rich.html.enableScripts") })).toBeNull();
+      opened.unmount();
+      open();
+      expect((await screen.findByTitle<HTMLIFrameElement>(path)).srcdoc).toContain("<p>Whole report</p>");
+      expect(original).toHaveBeenCalledTimes(3);
     } finally {
       ctx.store.stop();
       ctx.client.dispose();
@@ -809,7 +1234,9 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
         </I18nProvider>,
       );
 
-      await waitFor(() => expect(readFile).toHaveBeenCalledWith("hostfs_root", relPath, expect.anything()));
+      await waitFor(() =>
+        expect(readFile).toHaveBeenCalledWith("hostfs_root", relPath, expect.anything(), { textPreview: true }),
+      );
       expect(container.querySelector(".fv-wt-pill")).toBeNull();
       const pathEl = container.querySelector<HTMLElement>(".fv-path");
       expect(pathEl?.getAttribute("title")).toBe(absPath);
@@ -931,6 +1358,111 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
       hostFs: true,
       crossWorkspace: true,
     });
+  });
+
+  it("repairs legacy Windows URI-rooted tool paths mangled onto the process drive", () => {
+    const ws = {
+      id: "w-main",
+      path: "D:\\workspace\\games\\巷口便当铺\\巷口便当铺",
+      hostId: "h1",
+      repoKey: null,
+      branch: null,
+      name: "巷口便当铺",
+      archived: false,
+    };
+    const target = resolveToolPathTarget(
+      "C:/D:/workspace/games/巷口便当铺/巷口便当铺/tests/ui-baseline/04-settings.png",
+      true,
+      "w-main",
+      [ws],
+    );
+    expect(target).toMatchObject({
+      workspaceId: "w-main",
+      path: "tests/ui-baseline/04-settings.png",
+      crossWorkspace: false,
+    });
+    expect(resolveToolPathTarget("C:/C:/Users/me/shot.png", true, "w-main", [ws])).toMatchObject({
+      workspaceId: "hostfs_c",
+      path: "Users/me/shot.png",
+    });
+  });
+
+  it("repairs Windows records only in Windows workspaces and keeps the active Host", () => {
+    const active = { id: "peer~w", path: "D:\\repo", hostId: "one", repoKey: "r" };
+    const sibling = { ...active, id: "peer~other", path: "D:/other" };
+    const foreign = { id: "w-foreign", path: "E:/private", hostId: "two" };
+    const workspaces = [active, sibling, foreign];
+    for (const raw of [
+      "C:/D:/other/a.png",
+      "/d:/other/a.png",
+      "\\D:\\other\\a.png",
+      "file:///D:/other/a.png",
+      "file:///C:/D:/other/a.png",
+      "file:///D%3A/other/a.png",
+    ]) {
+      expect(resolveToolPathTarget(raw, true, active.id, workspaces)).toMatchObject({
+        workspaceId: sibling.id,
+        path: "a.png",
+        isSiblingWorktree: true,
+      });
+    }
+    expect(resolveToolPathTarget("C:/E:/private/p.png", true, active.id, workspaces)).toMatchObject({
+      workspaceId: "peer~hostfs_e",
+      path: "private/p.png",
+    });
+    expect(resolveToolPathTarget("C:/D:/repo/a.png", undefined, active.id, workspaces)).toMatchObject({
+      workspaceId: active.id,
+      path: "a.png",
+    });
+    expect(resolveToolPathTarget("C:/D:/repo/a.png", false, "linux", [{ id: "linux", path: "/repo" }])).toMatchObject({
+      workspaceId: "linux",
+      path: "C:/D:/repo/a.png",
+      hostFs: false,
+    });
+    expect(resolveToolPathTarget("C:/d:/img.png", true, active.id, [{ ...active, path: "D:\\" }])).toMatchObject({
+      workspaceId: active.id,
+      path: "img.png",
+    });
+  });
+
+  it("resolves only registered UNC shares on this Host and rejects malformed file URLs", () => {
+    const active = { id: "local", path: "D:/repo" };
+    const share = { id: "share", path: "\\\\Server\\share\\project" };
+    const workspaces = [active, share, { id: "peer~w", path: "C:/repo" }];
+    for (const raw of [
+      "//server/share/project/a #1.png",
+      "\\\\server\\share\\project\\a #1.png",
+      "file://server/share/project/a%20%231.png",
+    ]) {
+      expect(resolveToolPathTarget(raw, true, active.id, workspaces)).toMatchObject({
+        workspaceId: share.id,
+        path: "a #1.png",
+      });
+    }
+    for (const raw of [
+      "//other/share/img.png",
+      "file://other/share/img.png",
+      "file:///D:/repo/a%2Fb",
+      "file:///D:/repo/%zz",
+      "https://other/share/img.png",
+    ]) {
+      expect(resolveToolPathTarget(raw, true, active.id, workspaces)).toBeNull();
+      expect(resolveToolPathTarget(raw, false, active.id, workspaces)).toBeNull();
+    }
+    expect(resolveToolPathTarget("file://localhost/D:/repo/a%2520.png", true, active.id, workspaces)).toMatchObject({
+      workspaceId: active.id,
+      path: "a%20.png",
+    });
+    expect(resolveToolPathTarget("D:/repo/a.png", false, active.id, workspaces)).toMatchObject({
+      workspaceId: active.id,
+      path: "a.png",
+    });
+    expect(resolveToolPathTarget("D:/C:/repo/a.png", true, active.id, workspaces)).toMatchObject({
+      workspaceId: "hostfs_c",
+      path: "repo/a.png",
+    });
+    expect(resolveWorkspaceHref("file://other/path.png", "/repo")).toEqual({ kind: "none" });
+    expect(resolveWorkspaceHref("//server/share/img.png", "D:/repo")).toEqual({ kind: "none" });
   });
 
   it("linkifies inline outside-workspace file code refs while leaving bare shell binaries plain", () => {
@@ -1145,87 +1677,118 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     }
   });
 
-  it("keeps sibling-worktree external tool locations clickable in ThreadView with branch badge", async () => {
-    const openFile = vi.fn();
-    const openDiff = vi.fn();
-    const ctx = makeTestShell();
-    const actions: ThreadActions = {
-      agent: {
-        id: "a1",
-        workspaceId: "w-main",
-        workspacePath: "/Users/dev/dev/ramulus",
-        executor: "codex",
-        title: "Main Agent",
-      },
-      workspaces: SAMPLE_WORKSPACES,
-      openFile,
-      openDiff,
-      answerPermission: vi.fn(),
-      focusQuestion: vi.fn(),
-      stop: vi.fn(),
-      canStop: false,
-      inspectTurn: vi.fn(),
-      checkTurn: vi.fn(),
-      restoreInput: vi.fn(),
-      copy: vi.fn(),
-      onLink: vi.fn(),
-    };
+  it.each([
+    {
+      main: "/Users/dev/dev/ramulus",
+      sibling: "/Users/dev/dev/ramulus-feat",
+      raw: "/Users/dev/dev/ramulus-feat/src/shared.ts",
+      expected: "src/shared.ts",
+    },
+    { main: "D:/main", sibling: "D:/feat", raw: "C:/D:/feat/images/图 #1%20.png", expected: "images/图 #1%20.png" },
+    {
+      main: "D:/main",
+      sibling: "D:/feat",
+      raw: "file:///D:/feat/images/shot%20one.png",
+      expected: "images/shot one.png",
+    },
+  ])(
+    "keeps the preview and clickable sibling-worktree location together for $raw",
+    async ({ main, sibling, raw, expected }) => {
+      const openFile = vi.fn();
+      const openDiff = vi.fn();
+      const ctx = makeTestShell();
+      // happy-dom does not deliver layout-driven intersection callbacks. Exercise the eager fallback.
+      vi.stubGlobal("IntersectionObserver", undefined);
+      const readPreview = vi
+        .spyOn(ctx.client, "readFilePreview")
+        .mockResolvedValue(new Blob(["fixture"], { type: "image/png" }));
+      const actions: ThreadActions = {
+        agent: {
+          id: "a1",
+          workspaceId: "w-main",
+          workspacePath: main,
+          executor: "codex",
+          title: "Main Agent",
+        },
+        workspaces: SAMPLE_WORKSPACES.map((ws) =>
+          ws.id === "w-main" ? { ...ws, path: main } : ws.id === "w-feat" ? { ...ws, path: sibling } : ws,
+        ),
+        openFile,
+        openDiff,
+        answerPermission: vi.fn(),
+        focusQuestion: vi.fn(),
+        stop: vi.fn(),
+        canStop: false,
+        inspectTurn: vi.fn(),
+        checkTurn: vi.fn(),
+        restoreInput: vi.fn(),
+        copy: vi.fn(),
+        onLink: vi.fn(),
+      };
 
-    render(
-      <I18nProvider i18n={ctx.i18n}>
-        <UiContext.Provider value={ctx.ui}>
-          <ShellContext.Provider value={ctx.api}>
-            <ThreadView
-              entries={[
-                {
-                  k: "tool",
-                  id: "tc1",
-                  live: false,
-                  item: {
-                    id: "tc1",
-                    kind: "tool_call",
-                    agentId: "a1",
-                    turnId: "turn1",
-                    order: 0,
-                    callId: "call1",
-                    toolKind: "read",
-                    title: "Read sibling file",
-                    status: "completed",
-                    input: null,
-                    output: "ok",
-                    outputTruncated: false,
-                    outputTotalBytes: 2,
-                    exitCode: 0,
-                    locations: [{ path: "/Users/dev/dev/ramulus-feat/src/shared.ts", line: 34, external: true }],
-                    diffs: [],
-                    createdAt: 1000,
-                    completedAt: 1500,
-                  },
-                },
-              ]}
-              actions={actions}
-              freshIds={new Set()}
-              meta={{
-                unresolvedTurnId: null,
-                checkingTurn: null,
-                restorableTurnId: null,
-                requestErrors: {},
-                pendingRequests: new Set(),
-              }}
-            />
-          </ShellContext.Provider>
-        </UiContext.Provider>
-      </I18nProvider>,
-    );
+      render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <ThreadView
+                  entries={[
+                    {
+                      k: "tool",
+                      id: "tc1",
+                      live: false,
+                      item: {
+                        id: "tc1",
+                        kind: "tool_call",
+                        agentId: "a1",
+                        turnId: "turn1",
+                        order: 0,
+                        callId: "call1",
+                        toolKind: "read",
+                        title: "Read sibling file",
+                        status: "completed",
+                        input: null,
+                        output: "ok",
+                        outputTruncated: false,
+                        outputTotalBytes: 2,
+                        exitCode: 0,
+                        locations: [{ path: raw, line: 34, external: true }],
+                        diffs: [],
+                        createdAt: 1000,
+                        completedAt: 1500,
+                      },
+                    },
+                  ]}
+                  actions={actions}
+                  freshIds={new Set()}
+                  meta={{
+                    unresolvedTurnId: null,
+                    checkingTurn: null,
+                    restorableTurnId: null,
+                    requestErrors: {},
+                    pendingRequests: new Set(),
+                  }}
+                />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
 
-    // Expand the tool row to inspect locations
-    fireEvent.click(screen.getByRole("button", { name: /Read sibling file/ }));
-    const locBtn = await screen.findByRole("button", { name: /feat\/cross-tree.*src\/shared\.ts:34/ });
-    expect((locBtn as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(locBtn);
-    expect(openFile).toHaveBeenCalledWith("src/shared.ts", 34, { workspaceId: "w-feat" });
-    ctx.client.dispose();
-  });
+      if (expected.endsWith(".png")) {
+        await waitFor(() => expect(readPreview.mock.calls[0]?.slice(0, 2)).toEqual(["w-feat", expected]));
+      }
+      // Expand the tool row to inspect locations
+      fireEvent.click(screen.getByRole("button", { name: /Read sibling file/ }));
+      const locBtn = await screen.findByRole("button", {
+        name: (name) => name.includes("feat/cross-tree") && name.includes(`${expected}:34`),
+      });
+      expect((locBtn as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(locBtn);
+      expect(openFile).toHaveBeenCalledWith(expected, 34, { workspaceId: "w-feat" });
+      ctx.client.dispose();
+    },
+  );
 
   it("converts Host workspaces to lightweight candidates cleanly", () => {
     const out = toWorkspaceCandidates([

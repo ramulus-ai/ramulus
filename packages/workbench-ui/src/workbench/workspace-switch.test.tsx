@@ -9,7 +9,7 @@ import { createShellApi } from "../shell/api.ts";
 import { selectWorktrees } from "../shell/navigation.test-support.ts";
 import type { DestDef } from "../shell/types.ts";
 import { createGroup, panes } from "../state/layout.ts";
-import { createUiStore } from "../state/ui-store.ts";
+import { composerOf, createUiStore } from "../state/ui-store.ts";
 import type { Overlays } from "../ui/overlays.tsx";
 import { Workbench } from "../Workbench.tsx";
 import { createWorkbenchActions, switchWorkspace } from "./actions.tsx";
@@ -73,6 +73,56 @@ afterEach(() => {
 });
 
 describe("workspace switching reliability and performance", () => {
+  it("keeps both the current and stashed draft separate from a blank handoff recovery tab", async () => {
+    const { api, ui, host, client } = makeMultiWorkspaceApi();
+    try {
+      host.start();
+      await waitFor(() => expect(host.getState().connection).toBe("live"));
+      const workspaceId = "w-main";
+      api.actions.newAgent(workspaceId);
+      const original = api.activeKey()!;
+      const materials = [
+        { id: "attached", kind: "snippet" as const, content: "review later", name: "Note", lineCount: 1 },
+      ];
+      const accountChoice = {
+        hostKey: "local",
+        scope: "prior",
+        executor: "codex",
+        target: { kind: "isolated_profile" as const, profileId: "prior-login" },
+      };
+      const stash = { text: "closed draft", accountChoice, materials, savedAt: Date.now() };
+      ui.getState().set((s) => ({
+        comp: { ...s.comp, [original]: { ...composerOf(s, original), accountChoice, reviewedDefault: "previous" } },
+        drafts: { [original]: "still editing" },
+        draftMaterials: { [original]: materials },
+        draftTokens: { [original]: [{ kind: "file", ref: "notes", label: "Notes" }] },
+        newDraftStash: { [workspaceId]: stash },
+      }));
+      const command = vi.spyOn(host, "command");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const previous = api.activeKey();
+        api.actions.newAgent(workspaceId, { blank: true });
+        const blank = api.activeKey()!;
+        const state = ui.getState();
+        expect(blank).not.toBe(previous);
+        expect(blank).not.toBe(original);
+        expect(state.drafts[blank]).toBeUndefined();
+        expect(state.draftTokens[blank]).toBeUndefined();
+        expect(state.draftMaterials[blank]).toBeUndefined();
+        expect(state.submissions[blank]).toBeUndefined();
+        expect(state.comp[blank]).toMatchObject({ workspaceId, accountChoice: null, reviewedDefault: null });
+        expect(state.newDraftStash[workspaceId]).toBe(stash);
+        expect(state.drafts[original]).toBe("still editing");
+        expect(state.comp[original]?.accountChoice).toEqual(accountChoice);
+        expect(state.draftMaterials[original]).toEqual(materials);
+      }
+      expect(command).not.toHaveBeenCalled();
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("switches repeatedly into a workspace whose saved group holds an empty New Agent draft (and across destinations)", async () => {
     setViewport(1440, 900);
     const { api, ui, host, client } = makeMultiWorkspaceApi();
@@ -235,8 +285,9 @@ describe("workspace switching reliability and performance", () => {
         "workbench@w-main",
       );
       expect(store.getState().agents.find((a) => a.id === "a-review")?.workspaceId).toBe("w-main");
-      fireEvent.click(document.querySelector('#destination-sidebar [data-node="a:a-review"] .row-chev')!);
-      expect(title()).toBe("渲染器实验");
+      expect(
+        document.querySelector('#destination-sidebar [data-node="a:a-review"]')?.getAttribute("aria-expanded"),
+      ).toBe("true");
       select("a-sub2");
       expect(title()).toBe("渲染器实验");
       fireEvent.click(right.querySelector<HTMLButtonElement>(".rctx-wt-btn")!);
