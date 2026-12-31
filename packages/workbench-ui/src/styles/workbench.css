@@ -1701,11 +1701,8 @@
 .xterm-host .xterm .xterm-scrollable-element > .scrollbar > .slider {
   border-radius: var(--radius-pill);
 }
-/* xterm 6 sets a background inline on the whole-row scroll layer. Let
-   the pane show through the grid, gutter and final fraction of a row. */
-.xterm-host .xterm-scrollable-element {
-  background-color: transparent !important;
-}
+/* The theme clears the scroll layer. xterm.css also paints the viewport
+   black, including the fraction of a row below the grid. */
 .xterm-host .xterm .xterm-viewport {
   background-color: transparent;
   scrollbar-width: thin;

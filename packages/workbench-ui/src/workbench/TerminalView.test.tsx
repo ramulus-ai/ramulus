@@ -4,6 +4,7 @@ import type { TerminalInfo } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, renderHook, waitFor, within } from "@testing-library/react";
 import { FitAddon } from "@xterm/addon-fit";
+import type { ITerminalOptions } from "@xterm/xterm";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { HostProvider } from "../host.tsx";
@@ -27,7 +28,10 @@ const { screens, TestTerminal, subscribe } = vi.hoisted(() => {
     cols = 80;
     rows = 24;
     unicode = {};
-    options = { disableStdin: true };
+    options: ITerminalOptions;
+    constructor(options: ITerminalOptions) {
+      this.options = options;
+    }
     buffer = { active: { baseY: 0, viewportY: 0, cursorY: 0 } };
     output = "";
     selection = "";
@@ -322,6 +326,8 @@ it("keeps viewport changes out of theme reads and retains the WebGL grid on glas
   const c = client(initial.id);
   const r = render(c.view(), { wrapper: c.Wrapper });
   const screen = screenFor(r.container);
+  expect(screen.options.allowTransparency).toBe(true);
+  expect(screen.options.theme?.background).toMatch(/^#[\da-f]{6}00$/i);
   const root = document.documentElement;
   const styles = vi.spyOn(globalThis, "getComputedStyle");
   onTestFinished(() => {

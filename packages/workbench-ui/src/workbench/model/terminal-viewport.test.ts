@@ -162,5 +162,5 @@ it("tints the active terminal pane once, with an opaque reference for xterm", ()
   expect(css).not.toMatch(/\.term-shell\s*\{[^}]*background:/);
   expect(css).not.toContain(".xterm-host::before");
   expect(css).not.toContain(".term-split-bar");
-  expect(css).toMatch(/\.xterm-host \.xterm-scrollable-element\s*\{[^}]*background-color:\s*transparent/);
+  expect(css).toMatch(/\.xterm-host \.xterm \.xterm-viewport\s*\{[^}]*background-color:\s*transparent/);
 });
