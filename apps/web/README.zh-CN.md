@@ -26,6 +26,8 @@ Nightly Host 随包提供的同源 Web 和 `nightly.ramulus.app` 单独构建的
 - **同源 Host 模式**：由 Host 直接托管（`/` 或 `/pair#<code>`）时，通过同源 HTTP/SSE 连接该 Host。
 - **零安装远程 Relay 模式**：由 `@ramulus/relay` 托管（`<meta name="ramulus-web-mode" content="remote">`）、使用 `VITE_RAMULUS_WEB_MODE=remote` 构建或经通用邀请链接（`/invite#<payload>`）打开时，在浏览器内挂载 `createHostDirectoryStore` + `defaultRouteFetch`（`@ramulus/relay-transport`），无需安装 Tailscale 或原生手机 App 即可经由局域网、Tailscale 或 Relay 端到端加密通信。尚未配对时，网页版和已安装的 PWA 会在首屏展示伙伴和可选的 GitHub、Google、邮箱登录方式。不登录也能配对电脑或体验示例项目。页面还提供桌面端下载，在电脑上显示 npm 启动命令，在支持安装的浏览器中显示 PWA 安装入口。演示按需加载样例数据，仅保存在内存。
 
+更改云账号或配对设备前，请升级所有已打开的标签页。浏览器自行续期，并串行写入共享设备登记表。迟到的目录树保存只能更新同一主机当前授权对应的缓存。刷新或回退时请保留站点数据。若响应丢失，请在原浏览器配置中选择「一键连接」核对已保存的设备。仅在能确认请求尚未发出或签发前已被拒绝时，才可选择「结束配对」，随后可再次选择「一键连接」。授权过期或撤销时请申请新邀请。
+
 在 ramulus.app 中打开“设置 → 我的 Host”，选择已配对的电脑，进入“维护 Host”。目标 Host 检查自己的发布渠道。刷新网页应用和切换 Host 版本相互独立。旧版本需要先在目标电脑升级一次。[开启权限和恢复操作](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)
 
 需要热更新开发时，请运行 `pnpm dev:web` 并另行启动 `pnpm host` 或 `pnpm dev:host`（自动化验收可直接运行 `pnpm accept:env up` 一键拉起隔离测试端口全栈）。若 Host 使用了自定义端口或主目录，请在 Web 开发服务器侧设置匹配的 `RAMULUS_HOST_URL` 与 `RAMULUS_HOME`。Vite 开发代理会自动使用本机 Host 令牌为本机同源 HTTP、SSE 与 WebSocket 请求鉴权，并在开发态支持通过 `RAMULUS_ACCEPT_FAULT_FILE` 动态注入弱网/断网/断流故障（`pnpm accept:env fault`）。更换 Host 实例导致 SSE 响应中断时，代理会关闭浏览器端的事件流，让客户端立即开始重连。仅在 Vite 开发态与 `fixtures.html` 中（`import.meta.env.DEV`），支持通过 `?skipOnboarding=1&appearance=light|dark|system&locale=zh-CN|en|system&palette=...` 在首帧前预置外观、语言与引导状态；生产构建会完全忽略这些参数。

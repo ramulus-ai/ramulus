@@ -688,8 +688,9 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
     });
     const send = vi.fn(async (_type: unknown, _input: unknown, id?: string) => unknown(id!));
     client.command = send;
-    const lookup = vi.fn(async (id: string) => unknown(id));
-    client.getReceipt = lookup;
+    const lookup = vi.fn(async ({ commandId }: { commandId: string }) => unknown(commandId));
+    client.getReceipt = vi.fn(async () => null);
+    client.recoverSubmission = lookup;
     let view!: ReturnType<typeof useDraftSubmission>;
     let store!: ReturnType<typeof createHostStore>;
     const accepted = vi.fn(() => undefined);
@@ -720,10 +721,10 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
     });
     await waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
     expect(view.pending).toMatchObject({ sending: false, outcomeUnknown: true });
-    expect(view.unrecorded).toBe(false);
-    act(() => view.discard());
     expect(view.pending?.command.commandId).toBe(send.mock.calls[0]?.[2]);
-    client.getReceipt = async (commandId) => ({
+    expect(lookup.mock.calls[0]?.[0]).toEqual(view.pending?.command);
+    expect(client.getReceipt).not.toHaveBeenCalled();
+    client.recoverSubmission = async ({ commandId }) => ({
       commandId,
       status: "accepted",
       result: {},
@@ -743,8 +744,9 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       throw new CommandOutcomeUnknownError(id!, new Error("connection closed"));
     });
     client.command = send;
-    const receipt = vi.fn(async (_id: string) => null);
-    client.getReceipt = receipt;
+    const receipt = vi.fn<NonNullable<typeof client.recoverSubmission>>().mockResolvedValue(null);
+    client.getReceipt = vi.fn(async () => null);
+    client.recoverSubmission = receipt;
     const target = "agent:a-1";
     let ui!: ReturnType<typeof createUiStore>;
     let store!: ReturnType<typeof createHostStore>;
@@ -776,13 +778,22 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
         mode: "queue",
       }));
     });
-    await waitFor(() => expect(view.unrecorded).toBe(true));
-    expect(receipt).toHaveBeenCalledTimes(1);
-    expect(receipt.mock.calls[0]?.[0]).toBe(send.mock.calls[0]?.[2]);
+    await waitFor(() => expect(receipt).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(view.pending).toMatchObject({ sending: false, outcomeUnknown: true }));
+    expect(view).not.toHaveProperty("discard");
+    expect(receipt.mock.calls[0]?.[0]).toEqual({
+      ...(send.mock.calls[0]?.[1] as object),
+      type: "agent.send",
+      commandId: send.mock.calls[0]?.[2],
+    });
+    expect(client.getReceipt).not.toHaveBeenCalled();
     act(() => {
       ui.getState().set(() => ({ drafts: { [target]: "Next" } }));
     });
-    act(() => view.discard());
+    expect(view.pending?.command.commandId).toBe(send.mock.calls[0]?.[2]);
+    await act(async () => view.submit());
+    expect(receipt).toHaveBeenCalledTimes(2);
+    expect(view.pending?.command.commandId).toBe(send.mock.calls[0]?.[2]);
     expect(ui.getState().drafts[target]).toBe("Next");
     expect(send).toHaveBeenCalledTimes(1);
     client.dispose();
@@ -799,7 +810,8 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       client.command = vi.fn(async (_type, _input, id) => {
         throw new CommandOutcomeUnknownError(id!, new Error("lost acknowledgement"));
       });
-      client.getReceipt = vi.fn(async (commandId) => {
+      client.getReceipt = vi.fn(async () => null);
+      client.recoverSubmission = vi.fn(async ({ commandId }) => {
         await query;
         return { commandId, status: "accepted" as const, error: null, result: {}, at: Date.now() };
       });
@@ -824,8 +836,8 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
         </Harness>,
       );
       await waitFor(() => expect(store.getState().connection).toBe("live"));
-      const scope = { hostId: "h", dataEpoch: "first", grantId: "granted" };
-      store.scopeForResource = () => scope;
+      const scope = store.scopeForResource?.("a-1");
+      expect(scope).toBeTruthy();
       await act(async () => {
         await view.submit((commandId) => ({
           type: "agent.send",
@@ -836,13 +848,14 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
           mode: "queue",
         }));
       });
-      await waitFor(() => expect(client.getReceipt).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(client.recoverSubmission).toHaveBeenCalledTimes(1));
       expect(view.pending).toMatchObject({ checkingReceipt: true, sending: false });
       expect(screen.getByTestId("optimistic-prompt").textContent).toBe("Sent");
       await act(async () => view.submit());
-      expect(client.getReceipt).toHaveBeenCalledTimes(1);
+      expect(client.recoverSubmission).toHaveBeenCalledTimes(1);
       await act(async () => {
-        scope[field] = "changed";
+        // Change the visible authority after the Store starts its original lookup.
+        store.scopeForResource = () => ({ ...scope!, [field]: "changed" });
         ui.getState().set(() => ({ drafts: { [target]: "New text" } }));
         release();
         await query;
@@ -854,7 +867,8 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       expect(ui.getState().submissions[target]?.sending).toBe(false);
       await act(async () => view.submit());
       expect(client.command).toHaveBeenCalledTimes(1);
-      expect(client.getReceipt).toHaveBeenCalledTimes(1);
+      expect(client.recoverSubmission).toHaveBeenCalledTimes(1);
+      expect(client.getReceipt).not.toHaveBeenCalled();
       client.dispose();
     },
   );

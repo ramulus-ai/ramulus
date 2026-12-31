@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { createHostStore, type HostClient, HostRequestError } from "@ramulus/client";
+import { UsageQuotaWindow } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import { webPlatform } from "../platform.ts";
 import { createShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { accountQuotaResource } from "./accounts/account-quotas.ts";
 import { UsagePage } from "./UsagePage.tsx";
 
 afterEach(() => {
@@ -72,6 +74,85 @@ function renderUsagePage(client: HostClient, onNavigate = vi.fn(), platform = we
 }
 
 describe("UsagePage", () => {
+  it.each(["cold", "manual"])("rejects the account portion of a late %s summary after a login change", async (mode) => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = await fixture.getUsageSummary!("30d");
+    const card = base.quotas.find((row) => row.source !== "native_log")!;
+    const original = { ...card, id: "old-login" };
+    const current = { ...card, id: "current-login" };
+    const getUsageQuotas = vi.fn().mockResolvedValueOnce([original]).mockResolvedValue([current]);
+    let finish!: (value: typeof base) => void;
+    const pending = new Promise<typeof base>((resolve) => {
+      finish = resolve;
+    });
+    const getUsageSummary = vi.fn();
+    if (mode === "manual") getUsageSummary.mockResolvedValueOnce({ ...base, quotas: [] });
+    getUsageSummary.mockReturnValueOnce(pending);
+    const view = renderUsagePage({ ...fixture, getUsageSummary, getUsageQuotas });
+    const cache = view.api.host.resources;
+    const key = accountQuotaResource(undefined, view.api.host).key;
+    try {
+      await waitFor(() => expect(cache.peek(key)?.data).toEqual([original]));
+      if (mode === "manual") {
+        fireEvent.click(await screen.findByRole("button", { name: "刷新" }));
+        await waitFor(() => expect(getUsageSummary).toHaveBeenCalledTimes(2));
+      }
+      act(() => cache.invalidate("accountQuotas:", { hard: true }));
+      await waitFor(() => expect(cache.peek(key)?.data).toEqual([current]));
+      await act(async () => finish({ ...base, quotas: [original] }));
+      expect(cache.peek(key)?.data).toEqual([current]);
+      expect(getUsageQuotas).toHaveBeenCalledTimes(2);
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("requests only the chosen gateway card on a deliberate click and reconciles with passive GETs", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const example = (await fixture.getUsageQuotas!()).find((row) => row.source === "gateway_live" && row.gateway)!;
+    const gateway = { ...example.gateway!, recheckId: "approval" };
+    const card = { ...example, gateway, id: "one", configRevision: "v1", status: "active" as const };
+    const other = { ...card, id: "two", gateway: example.gateway };
+    const getUsageQuotas = vi.fn(async () => [card, other]);
+    const getUsageSummary = vi.fn(async () => ({
+      ...(await fixture.getUsageSummary!("30d")),
+      quotas: [],
+      nativeScanFailed: true,
+    }));
+    let release!: () => void;
+    const recheckUsageQuota = vi.fn(
+      () =>
+        new Promise<{ status: "throttled" }>((resolve) => {
+          release = () => resolve({ status: "throttled" });
+        }),
+    );
+    const view = renderUsagePage({ ...fixture, getUsageSummary, getUsageQuotas, recheckUsageQuota });
+    try {
+      view.api.host.start();
+      expect(await screen.findByText(/无法读取本机日志/)).toBeTruthy();
+      const button = await screen.findByRole("button", { name: "请求上游复查" });
+      expect(screen.getAllByRole("button", { name: "重读快照" })).toHaveLength(2);
+      const reads = getUsageQuotas.mock.calls.length;
+      expect(recheckUsageQuota).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(recheckUsageQuota).toHaveBeenCalledTimes(1);
+      expect(recheckUsageQuota).toHaveBeenCalledWith(
+        { gatewayKey: gateway.key, quotaId: "one", configRevision: "v1", recheckId: "approval" },
+        expect.anything(),
+      );
+      expect(button.getAttribute("aria-busy")).toBe("true");
+      await act(async () => release());
+      await waitFor(() => expect(getUsageQuotas).toHaveBeenCalledTimes(reads + 1));
+      expect(view.toast).toHaveBeenCalledWith(expect.stringMatching(/复查过于频繁/), { kind: "err" });
+      expect(recheckUsageQuota).toHaveBeenCalledTimes(1);
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("shows exact counts before quotas settle and reuses a fresh range without another read", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     if (!fixture.getUsageSummary) throw new Error("Missing fixture summary");
@@ -318,6 +399,52 @@ describe("UsagePage", () => {
     }
   });
 
+  it.each(["profile", "gateway"])(
+    "shows a long %s alias once without dropping the signed-in identity",
+    async (kind) => {
+      const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+      const report = await fixture.getUsageSummary!("30d");
+      const gateway = kind === "gateway";
+      const alias = `North · ${"enterprise".repeat(7)}`;
+      const original = report.quotas.find((row) => row.executor === "codex" && row.windows.length)!;
+      const quota = {
+        ...original,
+        source: gateway ? ("gateway_live" as const) : ("isolated_profile" as const),
+        profileName: gateway ? null : alias,
+        gatewayLabel: gateway ? alias : null,
+        accountLabel: alias,
+        email: "team@example.test",
+        orgOrWorkspace: "North Office",
+        plan: "Team",
+      };
+      const view = renderUsagePage({ ...fixture, getUsageSummary: async () => ({ ...report, quotas: [quota] }) });
+      try {
+        const card = (await screen.findByText(/team@example\.test/)).closest("article")!;
+        // The snapshot action has its own screen-reader description. Count the visible headings and source.
+        const labels = [...card.querySelectorAll(".usage-quota-head, .usage-quota-foot")];
+        expect(
+          labels
+            .map((label) => label.textContent)
+            .join(" ")
+            .split(alias),
+        ).toHaveLength(2);
+        if (gateway) {
+          const action = screen.getByRole("button", { name: "重读快照" });
+          const description = document.getElementById(action.getAttribute("aria-describedby")!);
+          expect(description?.textContent).toBe(alias);
+        }
+        expect(card.textContent).toContain("North Office");
+        expect(card.querySelector(".usage-quota-title-row")?.textContent).toContain("Team");
+        expect(card.querySelector(gateway ? ".usage-quota-foot" : ".usage-quota-identity")?.textContent).toContain(
+          alias,
+        );
+      } finally {
+        view.dispose();
+        fixture.dispose();
+      }
+    },
+  );
+
   it("routes invalid keys to the credential manager and keeps unverified keys out of active usage", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const report = await fixture.getUsageSummary!("30d");
@@ -367,7 +494,8 @@ describe("UsagePage", () => {
       fireEvent.click(await screen.findByRole("tab", { name: /需重新登录/ }));
       expect(await screen.findByText(/在 Magpie 里重新授权/)).toBeTruthy();
       expect(screen.queryByRole("button", { name: "前往 Magpie" })).toBeNull();
-      expect(screen.getByRole("button", { name: "重新检查" })).toBeTruthy();
+      expect(screen.getAllByRole("button", { name: "重读快照" }).length).toBeGreaterThan(0);
+      expect(screen.queryByRole("button", { name: "请求上游复查" })).toBeNull();
       expect(magpieApp.mock.calls).toEqual(remote ? [] : [["check"]]);
     } finally {
       view.dispose();
@@ -388,9 +516,45 @@ describe("UsagePage", () => {
       await waitFor(() => expect(screen.queryByRole("button", { name: "前往 Magpie" })).toBeNull());
       expect(magpieApp.mock.calls).toEqual([["check"], ["open"]]);
       expect(view.toast).toHaveBeenCalledWith(expect.stringMatching(/无法打开 Magpie/), { kind: "err" });
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "重新检查" }));
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "重读快照" }));
       expect(screen.getByText(/在 Magpie 里重新授权/)).toBeTruthy();
-      expect(screen.getByRole("button", { name: "重新检查" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重读快照" })).toBeTruthy();
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("keeps typed readings without a textOnly hint out of percentage meters and their filter", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = await fixture.getUsageSummary!("30d");
+    const original = base.quotas.find((item) => item.executor === "codex" && item.windows.length)!;
+    const windows = [
+      { id: "calls", amount: 0, limit: 45, unit: "calls" },
+      { id: "wallet", balance: 12.5, unit: "USD" },
+      { id: "pass", unlimited: true },
+      { id: "cap", limit: 0 },
+      { id: "pending", notReadSince: 1 },
+    ].map((reading) => UsageQuotaWindow.parse({ label: reading.id, usedPercent: 0, ...reading }));
+    const numeric = UsageQuotaWindow.parse({ id: "ordinary", label: "Daily", usedPercent: 61 });
+    const quotas = [
+      { ...original, windows },
+      { ...original, id: "first", profileName: "Cedar", windows: [numeric] },
+      { ...original, id: "second", profileName: "Maple", windows: [{ ...numeric, usedPercent: 100 }] },
+    ];
+    const view = renderUsagePage({ ...fixture, getUsageSummary: async () => ({ ...base, quotas }) });
+    try {
+      expect(await screen.findByText("剩余 39%")).toBeTruthy();
+      expect(screen.getAllByRole("meter")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("tab", { name: /其他账号 \(1\)/ }));
+      for (const label of ["0 / 45 calls", "12.5 USD", "不限量", "— / 0"]) {
+        expect(screen.getByText(label)).toBeTruthy();
+      }
+      expect(screen.queryByRole("meter")).toBeNull();
+      fireEvent.click(screen.getByRole("tab", { name: /配额窗口 \(2\)/ }));
+      expect(screen.queryByText("12.5 USD")).toBeNull();
+      expect(screen.getByRole("meter", { name: /Cedar.*Daily/ }).getAttribute("aria-valuetext")).toBe("剩余 39%");
+      expect(screen.getByRole("meter", { name: /Maple.*Daily/ }).getAttribute("aria-valuetext")).toBe("剩余 0%");
     } finally {
       view.dispose();
       fixture.dispose();
@@ -482,6 +646,8 @@ describe("UsagePage", () => {
     };
     const view = renderUsagePage(client);
     try {
+      // Unattributed local logs belong to the opt-in external CLI report only.
+      fireEvent.click(await screen.findByRole("button", { name: "+ 外部 CLI" }));
       expect(await screen.findByText("快照已过时")).toBeTruthy();
       expect(screen.getByText("已重置")).toBeTruthy();
       expect(screen.queryByText("即将重置")).toBeNull();

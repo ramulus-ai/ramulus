@@ -14,9 +14,11 @@ import type { ScreenOrientationPlugin } from "@capacitor/screen-orientation";
 import type { StatusBarPlugin } from "@capacitor/status-bar";
 import "@ramulus/workbench-ui/styles.css";
 import {
+  assertPendingRegistration,
   claimCloudHost,
   createHostClient,
   createHostDirectoryStore,
+  createHostRegistration,
   defaultRouteFetch,
   type HostDirectory,
   HostRequestError,
@@ -26,14 +28,16 @@ import {
   prepareHostTokenRotation,
   RELAY_STALE_IDLE_MS,
   type RouteFetch,
-  redeemHostInvitation,
+  reconcileCloudClaims,
   rotateHostToken,
+  sameHostDevice,
   scheduleBackgroundSuspend,
   withLocalNetworkAccess,
 } from "@ramulus/client";
 import { browserRollout } from "@ramulus/client/release-policy";
 import {
   type CachedHostTree,
+  type CloudHostDirectoryEntry,
   HostBindingsDocument,
   normalizePersistedHostBindingsDocument,
   parseRamulusUri,
@@ -2233,9 +2237,21 @@ function usesIosAiSharing(): boolean {
 
 interface MobileBindingsStateController {
   readonly remoteHosts: NonNullable<WorkbenchPlatform["remoteHosts"]>;
-  saveBindings(rows: HostBindingsDocument["hosts"]): Promise<void>;
+  saveBinding(key: string, row?: HostBindingsDocument["hosts"][number]): Promise<void>;
+  reconcileCloudClaims(hosts: readonly CloudHostDirectoryEntry[], current: () => boolean): Promise<void>;
   saveTree(binding: RemoteHostBinding, cached: CachedHostTree | undefined): void;
   flushTrees(): void;
+}
+
+// Some WebViews have no Web Locks. Keep controllers in this app serialized
+// even when a new one mounts while a secure storage write is still pending.
+let mobileWriteQueue = Promise.resolve();
+function writeMobileBindings(write: () => Promise<void>) {
+  const work = mobileWriteQueue.then(() =>
+    globalThis.navigator?.locks ? navigator.locks.request(DEFAULT_BINDINGS_KEY, write) : write(),
+  );
+  mobileWriteQueue = work.catch(() => {});
+  return work;
 }
 
 /** Creates a durable remote-Host pairing/rotation manager wired to `directory` and `storage`. */
@@ -2250,18 +2266,23 @@ export function createMobileRemoteHosts(
 ): MobileBindingsStateController {
   const fetchRoute = mobileRouteFetch(options.fetchRoute ?? defaultRouteFetch);
   let bindings: HostBindingsDocument = options.initialBindings ?? emptyBindingsDocument();
-  let saveQueue: Promise<void> = Promise.resolve();
   let storageError: unknown = options.initialStorageError;
+  const conflict = () => new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
 
-  function save(update: (current: HostBindingsDocument) => HostBindingsDocument): Promise<void> {
-    const work = saveQueue.then(async () => {
+  function save(update: (current: HostBindingsDocument) => HostBindingsDocument, changedHost?: string): Promise<void> {
+    return writeMobileBindings(async () => {
       if (storageError) throw storageError;
-      const next = update(bindings);
-      await storage.save(next);
-      bindings = next;
+      const current = await storage.load();
+      const next = update(current);
+      if (next === current) return;
+      // The directory already owns the tree cache. Keep only device bindings
+      // in secure storage and never adopt other controllers' rows as reviewed.
+      await storage.save({ ...next, hosts: next.hosts.map(({ binding, enabled }) => ({ binding, enabled })) });
+      const hosts = bindings.hosts.filter((row) => row.binding.hostId !== changedHost);
+      const changed = changedHost && next.hosts.find((row) => row.binding.hostId === changedHost);
+      if (changed) hosts.push(changed);
+      bindings = { ...next, hosts, pending: next.pending === current.pending ? bindings.pending : next.pending };
     });
-    saveQueue = work.catch(() => {});
-    return work;
   }
 
   let pairing = false;
@@ -2275,20 +2296,16 @@ export function createMobileRemoteHosts(
     }
   }
 
-  async function resumePending(): Promise<string> {
+  const registration = createHostRegistration(
+    () => storage.load(),
+    save,
+    (binding) => directory.add(binding, true),
+    fetchRoute,
+  );
+  async function resumePending(expected = bindings.pending): Promise<string> {
     if (storageError) throw storageError;
-    const pending = bindings.pending;
-    if (!pending) throw new Error("No pending Host registration to resume");
-    const binding = await redeemHostInvitation(pending.invitation, pending.input, fetchRoute, undefined, pending.name);
-    // On mobile there is no local Host, so enable a newly paired remote Host immediately.
-    await directory.add(binding, true);
-    await save((current) => ({
-      ...current,
-      pending: null,
-      // A concurrent change in settings takes precedence over a pending redemption.
-      aiSharing: current.aiSharing ?? pending.aiSharing,
-    }));
-    return binding.hostId;
+    assertPendingRegistration(bindings.pending, expected);
+    return registration.resume(expected);
   }
 
   const remoteHosts: NonNullable<WorkbenchPlatform["remoteHosts"]> = {
@@ -2296,8 +2313,15 @@ export function createMobileRemoteHosts(
     claimByShortCode: (address, shortCode, signal) => inspectHostByShortCode(address, shortCode, fetchRoute, signal),
     pending: () => bindings.pending,
     pendingRotation: () => bindings.pendingRotation?.hostId ?? null,
-    resume: () => pairOnce(resumePending),
-    discardPending: () => pairOnce(() => save((current) => ({ ...current, pending: null }))),
+    resume: (expected = bindings.pending) => pairOnce(() => resumePending(expected)),
+    discardPending: (expected = bindings.pending) =>
+      pairOnce(() =>
+        save((current) => {
+          assertPendingRegistration(bindings.pending, expected);
+          assertPendingRegistration(current.pending, expected);
+          return { ...current, pending: null };
+        }),
+      ),
     ...(usesIosAiSharing() && {
       aiSharing: {
         decision: () => bindings.aiSharing,
@@ -2310,14 +2334,24 @@ export function createMobileRemoteHosts(
         if (bindings.pending) throw new Error("Resolve the previous Host registration first");
         const input = await prepareDeviceRedemption(inspected, name);
         const pending = { invitation: inspected.invitation, input, name: inspected.preview.name, aiSharing };
-        await save((current) => ({ ...current, pending }));
+        await save((current) => {
+          if (current.pending) throw conflict();
+          return { ...current, pending };
+        });
         return resumePending();
       }),
     pairCloudHost: (entry, accessToken, deviceName) =>
       pairOnce(async () => {
         if (storageError) throw storageError;
-        const binding = await claimCloudHost(entry, accessToken, deviceName, fetchRoute);
-        await directory.add(binding, true);
+        const binding = await claimCloudHost(entry, accessToken, deviceName, fetchRoute, undefined, {
+          read: () => storage.load(),
+          update: (change) =>
+            save((current) => ({
+              ...current,
+              pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+            })),
+          commit: (binding) => directory.add(binding, true),
+        });
         return binding.hostId;
       }),
     async rotate(key) {
@@ -2329,10 +2363,18 @@ export function createMobileRemoteHosts(
           throw new Error("Resume the pending credential rotation for the previous Host first");
         }
         const pendingRotation = previous ?? prepareHostTokenRotation(entry.binding);
-        if (!previous) await save((current) => ({ ...current, pendingRotation }));
+        await save((current) => {
+          const stored = current.hosts.find((row) => row.binding.hostId === key);
+          if (!sameHostDevice(stored?.binding, entry.binding) || current.pendingRotation?.token !== previous?.token)
+            throw conflict();
+          return { ...current, pendingRotation };
+        });
         const updated = await rotateHostToken(entry.binding, pendingRotation.token, fetchRoute);
         await directory.add(updated, entry.enabled);
-        await save(({ pendingRotation: _finished, ...current }) => current);
+        await save(({ pendingRotation: finished, ...current }) => {
+          if (finished?.token !== pendingRotation.token) throw conflict();
+          return current;
+        });
       });
     },
     storageStatus: () => ({
@@ -2341,34 +2383,30 @@ export function createMobileRemoteHosts(
     }),
     resetCorruptedStorage: () =>
       pairOnce(async () => {
-        const work = saveQueue.then(async () => {
+        return writeMobileBindings(async () => {
+          let repaired = false;
+          try {
+            await storage.load();
+            repaired = true;
+          } catch {
+            /* Still unreadable. */
+          }
+          if (repaired) throw conflict();
           await storage.clear();
           storageError = undefined;
           bindings = emptyBindingsDocument();
         });
-        saveQueue = work.catch(() => {});
-        await work;
       }),
     setAlias: (key, alias) => directory.setAlias(key, alias),
   };
 
   return {
     remoteHosts,
-    saveBindings: (hosts) =>
-      save((current) => {
-        const { pendingRotation, ...rest } = current;
-        const preserve =
-          pendingRotation &&
-          hosts.some(
-            (row) => row.binding.hostId === pendingRotation.hostId && row.binding.grant.id === pendingRotation.grantId,
-          );
-        // Keep Keychain / SecureStorage lean (bindings + tokens only); HostDirectory persists compact trees & snapshots in IDB.
-        return {
-          ...rest,
-          ...(preserve ? { pendingRotation } : {}),
-          hosts: hosts.map(({ binding, enabled }) => ({ binding, enabled })),
-        };
-      }),
+    reconcileCloudClaims: (hosts, current) => reconcileCloudClaims(bindings, hosts, current, save),
+    saveBinding(key, row) {
+      const known = bindings.hosts.find((item) => item.binding.hostId === key);
+      return save((current) => registration.merge(current, key, known, row), key);
+    },
     saveTree() {
       // Cached Host trees + compact Snapshot ETags live in IndexedDB (`ramulus-tree-v1`) rather than Keychain.
     },
@@ -2416,7 +2454,8 @@ export async function startMobileWorkbench(
     }),
     initialHosts: initialBindings.hosts,
     remoteOnly: true,
-    saveBindings: (rows) => manager?.saveBindings(rows) ?? Promise.resolve(),
+    saveBinding: (key, row) => manager?.saveBinding(key, row) ?? Promise.resolve(),
+    reconcileCloudClaims: (hosts, current) => manager?.reconcileCloudClaims(hosts, current) ?? Promise.resolve(),
   });
   manager = createMobileRemoteHosts(store.directory, storage, {
     initialBindings,

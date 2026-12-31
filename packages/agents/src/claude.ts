@@ -12,6 +12,7 @@ import {
   type AgentEvent,
   type AgentSession,
   type AuthMethodDescriptor,
+  ClaudeSubscriptionWindow,
   canonicalizeEffort,
   type ExecutorAuthInfo,
   extractRetryAfterSec,
@@ -26,6 +27,7 @@ import {
   type PermissionOption,
   type PlanEntry,
   type QuestionSpec,
+  type RateLimitNotice,
   type Readiness,
   type RequestAnswer,
   type ResolvedAttachment,
@@ -47,6 +49,7 @@ import {
 } from "./internal/approval.ts";
 import { composeTurnText, readImageBase64 } from "./internal/attachments.ts";
 import { ClaudeShells } from "./internal/claude-shells.ts";
+import { ClaudeSubscriptionObservation, claudeWeeklyReset } from "./internal/claude-subscription.ts";
 import { ClaudeTaskPlan } from "./internal/claude-tasks.ts";
 import { buildElicitationContent, type ElicitationFieldMeta, parseElicitationForm } from "./internal/elicitation.ts";
 import { AgentError, buildAgentError, errorMessage, transportLost } from "./internal/errors.ts";
@@ -1089,6 +1092,8 @@ class ClaudeSession implements AgentSession {
     statusCode: number | null;
     message: string | null;
   } | null = null;
+  #subscriptionCandidate = false;
+  #subscriptionObservation: ClaudeSubscriptionObservation | null = null;
   #lastRateLimitResetSec: number | null = null;
   #lastRateLimitNoticeKey: string | null = null;
   #lastAuthError: string | null = null;
@@ -1105,6 +1110,7 @@ class ClaudeSession implements AgentSession {
   ) {
     this.#sourceSessionId = forkOpts?.sourceSessionId ?? null;
     this.#nativeSettings = readClaudeSettingsEnv(env);
+    this.#subscriptionCandidate = Boolean(env.CLAUDE_CONFIG_DIR?.trim());
     this.#launchedPermissionMode = options.permissionMode;
     this.#initialSelection = { model: options.model, effort: options.effort, fast: options.fast };
     this.#sessionId = forkOpts ? (forkOpts.targetSessionId ?? randomUUID()) : (resumeId ?? randomUUID());
@@ -1140,7 +1146,17 @@ class ClaudeSession implements AgentSession {
       }
       // Startup barrier: a resume of an unknown session fails here instead of on first send.
       const initResponse = await this.#control.request({ subtype: "initialize" }, 30_000);
-      this.#catalogModels = toClaudeModels(initResponse.models, await this.#nativeSettings);
+      const settings = await this.#nativeSettings;
+      this.#catalogModels = toClaudeModels(initResponse.models, settings);
+      this.#subscriptionCandidate &&= !(
+        settings.baseUrl ||
+        settings.hasCloudAuth ||
+        settings.hasApiKey ||
+        settings.hasAuthToken ||
+        settings.hasApiKeyHelper ||
+        settings.hasAuthHeader ||
+        settings.hasOAuthToken
+      );
       // The CLI launch flag uses the legacy vocabulary until initialize supplies the actual
       // model levels. Reconcile e.g. xhigh vs max before the first prompt, including resumes.
       const { model, effort, fast } = this.#initialSelection;
@@ -1190,6 +1206,8 @@ class ClaudeSession implements AgentSession {
 
   async send(input: TurnInput): Promise<void> {
     this.#core.beginTurn();
+    this.#subscriptionObservation =
+      this.#subscriptionCandidate && !this.#activeSubagents.size ? new ClaudeSubscriptionObservation() : null;
     this.#interrupting = false;
     this.#lastAssistantUsage = null;
     this.#lastAssistantError = null;
@@ -1543,6 +1561,10 @@ class ClaudeSession implements AgentSession {
   #onFrame(frame: JsonObject) {
     if (this.#control.settle(frame)) return;
     const subagentId = str(frame.parent_tool_use_id) || null;
+    const claudeSubscription =
+      this.#core.turnActive && !this.#compacting
+        ? this.#subscriptionObservation?.observe(frame, this.#sessionId, Date.now())
+        : undefined;
     switch (frame.type) {
       case "control_request":
         this.#onControlRequest(str(frame.request_id), obj(frame.request), subagentId);
@@ -1722,24 +1744,34 @@ class ClaudeSession implements AgentSession {
       }
       case "rate_limit_event": {
         const info = obj(frame.rate_limit_info);
-        const resetSec = extractRetryAfterSec(null, info);
-        if (resetSec !== null) this.#lastRateLimitResetSec = resetSec;
+        const rateLimitType = str(info.rateLimitType).trim() || str(info.rate_limit_type).trim();
+        const now = Date.now();
+        const reset = ClaudeSubscriptionWindow.safeParse(rateLimitType).success ? claudeWeeklyReset(info, now) : null;
+        const resetSec = reset === null ? extractRetryAfterSec(null, info) : (reset - now) / 1000;
         const status = str(info.status).trim().toLowerCase();
+        // A forecast must not lend a retry time to an unrelated failure later in this turn.
+        this.#lastRateLimitResetSec = status === "rejected" ? resetSec : null;
         const retryDelay = resetSec !== null ? { retryDelayMs: Math.max(0, Math.trunc(resetSec * 1000)) } : {};
         if (status === "allowed") {
           this.#lastRateLimitNoticeKey = null;
           return;
         }
         if (status === "rejected" || status === "allowed_warning") {
-          const rateLimitType = str(info.rateLimitType).trim() || str(info.rate_limit_type).trim();
-          const noticeKey = `${status}:${rateLimitType}`;
+          const noticeKey = `${status}:${rateLimitType}:${status === "rejected" ? reset : ""}`;
           if (this.#lastRateLimitNoticeKey !== noticeKey) {
             this.#lastRateLimitNoticeKey = noticeKey;
             const windowLabel = formatClaudeRateLimitWindow(rateLimitType);
             const windowPart = windowLabel ? `${windowLabel} ` : "";
             const utilization = num(info.utilization);
-            const pct =
-              utilization !== null && utilization > 0 && utilization <= 1 ? `${Math.round(utilization * 100)}%` : null;
+            const notice: RateLimitNotice = {
+              rateLimitStatus: status,
+              ...(claudeSubscription ? { claudeSubscription } : {}),
+              ...(rateLimitType ? { rateLimitType } : {}),
+              ...(utilization !== null && utilization >= 0 && utilization <= 1
+                ? { usedPercent: utilization * 100 }
+                : {}),
+            };
+            const pct = notice.usedPercent != null ? `${Number(notice.usedPercent.toPrecision(15))}%` : null;
             const resetText = resetSec !== null ? formatResetDuration(resetSec) : null;
             const message =
               status === "rejected"
@@ -1751,7 +1783,8 @@ class ClaudeSession implements AgentSession {
               title: status === "rejected" ? "Rate limit reached" : "Rate limit warning",
               message,
               code: "rate_limited",
-              ...retryDelay,
+              ...notice,
+              ...(status === "rejected" ? retryDelay : {}),
             });
           }
         } else if (resetSec !== null) {
@@ -1760,8 +1793,6 @@ class ClaudeSession implements AgentSession {
             level: "info",
             title: "Claude rate limit",
             message: str(info.message) || "Claude rate limit status updated",
-            code: "rate_limited",
-            ...retryDelay,
           });
         }
         return;
@@ -2163,7 +2194,7 @@ class ClaudeSession implements AgentSession {
     if (frame.subtype === "task_updated") return;
 
     const parentTaskId = str(frame.parent_task_id);
-    const parentSubId = (parentTaskId ? (this.#taskToSubagent.get(parentTaskId) ?? null) : null) ?? subagentId;
+    const parentSubId = parentTaskId ? (this.#taskToSubagent.get(parentTaskId) ?? subagentId) : subagentId;
     let resolvedId = toolUseId || this.#taskToSubagent.get(taskId);
     if (!resolvedId && taskId && frame.subtype === "task_started") {
       // Some Claude versions omit tool_use_id until task_progress. Never
@@ -2626,6 +2657,10 @@ class ClaudeSession implements AgentSession {
                 : `Claude Code was blocked from running ${rawDenials.length} tool calls: ${formatted}.`,
           });
         }
+      }
+      if (!this.#lastAssistantError && !this.#lastAuthError && this.#core.turnActive && !this.#activeSubagents.size) {
+        const reading = this.#subscriptionObservation?.completed(frame, Date.now());
+        if (reading) this.#core.emit(reading);
       }
       return this.#core.endTurn("completed");
     }

@@ -563,16 +563,42 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
               {
                 id: "hour",
                 label: "5-hour window",
+                ...(study ? { scope: "ordinary" as const } : {}),
                 usedPercent: index === 31 ? 99.7 : study && index === 1 ? 36 : 61,
                 resetsAt: sample.updatedAt + 7200000,
               },
-              { id: "week", label: "7-day window", usedPercent: 28, resetsAt: sample.updatedAt + 172800000 },
+              {
+                id: "week",
+                label: "7-day window",
+                usedPercent: 28,
+                resetsAt: sample.updatedAt + 172800000,
+                ...(study ? { scope: "ordinary" as const } : {}),
+              },
+              ...(study
+                ? [
+                    {
+                      id: "spark",
+                      label: "Spark",
+                      modelFamily: "spark" as const,
+                      usedPercent: index === 1 ? 100 : 12,
+                      resetsAt: sample.updatedAt + 7200000,
+                    },
+                  ]
+                : []),
             ],
           },
         },
       };
     });
     if (study) {
+      const executor = state.executors.find((row) => row.id === sample.executor);
+      if (executor)
+        executor.accountLifecycle = {
+          ...executor.accountLifecycle,
+          poolModelPreview: true,
+          reviewedBindings: true,
+          targetedLogin: true,
+        };
       const members = state.agentProfiles.slice(1).map((profile, priority) => ({
         id: profile.id,
         target: { kind: "isolated_profile" as const, profileId: profile.id },

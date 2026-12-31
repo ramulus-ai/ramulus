@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
-import { createCloudClient, createHostStore, type HostSourceSummary, saveStoredCloudSession } from "@ramulus/client";
+import {
+  cloudLoginKey,
+  createCloudClient,
+  createHostStore,
+  type HostSourceSummary,
+  loadStoredCloudSession,
+  saveStoredCloudSession,
+} from "@ramulus/client";
 import type { CloudBindingStatus, CloudHostDirectoryEntry, CloudSessionTokens } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -21,6 +28,11 @@ import { CloudSessionsSection } from "./AccountSecurityPanel.tsx";
 import { RamulusAccountCard } from "./RamulusAccountCard.tsx";
 
 beforeEach(() => {
+  // happy-dom has no Web Locks or IndexedDB. Model serialized synchronous
+  // storage publication without opening a real database.
+  vi.spyOn(navigator, "locks", "get").mockReturnValue({
+    request: async (_key: string, write: () => unknown) => write(),
+  } as unknown as LockManager);
   // Keep unrelated background requests offline. Each account test injects its own client.
   vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
 });
@@ -153,7 +165,7 @@ describe("RamulusAccountCard", () => {
   });
 
   it("shows an empty directory only after the first successful response", async () => {
-    saveStoredCloudSession(makeSession());
+    saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://example.invalid" });
     let finish!: (value: Response) => void;
     const directory = new Promise<Response>((resolve) => {
       finish = resolve;
@@ -178,7 +190,7 @@ describe("RamulusAccountCard", () => {
   });
 
   it("keeps failed session reads distinct from an empty result and supports retry", async () => {
-    saveStoredCloudSession(makeSession());
+    saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://example.invalid" });
     resetCloudAccountStateForTest();
     const cloud = createCloudClient({ controlPlaneUrl: "https://example.invalid" });
     vi.spyOn(cloud, "listSessions").mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce([]);
@@ -193,6 +205,129 @@ describe("RamulusAccountCard", () => {
     fireEvent.click(retry);
     await screen.findByText(/No active Cloud Account sessions/);
     expect(container.querySelector('progress, [role="alert"]')).toBeNull();
+  });
+
+  it("discards typed confirmation when another tab signs back in to the same account", async () => {
+    const session = { ...makeSession(), sessionId: "login", controlPlaneUrl: "https://example.invalid" };
+    saveStoredCloudSession(session);
+    const cloud = createCloudClient({
+      controlPlaneUrl: session.controlPlaneUrl,
+      fetch: async () => Response.json({ hosts: [] }),
+    });
+    const remove = vi.spyOn(cloud, "deleteAccount");
+    render(
+      <Harness platform={webPlatform()}>
+        <RamulusAccountCard cloudClient={cloud} />
+      </Harness>,
+    );
+    fireEvent.click(await screen.findByText("Delete account"));
+    expect(screen.getByText(/Delete alice@ramulus.dev from https:/)).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("Type DELETE"), { target: { value: "DELETE" } });
+    act(() => {
+      saveStoredCloudSession(session);
+      window.dispatchEvent(new StorageEvent("storage", { key: "ramulus.cloud.session.v1" }));
+    });
+    await waitFor(() => expect(screen.queryByPlaceholderText("Type DELETE")).toBeNull());
+    fireEvent.click(screen.getByText("Delete account"));
+    expect((screen.getByPlaceholderText("Type DELETE") as HTMLInputElement).value).toBe("");
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it.each(["account", "full"] as const)("keeps one current billing panel across %s account changes", async (mode) => {
+    const session = { ...makeSession(), sessionId: "login", controlPlaneUrl: "https://example.invalid" };
+    saveStoredCloudSession(session);
+    const cloud = createCloudClient({
+      controlPlaneUrl: session.controlPlaneUrl,
+      fetch: async () => Response.json({ hosts: [] }),
+    });
+    render(
+      <Harness platform={webPlatform()}>
+        <RamulusAccountCard mode={mode} cloudClient={cloud} />
+      </Harness>,
+    );
+    await screen.findByText("Delete account");
+    fireEvent.click(screen.getByText("Delete account"));
+    act(() => {
+      saveStoredCloudSession({
+        ...session,
+        sessionId: "next",
+        user: { ...session.user, id: "next", plan: "free" },
+        entitlements: { ...session.entitlements, accountId: "next", plan: "free" },
+      });
+      window.dispatchEvent(new StorageEvent("storage", { key: "ramulus.cloud.session.v1" }));
+    });
+    await screen.findByText("Plan, Quotas & Subscription · Free");
+    expect(screen.getAllByText(/Plan, Quotas & Subscription/)).toHaveLength(1);
+  });
+
+  it("leaves a new login usable when the previous deletion preflight rejects", async () => {
+    const session = { ...makeSession(), sessionId: "first", controlPlaneUrl: "https://example.invalid" };
+    saveStoredCloudSession(session);
+    const cloud = createCloudClient({
+      controlPlaneUrl: session.controlPlaneUrl,
+      fetch: async () => Response.json({ hosts: [] }),
+    });
+    let rejectCheck!: (error: Error) => void;
+    const pending = new Promise<never>((_resolve, reject) => {
+      rejectCheck = reject;
+    });
+    const check = vi.spyOn(cloud, "getAccount").mockReturnValue(pending);
+    const remove = vi.spyOn(cloud, "deleteAccount");
+    render(
+      <Harness platform={webPlatform()}>
+        <RamulusAccountCard cloudClient={cloud} mode="account" />
+      </Harness>,
+    );
+    fireEvent.click(await screen.findByText("Delete account"));
+    fireEvent.change(screen.getByPlaceholderText("Type DELETE"), { target: { value: "DELETE" } });
+    fireEvent.click(screen.getByText("Delete permanently"));
+    await waitFor(() => expect(check).toHaveBeenCalled());
+    act(() => {
+      saveStoredCloudSession({ ...session, sessionId: "second" });
+      window.dispatchEvent(new StorageEvent("storage", { key: "ramulus.cloud.session.v1" }));
+    });
+    expect(((await screen.findByText("Delete account")) as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => {
+      rejectCheck(new Error("offline"));
+    });
+    expect(screen.queryByText(/Could not verify this account/)).toBeNull();
+    expect(loadStoredCloudSession()?.sessionId).toBe("second");
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("closes a stale confirmation and shows a sibling window's pending deletion before a reload", async () => {
+    const session = { ...makeSession(), sessionId: "login", controlPlaneUrl: "https://example.invalid" };
+    saveStoredCloudSession(session);
+    const key = `ramulus.cloud.delete.pending:${cloudLoginKey(loadStoredCloudSession())}`;
+    const cloud = createCloudClient({
+      controlPlaneUrl: session.controlPlaneUrl,
+      fetch: async () => Response.json({ hosts: [] }),
+    });
+    const remove = vi.spyOn(cloud, "deleteAccount");
+    const publish = (pending: boolean) => {
+      if (pending) localStorage.setItem(key, "1");
+      else localStorage.removeItem(key);
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    };
+    try {
+      render(
+        <Harness platform={webPlatform()}>
+          <RamulusAccountCard cloudClient={cloud} />
+        </Harness>,
+      );
+      fireEvent.click(await screen.findByText("Delete account"));
+      fireEvent.change(screen.getByPlaceholderText("Type DELETE"), { target: { value: "DELETE" } });
+      act(() => publish(true));
+      await screen.findByText(/Deletion is unconfirmed/);
+      expect(screen.queryByPlaceholderText("Type DELETE")).toBeNull();
+      expect(screen.queryByText("Delete account")).toBeNull();
+      act(() => publish(false));
+      fireEvent.click(await screen.findByText("Delete account"));
+      expect((screen.getByPlaceholderText("Type DELETE") as HTMLInputElement).value).toBe("");
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      localStorage.removeItem(key);
+    }
   });
 
   it("renders GitHub, Google, and Email OTP login, completes Email 6-digit OTP sign-in, lists Hosts, and connects 1-click", async () => {
@@ -213,9 +348,10 @@ describe("RamulusAccountCard", () => {
     const pairCloudHost = vi.fn(async () => hostEntry.hostId);
     const onPaired = vi.fn();
 
+    let deletions = 0;
     const cloudClient = createCloudClient({
       controlPlaneUrl: "https://api.ramulus.app",
-      fetch: async (input) => {
+      fetch: async (input, init) => {
         const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
         if (url.pathname === "/v1/auth/providers") {
           return new Response(
@@ -246,6 +382,9 @@ describe("RamulusAccountCard", () => {
           return new Response(JSON.stringify({ hosts: [hostEntry] }), { status: 200 });
         }
         if (url.pathname === "/v1/account") {
+          if (init?.method !== "DELETE") return Response.json({ ...session, hostsCount: 1, identities: [] });
+          deletions++;
+          expect(JSON.parse(String(init.body))).toEqual({ confirm: "DELETE", expectedAccountId: session.user.id });
           return new Response(JSON.stringify({ ok: true, deletedAccountId: session.user.id }), { status: 200 });
         }
         return new Response("{}", { status: 404 });
@@ -318,12 +457,13 @@ describe("RamulusAccountCard", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Ramulus Account deleted")).toBeTruthy();
+      expect(deletions).toBe(1);
     });
   });
 
   it("rechecks a Host with missing or unusable routes before offering an explicit connection", async () => {
     const session = makeSession();
-    saveStoredCloudSession(session);
+    saveStoredCloudSession({ ...session, controlPlaneUrl: "https://example.invalid" });
     const entry: CloudHostDirectoryEntry = {
       hostId: "studio",
       name: "Studio",
@@ -378,7 +518,7 @@ describe("RamulusAccountCard", () => {
   });
 
   it("checks for publication after approval, then stops polling without pairing", async () => {
-    saveStoredCloudSession(makeSession());
+    saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://example.invalid" });
     sessionStorage.setItem("ramulus.cloud.pendingDeviceCode", "ABCD-1234");
     const cloud = createCloudClient({ controlPlaneUrl: "https://example.invalid" });
     const list = vi.spyOn(cloud, "listHosts").mockResolvedValue([]);
@@ -424,7 +564,7 @@ describe("RamulusAccountCard", () => {
   });
 
   it("brings a pending device code to the top and requires an explicit decision", async () => {
-    saveStoredCloudSession(makeSession());
+    saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://example.invalid" });
     sessionStorage.setItem("ramulus.cloud.pendingDeviceCode", "ABCD-1234");
     const cloud = createCloudClient({
       controlPlaneUrl: "https://example.invalid",
@@ -479,6 +619,7 @@ describe("RamulusAccountCard", () => {
       <Harness
         platform={{ ...webPlatform(), kind: "desktop" }}
         clientPatch={{
+          localCloudAccess: async () => null,
           startCloudDeviceAuth,
           pollCloudDeviceAuth,
           getCloudAccount: async () => {
@@ -510,7 +651,7 @@ describe("RamulusAccountCard", () => {
   });
 
   it("uses the live remote device routes and status when the account directory is stale", async () => {
-    saveStoredCloudSession(makeSession());
+    saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://example.invalid" });
     const source: HostSourceSummary = {
       key: "studio",
       reference: "studio",
@@ -566,7 +707,7 @@ describe("RamulusAccountCard", () => {
   });
 
   it("does not turn a failed directory read into an offline verdict for cached Hosts", async () => {
-    saveStoredCloudSession(makeSession());
+    saveStoredCloudSession({ ...makeSession(), controlPlaneUrl: "https://example.invalid" });
     setCloudDirectoryHostsSnapshot([
       {
         hostId: "studio",
@@ -599,7 +740,7 @@ describe("RamulusAccountCard", () => {
 
   it("shows a recoverable Host heartbeat failure without exposing server messages or stale warnings after Sync", async () => {
     const session = makeSession();
-    saveStoredCloudSession(session);
+    saveStoredCloudSession({ ...session, controlPlaneUrl: "https://example.invalid" });
     const status: CloudBindingStatus = {
       enabled: true,
       controlPlaneUrl: "https://example.invalid",

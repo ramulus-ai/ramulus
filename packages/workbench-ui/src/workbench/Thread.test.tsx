@@ -2674,7 +2674,8 @@ describe("Conversation stream surface", () => {
     const recoveredCard = container.querySelector<HTMLElement>(".card.recovered");
     expect(recoveredCard).toBeTruthy();
     expect(recoveredCard?.textContent).toContain("Account Switched");
-    fireEvent.click(within(recoveredCard!).getByRole("button", { name: "Resend Message" }));
+    expect(resendTurn).not.toHaveBeenCalled();
+    fireEvent.click(within(recoveredCard!).getByRole("button", { name: "Review and resend" }));
     expect(resendTurn).toHaveBeenCalledWith("t-rl-recovered");
 
     // Failed turn with tool calls exposes "View turn tool records" cleanly inside `⋯` overflow menu.

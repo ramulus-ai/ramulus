@@ -160,7 +160,14 @@ export function registerCloudCommands(registry: CommandRegistry): void {
             message: "Cloud Host directory is not supported by this Host",
           });
         }
-        const hosts = await target.client.listCloudAccountHosts();
+        const expectedBinding = (await target.client.getCloudAccount?.())?.binding;
+        if (!expectedBinding)
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: "unsupported",
+            message: cliText("Update the Host to verify the current account", "请更新主机以核对当前账号", env),
+          });
+        const hosts = await target.client.listCloudAccountHosts(undefined, expectedBinding);
         return {
           data: { hosts },
           renderText: () => {
@@ -247,6 +254,13 @@ export function registerCloudCommands(registry: CommandRegistry): void {
       }
       const target = await resolveSingleTarget(parsed, env);
       try {
+        const expectedBinding = (await target.client.getCloudAccount?.())?.binding;
+        if (!expectedBinding)
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: "unsupported",
+            message: cliText("Update the Host to verify the current account", "请更新主机以核对当前账号", env),
+          });
         let optInResult: { ok: boolean; hostId: string; meshOptIn: boolean } | null = null;
         if (enable || disable) {
           if (!target.client.setCloudMeshOptIn) {
@@ -256,7 +270,7 @@ export function registerCloudCommands(registry: CommandRegistry): void {
               message: "Cloud Peer Mesh opt-in is not supported by this Host",
             });
           }
-          optInResult = await target.client.setCloudMeshOptIn(enable);
+          optInResult = await target.client.setCloudMeshOptIn(enable, undefined, expectedBinding);
         }
         let syncResult: Awaited<ReturnType<NonNullable<typeof target.client.syncCloudMeshPeers>>> | null = null;
         if (sync) {
@@ -267,7 +281,7 @@ export function registerCloudCommands(registry: CommandRegistry): void {
               message: "Cloud Peer Mesh sync is not supported by this Host",
             });
           }
-          syncResult = await target.client.syncCloudMeshPeers();
+          syncResult = await target.client.syncCloudMeshPeers(undefined, expectedBinding);
         }
         return {
           data: {
@@ -319,11 +333,25 @@ export function registerCloudCommands(registry: CommandRegistry): void {
             message: "Cloud unbind is not supported by this Host",
           });
         }
+        const t = (en: string, zh: string) => cliText(en, zh, env);
         const keepRemote = flagBool(parsed, "keep-remote");
-        const status = await target.client.unbindCloudAccount({ revokeRemote: !keepRemote });
+        const expectedBinding = (await target.client.getCloudAccount?.())?.binding;
+        if (!expectedBinding)
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: "unsupported",
+            message: t("Update the Host to verify its account before unbinding", "请更新主机以在解绑前核对账号"),
+          });
+        const status = await target.client.unbindCloudAccount({ revokeRemote: !keepRemote, expectedBinding });
         return {
           data: status,
-          renderText: () => "Unbound this Host from Ramulus Cloud Account.",
+          renderText: () =>
+            status.remoteRevocation === "unknown"
+              ? t(
+                  "Host unbound locally. Check the Cloud directory to confirm removal.",
+                  "主机已在本地解绑。请在云端目录核对移除结果。",
+                )
+              : t("Unbound this Host from Ramulus Cloud Account.", "已解除此主机与 Ramulus 账号的绑定。"),
         };
       } finally {
         target.close();

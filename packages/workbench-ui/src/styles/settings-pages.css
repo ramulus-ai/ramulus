@@ -4948,12 +4948,23 @@
   min-width: 0;
   font-size: var(--text-nav);
 }
-.usage-pill.is-sub {
-  background: color-mix(in oklab, var(--brand-accent) 10%, transparent);
+.usage-quota-title-row > strong,
+.usage-quota-title-row > .usage-pill {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.usage-quota-title-row > .usage-pill {
+  height: auto;
+  min-height: 20px;
+  white-space: normal;
+}
+.usage-quota-alias {
   color: var(--brand-accent);
+  font-weight: 500;
 }
 .usage-quota-identity {
   grid-column: 2 / -1;
+  min-width: 0;
   overflow-wrap: anywhere;
   color: var(--secondary);
   font-size: var(--text-caption);
@@ -4998,7 +5009,10 @@
 }
 .usage-quota-win-lbl {
   color: var(--secondary);
-  min-width: 0;
+  flex-shrink: 0;
+  max-inline-size: 45%;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
 }
 .usage-quota-win-meta {
   display: inline-flex;
@@ -5011,6 +5025,7 @@
 }
 .usage-quota-win-meta small {
   font-size: var(--text-caption);
+  text-wrap: balance;
 }
 .usage-quota-track {
   height: 6px;
@@ -5084,6 +5099,7 @@
   font-weight: 500;
 }
 .usage-quota-foot {
+  overflow-wrap: anywhere;
   font-size: var(--text-micro);
   margin: 0;
 }

@@ -5358,6 +5358,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     });
     expect(getReceipt).toHaveBeenLastCalledWith(
       expect.objectContaining({ commandId, text: "First question", computerLiveRunId: scope.liveRunId }),
+      undefined,
+      host.scopeForResource?.("a-scroll") ?? undefined,
     );
     expect(field.value).toBe("Second question");
     expect(resolve).toHaveBeenCalledTimes(2);

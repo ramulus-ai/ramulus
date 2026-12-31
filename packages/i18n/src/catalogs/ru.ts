@@ -1,19 +1,25 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages as libraryDefaults } from "./library-messages.ts";
 // Russian (ru) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { libraryMessages } from "./ru-library.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryDefaults,
   ...installMessages,
+  ...profileActionMessages,
   "batch.available":
     "{count, plural, one {Доступен # компонент} few {Доступно # компонента} many {Доступно # компонентов} other {Доступно # компонента}}",
   "studio.chunks.missing":
@@ -8591,6 +8597,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "7-дневное окно",
   "usage.quotasWindow30d": "30-дневное окно",
   "usage.quotasSourceLive": "Прямой запрос",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "В реальном времени через {gateway}",
   "usage.quotasSourceNative": "Нативный CLI",
   "usage.quotasSourceProfile": "Изолированный профиль",
@@ -10546,6 +10553,15 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "Нативные аккаунты (переключают активный аккаунт CLI)",
   "accountChoice.find": "Поиск аккаунтов",
   "accountChoice.unchanged": "Сохраняют свои настройки по умолчанию: {scopes}",
+  "accountPoolRecovery.manual": "Проверьте квоту у провайдера",
+  "accountPoolRecovery.previewModel": "Прогноз · {model}",
+  "accountPoolRecovery.ordinary": "Стандартная квота",
+  "accountPoolRecovery.initial": "Для новых задач · {count, number}",
+  "accountPoolRecovery.possible": "Доступно резервных аккаунтов при включении · {count, number}",
+  "accountPoolRecovery.first": "Первый резервный аккаунт · {name}",
+  "accountPoolRecovery.pending": "Нужна повторная проверка",
+  "accountPoolRecovery.paidPaused": "Проверьте подписки перед использованием аккаунта с оплатой по факту",
+  "accountPoolRecovery.unconfirmed": "Доступ не подтверждён. Повторите проверку.",
   "accountChoice.backups":
     "{count, plural, one {# резервный аккаунт для автоперехода} few {# резервных аккаунта для автоперехода} many {# резервных аккаунтов для автоперехода} other {# резервного аккаунта для автоперехода}}",
   "accountChoice.endsOnLimit": "Пауза при исчерпании квоты",
@@ -10571,7 +10587,20 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "Отправлено",
   "accountChoice.complete": "Завершено",
   "accountChoice.sharedLogin": "Общий вход",
+  ...accountActionMessages,
+  "accountAction.sendContents":
+    "{files, plural, one {# вложение} few {# вложения} many {# вложений} other {# вложения}} · {mentions, plural, one {# упоминание} few {# упоминания} many {# упоминаний} other {# упоминания}}",
   "accountChoice.newChat": "Начать пустой диалог",
+  "accountChoice.otherHost": "Предыдущий аккаунт принадлежит другому хосту. Выберите аккаунт на этом хосте.",
+  "accountChoice.otherWorkspace":
+    "В рабочей области «{workspace}» выбран аккаунт {account}. Выберите аккаунт для текущей рабочей области.",
+  "accountChoice.otherExecutor": "Для {executor} выбран аккаунт {account}. Выберите аккаунт для этого агента.",
+  "accountChoice.savedReading": "Аккаунт {n, number}",
+  "accountChoice.noOfflineReadings": "Нет сохранённых данных о квоте. Подключитесь снова, чтобы просмотреть аккаунты.",
+  "accountChoice.none": "Аккаунтов пока нет. Добавьте аккаунт, чтобы начать.",
+  "accountChoice.messageNotSent": "Сообщение не отправлено",
+  "accountChoice.historyChanged":
+    "Изменился аккаунт или история, включённая в сообщение. Проверьте аккаунт и сообщение ещё раз.",
   "accountChoice.drift": "Аккаунт или область изменились. Проверьте и выберите снова.",
   "accountChoice.scheduleReview":
     "Ничего не отправлено. В чате вернитесь к исходному аккаунту или подтвердите передачу и отправьте сообщение вручную. Затем возобновите задачу.",
@@ -10595,12 +10624,16 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "Все сервисы",
   "accountChoice.scope": "Выбрать область разрешения",
   "accountChoice.duplicate": "Повтор учётной записи",
+  "accountChoice.noBillingProof": "Автоматическое переключение недоступно. Плательщик не подтверждён.",
   "accountChoice.billing": "Стоимость неизвестна",
   "accountChoice.exhausted": "Квота исчерпана",
   "accountChoice.upgrade": "Обновите хост перед изменением настроек",
   "accountChoice.backup": "Настроить резерв",
   "accountChoice.policyBody":
-    "В этой области выбранные аккаунты могут обмениваться сообщениями, сводками по файлам и результатами инструментов.",
+    "Передавать сообщения в этой области. Другие материалы нужно разрешить отдельно для обеих учётных записей.",
+  "accountChoice.transfer.attachments": "Вложения и сводки файлов",
+  "accountChoice.transfer.tools": "Вызовы инструментов и результаты",
+  "accountChoice.transfer.orchestration": "Делегированные задачи и отчёты",
   "accountChoice.retryBinding": "Повторить привязку",
   "accountChoice.gateway": "Назначает шлюз · Стоимость неизвестна",
   "accountChoice.hidden": "Фактический аккаунт не виден",

@@ -41,12 +41,14 @@ import {
   type SkillInjectionMode,
   type SlashCommand,
   type StartOptions,
+  sameLoginIdentity,
   sanitizeNativeTitle,
   splitFastEffortToken,
   stripInjectedPromptEnvelopes,
   type ToolKind,
   type TurnInput,
   type TurnOrigin,
+  uniqueActiveAccount,
 } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
 import {
@@ -159,6 +161,7 @@ import {
   withDiscoveryPriority,
   withTimeout,
 } from "./internal/process.ts";
+import { applyAccountQuota } from "./internal/quota.ts";
 import { SessionCore } from "./internal/session.ts";
 import { sessionEnv } from "./internal/session-env.ts";
 import { type ParsedAcpCommands, parseAcpCommandsWithSkills } from "./internal/slash-commands.ts";
@@ -412,6 +415,139 @@ const mergeOpenCodeAskPermission = (env: NodeJS.ProcessEnv) =>
   mergeOpenCodePermissionConfig(env, OPENCODE_ASK_PERMISSION);
 const mergeOpenCodeAllowPermission = (env: NodeJS.ProcessEnv) => mergeOpenCodePermissionConfig(env, "allow");
 
+// Both sources describe the same connections. Never manufacture a principal from
+// list order, a display name, or an API key supplied by the environment.
+function openCodeAccounts(groups: unknown[], root: JsonObject, disk: boolean): AccountSummary[] {
+  const rows: { account: AccountSummary; flag: boolean | undefined }[] = [];
+  let conflict = false;
+  let omittedConnection = false;
+  const activeIds = (entry: JsonObject) =>
+    [entry.activeAccountId, entry.activeConnectionId, entry.selectedAccountId, entry.selectedConnectionId]
+      .map((v) => str(v).trim())
+      .filter(Boolean);
+  const rootIds = new Set(activeIds(root));
+  // Connection IDs are local to a provider. All group selections must name
+  // the same pair, even when different providers reuse the same native ID.
+  const connectionKey = (provider: string, id: string) => JSON.stringify([provider, id]);
+  const groupSelections = new Set<string>();
+  const providerHint = str(root.activeProvider).trim() || str(root.activeProviderId).trim();
+  if (root.activeProvider && root.activeProviderId && root.activeProvider !== root.activeProviderId) conflict = true;
+  for (const raw of groups) {
+    const item = obj(raw);
+    const nested = Array.isArray(item.connections) || Array.isArray(item.accounts);
+    const provider = str(item.provider).trim() || (nested ? str(item.id).trim() : "");
+    const label = str(item.name) || provider;
+    if (item.declaredProvider && item.declaredProvider !== provider) conflict = true;
+    if (!provider && !label) {
+      if (nested || item.active === true || item.isActive === true) conflict = true;
+      continue;
+    }
+    const connections = nested ? arr(item.connections ?? item.accounts) : [item];
+    const ids = activeIds(item);
+    const providerFlags = nested
+      ? [item.active, item.isActive, item.selected, item.isSelected].filter((flag) => flag !== undefined)
+      : [];
+    const inactive = providerFlags.includes(false);
+    if (
+      providerFlags.some((flag) => typeof flag !== "boolean" || flag !== providerFlags[0]) ||
+      (inactive && (ids.length > 0 || providerHint === provider))
+    )
+      conflict = true;
+    for (const id of ids) {
+      groupSelections.add(connectionKey(provider, id));
+      if (!provider || !connections.some((connection) => str(obj(connection).id).trim() === id)) conflict = true;
+    }
+    for (const rawConnection of connections) {
+      const conn = obj(rawConnection);
+      const flags = [conn.active, conn.isActive, conn.selected, conn.isSelected].filter((v) => v !== undefined);
+      if (inactive && flags.includes(true)) conflict = true;
+      if (flags.some((v) => typeof v !== "boolean" || v !== flags[0]) || (conn.provider && conn.provider !== provider))
+        conflict = true;
+      const id = str(conn.id).trim();
+      if (disk && !conn.key && !conn.access && !conn.refresh && !conn.token) {
+        // Filtering login material must not turn a different connection into the sole active account.
+        if (nested || id || flags.length) omittedConnection = true;
+        const selectedAtRoot = rootIds.has(id) && (!providerHint || providerHint === provider);
+        if (flags.includes(true) || ids.includes(id) || selectedAtRoot) conflict = true;
+        continue;
+      }
+      const email = str(conn.email) || str(item.email) || null;
+      const method = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
+      const workspace = str(conn.workspaceAccountId);
+      const organization = str(conn.organizationId);
+      rows.push({
+        flag: inactive ? false : typeof flags[0] === "boolean" ? flags[0] : undefined,
+        account: {
+          id: id || `opencode:${provider}:${rows.length}`,
+          stableIdentity: Boolean(provider && id && id !== provider && !id.startsWith("opencode:")),
+          provider: provider || label,
+          source: "native_store",
+          authKind: method.includes("oauth") ? "subscription_oauth" : "api_key",
+          status: "active",
+          email,
+          displayName: email || str(conn.label) || label,
+          orgOrWorkspace: null,
+          ...(workspace ? { workspaceAccountId: workspace } : {}),
+          ...(organization ? { organizationId: organization } : {}),
+          plan: str(conn.plan) || str(item.plan) || null,
+          endpoint: null,
+          expiresAt: typeof conn.expires === "number" ? conn.expires : null,
+          rateLimits: null,
+          isActive: false,
+        },
+      });
+    }
+  }
+
+  const marked = rows.filter(({ flag }) => flag);
+  const matching = rows.filter(
+    ({ account }) =>
+      (!providerHint || providerHint === account.provider) &&
+      (!rootIds.size || rootIds.has(account.id)) &&
+      (!groupSelections.size || groupSelections.has(connectionKey(account.provider, account.id))),
+  );
+  // Check uniqueness before excluding inactive rows. An unqualified ID alone
+  // cannot establish that a different provider's unmarked connection is active.
+  const selectedById = (rootIds.size > 0 || groupSelections.size > 0) && matching.length === 1;
+  const soleConnection = rows.length === 1 && !omittedConnection;
+  const candidates = matching.filter(
+    ({ flag }) => flag === true || (flag === undefined && (selectedById || soleConnection)),
+  );
+  const active = candidates.length === 1 ? candidates[0] : undefined;
+  const keys = new Set(rows.map(({ account }) => connectionKey(account.provider, account.id)));
+  if (
+    conflict ||
+    keys.size !== rows.length ||
+    rootIds.size > 1 ||
+    groupSelections.size > 1 ||
+    marked.length > 1 ||
+    !active?.account.stableIdentity ||
+    (marked.length && active !== marked[0])
+  ) {
+    for (const { account } of rows) account.stableIdentity = false;
+  } else {
+    active.account.isActive = true;
+  }
+  return rows.map(({ account }) => account);
+}
+
+function openCodeAuth(accounts: AccountSummary[], now: number): ExecutorAuthInfo {
+  const active = accounts.find((account) => account.isActive && account.stableIdentity);
+  return {
+    topology: "multi-provider",
+    state: accounts.length ? "authenticated" : "unauthenticated",
+    accounts,
+    activeAccountId: active?.id ?? null,
+    canSwitchAccount: !!active && accounts.some((account) => !account.isActive && account.stableIdentity),
+    canPinAccount: false,
+    canLogout: !!active,
+    supportsIsolatedProfiles: true,
+    methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
+    manualCommand: "opencode auth login",
+    lastCheckedAt: now,
+  };
+}
+
 export const opencodeConfig: AcpAgentConfig = {
   id: "opencode",
   liveEffort: true,
@@ -439,7 +575,9 @@ export const opencodeConfig: AcpAgentConfig = {
     ],
   }),
   switchAccount: async (binary, { accountId, provider }, env, extraArgs) => {
-    const args = provider ? ["auth", "switch", provider, accountId] : ["auth", "switch", accountId];
+    if (!provider || !accountId || accountId.startsWith("opencode:") || accountId === provider)
+      throw new AgentError("unsupported", "Select a specific OpenCode connection");
+    const args = ["auth", "switch", provider, accountId];
     if (extraArgs?.length) args.push(...extraArgs);
     const res = await runCommand(binary, args, { env, timeoutMs: 12_000 });
     if (!res.ok) {
@@ -447,12 +585,9 @@ export const opencodeConfig: AcpAgentConfig = {
     }
   },
   logout: async (binary, { provider, accountId }, env, extraArgs) => {
-    const args = ["auth", "logout"];
-    if (provider) args.push(provider);
-    // Preserve real credential IDs for logout; omit synthetic disk placeholders (`opencode:*`).
-    if (provider && accountId && !accountId.startsWith("opencode:") && accountId !== provider) {
-      args.push(accountId);
-    }
+    if (!provider || !accountId || accountId.startsWith("opencode:") || accountId === provider)
+      throw new AgentError("unsupported", "Select a specific OpenCode connection");
+    const args = ["auth", "logout", provider, accountId];
     if (extraArgs?.length) args.push(...extraArgs);
     const res = await runCommand(binary, args, { env, timeoutMs: 12_000 });
     if (!res.ok) {
@@ -503,6 +638,7 @@ export const opencodeConfig: AcpAgentConfig = {
         seen.add(provider);
         added.push({
           id: `opencode:env:${provider}`,
+          stableIdentity: false,
           provider,
           source: "host_env",
           authKind: "api_key",
@@ -539,76 +675,20 @@ export const opencodeConfig: AcpAgentConfig = {
         env.OPENCODE_CONFIG_CONTENT?.trim() || cfgCandidateRaws.find((content) => Boolean(content?.trim())) || null;
       const diskAccounts: AccountSummary[] = [];
       const seenProviders = new Set<string>();
-      let realSwitchableAccountCount = 0;
       if (authRaw) {
         try {
-          const parsed = JSON.parse(authRaw) as Record<string, unknown>;
-          for (const [provider, rawVal] of Object.entries(parsed)) {
-            if (!provider || !rawVal || typeof rawVal !== "object") continue;
-            const entry = rawVal as Record<string, unknown>;
-            const rawConnections = Array.isArray(rawVal)
-              ? rawVal
-              : Array.isArray(entry.connections)
-                ? entry.connections
-                : Array.isArray(entry.accounts)
-                  ? entry.accounts
-                  : null;
-            if (rawConnections && rawConnections.length > 0) {
-              for (const [cIdx, rawConn] of rawConnections.entries()) {
-                const conn = obj(rawConn);
-                if (!conn.key && !conn.access && !conn.refresh && !conn.token) continue;
-                seenProviders.add(provider);
-                const realId = str(conn.id).trim();
-                if (realId) realSwitchableAccountCount += 1;
-                const connType = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
-                const email = str(conn.email) || str(entry.email) || null;
-                const explicitActive = conn.active === true || conn.isActive === true || conn.selected === true;
-                diskAccounts.push({
-                  id: realId || `opencode:${provider}:${cIdx}`,
-                  provider,
-                  source: "native_store",
-                  authKind: connType.includes("oauth") ? "subscription_oauth" : "api_key",
-                  status: "active",
-                  email,
-                  displayName: email || str(conn.label) || provider,
-                  orgOrWorkspace: null,
-                  plan: str(conn.plan) || null,
-                  endpoint: null,
-                  expiresAt: typeof conn.expires === "number" ? conn.expires : null,
-                  rateLimits: null,
-                  isActive: explicitActive,
-                });
-              }
-              continue;
-            }
-            const type = str(entry.type).toLowerCase();
-            if (!entry.key && !entry.access && !entry.refresh && !entry.token) continue;
-            seenProviders.add(provider);
-            const realId = str(entry.id).trim();
-            if (realId) realSwitchableAccountCount += 1;
-            const explicitActive = entry.active === true || entry.isActive === true || entry.selected === true;
-            diskAccounts.push({
-              id: realId || `opencode:${provider}`,
-              provider,
-              source: "native_store",
-              authKind: type.includes("oauth") ? "subscription_oauth" : "api_key",
-              status: "active",
-              email: str(entry.email) || null,
-              displayName: str(entry.email) || str(entry.label) || provider,
-              orgOrWorkspace: null,
-              plan: str(entry.plan) || null,
-              endpoint: null,
-              expiresAt: typeof entry.expires === "number" ? entry.expires : null,
-              rateLimits: null,
-              isActive: explicitActive || diskAccounts.length === 0,
-            });
-          }
-          const firstAccount = diskAccounts[0];
-          if (firstAccount && !diskAccounts.some((a) => a.isActive)) {
-            firstAccount.isActive = true;
-          }
+          const parsed = obj(JSON.parse(authRaw));
+          const groups = Array.isArray(parsed.providers)
+            ? parsed.providers
+            : Object.entries(parsed).map(([provider, entry]) =>
+                Array.isArray(entry)
+                  ? { provider, connections: entry }
+                  : { ...obj(entry), provider, declaredProvider: obj(entry).provider },
+              );
+          diskAccounts.push(...openCodeAccounts(groups, parsed, true));
+          for (const account of diskAccounts) seenProviders.add(account.provider);
         } catch {
-          // ignore malformed auth.json and fall back below
+          // A malformed file cannot establish a login. Try the native list below.
         }
       }
       if (cfgRaw) {
@@ -632,6 +712,7 @@ export const opencodeConfig: AcpAgentConfig = {
               null;
             cfgAccounts.push({
               id: `opencode:cfg:${provider}`,
+              stableIdentity: false,
               provider,
               source: "native_store",
               authKind: "custom_gateway",
@@ -646,8 +727,7 @@ export const opencodeConfig: AcpAgentConfig = {
               isActive: Boolean(defaultProvider && provider.toLowerCase() === defaultProvider),
             });
           }
-          if (defaultProvider && cfgAccounts.some((a) => a.isActive)) {
-            for (const existing of diskAccounts) existing.isActive = false;
+          if (!diskAccounts.length && defaultProvider && cfgAccounts.some((a) => a.isActive)) {
             cfgAccounts.sort((a, b) => Number(b.isActive) - Number(a.isActive));
             diskAccounts.unshift(...cfgAccounts);
           } else {
@@ -660,26 +740,9 @@ export const opencodeConfig: AcpAgentConfig = {
           // ignore malformed opencode.json
         }
       }
-      const hasStoredAccounts = diskAccounts.length > 0;
       diskAccounts.push(...collectEnvAccounts(seenProviders, diskAccounts.length));
       if (diskAccounts.length > 0) {
-        const activeAccount = diskAccounts.find((acct) => acct.isActive) ?? diskAccounts[0] ?? null;
-        return {
-          state: "ready",
-          auth: {
-            topology: "multi-provider",
-            state: "authenticated",
-            accounts: diskAccounts,
-            activeAccountId: activeAccount?.id ?? null,
-            // Enable account switching only when real multi-account credential IDs exist on disk.
-            canSwitchAccount: realSwitchableAccountCount > 1,
-            canLogout: hasStoredAccounts,
-            supportsIsolatedProfiles: true,
-            methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
-            manualCommand: "opencode auth login",
-            lastCheckedAt: now,
-          },
-        };
+        return { state: "ready", auth: openCodeAuth(diskAccounts, now) };
       }
     }
 
@@ -694,87 +757,15 @@ export const opencodeConfig: AcpAgentConfig = {
         const list = Array.isArray(parsed)
           ? parsed
           : arr(obj(parsed).providers ?? obj(parsed).credentials ?? obj(parsed).accounts);
-        const accounts: AccountSummary[] = [];
-        list.forEach((raw, idx) => {
-          const item = obj(raw);
-          const provider = str(item.provider) || str(item.id) || str(item.name);
-          if (!provider) return;
-          const providerLabel = str(item.name) || provider;
-          const connections = arr(item.connections);
-          if (connections.length > 0) {
-            connections.forEach((connRaw, cIdx) => {
-              const conn = obj(connRaw);
-              const method = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
-              const isOAuth = method.includes("oauth");
-              const email = str(conn.email) || str(item.email) || null;
-              const connLabel = str(conn.label);
-              const display =
-                email ||
-                (connLabel && connLabel.toLowerCase() !== providerLabel.toLowerCase()
-                  ? `${providerLabel} (${connLabel})`
-                  : providerLabel);
-              const explicitActive = conn.active === true || conn.isActive === true || conn.selected === true;
-              accounts.push({
-                id: str(conn.id) || `${provider}-${idx}-${cIdx}`,
-                stableIdentity: Boolean(str(conn.id)),
-                provider,
-                source: "native_store",
-                authKind: isOAuth ? "subscription_oauth" : "api_key",
-                status: "active",
-                email,
-                displayName: display,
-                orgOrWorkspace: null,
-                plan: str(conn.plan) || str(item.plan) || null,
-                endpoint: null,
-                expiresAt: null,
-                rateLimits: null,
-                isActive: explicitActive,
-              });
-            });
-            return;
-          }
-          const explicitActive = item.active === true || item.isActive === true || item.selected === true;
-          accounts.push({
-            id: str(item.id) || `${provider}-${idx}`,
-            stableIdentity: Boolean(str(item.id)),
-            provider,
-            source: "native_store",
-            authKind: str(item.type).toLowerCase().includes("oauth") ? "subscription_oauth" : "api_key",
-            status: "active",
-            email: str(item.email) || null,
-            displayName: str(item.label) || str(item.email) || providerLabel,
-            orgOrWorkspace: null,
-            plan: str(item.plan) || null,
-            endpoint: null,
-            expiresAt: null,
-            rateLimits: null,
-            isActive: explicitActive,
-          });
-        });
-        const cliAccountCount = accounts.length;
-        const seenCliProviders = new Set(accounts.map((acct) => acct.provider));
-        accounts.push(...collectEnvAccounts(seenCliProviders, accounts.length));
-        const activeAccount = accounts.find((acct) => acct.isActive) ?? accounts[0] ?? null;
-        if (activeAccount) activeAccount.isActive = true;
-        if (accounts.length > 0) {
-          return {
-            state: "ready",
-            auth: {
-              topology: "multi-provider",
-              state: "authenticated",
-              accounts,
-              activeAccountId: activeAccount?.id ?? null,
-              canSwitchAccount:
-                cliAccountCount > 1 &&
-                accounts.some((account) => account.isActive && account.stableIdentity === true) &&
-                accounts.some((account) => !account.isActive && account.stableIdentity === true),
-              canLogout: cliAccountCount > 0,
-              supportsIsolatedProfiles: true,
-              methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
-              manualCommand: "opencode auth login",
-              lastCheckedAt: now,
-            },
-          };
+        const accounts = openCodeAccounts(list, obj(parsed), false);
+        const seen = new Set(accounts.map((account) => account.provider));
+        accounts.push(...collectEnvAccounts(seen, accounts.length));
+        if (
+          accounts.length ||
+          Array.isArray(parsed) ||
+          ["providers", "credentials", "accounts"].some((k) => Array.isArray(obj(parsed)[k]))
+        ) {
+          return { state: accounts.length ? "ready" : "needs-login", auth: openCodeAuth(accounts, now) };
         }
       } catch {
         // non-JSON output (e.g. fixture) — fall through to ACP catalog probe
@@ -6606,21 +6597,8 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
             report = { ...report, auth: buildDefaultAuth(report.state) };
           }
 
-          const applyRateLimits = (
-            accounts: AccountSummary[],
-            liveRateLimits: RateLimitSummary | null,
-          ): AccountSummary[] => {
-            if (!liveRateLimits || accounts.length === 0) return accounts;
-            return accounts.map((acct, index) =>
-              index === 0 && !acct.rateLimits
-                ? {
-                    ...acct,
-                    rateLimits: liveRateLimits,
-                    ...(liveRateLimits.ordinaryUsageAllowed === false ? { status: "rate_limited" as const } : {}),
-                  }
-                : acct,
-            );
-          };
+          const applyRateLimits = (accounts: AccountSummary[], liveRateLimits: RateLimitSummary | null) =>
+            applyAccountQuota(accounts, liveRateLimits, report.auth?.activeAccountId);
 
           const rateLimitPromise =
             config.readRateLimits && report.state !== "needs-login" && !sig?.aborted
@@ -6650,7 +6628,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                       auth: {
                         ...report.auth,
                         methods: mergeAcpAuthMethods(report.auth.methods, init.authMethods, preferNativeTerminal),
-                        ...(init.supportsLogout ? { canLogout: true } : {}),
+                        ...(init.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                       },
                     }
                   : {}),
@@ -6712,6 +6690,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                 accounts = [
                   {
                     id: gatewayId,
+                    stableIdentity: true,
                     provider: "magpie",
                     source: "host_vault",
                     authKind: "custom_gateway",
@@ -6732,35 +6711,32 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                   accounts = [
                     {
                       id: "agy-account",
+                      stableIdentity: false,
                       provider: "google",
                       source: "native_store",
                       authKind: "subscription_oauth",
-                      status: liveRateLimits?.ordinaryUsageAllowed === false ? "rate_limited" : "active",
+                      status: "active",
                       email: null,
                       displayName: "Antigravity Account",
                       orgOrWorkspace: null,
                       plan: catalog.tierPlan,
                       endpoint: null,
                       expiresAt: null,
-                      rateLimits: liveRateLimits,
+                      rateLimits: null,
                       isActive: true,
                     },
                   ];
                 } else {
                   accounts = accounts.map((acct, index) => {
                     if (index !== 0) return acct;
-                    const nextRl = acct.rateLimits ?? liveRateLimits;
                     return {
                       ...acct,
                       ...(catalog.tierPlan && !acct.plan ? { plan: catalog.tierPlan } : {}),
-                      ...(nextRl ? { rateLimits: nextRl } : {}),
-                      ...(nextRl?.ordinaryUsageAllowed === false ? { status: "rate_limited" as const } : {}),
                     };
                   });
                 }
-              } else {
-                accounts = applyRateLimits(accounts, liveRateLimits);
               }
+              accounts = applyRateLimits(accounts, liveRateLimits);
               report = {
                 ...report,
                 ...(capabilities ? { capabilities } : {}),
@@ -6769,7 +6745,10 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                 auth: {
                   ...prevAuth,
                   accounts,
-                  activeAccountId: gatewayId ?? prevAuth.activeAccountId ?? accounts[0]?.id ?? null,
+                  activeAccountId:
+                    gatewayId ??
+                    prevAuth.activeAccountId ??
+                    (config.id === "opencode" ? null : (accounts[0]?.id ?? null)),
                   ...(gatewayId ? { canLogout: true, canSwitchAccount: false } : {}),
                   state: prevAuth.state === "unknown" ? "authenticated" : prevAuth.state,
                 },
@@ -6791,7 +6770,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                             failedInit.authMethods,
                             preferNativeTerminal,
                           ),
-                          ...(failedInit.supportsLogout ? { canLogout: true } : {}),
+                          ...(failedInit.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                         },
                       }
                     : {}),
@@ -6874,7 +6853,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                   ...prevAuth,
                   accounts,
                   methods: mergedMethods,
-                  ...(init.supportsLogout ? { canLogout: true } : {}),
+                  ...(init.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                 },
               };
             } else if (accounts !== prevAuth.accounts) {
@@ -6891,6 +6870,8 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
         },
       }),
     auth: {
+      // agy currently exposes file presence and quota, but no stable Google principal.
+      ...(config.id === "agy" ? { canVerifyProfileIdentity: false } : {}),
       async startProtocolLogin({ methodId, env, extraArgs }): Promise<AgentProtocolLoginHandle> {
         const launch = await resolveAgentLaunch(config.id, config.command, { ...options, env });
         if (!launch) throw new AgentError("unsupported", `${config.name} (${config.command}) was not found`);
@@ -6952,6 +6933,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
             timeoutMs: 10_000,
           });
           if (res.ok) return;
+          throw new AgentError("internal", "Check the native login before trying to sign out again");
         }
         const session = new AcpSession(
           config,
@@ -6982,12 +6964,9 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
           }
         : {}),
       async probeProfile(env, extraArgs, signal) {
-        if (!config.custom && ["factory-droid", "minimax-code", "agy"].includes(config.id)) {
-          // A local agy token may be stale. Require the same ACP check as a native login.
+        if (!config.custom && (config.id === "factory-droid" || config.id === "minimax-code")) {
+          // These runtimes report account status over ACP, without a separate login command.
           const report = await adapter.probe(signal, env, extraArgs ? { extraArgs } : {});
-          if (config.id === "agy" && report.status !== "ready" && report.status !== "needs-login") {
-            return { state: "unknown", account: null };
-          }
           return {
             state: report.auth?.state ?? (report.status === "needs-login" ? "unauthenticated" : "unknown"),
             account: report.auth?.accounts.find((a) => a.isActive) ?? null,
@@ -6999,7 +6978,24 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
         if (!launch) return { state: "unknown", account: null };
         const merged = { ...launch.env, ...mergedInput };
         const report = await config.probeLogin(launch.binary, merged, signal, extraArgs);
-        let account = report.auth?.accounts[0] ?? null;
+        let account =
+          config.id === "opencode" || config.id === "agy"
+            ? uniqueActiveAccount(report.auth)
+            : (report.auth?.accounts.find((item) => item.isActive) ?? null);
+        if (config.id === "agy") {
+          // A file or placeholder cannot identify a profile. Even a named
+          // login can be stale, so require ACP to confirm it in the same home.
+          if (report.state === "needs-login") return { state: "unauthenticated", account: null };
+          if (!account?.stableIdentity || account.id === "agy-account") return { state: "unknown", account: null };
+          if (!config.custom) {
+            const checked = await adapter.probe(signal, env, extraArgs ? { extraArgs } : {});
+            if (checked.status === "needs-login") return { state: "unauthenticated", account: null };
+            const confirmed = uniqueActiveAccount(checked.auth);
+            if (checked.status !== "ready" || !confirmed || !sameLoginIdentity(account, confirmed))
+              return { state: "unknown", account: null };
+            return { state: "authenticated", account: confirmed };
+          }
+        }
         if (config.readRateLimits && account && !account.rateLimits && report.state !== "needs-login") {
           const rl = await config.readRateLimits(launch.binary, merged, signal, extraArgs).catch(() => null);
           if (rl) {

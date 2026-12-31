@@ -165,7 +165,20 @@ export type CloudLocalSessionRequest = z.infer<typeof CloudLocalSessionRequest>;
 export const CloudLocalAccess = CloudSessionTokens.omit({ refreshToken: true }).required({ sessionId: true });
 export type CloudLocalAccess = z.infer<typeof CloudLocalAccess>;
 
+// Changes on every bind, unbind and Host restart. A prior status can never authorize
+// a later binding, even when the same user signs back in within one clock tick.
+export const CloudBindingGuard = z.object({
+  hostId: z.string().min(1),
+  dataEpoch: z.string().min(1),
+  revision: z.string().min(1),
+  accountId: CloudUser.shape.id.nullable(),
+  controlPlaneUrl: z.url().nullable(),
+});
+export type CloudBindingGuard = z.infer<typeof CloudBindingGuard>;
+
 export const CloudBindingStatus = z.object({
+  binding: CloudBindingGuard.optional(),
+  remoteRevocation: z.enum(["confirmed", "unknown", "skipped"]).optional(),
   enabled: z.boolean(),
   controlPlaneUrl: z.url().nullable(),
   bound: z.boolean(),
@@ -181,6 +194,7 @@ export const CloudBindingStatus = z.object({
 export type CloudBindingStatus = z.infer<typeof CloudBindingStatus>;
 
 export const CloudBindRequest = z.object({
+  expectedBinding: CloudBindingGuard.optional(),
   controlPlaneUrl: z.url().optional(),
   accessToken: z.string().min(16),
   refreshToken: z.string().min(16),
@@ -192,6 +206,7 @@ export const CloudBindRequest = z.object({
 export type CloudBindRequest = z.infer<typeof CloudBindRequest>;
 
 export const CloudUnbindRequest = z.object({
+  expectedBinding: CloudBindingGuard.optional(),
   revokeRemote: z.boolean().optional(),
 });
 export type CloudUnbindRequest = z.infer<typeof CloudUnbindRequest>;
@@ -222,6 +237,26 @@ export function cloudClaimProofPayload(
 ): Uint8Array<ArrayBuffer> {
   return new TextEncoder().encode(
     JSON.stringify(["ramulus-cloud-claim-v1", hostId, input.name, input.devicePublicKey, input.deviceToken]),
+  );
+}
+
+/** A refusal covers this exact request before issuance. Only the signature is returned. */
+export function cloudClaimRefusalPayload(
+  hostId: string,
+  dataEpoch: string,
+  request: CloudClaimRequest,
+  code: string,
+): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(
+    JSON.stringify([
+      "ramulus-cloud-claim-refusal-v1",
+      hostId,
+      dataEpoch,
+      request.devicePublicKey,
+      request.proof,
+      request.accessToken,
+      code,
+    ]),
   );
 }
 

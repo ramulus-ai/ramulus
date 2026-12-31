@@ -1,6 +1,10 @@
 import {
+  AccountVaultRoutes,
+  accountWriteReceiptPayload,
   type InviteRequest,
+  RECEIPT_MATCH_HEADER,
   type Receipt,
+  UsageRoutes,
   VOICE_ACCEPT_HEADER,
   VOICE_CATALOG_ACCEPT,
   VOICE_CLOUD_STT_ACCEPT,
@@ -8,7 +12,21 @@ import {
   VOICE_VOCABULARY_ACCEPT,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandOutcomeUnknownError, createHostClient, HostRequestError } from "./host-client.ts";
+import {
+  type AccountReviewReference,
+  accountReviewDigest,
+  CommandOutcomeUnknownError,
+  captureAssetCreation,
+  createHostClient,
+  HostRequestError,
+  type LoginActionReference,
+  LoginNotAppliedError,
+  newAccountCommandId,
+  newCommandId,
+  observeAssetCreation,
+  type PoolCreateReference,
+  trackLibraryImport,
+} from "./host-client.ts";
 import { createHostStore } from "./store.ts";
 
 const receipt: Receipt = { commandId: "c-original", status: "accepted", result: null, error: null, at: 1 };
@@ -41,6 +59,1131 @@ it("opts into the Apple inventory while accepting an older Host response", async
   expect(await devices.list()).toEqual(legacy);
   expect(await devices.list()).toEqual(current);
   expect(String(fetch.mock.calls[0]?.[0])).toContain("/native/devices?apple=1");
+});
+
+it("recovers attribution from the original receipt and records only new workspaces and imported entries", async () => {
+  const request = vi.fn(async () => Response.json({ ...receipt, result: { entryId: "lib-example" } }));
+  request.mockRejectedValueOnce(new Error("lost response"));
+  const client = clientFor(request);
+  const commit = vi.fn(async (_kind: string, _id: string) => {});
+  const stop = observeAssetCreation(client, () => commit);
+  const body = { resource: { kind: "instruction" as const, name: "Example", text: "Test", order: 0 } };
+  await expect(client.command("library.add", body, receipt.commandId)).rejects.toThrow();
+  expect(commit).not.toHaveBeenCalled();
+  await client.getReceipt!(receipt.commandId);
+  await client.getReceipt!(receipt.commandId);
+  await captureAssetCreation(client, "workspace.addBatch")!({
+    ...receipt,
+    result: { createdWorkspaceIds: "workspace-a,workspace-b", skippedAlreadyRegistered: "workspace-c" },
+  });
+  await trackLibraryImport(client, "host", async () => ({ imported: [{ entryId: "entry" }], skipped: ["existing"] }));
+  await trackLibraryImport(client, "host", async () => ({ installed: [{ entryId: "skill" }], skipped: ["existing"] }));
+  expect(commit.mock.calls.map(([kind, id]) => [kind, id])).toEqual([
+    ["library.add", "lib-example"],
+    ["workspace.create", "workspace-a"],
+    ["workspace.create", "workspace-b"],
+    ["library.add", "entry"],
+    ["library.add", "skill"],
+  ]);
+  stop();
+});
+
+it("attributes a new asset only to its initiating client and a matching accepted receipt", async () => {
+  const body = { resource: { kind: "instruction" as const, name: "Test", text: "Example", order: 0 } };
+  const accepted = { ...receipt, result: { entryId: "lib-example" } };
+  const request = vi.fn(async () => Response.json(accepted));
+  const client = clientFor(request);
+  const commit = vi.fn(async () => {});
+  const stop = observeAssetCreation(client, () => commit);
+  await clientFor(request).command("library.add", body, receipt.commandId);
+  expect(commit).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(Response.json({ ...accepted, commandId: "other" }));
+  await expect(client.command("library.add", body, receipt.commandId)).rejects.toThrow();
+  expect(commit).not.toHaveBeenCalled();
+  commit.mockRejectedValueOnce(new Error("local storage unavailable"));
+  expect(await client.command("library.add", body, receipt.commandId)).toEqual(accepted);
+  expect(commit).toHaveBeenCalledWith("library.add", "lib-example");
+  stop();
+  await client.command("library.add", body, receipt.commandId);
+  expect(commit).toHaveBeenCalledTimes(1);
+});
+
+it.each(["generic", "dedicated", "default"] as const)(
+  "retains the exact %s review command ID for dispatch, unknown outcomes and receipt-only recovery",
+  async (kind) => {
+    const id = kind === "generic" ? newCommandId() : kind === "dedicated" ? newAccountCommandId() : undefined;
+    const input = { action: "unbind" as const, id: "binding", version: "a".repeat(64), expectedRevision: 42 };
+    const writes: URL[] = [];
+    const reads: string[] = [];
+    const bodies: unknown[] = [];
+    const bindings = createHostClient({
+      baseUrl: "http://127.0.0.1:4321",
+      token: "test",
+      fetch: async (url, init) => {
+        const request = new URL(String(url));
+        if (init?.method === "POST") {
+          writes.push(request);
+          bodies.push(JSON.parse(String(init.body)));
+          throw new TypeError("lost");
+        }
+        reads.push(request.pathname);
+        return Response.json({ error: { code: "receipt_not_found", message: "Missing" } }, { status: 404 });
+      },
+    }).bindings!;
+    const error = await bindings.review!(input, undefined, id).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.pathname).toBe(AccountVaultRoutes.accountChange);
+    const sent = writes[0]!.searchParams.get("commandId")!;
+    expect(sent).toEqual(id ?? expect.stringMatching(/^account-c-[\da-f-]{32,36}$/));
+    expect(error).toMatchObject({ commandId: sent });
+    expect(bodies).toEqual([{ ...input, reviewProtocol: 1 }]);
+    await expect(bindings.recoverReview!(sent, input)).rejects.toMatchObject({ commandId: sent });
+    expect(reads).toEqual([`/api/receipts/${sent}`, `/api/receipts/${sent}`]);
+    expect(writes).toHaveLength(1);
+  },
+);
+
+it.each(["bind", "updatePool", "removePool"] as const)(
+  "checks a redacted %s receipt after reopening using GET alone",
+  async (action) => {
+    const commandId = newAccountCommandId();
+    const scope = { kind: "executor_default" } as const;
+    const version = "a".repeat(64);
+    const input =
+      action === "bind"
+        ? {
+            action,
+            version,
+            input: {
+              executor: "codex",
+              scope,
+              target: { kind: "native_account" as const, accountId: "native-private" },
+            },
+          }
+        : action === "removePool"
+          ? { action, version, id: "pool" }
+          : { action, version, id: "pool", input: { name: "Private name" } };
+    const digest = await accountReviewDigest(input);
+    const authority = { hostId: "host-a", dataEpoch: "epoch-1" };
+    const reference: AccountReviewReference = {
+      ...authority,
+      executor: "codex",
+      version,
+      digest,
+      ...(action === "bind" ? { action, scope } : { action, poolId: "pool" }),
+    };
+    const impact = {
+      action,
+      executor: "codex",
+      reviewProtocol: 1,
+      status: "applied",
+      version,
+      poolId: action === "bind" ? null : "pool",
+      binding: action === "bind" ? { scope } : null,
+    };
+    let change: Record<string, unknown> = {};
+    const calls: string[] = [];
+    const bindings = clientFor(async (url, init) => {
+      calls.push(`${init?.method ?? "GET"} ${new URL(String(url)).pathname}`);
+      return Response.json({
+        ...receipt,
+        commandId,
+        requestMatched: true,
+        result: { ...authority, reviewDigest: digest, accountImpact: JSON.stringify({ ...impact, ...change }) },
+      });
+    }).bindings!;
+    await expect(bindings.confirmReview!(commandId, reference)).resolves.toBeUndefined();
+    for (const mismatch of [
+      { hostId: "host-b" },
+      { dataEpoch: "epoch-2" },
+      { digest: "b".repeat(64) },
+      { version: "f".repeat(64) },
+      { executor: "other" },
+    ]) {
+      await expect(bindings.confirmReview!(commandId, { ...reference, ...mismatch })).rejects.toMatchObject({
+        commandId,
+      });
+    }
+    for (const overrides of [
+      { status: "preview" },
+      { action: "unbind" },
+      { reviewProtocol: 0 },
+      action === "bind" ? { binding: { scope: { kind: "project", projectId: "other" } } } : { poolId: "other" },
+    ]) {
+      change = overrides;
+      await expect(bindings.confirmReview!(commandId, reference)).rejects.toMatchObject({ commandId });
+    }
+    expect(calls).toEqual(Array(10).fill(`GET /api/receipts/${commandId}`));
+  },
+);
+
+it("recovers an interrupted launch-only patch with the original account receipt and revision", async () => {
+  const patch = {
+    executor: "codex",
+    scope: { kind: "executor_default" as const },
+    expectedRevision: 17,
+    envPatch: { HTTP_PROXY: null, HTTPS_PROXY: "next" },
+  };
+  const saved = {
+    executor: patch.executor,
+    scope: patch.scope,
+    id: "bind",
+    updatedAt: 18,
+    target: { kind: "native_default" },
+    inheritAuth: true,
+    customBinary: "/synthetic/bin",
+    envOverrides: { EXTRA: "keep", HTTPS_PROXY: "next" },
+  };
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  let commandId = "";
+  const bindings = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (url, init) => {
+      const request = new URL(String(url));
+      calls.push(request.pathname);
+      if (init?.method === "POST") {
+        commandId = request.searchParams.get("commandId")!;
+        bodies.push(JSON.parse(String(init.body)));
+        throw new TypeError("lost");
+      }
+      return request.pathname === AccountVaultRoutes.bindings
+        ? Response.json([saved])
+        : Response.json({
+            ...receipt,
+            commandId,
+            requestMatched: true,
+            result: { bindingId: saved.id, revision: String(saved.updatedAt) },
+          });
+    },
+  }).bindings!;
+  await expect(bindings.updateLaunch!(patch)).resolves.toEqual(saved);
+  expect(bodies).toEqual([patch]);
+  expect(commandId).toMatch(/^account-c-/);
+  expect(calls).toEqual([AccountVaultRoutes.bindingLaunch, `/api/receipts/${commandId}`, AccountVaultRoutes.bindings]);
+});
+
+it("joins concurrent ordinary quota reads without sharing grants, refreshes or cancellation", async () => {
+  const fetcher = vi.fn(async () => Response.json([]));
+  const one = clientFor(fetcher);
+  const two = clientFor(fetcher);
+  const signal = new AbortController().signal;
+  await Promise.all([one.getUsageQuotas!(), one.getUsageQuotas!(), one.getUsageQuotas!(signal), two.getUsageQuotas!()]);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  await Promise.all([one.getUsageQuotas!(), one.getUsageQuotas!(undefined, true), one.getUsageQuotas!()]);
+  expect(fetcher).toHaveBeenCalledTimes(5);
+  const before = one.getUsageQuotas!();
+  one.clearConditionalCaches!();
+  await Promise.all([before, one.getUsageQuotas!()]);
+  expect(fetcher).toHaveBeenCalledTimes(7);
+});
+
+it("accepts only bounded redacted binding review differences and never resends a rejection", async () => {
+  const row = { field: "httpProxy", before: "unset", current: "set" };
+  const detail = { kind: "binding_review_conflict", reason: "version", baseline: "preview", changes: [row] };
+  for (const candidate of [
+    detail,
+    { ...detail, changes: [{ ...row, current: "synthetic-value" }] },
+    { ...detail, changes: [row, row] },
+    { ...detail, changes: [{ ...row, extra: "synthetic-value" }] },
+    { ...detail, baseline: "unknown" },
+    { ...detail, baseline: "revision" },
+    { ...detail, extra: "synthetic-value" },
+  ]) {
+    const send = vi.fn(async () =>
+      Response.json(
+        {
+          error: {
+            code: "command_conflict",
+            message: "synthetic-value",
+            detail: candidate,
+            nextAction: "synthetic-value",
+          },
+        },
+        { status: 409 },
+      ),
+    );
+    const client = createHostClient({ baseUrl: "http://127.0.0.1:4321", token: "test", fetch: send });
+    const review = client.bindings!.review!;
+    const failure = await review({ action: "unbind", id: "binding", version: "b".repeat(64) }).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(HostRequestError);
+    expect(failure).toMatchObject({
+      status: 409,
+      code: "command_conflict",
+      detail: candidate === detail ? detail : undefined,
+    });
+    expect(JSON.stringify(failure)).not.toContain("synthetic-value");
+    expect(String(failure)).not.toContain("synthetic-value");
+    expect(send).toHaveBeenCalledOnce();
+  }
+});
+
+it("shares quota reads across binding resolution and preview, then detaches them on apply", async () => {
+  const pending: ((response: Response) => void)[] = [];
+  const version = "a".repeat(64);
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (url, init) => {
+      const { pathname, searchParams } = new URL(String(url));
+      if (pathname === UsageRoutes.quotas && (init?.method ?? "GET") === "GET")
+        return new Promise<Response>((resolve) => pending.push(resolve));
+      if (pathname !== AccountVaultRoutes.accountChange || init?.method !== "POST")
+        throw new Error("Unexpected request");
+      const { action } = JSON.parse(String(init.body));
+      return Response.json({
+        reviewProtocol: 1,
+        action,
+        executor: "codex",
+        status: action === "resolve" ? "resolved" : searchParams.has("commandId") ? "applied" : "preview",
+        version: action === "resolve" ? null : version,
+        binding: null,
+        inherited: null,
+        poolId: null,
+        affectedBindings: [],
+        affectedWorkspaces: [],
+        affectedSessions: [],
+        leasedSessions: [],
+      });
+    },
+  });
+  const signal = new AbortController().signal;
+  const get = client.getUsageQuotas!;
+  const review = client.bindings!.review!;
+  const first = get(signal);
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  const resolution = await review({ action: "resolve", executor: "codex", workspaceId: "w1" }, signal);
+  expect(resolution.status).toBe("resolved");
+  const joined = get(signal);
+  expect(pending).toHaveLength(1);
+  expect(joined).toBe(first);
+
+  const change = { action: "unbind" as const, id: "binding", expectedRevision: 42 };
+  const preview = await review(change, signal);
+  expect(get(signal)).toBe(first);
+  await review({ ...change, version: preview.version! }, signal);
+  const current = get(signal);
+  expect(current).not.toBe(first);
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  pending[0]!(Response.json([]));
+  await first;
+  expect(get(signal)).toBe(current);
+  expect(pending).toHaveLength(2);
+  pending[1]!(Response.json([]));
+  await current;
+});
+
+it("keeps quota reads across profile discovery and rejected previews until access is lost", async () => {
+  const pending: ((response: Response) => void)[] = [];
+  let status = 409;
+  const client = clientFor(async (url) => {
+    const { pathname } = new URL(String(url));
+    if (pathname === UsageRoutes.quotas) return new Promise<Response>((resolve) => pending.push(resolve));
+    if (pathname === AccountVaultRoutes.profileDiscover) return Response.json({ candidates: [], scannedAt: 1 });
+    if (pathname === AccountVaultRoutes.profileImportPreview) return Response.json({}, { status });
+    throw new Error("Unexpected request");
+  });
+  const signal = new AbortController().signal;
+  const first = client.getUsageQuotas!(signal);
+  await client.profiles!.discover(signal);
+  const preview = () => client.profiles!.previewImport({ kind: "discovered", candidateId: "source" }, signal);
+  await expect(preview()).rejects.toMatchObject({ status: 409 });
+  expect(client.getUsageQuotas!(signal)).toBe(first);
+  status = 401;
+  await expect(preview()).rejects.toMatchObject({ status: 401 });
+  const next = client.getUsageQuotas!(signal);
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  for (const finish of pending) finish(Response.json([]));
+  await Promise.all([first, next]);
+});
+
+it("keeps ordinary quota reads joined until settlement and retires only the matching flight", async () => {
+  const pending: ((response: Response) => void)[] = [];
+  const get = clientFor(() => new Promise<Response>((resolve) => pending.push(resolve))).getUsageQuotas!;
+  const signal = new AbortController().signal;
+  const first = get();
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  const joined = get(signal);
+  expect(get()).toBe(first);
+  expect(get(signal)).toBe(joined);
+  expect(pending).toHaveLength(1);
+  const refresh = get(undefined, true);
+  const later = get();
+  await vi.waitFor(() => expect(pending).toHaveLength(3));
+  for (const finish of pending.slice(0, 2)) finish(Response.json([]));
+  await Promise.all([first, joined, refresh]);
+  expect(get()).toBe(later);
+  expect(pending).toHaveLength(3);
+  pending[2]!(Response.json({}, { status: 403 }));
+  await expect(later).rejects.toMatchObject({ status: 403 });
+  const retry = get();
+  await vi.waitFor(() => expect(pending).toHaveLength(4));
+  pending[3]!(Response.json([]));
+  await expect(retry).resolves.toEqual([]);
+});
+
+it.each(["quota", "summary"] as const)(
+  "joins ordinary %s reads and cancels only after the last observer leaves",
+  async (kind) => {
+    const calls: { signal: AbortSignal | null | undefined; done: (response: Response) => void }[] = [];
+    const client = clientFor(
+      (_url, init) => new Promise<Response>((done) => calls.push({ signal: init?.signal, done })),
+    );
+    const get = (signal?: AbortSignal) =>
+      kind === "quota" ? client.getUsageQuotas!(signal) : client.getUsageSummary!("30d", signal);
+    const a = new AbortController();
+    const b = new AbortController();
+    const one = get(a.signal);
+    const two = get(b.signal);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    a.abort();
+    await expect(one).rejects.toMatchObject({ name: "AbortError" });
+    expect(calls[0]?.signal?.aborted).toBe(false);
+    expect(get(b.signal)).toBe(two);
+    await expect(get(a.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(calls).toHaveLength(1);
+    b.abort();
+    await expect(two).rejects.toMatchObject({ name: "AbortError" });
+    expect(calls[0]?.signal?.aborted).toBe(true);
+    calls[0]!.done(Response.json([]));
+    const retry = get();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    if (kind === "quota") {
+      calls[1]!.done(Response.json([]));
+      await expect(retry).resolves.toEqual([]);
+    } else {
+      const distinct = client.getUsageSummary!({ range: "30d", includeQuotas: false });
+      await vi.waitFor(() => expect(calls).toHaveLength(3));
+      for (const call of calls.slice(1)) call.done(Response.json({}, { status: 403 }));
+      const results = await Promise.allSettled([retry, distinct]);
+      expect(results.map((value) => value.status)).toEqual(["rejected", "rejected"]);
+    }
+  },
+);
+
+it("requires the operation-specific login capability before sending a secret or native mutation", async () => {
+  let available: boolean | undefined;
+  const writes: unknown[] = [];
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (_url, init) => {
+      if (init?.method === "POST") {
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ ok: true });
+      }
+      return Response.json({
+        executors: [
+          {
+            id: "codex",
+            accountRoutingVersion: 1,
+            ...(available !== undefined ? { accountLifecycle: { targetedLogin: available } } : {}),
+          },
+        ],
+      });
+    },
+  });
+  const auth = client.agentAuth!;
+  for (const value of [undefined, false]) {
+    available = value;
+    await expect(
+      auth.start({ executor: "codex", methodId: "api_key", inputs: { apiKey: "synthetic" } }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    await expect(auth.switchAccount("codex", { accountId: "second" })).rejects.toMatchObject({ code: "unsupported" });
+    await expect(auth.logout("codex", "openai", "first", "work")).rejects.toMatchObject({ code: "unsupported" });
+  }
+  expect(writes).toHaveLength(0);
+  available = true;
+  const review = {
+    activeAccountId: "first",
+    activeProvider: "openai",
+    expectedBindingRevision: 12,
+    expectedProfileRevision: "config",
+    organizationId: null,
+    workspaceAccountId: "team",
+  };
+  await expect(auth.logout("codex", "openai", "first", "work", review)).resolves.toMatchObject({
+    ok: false,
+    readback: "unknown",
+  });
+  expect(writes).toEqual([{ provider: "openai", accountId: "first", profileId: "work", review }]);
+});
+
+it("guards profile overwrites on the target executor and forwards only the reviewed version", async () => {
+  const profile = {
+    id: "work",
+    executor: "codex",
+    mode: "managed",
+    name: "Work",
+    directory: "/work",
+    clonedFromDefault: false,
+    createdAt: 1,
+    updatedAt: 2,
+    configRevision: "r1",
+  };
+  const writes: unknown[] = [];
+  let supported = false;
+  let reads = 0;
+  const profiles = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (_url, init) => {
+      if (init?.method === "POST") {
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ profile, probe: { state: "unknown", account: null }, updatedExisting: true });
+      }
+      reads++;
+      return Response.json({
+        executors: [
+          { id: "codex", accountLifecycle: { targetedLogin: supported } },
+          { id: "claude", accountLifecycle: { targetedLogin: true } },
+        ],
+        agentProfiles: [profile],
+      });
+    },
+  }).profiles!;
+  const fresh = {
+    kind: "payload",
+    executor: "codex",
+    format: "auto",
+    rawPayload: "synthetic",
+    forceOverwrite: false,
+    cloneBaseConfig: true,
+    skipProbe: true,
+  } as const;
+  await profiles.import(fresh);
+  expect(reads).toBe(0);
+  const overwriteVersion = "a".repeat(64);
+  const payload = { ...fresh, targetProfileId: "work", overwriteVersion };
+  const discovered = {
+    kind: "discovered",
+    candidateId: "source",
+    targetProfileId: "work",
+    overwriteVersion,
+    allowKeychainRead: false,
+    forceOverwrite: true,
+    cloneBaseConfig: false,
+    skipProbe: true,
+  } as const;
+  await expect(profiles.previewImport(payload)).rejects.toMatchObject({ code: "unsupported" });
+  await expect(profiles.import(payload)).rejects.toMatchObject({ code: "unsupported" });
+  await expect(profiles.import(discovered)).rejects.toMatchObject({ code: "unsupported" });
+  supported = true;
+  await expect(profiles.import({ ...fresh, overwriteVersion })).rejects.toMatchObject({ status: 400 });
+  await expect(profiles.import({ ...fresh, targetProfileId: "work", forceOverwrite: true })).rejects.toMatchObject({
+    code: "profile_changed",
+  });
+  await expect(profiles.import({ ...payload, executor: "claude" })).rejects.toMatchObject({ code: "profile_changed" });
+  await expect(profiles.import({ ...payload, targetProfileId: "removed" })).rejects.toMatchObject({ status: 409 });
+  expect(writes).toEqual([fresh]);
+  await profiles.import(payload);
+  await profiles.import(discovered);
+  expect(writes).toEqual([fresh, payload, discovered]);
+});
+
+describe("recovering a registered pool creation", () => {
+  const headers = { "x-ramulus-host-id": "owner", "x-ramulus-data-epoch": "one" };
+  const snapshot = (supported = true) =>
+    Response.json({ executors: [{ id: "codex", accountLifecycle: { poolCreateReceipt: supported } }] }, { headers });
+  const input = () => ({
+    name: "PRIVATE-name",
+    executor: "codex",
+    members: [{ target: { kind: "isolated_profile" as const, profileId: "PRIVATE-profile" } }],
+  });
+  const result = { poolId: "created", revision: "initial" };
+
+  it.each(["lost", "outcome_unknown"])("registers before POST and confirms %s by GET only", async (failure) => {
+    const { createHash } = await import("node:crypto");
+    const data = input();
+    const commandId = newAccountCommandId();
+    const steps: string[] = [];
+    const writes: { path: string; body: unknown }[] = [];
+    let saved: PoolCreateReference | undefined;
+    const body = JSON.stringify(data);
+    const client = clientFor(async (url, init) => {
+      if (init?.method !== "POST") {
+        steps.push("snapshot");
+        return snapshot();
+      }
+      const path = new URL(String(url));
+      steps.push(path.searchParams.get("commandId")!);
+      writes.push({ path: path.pathname, body: init.body });
+      if (failure === "lost") throw new TypeError("lost");
+      return Response.json({ error: { code: failure, message: "pending" } }, { status: 409, headers });
+    });
+    const write = client.pools!.create(data, commandId, {
+      register: async (ref) => {
+        saved = structuredClone(ref);
+        steps.push("registered");
+        data.name = "edited";
+      },
+    });
+    await expect(write).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(steps).toEqual(["snapshot", "registered", commandId]);
+    expect(writes).toEqual([{ path: AccountVaultRoutes.pools, body }]);
+    const digest = createHash("sha256")
+      .update(accountWriteReceiptPayload("POST", AccountVaultRoutes.pools, undefined, body))
+      .digest("hex");
+    expect(saved).toEqual({ commandId, hostId: "owner", dataEpoch: "one", grantId: null, executor: "codex", digest });
+    const reopened = clientFor(async (url, init) => {
+      steps.push(init?.method ?? "GET");
+      expect(String(url)).toContain(`/receipts/${commandId}`);
+      expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toBe(`v1.${digest}`);
+      return Response.json({ ...receipt, commandId, result, requestMatched: true }, { headers });
+    });
+    await expect(reopened.pools!.confirmCreate!(saved!)).resolves.toEqual(result);
+    expect(steps).toEqual(["snapshot", "registered", commandId, "GET"]);
+  });
+
+  it.each(["legacy", "storage", "retired"])("prevents dispatch on %s without downgrading", async (kind) => {
+    const methods: string[] = [];
+    const client = clientFor(async (_url, init) => {
+      methods.push(init?.method ?? "GET");
+      return snapshot(kind !== "legacy");
+    });
+    let current = true;
+    const register = vi.fn(async () => {
+      if (kind === "storage") throw new Error("unavailable");
+      current = false;
+    });
+    await expect(
+      client.pools!.create(input(), newAccountCommandId(), { register, isCurrent: () => current }),
+    ).rejects.toThrow();
+    expect(register).toHaveBeenCalledTimes(kind === "legacy" ? 0 : 1);
+    expect(methods).toEqual(["GET"]);
+  });
+
+  it.each(["unmatched", "id", "host", "epoch", "grant", "pending", "pool", "revision", "executor"])(
+    "never confirms a creation on missing or conflicting proof (%s)",
+    async (kind) => {
+      const commandId = newAccountCommandId();
+      const grant = { id: "original" };
+      const reads: string[] = [];
+      const client = createHostClient({
+        baseUrl: "http://host",
+        device: { token: "synthetic", hostId: "owner", dataEpoch: "one", grant },
+        fetch: async (_url, init) => {
+          reads.push(init?.method ?? "GET");
+          if (kind === "grant") grant.id = "different";
+          return Response.json(
+            {
+              ...receipt,
+              commandId: kind === "id" ? "other" : commandId,
+              requestMatched: kind !== "unmatched",
+              status: kind === "pending" ? "rejected" : "accepted",
+              result: {
+                poolId: kind === "pool" ? "" : result.poolId,
+                revision: kind === "revision" ? "" : result.revision,
+                ...(kind === "executor" && { executor: "different" }),
+              },
+            },
+            {
+              headers: {
+                ...headers,
+                ...(kind === "host" && { "x-ramulus-host-id": "another" }),
+                ...(kind === "epoch" && { "x-ramulus-data-epoch": "two" }),
+              },
+            },
+          );
+        },
+      });
+      const ref = { commandId, hostId: "owner", dataEpoch: "one", executor: "codex", digest: "a".repeat(64) };
+      await expect(client.pools!.confirmCreate!({ ...ref, grantId: "other" })).rejects.toBeInstanceOf(
+        CommandOutcomeUnknownError,
+      );
+      expect(reads).toEqual([]);
+      await expect(client.pools!.confirmCreate!({ ...ref, grantId: "original" })).rejects.toBeInstanceOf(
+        CommandOutcomeUnknownError,
+      );
+      expect(reads).toEqual(["GET"]);
+    },
+  );
+});
+
+describe("recovering a targeted login after restart", () => {
+  const headers = { "x-ramulus-host-id": "local", "x-ramulus-data-epoch": "original" };
+  const snapshot = () =>
+    Response.json(
+      { executors: [{ id: "codex", accountLifecycle: { targetedLogin: true, loginReceipt: true } }] },
+      { headers },
+    );
+  it.each([false, true])(
+    "refuses legacy targeted login without receipt negotiation, explicit ID %s",
+    async (explicit) => {
+      const methods: string[] = [];
+      const register = vi.fn();
+      const client = clientFor(async (_url, init) => {
+        methods.push(init?.method ?? "GET");
+        return Response.json(
+          {
+            executors: [
+              { id: "codex", accountLifecycle: { targetedLogin: true } },
+              { id: "other", accountLifecycle: { targetedLogin: true, loginReceipt: true } },
+            ],
+          },
+          { headers },
+        );
+      });
+      await expect(
+        client.agentAuth!.logout(
+          "codex",
+          "openai",
+          null,
+          null,
+          undefined,
+          explicit ? { commandId: newAccountCommandId() } : { register },
+        ),
+      ).rejects.toMatchObject({ code: "unsupported" });
+      expect(register).not.toHaveBeenCalled();
+      expect(methods).toEqual(["GET"]);
+    },
+  );
+  it("does not dispatch with a retired browser partition after registration", async () => {
+    const requests: string[] = [];
+    const client = clientFor(async (_url, init) => {
+      requests.push(init?.method ?? "GET");
+      return snapshot();
+    });
+    let current = true;
+    await expect(
+      client.agentAuth!.logout("codex", "openai", null, null, undefined, {
+        register: async () => {
+          current = false;
+        },
+        isCurrent: () => current,
+      }),
+    ).rejects.toMatchObject({ code: "account_changed" });
+    expect(requests).toEqual(["GET"]);
+  });
+  it("registers only a digest of frozen bytes before dispatch and confirms by GET alone", async () => {
+    const { createHash } = await import("node:crypto");
+    const commandId = newAccountCommandId();
+    const payload = { accountId: "original-account", provider: "openai" };
+    let saved: LoginActionReference | undefined;
+    const requests: string[] = [];
+    const client = clientFor(async (url, init) => {
+      const path = new URL(String(url));
+      if (init?.method === "POST") {
+        requests.push("write");
+        expect(path.searchParams.get("commandId")).toBe(commandId);
+        expect(JSON.parse(String(init.body))).toEqual({ accountId: "original-account", provider: "openai" });
+        expect(saved?.digest).toBe(
+          createHash("sha256")
+            .update(accountWriteReceiptPayload("POST", path.pathname, undefined, String(init.body)))
+            .digest("hex"),
+        );
+        throw new TypeError("lost");
+      }
+      if (path.pathname.includes("/receipts/")) {
+        requests.push("lost");
+        return Response.json({ error: { code: "receipt_not_found", message: "missing" } }, { status: 404, headers });
+      }
+      return snapshot();
+    });
+    await expect(
+      client.agentAuth!.switchAccount("codex", payload, {
+        commandId,
+        register: async (ref) => {
+          saved = structuredClone(ref);
+          payload.accountId = "edited";
+          requests.push("registered");
+        },
+      }),
+    ).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(requests).toEqual(["registered", "write", "lost"]);
+    expect(JSON.stringify(saved)).not.toContain("original-account");
+    const reads: string[] = [];
+    const next = clientFor(async (url, init) => {
+      reads.push(init?.method ?? "GET");
+      expect(String(url)).toContain(`/receipts/${commandId}`);
+      expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toBe(`v1.${saved?.digest}`);
+      return Response.json(
+        { ...receipt, commandId, requestMatched: true, result: { executor: "codex", readback: "observed" } },
+        { headers },
+      );
+    });
+    await expect(next.agentAuth!.confirmLogin!(saved!)).resolves.toEqual({ ok: true, readback: "observed" });
+    await expect(next.agentAuth!.confirmLogin!({ ...saved!, grantId: "other" })).rejects.toBeInstanceOf(
+      CommandOutcomeUnknownError,
+    );
+    expect(reads).toEqual(["GET"]);
+  });
+  const loginReference = (): LoginActionReference => ({
+    commandId: newAccountCommandId(),
+    hostId: "local",
+    dataEpoch: "original",
+    executor: "codex",
+    digest: "a".repeat(64),
+  });
+  const rejection = (commandId: string, code: string) => ({
+    ...receipt,
+    commandId,
+    requestMatched: true,
+    status: "rejected",
+    error: { code, message: "PRIVATE-host-message" },
+  });
+  it.each([
+    "account_changed",
+    "binding_changed",
+    "profile_changed",
+    "bad_request",
+    "not_found",
+    "unsupported",
+    "forbidden",
+  ])("confirms a matched pre-dispatch rejection for %s by GET alone", async (reason) => {
+    const ref = loginReference();
+    const reads: string[] = [];
+    const client = clientFor(async (url, init) => {
+      reads.push(init?.method ?? "GET");
+      expect(String(url)).toContain(`/receipts/${ref.commandId}`);
+      expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toBe(`v1.${ref.digest}`);
+      return Response.json(rejection(ref.commandId, reason), { headers });
+    });
+    const read = client.agentAuth!.confirmLogin!(ref);
+    await expect(read).rejects.toBeInstanceOf(LoginNotAppliedError);
+    await expect(read).rejects.toBeInstanceOf(HostRequestError);
+    await expect(read).rejects.toMatchObject({
+      status: 409,
+      code: "login_not_applied",
+      commandId: ref.commandId,
+      reason,
+    });
+    await expect(read).rejects.not.toThrow("PRIVATE");
+    expect(reads).toEqual(["GET"]);
+  });
+  it.each([
+    { requestMatched: false },
+    { commandId: "other" },
+    { result: { executor: "other" } },
+    { error: null },
+    { error: { code: "outcome_unknown", message: "pending" } },
+    { error: { code: "login_not_applied", message: "unrecognized" } },
+  ])("keeps an unverified or inconclusive rejection unknown for %j", async (patch) => {
+    const ref = loginReference();
+    const client = clientFor(async () =>
+      Response.json({ ...rejection(ref.commandId, "account_changed"), ...patch }, { headers }),
+    );
+    await expect(client.agentAuth!.confirmLogin!(ref)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+  });
+  it("rechecks the device grant before confirming a rejection", async () => {
+    const ref = { ...loginReference(), grantId: "original-grant" };
+    const grant = { id: ref.grantId };
+    const client = createHostClient({
+      baseUrl: "http://host",
+      device: { token: "synthetic", hostId: ref.hostId, dataEpoch: ref.dataEpoch, grant },
+      fetch: async () => {
+        grant.id = "replacement-grant";
+        return Response.json(rejection(ref.commandId, "forbidden"), { headers });
+      },
+    });
+    await expect(client.agentAuth!.confirmLogin!(ref)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(grant.id).toBe("replacement-grant");
+  });
+  it.each(["account_changed", "login_not_applied", "thrown instance"])(
+    "keeps a lookup failure unknown even when the transport returns %s",
+    async (code) => {
+      const ref = loginReference();
+      const client = clientFor(async () => {
+        if (code === "thrown instance") throw new LoginNotAppliedError(ref.commandId, "account_changed");
+        return Response.json(rejection(ref.commandId, code), { status: 409, headers });
+      });
+      await expect(client.agentAuth!.confirmLogin!(ref)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    },
+  );
+  it("does not dispatch after registration fails or a different epoch takes over", async () => {
+    const writes: string[] = [];
+    let replaced = false;
+    const client = clientFor(async (url, init) => {
+      if (init?.method === "POST") writes.push(String(url));
+      return replaced
+        ? Response.json({ executors: [] }, { headers: { ...headers, "x-ramulus-data-epoch": "new" } })
+        : snapshot();
+    });
+    const run = (register: () => Promise<void>) =>
+      client.agentAuth!.logout("codex", "openai", "user", null, undefined, { register });
+    await expect(
+      run(async () => {
+        throw Error("storage failed");
+      }),
+    ).rejects.toThrow("storage failed");
+    await expect(
+      run(async () => {
+        replaced = true;
+        await client.snapshot().catch(() => null);
+      }),
+    ).rejects.toMatchObject({ code: "account_changed" });
+    expect(writes).toEqual([]);
+  });
+  it.each(["unmatched", "wrong executor", "missing identity", "wrong id", "unknown", "mismatch", "local"] as const)(
+    "keeps receipt semantics for %s",
+    async (kind) => {
+      const commandId = newAccountCommandId();
+      const client = clientFor(async () =>
+        Response.json(
+          {
+            ...receipt,
+            commandId: kind === "wrong id" ? newAccountCommandId() : commandId,
+            requestMatched: kind !== "unmatched",
+            result: {
+              executor: kind === "wrong executor" ? "other" : "codex",
+              readback: kind === "local" ? "observed" : kind === "mismatch" ? "mismatch" : "unknown",
+              localOnly: String(kind === "local"),
+            },
+          },
+          { headers: kind === "missing identity" ? {} : headers },
+        ),
+      );
+      const read = client.agentAuth!.confirmLogin!({
+        commandId,
+        hostId: "local",
+        dataEpoch: "original",
+        executor: "codex",
+        digest: "a".repeat(64),
+      });
+      if (kind === "unknown" || kind === "mismatch") await expect(read).resolves.toEqual({ ok: false, readback: kind });
+      else if (kind === "local")
+        await expect(read).resolves.toEqual({ ok: true, readback: "observed", localOnly: true });
+      else await expect(read).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    },
+  );
+});
+
+it.each(["missing confirmation", "different Host", "different epoch"] as const)(
+  "keeps a lost native action unconfirmed on %s and never resubmits",
+  async (change) => {
+    let commandId = "";
+    let writes = 0;
+    let lookups = 0;
+    const client = createHostClient({
+      baseUrl: "",
+      fetch: async (path, init) => {
+        const headers = { "x-ramulus-host-id": "local", "x-ramulus-data-epoch": "original" };
+        if (init?.method === "POST") {
+          commandId = new URL(String(path), "https://host.invalid").searchParams.get("commandId")!;
+          writes++;
+          throw new TypeError("lost");
+        }
+        if (String(path).includes("/receipts/")) {
+          lookups++;
+          if (change === "different Host") headers["x-ramulus-host-id"] = "other";
+          if (change === "different epoch") headers["x-ramulus-data-epoch"] = "new";
+          return Response.json(
+            {
+              ...receipt,
+              commandId,
+              result: { executor: "codex", readback: "observed" },
+              ...(change === "missing confirmation" ? {} : { requestMatched: true }),
+            },
+            { headers },
+          );
+        }
+        return Response.json({ executors: [{ id: "codex", accountLifecycle: { targetedLogin: true } }] }, { headers });
+      },
+    });
+    await expect(client.agentAuth!.logout("codex", "openai", "original")).rejects.toBeInstanceOf(
+      CommandOutcomeUnknownError,
+    );
+    expect({ writes, lookups }).toEqual({ writes: 1, lookups: 1 });
+  },
+);
+
+it.each(["legacy", "hidden", "other Host", "other epoch"] as const)(
+  "keeps a pending submission unresolved on %s",
+  async (kind) => {
+    const reads: string[] = [];
+    const original = { hostId: "source", dataEpoch: "original", grantId: null };
+    const client = clientFor(async (path, init) => {
+      reads.push(String(path));
+      expect(init?.method ?? "GET").toBe("GET");
+      const match = new Headers(init?.headers).get(RECEIPT_MATCH_HEADER);
+      expect(match).toMatch(/^v1\.[a-f0-9]{64}$/);
+      const headers = {
+        "x-ramulus-host-id": kind === "other Host" ? "other" : original.hostId,
+        "x-ramulus-data-epoch": kind === "other epoch" ? "new" : original.dataEpoch,
+      };
+      if (kind === "hidden")
+        return Response.json({ error: { code: "receipt_not_found", message: "Missing" } }, { status: 404, headers });
+      return Response.json(
+        { ...receipt, result: { agentId: "a", turnId: "t" }, ...(kind !== "legacy" ? { requestMatched: true } : {}) },
+        { headers },
+      );
+    });
+    const store = createHostStore(client, { treeCacheKey: null, initialScope: original });
+    try {
+      const command = {
+        type: "agent.send" as const,
+        commandId: receipt.commandId,
+        agentId: "a",
+        text: "private-draft",
+        mentions: [],
+        mode: "queue" as const,
+      };
+      await expect(client.recoverSubmission!(command)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+      expect(reads).toHaveLength(0);
+      for (let i = 0; i < 2; i++) {
+        const lookup = store.recoverReceipt!(command, undefined, original);
+        if (kind === "legacy")
+          await expect(lookup).rejects.toMatchObject({ cause: { code: "receipt_verification_unsupported" } });
+        else await expect(lookup).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+      }
+      expect(reads).toEqual(Array(kind.startsWith("other") ? 1 : 2).fill("http://host/api/receipts/c-original"));
+    } finally {
+      store.dispose?.();
+    }
+  },
+);
+
+it.each(["host", "epoch"] as const)(
+  "rejects a first submission acknowledgement from a replacement %s",
+  async (kind) => {
+    const initial = { hostId: "original", dataEpoch: "first" };
+    const command = {
+      type: "agent.send" as const,
+      commandId: receipt.commandId,
+      agentId: "agent",
+      text: "test",
+      mentions: [],
+      mode: "queue" as const,
+    };
+    const calls: string[] = [];
+    const client = clientFor(async (url, init) => {
+      const post = init?.method === "POST";
+      calls.push(post ? "POST" : "GET");
+      const moved = calls.length > 1;
+      expect(String(url)).toContain(post ? "/api/commands" : "/api/receipts/");
+      return Response.json(
+        { ...receipt, ...(post ? {} : { requestMatched: true }) },
+        {
+          headers: {
+            "x-ramulus-host-id": moved && kind === "host" ? "replacement" : initial.hostId,
+            "x-ramulus-data-epoch": moved && kind === "epoch" ? "second" : initial.dataEpoch,
+          },
+        },
+      );
+    });
+    await client.getReceipt!(receipt.commandId);
+    const { type, commandId, ...body } = command;
+    await expect(client.command(type, body, commandId)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    const store = createHostStore(client, {
+      treeCacheKey: null,
+      initialScope: { hostId: "replacement", dataEpoch: "second" },
+    });
+    try {
+      await expect(store.recoverReceipt!(command, undefined, initial)).rejects.toBeInstanceOf(
+        CommandOutcomeUnknownError,
+      );
+      await expect(store.recoverReceipt!(command)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+      expect(calls).toEqual(["GET", "POST"]);
+    } finally {
+      store.dispose?.();
+    }
+  },
+);
+
+it.each(["host", "epoch"] as const)(
+  "does not dispatch from a stale Store after the transport observes another %s",
+  async (kind) => {
+    const initial = { hostId: "original", dataEpoch: "first" };
+    const calls: string[] = [];
+    const client = clientFor(async (_url, init) => {
+      calls.push(init?.method ?? "GET");
+      return Response.json(receipt, {
+        headers: {
+          "x-ramulus-host-id": kind === "host" ? "replacement" : initial.hostId,
+          "x-ramulus-data-epoch": kind === "epoch" ? "second" : initial.dataEpoch,
+        },
+      });
+    });
+    const store = createHostStore(client, { treeCacheKey: null, initialScope: initial });
+    try {
+      await client.getReceipt!(receipt.commandId);
+      await expect(
+        store.command("agent.send", { agentId: "agent", text: "test", mentions: [], mode: "queue" }, receipt.commandId),
+      ).rejects.toMatchObject({ code: "host_resource_missing" });
+      expect(calls).toEqual(["GET"]);
+    } finally {
+      store.dispose?.();
+    }
+  },
+);
+it("accepts an explicit submission scope without enabling unverified inspection", async () => {
+  const scope = { hostId: "local", dataEpoch: "first" };
+  const client = clientFor(async () =>
+    Response.json(
+      { ...receipt, requestMatched: true },
+      {
+        headers: {
+          "x-ramulus-host-id": scope.hostId,
+          "x-ramulus-data-epoch": scope.dataEpoch,
+        },
+      },
+    ),
+  );
+  delete client.getReceipt;
+  const store = createHostStore(client, { treeCacheKey: null, initialScope: scope });
+  try {
+    await expect(
+      store.recoverReceipt!(
+        {
+          type: "agent.send",
+          agentId: "a",
+          text: "draft",
+          mode: "queue",
+          mentions: [],
+          commandId: receipt.commandId,
+        },
+        undefined,
+        scope,
+      ),
+    ).resolves.toEqual(receipt);
+  } finally {
+    store.dispose?.();
+  }
+});
+
+it("recovers native readback and local scope from a receipt without repeating the action", async () => {
+  let commandId = "";
+  let writes = 0;
+  let result: Record<string, string> = {};
+  const auth = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "POST") {
+        commandId = url.searchParams.get("commandId")!;
+        writes++;
+        throw new Error("lost response");
+      }
+      if (url.pathname === `/api/receipts/${commandId}`) {
+        expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toMatch(/^v1\.[a-f0-9]{64}$/);
+        return Response.json({ ...receipt, commandId, requestMatched: true, result });
+      }
+      return Response.json({ executors: [{ id: "codex", accountLifecycle: { targetedLogin: true } }] });
+    },
+  }).agentAuth!;
+  result = { executor: "codex", readback: "observed", localOnly: "true" };
+  await expect(auth.logout("codex", "magpie", "gw")).resolves.toEqual({
+    ok: true,
+    readback: "observed",
+    localOnly: true,
+  });
+  for (const readback of ["observed", "mismatch", "unknown"]) {
+    result = { executor: "codex", readback };
+    await expect(auth.switchAccount("codex", { accountId: "second" })).resolves.toEqual({
+      ok: readback === "observed",
+      readback,
+    });
+  }
+  result = { executor: "codex" };
+  await expect(auth.logout("codex", "openai", "first")).resolves.toEqual({ ok: false, readback: "unknown" });
+  result = { executor: "other", readback: "observed" };
+  await expect(auth.logout("codex", "openai", "first")).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+  expect(writes).toBe(6);
 });
 
 it("reuses the displayed native frame only for the same target and never retries input", async () => {

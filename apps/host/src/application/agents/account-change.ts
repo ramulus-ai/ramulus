@@ -7,13 +7,16 @@ import {
   type AccountReadback,
   type ExecutorAuthInfo,
   type ExecutorBinding,
+  type ExecutorBindingLaunchUpdate,
   type ExecutorBindingTarget,
   type ExecutorBindingUpsertInput,
   type ProfileProbeResult,
+  readAccountReviewImpact,
   selectExecutorBinding,
 } from "@ramulus/core";
 import { CommandError } from "../command-error.ts";
 import type { CommandStore } from "../ports.ts";
+import { bindingConflict, pendingRevision, rememberPreview } from "./binding-conflict.ts";
 
 /** An executor's default probe can be for a profile, pool, or gateway instead of the native store. */
 export function probesNativeAccount(repo: Pick<CommandStore, "executorBindings">, executor: string) {
@@ -64,27 +67,96 @@ function summary(b: ExecutorBinding | null | undefined): AccountImpact["binding"
   return b
     ? {
         id: b.id,
+        updatedAt: b.updatedAt,
         scope: b.scope,
         target: b.target,
+        ...(b.inheritAuth ? { inheritAuth: true } : {}),
         customBinary: !!b.customBinary,
         environmentKeys: Object.keys(b.envOverrides),
       }
     : null;
 }
 
-export function prepareBinding(repo: CommandStore, input: ExecutorBindingUpsertInput) {
+function prepareBinding(repo: CommandStore, input: ExecutorBindingUpsertInput | ExecutorBindingLaunchUpdate) {
   const current = repo.executorBindings(input.executor).find((b) => isDeepStrictEqual(b.scope, input.scope));
+  const removed = current ? null : repo.removedBindingRevision(input.executor, input.scope);
+  let target: ExecutorBindingTarget;
+  let inheritAuth: boolean | undefined;
+  let envOverrides: Record<string, string>;
+  if ("target" in input) {
+    target = input.target;
+    if (input.inheritAuth && target.kind !== "native_default")
+      throw new CommandError("invalid", "An inherited binding cannot also select an account");
+    // Older editors echo native_default without understanding launch-only records.
+    inheritAuth = target.kind === "native_default" && (input.inheritAuth ?? current?.inheritAuth);
+    envOverrides = input.envOverrides ?? current?.envOverrides ?? {};
+  } else {
+    target = current?.target ?? { kind: "native_default" };
+    inheritAuth = current ? current.inheritAuth : true;
+    envOverrides = { ...current?.envOverrides };
+    for (const [key, value] of Object.entries(input.envPatch ?? {})) {
+      if (value === null) delete envOverrides[key];
+      else envOverrides[key] = value;
+    }
+  }
   const next: ExecutorBinding = {
     id: current?.id ?? `bind_${randomUUID().slice(0, 10)}`,
     executor: input.executor,
     scope: input.scope,
-    target: input.target,
-    envOverrides: input.envOverrides ?? current?.envOverrides ?? {},
+    target,
+    ...(inheritAuth ? { inheritAuth: true } : {}),
+    envOverrides,
     customBinary: input.customBinary === undefined ? (current?.customBinary ?? null) : input.customBinary,
-    updatedAt: Math.max(Date.now(), (current?.updatedAt ?? 0) + 1),
+    updatedAt: Math.max(Date.now(), (current?.updatedAt ?? removed ?? 0) + 1),
   };
   const changed = !current || !isDeepStrictEqual(current, { ...next, updatedAt: current.updatedAt });
-  return { current, next: changed ? next : current, changed };
+  return { current, next: changed ? next : current, changed, removed };
+}
+
+/** Legacy writes can add new settings but cannot replace saved values or restore cleared fields. */
+export function prepareDirectBinding(
+  repo: CommandStore,
+  input: ExecutorBindingUpsertInput | ExecutorBindingLaunchUpdate,
+) {
+  const prepared = prepareBinding(repo, input);
+  const { current, next, removed } = prepared;
+  if (input.expectedRevision !== undefined)
+    return input.expectedRevision === (current?.updatedAt ?? null) ? prepared : null;
+  if (!current) return removed === null ? prepared : null;
+  if (!prepared.changed) return prepared;
+  if (
+    !isDeepStrictEqual(current.target, next.target) ||
+    current.inheritAuth !== next.inheritAuth ||
+    (current.customBinary != null && current.customBinary !== next.customBinary) ||
+    Object.entries(current.envOverrides).some(([key, value]) => next.envOverrides[key] !== value)
+  )
+    return null;
+  const cleared = repo.clearedBindingLaunch(current);
+  if (
+    (cleared?.customBinary && current.customBinary == null && next.customBinary != null) ||
+    cleared?.envKeys.some((key) => !Object.hasOwn(current.envOverrides, key) && Object.hasOwn(next.envOverrides, key))
+  )
+    return null;
+  return prepared;
+}
+
+/** Dropping authentication must never drop a scoped launch configuration. */
+function withoutAccount(binding: ExecutorBinding): ExecutorBinding | null {
+  if (binding.inheritAuth) return binding;
+  if (!binding.customBinary && !Object.keys(binding.envOverrides).length) return null;
+  return {
+    ...binding,
+    target: { kind: "native_default" },
+    inheritAuth: true,
+    updatedAt: Math.max(Date.now(), binding.updatedAt + 1),
+  };
+}
+
+export function restoreBindingInheritance(repo: CommandStore, binding: ExecutorBinding) {
+  const launch = withoutAccount(binding);
+  if (!launch) repo.deleteExecutorBinding(binding.id);
+  else if (launch !== binding) repo.saveExecutorBinding(launch);
+  return launch;
 }
 
 function required<T>(value: T | null | undefined, name: string): T {
@@ -122,6 +194,73 @@ interface AccountPoolActions {
   remove: (id: string) => boolean;
 }
 
+/** Local reviews have no external effect. Bind, apply and save the public result in one transaction. */
+export function applyAccountChange(
+  repo: CommandStore,
+  pools: AccountPoolActions,
+  origin: string,
+  request: AccountChange,
+  command: { id: string; authority: string; payload: string; hostId: string; dataEpoch: string },
+) {
+  const { id, authority, payload } = command;
+  const digest = createHash("sha256")
+    .update(JSON.stringify([origin, "bindings.review", payload]))
+    .digest("hex");
+  let publish: (() => void) | undefined;
+  const result = repo.write(() => {
+    const prior = repo.receiptBinding(id);
+    if (prior) {
+      if (prior.authorityId !== authority || prior.digest !== digest)
+        throw new CommandError("command_conflict", "The original account request does not match");
+      const receipt = repo.receipt(id);
+      if (receipt?.status !== "accepted" || !receipt.result?.accountImpact)
+        throw new CommandError("outcome_unknown", "Check the original account change before continuing");
+      return { impact: readAccountReviewImpact(receipt.result.accountImpact, request), replayed: true };
+    }
+    repo.bindReceipt(id, authority, digest);
+    const impact = accountChange(repo, pools, origin, request);
+    // A pin belongs to the validated request. Only a preview needs native parent identities.
+    if (impact.inherited?.target.kind === "native_account") impact.inherited = null;
+    if (impact.fallbackBindings?.some((row) => row.binding?.target.kind === "native_account"))
+      delete impact.fallbackBindings;
+    const recorded =
+      impact.binding?.target.kind === "native_account"
+        ? { ...impact, binding: { ...impact.binding, target: undefined } }
+        : impact;
+    repo.saveReceipt({
+      commandId: id,
+      status: "accepted",
+      at: Date.now(),
+      result: {
+        hostId: command.hostId,
+        dataEpoch: command.dataEpoch,
+        accountImpact: JSON.stringify(recorded),
+        reviewDigest: createHash("sha256").update(payload).digest("hex"),
+      },
+      error: null,
+    });
+    if ((request.action === "bind" || request.action === "unbind") && impact.status === "applied" && impact.binding) {
+      const row = repo.executorBinding(impact.binding.id);
+      if (row && row.updatedAt === impact.binding.updatedAt) publish = pendingRevision(repo, origin, row);
+    }
+    return { impact, replayed: false };
+  });
+  publish?.();
+  return result;
+}
+
+function parentBinding(repo: CommandStore, row: ExecutorBinding, prior = repo.executorBindings(row.executor)) {
+  const scope = row.scope;
+  if (scope.kind === "executor_default") return null;
+  const project = scope.kind === "workspace" ? repo.workspace(scope.workspaceId)?.projectId : null;
+  return selectExecutorBinding(
+    prior.filter((b) => b.id !== row.id),
+    row.executor,
+    null,
+    project,
+  );
+}
+
 export function accountChange(
   repo: CommandStore,
   pools: AccountPoolActions,
@@ -130,6 +269,7 @@ export function accountChange(
 ): AccountImpact {
   const { action } = request;
   const base = {
+    reviewProtocol: 1 as const,
     action,
     binding: null,
     inherited: null,
@@ -155,21 +295,23 @@ export function accountChange(
       ...base,
       executor,
       status: "resolved",
-      binding: summary(selected),
-      inherited: summary(inherited),
+      binding: selected?.inheritAuth ? null : summary(selected),
+      inherited: inherited?.inheritAuth ? null : summary(inherited),
       poolId: selected?.target.kind === "account_pool" ? selected.target.poolId : null,
     };
   }
 
   const prepared = request.action === "bind" ? prepareBinding(repo, request.input) : null;
-  if (
-    request.action === "bind" &&
-    request.input.expectedRevision !== undefined &&
-    request.input.expectedRevision !== (prepared?.current?.updatedAt ?? null)
-  )
-    throw new CommandError("command_conflict", "Binding changed. Review the current scope before saving.");
   const existing =
     request.action === "unbind" ? required(repo.executorBinding(request.id), "Binding") : prepared?.current;
+  if (request.action === "bind" || request.action === "unbind") {
+    const revision = request.action === "bind" ? request.input.expectedRevision : request.expectedRevision;
+    if (revision !== undefined && revision !== (existing?.updatedAt ?? null)) {
+      const selected = existing ?? prepared?.next;
+      const parent = request.version && selected ? parentBinding(repo, selected) : undefined;
+      throw bindingConflict(repo, origin, request, "revision", existing, parent);
+    }
+  }
   const pool =
     request.action === "updatePool" || request.action === "removePool"
       ? required(repo.accountPool(request.id), "Account pool")
@@ -182,6 +324,8 @@ export function accountChange(
     const scope = prepared.next.scope;
     if (scope.kind === "workspace") required(repo.workspace(scope.workspaceId), "Workspace");
     if (scope.kind === "project") required(repo.project(scope.projectId), "Project");
+    // A preview from before another window created and removed an override is stale too.
+    if (prepared.removed !== null) revisions.push(["removed", prepared.removed]);
     revisions.push(targetRevision(repo, executor, prepared.next.target));
   }
   if (request.action === "updatePool" && pool) {
@@ -211,16 +355,21 @@ export function accountChange(
   });
   const scopeIds = new Set(workspaces.map((ws) => ws.id));
   const removed = new Set(affected.map((b) => b.id));
-  const remaining = prior.filter((b) => !removed.has(b.id));
   const deleting = action === "unbind" || action === "removePool";
+  const remaining = deleting
+    ? prior.map((b) => (removed.has(b.id) ? withoutAccount(b) : b)).filter((b) => b !== null)
+    : after;
+  // A project may have no workspaces yet. Include its parent in the review in that case too.
+  const inherited = binding ? parentBinding(repo, binding, prior) : null;
+  if (inherited && deleting) revisions.push(targetRevision(repo, executor, inherited.target));
   const launchChanges = new Set<string>();
   const fallbacks = new Map<string, ExecutorBinding | null>();
   const seenTargets = new Set<string>();
   for (const w of workspaces) {
     const before = selectExecutorBinding(prior, executor, w.id, w.projectId);
-    const next = selectExecutorBinding(deleting ? remaining : after, executor, w.id, w.projectId);
+    const next = selectExecutorBinding(remaining, executor, w.id, w.projectId);
     if (deleting) {
-      fallbacks.set(w.id, next);
+      fallbacks.set(w.id, next?.inheritAuth ? null : next);
       if (next && !seenTargets.has(next.id)) {
         revisions.push(targetRevision(repo, executor, next.target));
         seenTargets.add(next.id);
@@ -246,7 +395,7 @@ export function accountChange(
   });
   const launchSettingsSessions = agents.filter((a) => launchChanges.has(a.workspaceId)).map((a) => a.id);
   const leased = pool ? agents.filter((a) => a.poolLease?.poolId === pool.id) : sessions.filter((a) => a.poolLease);
-  const { version: expected, ...intent } = request;
+  const { version: expected, reviewProtocol: _protocol, ...intent } = request;
   const version = createHash("sha256")
     .update(
       JSON.stringify([
@@ -263,8 +412,11 @@ export function accountChange(
       ]),
     )
     .digest("hex");
-  if (expected !== undefined && expected !== version)
+  if (expected !== undefined && expected !== version) {
+    if (request.action === "bind" || request.action === "unbind")
+      throw bindingConflict(repo, origin, request, "version", existing, inherited);
     throw new CommandError("command_conflict", "Account configuration changed. Preview it again.");
+  }
   const members = nextPool?.members ?? pool?.members;
   // Do not advertise a generated ID until the new member has been persisted.
   const knownIds = new Set(pool?.members.map((m) => m.id));
@@ -273,8 +425,14 @@ export function accountChange(
     ...base,
     executor,
     version,
-    status: (prepared && !prepared.changed) || (nextPool && nextPool === pool) ? "unchanged" : "preview",
+    status:
+      (prepared && !prepared.changed) ||
+      (request.action === "unbind" && existing?.inheritAuth) ||
+      (nextPool && nextPool === pool)
+        ? "unchanged"
+        : "preview",
     binding: summary(existing),
+    inherited: inherited?.inheritAuth ? null : summary(inherited),
     poolId: pool?.id ?? null,
     affectedBindings: affected.map((b) => b.id),
     ...(fallbackBindings ? { fallbackBindings } : {}),
@@ -292,13 +450,14 @@ export function accountChange(
         }
       : {}),
   };
+  if (!expected && (request.action === "bind" || request.action === "unbind"))
+    rememberPreview(repo, origin, request, version, existing, inherited);
   if (!expected || impact.status === "unchanged") return impact;
   if (prepared) {
     repo.saveExecutorBinding(prepared.next);
     impact.binding = summary(required(repo.executorBinding(prepared.next.id), "Binding"));
   } else if (request.action === "unbind") {
-    repo.deleteExecutorBinding(request.id);
-    impact.binding = null;
+    impact.binding = summary(restoreBindingInheritance(repo, required(existing, "Binding")));
   } else if (request.action === "updatePool") {
     pools.update(request.id, request.input);
     impact.members = required(repo.accountPool(request.id), "Account pool").members.map((m) => ({
@@ -316,7 +475,7 @@ export function accountChange(
       )
         throw new CommandError("command_conflict", "Resolve active conversations and explicit pool references first.");
     }
-    for (const binding of affected) repo.deleteExecutorBinding(binding.id);
+    for (const binding of affected) restoreBindingInheritance(repo, binding);
     for (const agent of leased) repo.saveAgent({ ...agent, poolLease: null });
     if (!pools.remove(request.id)) throw new CommandError("not_found", "Account pool not found");
     impact.members = [];

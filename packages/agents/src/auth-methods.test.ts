@@ -83,6 +83,7 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     const dir = makeTempDir("ramulus-codex-auth-");
     const stateFile = join(dir, "codex-auth.json");
     const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_CODEX_AUTH_STATE_FILE: stateFile });
+    temps.push(fx.dir);
     const adapter = createCodexAdapter({ env: fx.env });
 
     const oauth = await adapter.auth!.startProtocolLogin!({
@@ -104,8 +105,72 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     await adapter.auth!.switchAccount!({ accountId: "work-org", env: fx.env });
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toMatchObject({ accountId: "work-org" });
 
-    await adapter.auth!.logout!({ env: fx.env });
+    const { account } = await adapter.auth!.probeProfile!(fx.env);
+    expect(account?.id).toBe("work-org");
+    const start = fx.inbound().length;
+    await adapter.auth!.logout!({
+      env: fx.env,
+      provider: "openai",
+      accountId: "work-org",
+      expectedAccount: account!,
+    });
+    expect(
+      fx
+        .inbound()
+        .slice(start)
+        .map((frame) => frame.method),
+    ).toEqual(["initialize", "initialized", "accountSession/list", "account/read", "account/logout"]);
+    expect(fx.inbound().at(-2)?.params).toEqual({ refreshToken: false });
+    expect(fx.inbound().at(-1)?.params).toEqual({});
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toMatchObject({ loggedIn: false });
+  });
+
+  it("refuses a changed or unverified Codex login after preflight without issuing either logout command", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs");
+    temps.push(fx.dir);
+    const state = join(fx.dir, "isolated.json");
+    const env = { ...fx.env, FAKE_CODEX_AUTH_STATE_FILE: state };
+    const auth = createCodexAdapter({ env }).auth!;
+    const original = { loggedIn: true, accountId: "B", organizationId: "org", workspaceAccountId: "team" };
+    writeFileSync(state, JSON.stringify(original));
+    const { account } = await auth.probeProfile!(env);
+    expect(account).toMatchObject({ id: "B", organizationId: "org", workspaceAccountId: "team" });
+    const params = { env, provider: "openai", accountId: "B", expectedAccount: account! };
+    await expect(auth.logout!({ env })).resolves.toBe("account_changed");
+    for (const change of [
+      { accountId: "C" },
+      { workspaceAccountId: "other" },
+      { organizationId: "other" },
+      { accountId: undefined },
+      { accountId: undefined, sessions: [{ ...original, active: true }] },
+      { workspaceAccountId: undefined, sessions: [{ ...original, active: true }] },
+      { loggedIn: false },
+      { type: "apiKey" },
+      {
+        sessions: [
+          { ...original, active: true },
+          { ...original, active: false },
+        ],
+      },
+      { sessions: [{ ...original, accountId: "C", active: true }] },
+    ]) {
+      const next = JSON.stringify({ ...original, ...change });
+      writeFileSync(state, next);
+      await expect(auth.logout!(params)).resolves.toBe("account_changed");
+      expect(readFileSync(state, "utf8")).toBe(next);
+    }
+    // The fixture returns method-not-found for account/read with no state.
+    rmSync(state);
+    await expect(auth.logout!(params)).resolves.toBe("account_changed");
+    expect(fx.inbound().filter((frame) => frame.method === "account/logout")).toHaveLength(0);
+    expect(fx.log().some((entry) => entry.cmd === "codex-logout")).toBe(false);
+
+    // Restoring the reviewed login permits exactly one request even if the reply is lost.
+    writeFileSync(state, JSON.stringify({ ...original, sessions: [{ ...original, active: true }] }));
+    await expect(auth.logout!({ ...params, env: { ...env, FAKE_CODEX_DROP_LOGOUT_REPLY: "1" } })).rejects.toThrow();
+    expect(fx.inbound().filter((frame) => frame.method === "account/logout")).toHaveLength(1);
+    expect(fx.log().some((entry) => entry.cmd === "codex-logout")).toBe(false);
+    expect(JSON.parse(readFileSync(state, "utf8"))).toEqual({ loggedIn: false });
   });
 
   it("supports OpenCode multi-account isActive detection, switchAccount, and targeted logout against fake-acp", async () => {
@@ -135,6 +200,7 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
 
     const probe1 = await adapter.auth!.probeProfile!(fx.env);
     expect(probe1.state).toBe("authenticated");
+    expect(probe1.account).toMatchObject({ id: "acct-work", isActive: true, stableIdentity: true });
 
     const rawReport = await opencodeConfig.probeLogin!(bin, fx.env);
     expect(rawReport.auth?.activeAccountId).toBe("acct-work");
@@ -147,6 +213,196 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     await adapter.auth!.logout!({ provider: "openai", accountId: "acct-work", env: fx.env });
     const rawAfterLogout = await opencodeConfig.probeLogin!(bin, fx.env);
     expect(rawAfterLogout.auth?.accounts.map((a) => a.id)).toEqual(["acct-personal"]);
+  });
+
+  it("keeps Antigravity file presence and placeholder IDs out of verified profile identities", async () => {
+    const fx = fixtureEnv("agy", "fake-acp.mjs", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" });
+    const config = additionalAcpAgents.find((agent) => agent.id === "agy")!;
+    const home = join(fx.dir, "isolated");
+    const dir = join(home, "antigravity-cli");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "antigravity-oauth-token"),
+      JSON.stringify({ refresh_token: "synthetic", email: "hint@example.invalid" }),
+    );
+    const args = ["--gemini-dir", home, "--app-data-dir", "antigravity-cli"];
+    const env = { ...fx.env, GEMINI_API_KEY: "", GOOGLE_API_KEY: "", ANTIGRAVITY_APP_DATA_DIR: dir };
+    const auth = createAcpAdapter(config, { env }).auth!;
+    expect(auth.canVerifyProfileIdentity).toBe(false);
+    expect((await config.probeLogin!("agy", env, undefined, args)).auth?.accounts[0]?.id).toBe("agy-account");
+    await expect(auth.probeProfile!(env, args)).resolves.toEqual({ state: "unknown", account: null });
+    expect(fx.inbound()).toEqual([]);
+  });
+
+  it("requires one consistent OpenCode connection on disk and in CLI responses", async () => {
+    const home = makeTempDir("ramulus-oc-identity-");
+    const data = join(home, "opencode");
+    mkdirSync(data);
+    const state = join(home, "fake.json");
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", {
+      FAKE_ACP_AUTH_MODE: "1",
+      FAKE_ACP_AUTH_STATE_FILE: state,
+    });
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const bin = fx.env[binaryOverrideVar("opencode")]!;
+    const first = { id: "one", active: false, method: "oauth", access: "test" };
+    const second = { id: "two", active: true, method: "oauth", access: "test", workspaceAccountId: "space-2" };
+    for (const [connections, expected] of [
+      [[first, second], "two"],
+      [[second, first], "two"],
+      [[first], null],
+      [[{ ...first, active: true }, second], null],
+      [[first, { ...second, isActive: false }], null],
+      [[first, { ...second, id: "" }], null],
+      [[first, { ...second, id: "one" }], null],
+    ] as const) {
+      writeFileSync(state, JSON.stringify({ providers: [{ provider: "openai", connections }] }));
+      writeFileSync(join(data, "auth.json"), JSON.stringify({ openai: { connections } }));
+      const native = await opencodeConfig.probeLogin!(bin, fx.env);
+      const disk = await opencodeConfig.probeLogin!(bin, { HOME: home, XDG_DATA_HOME: home });
+      for (const report of [native, disk]) {
+        expect(report.auth).toMatchObject({
+          state: "authenticated",
+          activeAccountId: expected,
+          canPinAccount: false,
+          canSwitchAccount: Boolean(expected),
+          canLogout: Boolean(expected),
+        });
+        if (!expected) expect(report.auth?.accounts.every((a) => a.stableIdentity === false)).toBe(true);
+      }
+      const result = await adapter.auth!.probeProfile!(fx.env);
+      if (expected) expect(result.account).toMatchObject({ id: expected, workspaceAccountId: "space-2" });
+      else expect(result.account).toBeNull();
+    }
+    const single = { id: "one", method: "oauth", access: "test" };
+    const metadata = { id: "two", method: "oauth", active: true };
+    for (const entries of [
+      [single, metadata],
+      [metadata, single],
+    ]) {
+      writeFileSync(state, JSON.stringify({ providers: [{ provider: "openai", connections: entries }] }));
+      writeFileSync(join(data, "auth.json"), JSON.stringify({ openai: { connections: entries } }));
+      const native = await opencodeConfig.probeLogin!(bin, fx.env);
+      expect(native.auth?.activeAccountId).toBe("two");
+      const disk = await opencodeConfig.probeLogin!(bin, { HOME: home, XDG_DATA_HOME: home });
+      expect(disk.auth).toMatchObject({
+        state: "authenticated",
+        activeAccountId: null,
+        canPinAccount: false,
+        canSwitchAccount: false,
+        canLogout: false,
+        accounts: [{ id: "one", isActive: false, stableIdentity: false }],
+      });
+    }
+    const connections = [single, { ...single, id: "two" }];
+    for (const [provider, expected] of [
+      [{ active: false, activeConnectionId: "two", connections }, null],
+      [{ isActive: false, connections: [single] }, null],
+      [{ active: false, connections: [first, second] }, null],
+      [{ connections: [single] }, "one"],
+      [{ active: true, activeConnectionId: "two", connections }, "two"],
+    ] as const) {
+      writeFileSync(state, JSON.stringify({ providers: [{ provider: "openai", ...provider }] }));
+      writeFileSync(join(data, "auth.json"), JSON.stringify({ openai: provider }));
+      const native = await opencodeConfig.probeLogin!(bin, fx.env);
+      const disk = await opencodeConfig.probeLogin!(bin, { HOME: home, XDG_DATA_HOME: home });
+      for (const result of [native, disk]) {
+        expect(result.auth).toMatchObject({
+          activeAccountId: expected,
+          canSwitchAccount: expected === "two",
+          canLogout: !!expected,
+        });
+        expect(result.auth?.accounts.filter((a) => a.isActive).map((a) => a.id)).toEqual(expected ? [expected] : []);
+      }
+      expect((await adapter.auth!.probeProfile!(fx.env)).account?.id ?? null).toBe(expected);
+    }
+    for (const providers of [
+      { openai: { connections: [single, { id: "two" }] } },
+      {
+        openai: {
+          connections: [
+            { ...single, active: true },
+            { ...metadata, selected: false },
+          ],
+        },
+      },
+      { openai: { connections: [first, second], activeAccountId: "one" } },
+      { openai: { connections: [second] }, anthropic: { connections: [second] } },
+    ]) {
+      writeFileSync(join(data, "auth.json"), JSON.stringify(providers));
+      const result = await opencodeConfig.probeLogin!(bin, { HOME: home, XDG_DATA_HOME: home });
+      expect(result.auth?.activeAccountId).toBeNull();
+      expect(result.auth?.canLogout).toBe(false);
+    }
+    await expect(
+      adapter.auth!.logout!({ env: fx.env, provider: "openai", accountId: "opencode:openai:1" }),
+    ).rejects.toThrow();
+  });
+
+  it("scopes OpenCode connection selections to their provider in both the native list and fast file probe", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs");
+    temps.push(fx.dir);
+    const data = join(fx.dir, "opencode");
+    mkdirSync(data);
+    const state = join(fx.dir, "list.json");
+    const bin = fx.env[binaryOverrideVar("opencode")]!;
+    const env: NodeJS.ProcessEnv = {
+      HOME: fx.dir,
+      PATH: fx.env.PATH,
+      [binaryOverrideVar("opencode")]: bin,
+      FAKE_ACP_AUTH_MODE: "1",
+      FAKE_ACP_AUTH_STATE_FILE: state,
+    };
+    const adapter = createAcpAdapter(opencodeConfig, { env });
+    const check = async (
+      groups: Record<string, object>,
+      expected: string | null,
+      root: Record<string, string> = {},
+    ) => {
+      const providers = Object.entries(groups).map(([provider, group]) => ({ provider, ...group }));
+      // The fake CLI emits the value of the providers field as its complete JSON response.
+      const response = Object.keys(root).length ? { ...root, providers } : providers;
+      writeFileSync(state, JSON.stringify({ providers: response }));
+      writeFileSync(join(data, "auth.json"), JSON.stringify({ ...root, ...groups }));
+      const native = await opencodeConfig.probeLogin!(bin, env);
+      const disk = await opencodeConfig.probeLogin!(join(fx.dir, "no-cli"), { HOME: fx.dir, XDG_DATA_HOME: fx.dir });
+      for (const { auth } of [native, disk]) {
+        expect(auth).toMatchObject({
+          state: "authenticated",
+          activeAccountId: expected ? "shared" : null,
+          canPinAccount: false,
+          canSwitchAccount: !!expected,
+          canLogout: !!expected,
+        });
+        expect(auth?.accounts.map((a) => [a.provider, a.id, a.isActive, a.stableIdentity])).toEqual(
+          Object.keys(groups).map((provider) => [provider, "shared", provider === expected, !!expected]),
+        );
+      }
+    };
+
+    const connection = { id: "shared", method: "oauth", access: "synthetic" };
+    const unmarked = { connections: [connection] };
+    const selected = { ...unmarked, activeConnectionId: "shared" };
+    const contradicted = { ...selected, connections: [{ ...connection, active: false }] };
+    await check({ openai: contradicted, anthropic: unmarked }, null);
+    expect((await adapter.auth!.probeProfile!(env)).account).toBeNull();
+    await check({ anthropic: unmarked, openai: contradicted }, null);
+    const marked = { connections: [{ ...connection, active: true }] };
+    await check({ openai: selected, anthropic: marked }, null);
+    await check({ openai: selected, anthropic: { ...marked, selectedAccountId: "shared" } }, null);
+    await check({ openai: selected, anthropic: unmarked }, null, { activeProvider: "anthropic" });
+    await check({ openai: { connections: [{ ...connection, active: false }] }, anthropic: unmarked }, null, {
+      activeConnectionId: "shared",
+    });
+
+    await check({ openai: unmarked, anthropic: marked }, "anthropic");
+    await check({ openai: selected, anthropic: unmarked }, "openai");
+    await check({ anthropic: unmarked, openai: selected }, "openai");
+    expect((await adapter.auth!.probeProfile!(env)).account).toMatchObject({ provider: "openai", id: "shared" });
+    await check({ openai: unmarked, anthropic: unmarked }, "anthropic", {
+      activeProviderId: "anthropic",
+      activeAccountId: "shared",
+    });
   });
 
   it("supports Grok Build native logout and Pi provider-targeted logout against fake CLIs", async () => {

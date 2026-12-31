@@ -1,18 +1,24 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Korean (ko) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ko: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -8526,6 +8532,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "7일 창",
   "usage.quotasWindow30d": "30일 창",
   "usage.quotasSourceLive": "실시간 조회",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "{gateway} 경유 실시간 조회",
   "usage.quotasSourceNative": "네이티브 CLI",
   "usage.quotasSourceProfile": "격리된 Profile",
@@ -10405,6 +10412,15 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "기본 계정(활성 CLI 계정 전환)",
   "accountChoice.find": "계정 검색",
   "accountChoice.unchanged": "기존 기본 계정을 유지하는 범위: {scopes}",
+  "accountPoolRecovery.manual": "제공업체에서 할당량을 확인하세요",
+  "accountPoolRecovery.previewModel": "미리 보기 · {model}",
+  "accountPoolRecovery.ordinary": "일반 할당량",
+  "accountPoolRecovery.initial": "새 작업에 할당 가능 · {count, number}",
+  "accountPoolRecovery.possible": "활성화 시 인계 가능한 계정 · {count, number}",
+  "accountPoolRecovery.first": "첫 번째 예비 계정 · {name}",
+  "accountPoolRecovery.pending": "재확인 필요",
+  "accountPoolRecovery.paidPaused": "종량제 계정을 사용하기 전에 구독을 확인하세요",
+  "accountPoolRecovery.unconfirmed": "사용 가능 여부가 확인되지 않았습니다. 다시 확인하세요.",
   "accountChoice.backups": "자동 전환 가능한 예비 계정 {count}개",
   "accountChoice.endsOnLimit": "한도 도달 시 일시 중지",
   "accountChoice.predicted": "예상 할당 · {name}",
@@ -10428,7 +10444,18 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "제출됨",
   "accountChoice.complete": "완료",
   "accountChoice.sharedLogin": "공유 로그인",
+  ...accountActionMessages,
   "accountChoice.newChat": "빈 대화 시작",
+  "accountChoice.otherHost": "이전 계정은 다른 호스트에 속합니다. 이 호스트에서 계정을 선택하세요.",
+  "accountChoice.otherWorkspace":
+    "‘{workspace}’에서 {account} 계정을 선택했습니다. 현재 작업 공간의 계정을 선택하세요.",
+  "accountChoice.otherExecutor": "{executor}에서 {account} 계정을 선택했습니다. 현재 에이전트의 계정을 선택하세요.",
+  "accountChoice.savedReading": "계정 {n, number}",
+  "accountChoice.noOfflineReadings": "저장된 할당량 기록이 없습니다. 계정을 보려면 다시 연결하세요.",
+  "accountChoice.none": "아직 계정이 없습니다. 계정을 추가하여 시작하세요.",
+  "accountChoice.messageNotSent": "메시지를 보내지 않았습니다",
+  "accountChoice.historyChanged":
+    "계정 또는 메시지에 포함할 대화 기록이 변경되었습니다. 계정과 메시지를 다시 확인하세요.",
   "accountChoice.drift": "계정 또는 범위가 변경되었습니다. 확인 후 다시 선택하세요.",
   "accountChoice.scheduleReview":
     "아직 전송되지 않았습니다. 대화에서 원래 계정으로 돌아가거나 인계를 확인하고 메시지를 직접 보낸 후 작업을 재개하세요.",
@@ -10451,11 +10478,15 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "모든 서비스",
   "accountChoice.scope": "승인 범위 선택",
   "accountChoice.duplicate": "중복 계정",
+  "accountChoice.noBillingProof": "결제 주체가 확인되지 않아 자동 전환을 사용할 수 없습니다.",
   "accountChoice.billing": "비용 미상",
   "accountChoice.exhausted": "한도 소진",
   "accountChoice.upgrade": "계정 설정을 변경하려면 호스트를 업데이트하세요",
   "accountChoice.backup": "예비 계정 설정",
-  "accountChoice.policyBody": "이 범위에서 선택한 계정 간에 메시지, 파일 요약 및 도구 결과를 공유할 수 있습니다.",
+  "accountChoice.policyBody": "이 범위에서 메시지를 전달합니다. 다른 콘텐츠는 두 계정에서 각각 허용해야 합니다.",
+  "accountChoice.transfer.attachments": "첨부 파일 및 파일 요약",
+  "accountChoice.transfer.tools": "도구 호출 및 결과",
+  "accountChoice.transfer.orchestration": "위임된 작업 및 보고서",
   "accountChoice.retryBinding": "연결 다시 시도",
   "accountChoice.gateway": "게이트웨이에서 할당 · 비용 미상",
   "accountChoice.hidden": "실제 계정 확인 불가",

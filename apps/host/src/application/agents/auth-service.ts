@@ -28,8 +28,15 @@ import type {
   ExecutorId,
   Readiness,
 } from "@ramulus/core";
+import { sameLoginIdentity, sharedLoginIdentity, uniqueActiveAccount } from "@ramulus/core";
 import * as pty from "node-pty";
-import { accountCommandEnv, type ProfileService, profileLaunchConfig } from "../../agents/profiles.ts";
+import {
+  accountCommandEnv,
+  type LoginLease,
+  ProfileError,
+  type ProfileService,
+  profileLaunchConfig,
+} from "../../agents/profiles.ts";
 import { agentSoftwareRoot } from "../../agents/software.ts";
 import type { SecretVault } from "../../security/vault.ts";
 import type { Repo } from "../../storage/repo.ts";
@@ -38,9 +45,9 @@ import { ensureSpawnHelper } from "../../util/pty-spawn.ts";
 import type { Executors } from "./executors.ts";
 
 export class AuthSessionError extends Error {
-  readonly status: 400 | 404 | 409 | 503;
+  readonly status: 400 | 403 | 404 | 409 | 503;
   readonly code: string;
-  constructor(status: 400 | 404 | 409 | 503, code: string, message: string) {
+  constructor(status: 400 | 403 | 404 | 409 | 503, code: string, message: string) {
     super(message);
     this.status = status;
     this.code = code;
@@ -262,6 +269,10 @@ export function buildAllowlistedPtyArgs(
 interface LiveSession {
   id: string;
   lockKey: string;
+  lease: LoginLease;
+  readback: AbortController;
+  starting: boolean;
+  cancelling: boolean;
   executor: ExecutorId;
   methodId: string;
   channel: AuthSessionView["channel"];
@@ -287,6 +298,8 @@ interface LiveSession {
   completing: boolean;
   unwatch?: (() => void) | undefined;
   initialBinding: ExecutorBinding | undefined;
+  initialRemovedRevision: number | null;
+  loginUpdate?: AuthSessionView["loginUpdate"];
   listeners: Set<(ev: AuthSessionEvent) => void>;
   timer: ReturnType<typeof setTimeout>;
   evictTimer: ReturnType<typeof setTimeout> | null;
@@ -375,6 +388,7 @@ export class AgentAuthService {
       account: s.account,
       modelCount: s.modelCount,
       ...(s.requiresLogin ? { requiresLogin: true } : {}),
+      ...(s.loginUpdate && { loginUpdate: { ...s.loginUpdate } }),
       warning: s.warning,
       error: s.error,
       createdAt: s.createdAt,
@@ -434,6 +448,8 @@ export class AgentAuthService {
     s.error = error;
     if (TERMINAL_STATES.has(state)) {
       clearTimeout(s.timer);
+      s.readback.abort();
+      if (!s.starting && !s.cancelling) s.lease.release();
       s.unwatch?.();
       s.unwatch = undefined;
       // Keep the result available for reconnects without replaying sign-in material.
@@ -457,7 +473,11 @@ export class AgentAuthService {
   private restoreNativeDefault(binding: ExecutorBinding) {
     this.#repo.write(() => {
       if (Object.keys(binding.envOverrides).length || binding.customBinary) {
-        this.#repo.saveExecutorBinding({ ...binding, target: { kind: "native_default" }, updatedAt: Date.now() });
+        this.#repo.saveExecutorBinding({
+          ...binding,
+          target: { kind: "native_default" },
+          updatedAt: Math.max(Date.now(), binding.updatedAt + 1),
+        });
       } else {
         this.#repo.deleteExecutorBinding(binding.id);
       }
@@ -472,10 +492,7 @@ export class AgentAuthService {
     const cred =
       binding?.target.kind === "host_credential" ? this.#repo.vaultCredential(binding.target.credentialId) : null;
     if (binding && cred?.kind === "custom_gateway" && cred.provider === "magpie") {
-      if (
-        (accountId && accountId !== cred.id && accountId !== `${executor}:magpie`) ||
-        (provider && provider !== "magpie")
-      ) {
+      if (accountId !== cred.id || provider !== "magpie") {
         throw new AuthSessionError(409, "binding_changed", "Refresh the Agent account before disconnecting");
       }
       this.restoreNativeDefault(binding);
@@ -501,27 +518,41 @@ export class AgentAuthService {
     return false;
   }
 
-  private verifyAgyLogin(
+  private verifiedNativeLogin(
     s: LiveSession,
-    status: Readiness["status"] | undefined,
-    auth: ExecutorAuthInfo | null | undefined,
-  ) {
-    if (status === "needs-login" || auth?.state === "unauthenticated") {
+    readiness: Readiness | null | undefined,
+    auth: ExecutorAuthInfo | null | undefined = readiness?.auth,
+  ): AccountSummary | null {
+    const agy = s.executor === "agy";
+    if (agy && (readiness?.status === "needs-login" || auth?.state === "unauthenticated")) {
       s.requiresLogin = true;
       this.transition(s, "failed", "Antigravity still requires sign-in. Run agy acp --login on the Host and retry.");
-      return false;
+      return null;
     }
+    const active = uniqueActiveAccount(auth);
     if (
-      status !== "ready" ||
-      auth?.state !== "authenticated" ||
-      auth.accounts.some(
-        (a) => a.isActive && (a.authKind === "api_key" || a.status === "invalid" || a.status === "expired"),
-      )
+      !readiness ||
+      readiness.probeFailure ||
+      readiness.catalogFallback ||
+      !active?.stableIdentity ||
+      !active.id.trim() ||
+      !active.provider.trim() ||
+      active.source !== "native_store" ||
+      active.status === "invalid" ||
+      active.status === "expired" ||
+      (active.expiresAt != null && active.expiresAt <= Date.now()) ||
+      (agy && (readiness.status !== "ready" || active.authKind === "api_key" || active.id === "agy-account"))
     ) {
-      this.transition(s, "failed", "Could not verify the Antigravity sign-in.");
-      return false;
+      this.transition(
+        s,
+        "failed",
+        agy
+          ? "Could not verify the Antigravity sign-in."
+          : "Check the native account. The sign-in could not be confirmed.",
+      );
+      return null;
     }
-    return true;
+    return active;
   }
 
   /**
@@ -541,8 +572,8 @@ export class AgentAuthService {
       try {
         return await Promise.race([
           task,
-          new Promise<void>((resolve) => {
-            timeout = setTimeout(resolve, timeoutMs);
+          new Promise<null>((resolve) => {
+            timeout = setTimeout(() => resolve(null), timeoutMs);
             timeout.unref?.();
           }),
         ]);
@@ -551,28 +582,29 @@ export class AgentAuthService {
       }
     };
 
-    // A normal refresh can read a different account. Verify the native store directly
-    // before switching away from a Vault key or while a profile or pool remains selected.
-    const target = s.initialBinding?.target.kind;
-    const keepSelection = target === "isolated_profile" || target === "account_pool";
-    if (nativeAgy && !s.profileId && (target === "host_credential" || keepSelection)) {
-      const adapter = this.#executors.adapter(s.executor);
-      const result =
-        adapter &&
-        (await withBoundedWait(adapter.probe(AbortSignal.timeout(timeoutMs), this.baseEnv(s.executor))).catch(
-          () => null,
-        ));
-      if (TERMINAL_STATES.has(s.state)) return;
-      if (!this.verifyAgyLogin(s, result?.status, result?.auth) || !result) return;
-      s.account = result.auth?.accounts.find((a) => a.isActive) ?? null;
-      s.modelCount = result.models.length;
-    }
-
-    // If the user just completed a native sign-in (OAuth / device code / PTY), clear any conflicting
-    // executor_default `host_credential` binding while preserving proxy envOverrides and customBinary.
+    // A refresh can reflect the default Vault key. Read the shared store directly
+    // and recheck the original binding before changing it.
     if (!s.profileId && s.channel !== "api_key") {
       const existingDefault = s.initialBinding;
       if (!this.checkBinding(s, existingDefault)) return;
+      if (existingDefault?.target.kind === "isolated_profile" || existingDefault?.target.kind === "account_pool") {
+        this.transition(s, "failed", "Check the shared CLI login separately from the selected default.");
+        return;
+      }
+      const adapter = this.#executors.adapter(s.executor);
+      const observed =
+        adapter &&
+        (await withBoundedWait(
+          adapter.probe(s.readback.signal, this.baseEnv(s.executor), {
+            binaryOverride: existingDefault?.customBinary ?? null,
+          }),
+        ).catch(() => null));
+      if (TERMINAL_STATES.has(s.state)) return;
+      s.lease.check();
+      if (!this.checkBinding(s, existingDefault)) return;
+      const active = this.verifiedNativeLogin(s, observed);
+      if (!active) return;
+      s.account = active;
       const keepDroidModels =
         s.executor === "factory-droid" &&
         existingDefault?.target.kind === "host_credential" &&
@@ -584,7 +616,14 @@ export class AgentAuthService {
 
     if (s.profileId) {
       // A zero exit or protocol acknowledgement does not establish which account the CLI used.
-      const result = await withBoundedWait(this.#profiles.probeAfterSignIn(s.profileId)).catch(() => null);
+      const result = await withBoundedWait(
+        this.#profiles.probeAfterSignIn(
+          s.profileId,
+          s.lease,
+          s.readback.signal,
+          () => !TERMINAL_STATES.has(s.state) && isDeepStrictEqual(s.initialBinding, this.defaultBinding(s.executor)),
+        ),
+      ).catch(() => null);
       if (TERMINAL_STATES.has(s.state)) return;
       if (!result || result.state === "unknown") {
         this.transition(s, "failed", "Could not verify the isolated profile after sign-in.");
@@ -594,26 +633,31 @@ export class AgentAuthService {
         result.state === "unauthenticated" ||
         result.account?.status === "expired" ||
         result.account?.status === "invalid" ||
-        (result.state === "partial" && !result.account)
+        !result.account?.stableIdentity
       ) {
         s.requiresLogin = true;
         this.transition(s, "failed", "No valid sign-in was found in the isolated profile.");
         return;
       }
       s.account = result.account;
-    } else if (!(nativeAgy && keepSelection)) {
+    } else {
+      // Refresh models without replacing the verified login with a default or cached account.
       const expected = this.defaultBinding(s.executor);
-      // A native login may succeed on a runtime without account introspection.
       const updated = await withBoundedWait(
         this.#executors.refreshOne(s.executor, { invalidate: true }).then(() => this.#executors.info(s.executor)),
       ).catch(() => null);
       if (TERMINAL_STATES.has(s.state)) return;
-      if (
-        nativeAgy &&
-        (!this.checkBinding(s, expected) || !this.verifyAgyLogin(s, updated?.readiness.status, updated?.auth))
-      )
-        return;
-      s.account = updated?.auth?.accounts.find((a) => a.isActive) ?? updated?.auth?.accounts[0] ?? null;
+      if (nativeAgy) {
+        s.lease.check();
+        if (!this.checkBinding(s, expected)) return;
+        const refreshed = this.verifiedNativeLogin(s, updated?.readiness, updated?.auth);
+        if (!refreshed) return;
+        if (!sameLoginIdentity(s.account, refreshed)) {
+          this.transition(s, "failed", "Antigravity account changed during sign-in. Check the native account.");
+          return;
+        }
+      }
+      if (s.channel === "api_key") s.account = uniqueActiveAccount(updated?.auth);
       s.modelCount = updated?.readiness.models.length ?? null;
       if (s.executor === "factory-droid" && updated?.readiness.status === "needs-login") s.requiresLogin = true;
     }
@@ -721,11 +765,35 @@ export class AgentAuthService {
       profileArgs = cfg.extraArgs;
     }
 
+    const selected = profileId ? this.#profiles.get(profileId) : null;
+    const binding = this.defaultBinding(req.executor);
+    if (
+      !profileId &&
+      channel !== "api_key" &&
+      (binding?.target.kind === "isolated_profile" || binding?.target.kind === "account_pool")
+    ) {
+      throw new AuthSessionError(409, "account_changed", "Select the exact profile to sign in");
+    }
+    if (
+      req.expectedLogin &&
+      (req.expectedLogin.bindingRevision !== (binding?.updatedAt ?? null) ||
+        req.expectedLogin.profileRevision !== (selected?.configRevision ?? null) ||
+        (req.expectedLogin.sharedAccount !== undefined &&
+          (profileId !== null ||
+            !isDeepStrictEqual(req.expectedLogin.sharedAccount, sharedLoginIdentity(uniqueActiveAccount(info?.auth))))))
+    ) {
+      throw new AuthSessionError(409, "account_changed", "Review the selected login again");
+    }
+    const lease = this.#profiles.acquireLogin(req.executor, selected);
     const sessionId = `auth_${randomUUID().slice(0, 12)}`;
     const now = Date.now();
     const session: LiveSession = {
       id: sessionId,
       lockKey,
+      lease,
+      starting: true,
+      cancelling: false,
+      readback: new AbortController(),
       executor: req.executor,
       methodId: req.methodId,
       channel,
@@ -748,7 +816,12 @@ export class AgentAuthService {
       buffer: "",
       cleanBuffer: "",
       completing: false,
-      initialBinding: profileId ? undefined : this.defaultBinding(req.executor),
+      initialBinding: binding,
+      // A default can be created and removed while an API key is being verified.
+      initialRemovedRevision:
+        channel === "api_key" && !profileId && !binding
+          ? this.#repo.removedBindingRevision(req.executor, { kind: "executor_default" })
+          : null,
       listeners: new Set(),
       timer: setTimeout(() => {
         void this.terminateSession(session, "expired", "Auth session timed out (10 minutes)");
@@ -771,6 +844,73 @@ export class AgentAuthService {
           return this.viewOf(session);
         }
       }
+      const nativeKey =
+        channel === "api_key" &&
+        req.executor === "codex" &&
+        !inputs.baseUrl?.trim() &&
+        !!inputs.apiKey?.trim() &&
+        !!this.#executors.adapter(req.executor)?.auth?.startProtocolLogin;
+      if (channel !== "api_key" || nativeKey) {
+        const previous = selected
+          ? selected.lastAccountSummary
+          : !binding || binding.target.kind === "native_default" || binding.target.kind === "native_account"
+            ? uniqueActiveAccount(info?.auth)
+            : null;
+        // No active login at review time is also a precondition. A CLI can
+        // sign in outside the Host while the method chooser is open.
+        const reviewedEmpty = req.expectedLogin?.sharedAccount === null;
+        if (
+          reviewedEmpty ||
+          (previous?.stableIdentity && (previous.source === "native_store" || previous.source === "isolated_profile"))
+        ) {
+          const adapter = this.#executors.adapter(req.executor);
+          const timeoutMs = req.executor === "agy" ? AGY_REFRESH_TIMEOUT_MS : POST_AUTH_REFRESH_TIMEOUT_MS;
+          const signal = AbortSignal.any([session.readback.signal, AbortSignal.timeout(timeoutMs)]);
+          const env = { ...this.baseEnv(req.executor), ...profileEnv };
+          const read = selected
+            ? adapter?.auth
+                ?.probeProfile?.(env, profileArgs, signal)
+                .then(
+                  (result) =>
+                    result.state === "authenticated" &&
+                    result.account?.isActive &&
+                    (result.account.source === "native_store" || result.account.source === "isolated_profile") &&
+                    sameLoginIdentity(previous, result.account),
+                )
+            : adapter?.probe(signal, env, { binaryOverride: binding?.customBinary ?? null }).then((result) => {
+                if (result.catalogFallback || result.probeFailure) return false;
+                const auth = result.auth;
+                if (reviewedEmpty) {
+                  return (
+                    auth?.state === "unauthenticated" && !auth.activeAccountId && !auth.accounts.some((a) => a.isActive)
+                  );
+                }
+                const current = uniqueActiveAccount(auth);
+                return (
+                  previous?.source === "native_store" &&
+                  current?.source === "native_store" &&
+                  sameLoginIdentity(previous, current)
+                );
+              });
+          const matches = await Promise.race([
+            read,
+            new Promise<false>((resolve) => signal.addEventListener("abort", () => resolve(false), { once: true })),
+          ]).catch(() => false);
+          if (TERMINAL_STATES.has(session.state)) return this.viewOf(session);
+          lease.check();
+          if (!matches || !isDeepStrictEqual(binding, this.defaultBinding(req.executor))) {
+            throw new AuthSessionError(409, "account_changed", "Refresh the selected login before signing in again");
+          }
+        }
+        if (selected) {
+          const pending = this.#profiles.beginSignIn(selected, lease);
+          session.loginUpdate = {
+            bindingRevision: binding?.updatedAt ?? null,
+            profileRevision: pending.configRevision ?? null,
+          };
+        }
+        this.#onAuthCompleted?.(session.executor);
+      }
       if (channel === "api_key") {
         await this.runApiKeyFlow(session, req, inputs, method?.provider ?? null);
       } else if (channel === "protocol_oauth" || channel === "protocol_device_code" || channel === "acp_authenticate") {
@@ -781,8 +921,15 @@ export class AgentAuthService {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.transition(session, "failed", redact(msg));
+      // A reviewed isolated attempt already invalidated its previous revision.
+      // Hand that attempt back even if the adapter failed before returning a handle.
+      if (req.expectedLogin && selected && session.loginUpdate) return this.viewOf(session);
       if (error instanceof AuthSessionError) throw error;
+      if (error instanceof ProfileError) throw error;
       throw new AuthSessionError(400, "auth_failed", redact(msg));
+    } finally {
+      session.starting = false;
+      if (TERMINAL_STATES.has(session.state) && !session.cancelling) session.lease.release();
     }
 
     return this.viewOf(session);
@@ -896,10 +1043,16 @@ export class AgentAuthService {
         `${getAgentManifest(req.executor)?.name ?? req.executor} (${provider})`;
       // A repeated gateway connection must preserve the native profile (especially MiniMax history).
       // Prefer the active binding, then an identical saved account, including after disconnect.
-      const existingDefault = this.#repo
-        .executorBindings(req.executor)
-        .find((b) => b.scope.kind === "executor_default");
-      if (!session.profileId && !isDeepStrictEqual(existingDefault, session.initialBinding))
+      const readDefault = () =>
+        this.#repo.executorBindings(req.executor).find((b) => b.scope.kind === "executor_default");
+      const bindingChanged = (current: ExecutorBinding | undefined) =>
+        !session.profileId &&
+        (!isDeepStrictEqual(current, session.initialBinding) ||
+          (!current &&
+            this.#repo.removedBindingRevision(req.executor, { kind: "executor_default" }) !==
+              session.initialRemovedRevision));
+      const existingDefault = readDefault();
+      if (bindingChanged(existingDefault))
         throw new AuthSessionError(409, "binding_changed", "Executor binding changed during sign-in");
       const currentId = existingDefault?.target.kind === "host_credential" ? existingDefault.target.credentialId : null;
       const secrets = {
@@ -939,21 +1092,47 @@ export class AgentAuthService {
       if (req.verify) {
         session.state = "verifying";
         this.emitState(session);
-        const vr = await this.#vault.verify(cred.id);
+        const cancelled = () =>
+          this.#closed || this.#sessions.get(session.id) !== session || TERMINAL_STATES.has(session.state);
+        const probe = Symbol();
+        const discardTemporary = () => {
+          if (reusable || !this.#vault.ownsVerification(cred.id, probe)) return;
+          const current = this.#vault.get(cred.id);
+          if (
+            current &&
+            current.configRevision === cred.configRevision &&
+            current.label === cred.label &&
+            current.usedBy.length === 0
+          ) {
+            this.#vault.remove(cred.id, { referenceVersion: current.referenceVersion });
+          }
+        };
+        const vr = await this.#vault.verify(cred.id, session.readback.signal, probe).catch(() => {
+          if (cancelled()) {
+            discardTemporary();
+            return null;
+          }
+          throw new AuthSessionError(
+            409,
+            "verification_stale",
+            "Verify the current credential again before signing in.",
+          );
+        });
+        if (!vr || cancelled()) {
+          discardTemporary();
+          return;
+        }
         if (
-          TERMINAL_STATES.has(session.state) ||
-          (!session.profileId &&
-            !isDeepStrictEqual(
-              existingDefault,
-              this.#repo.executorBindings(req.executor).find((b) => b.scope.kind === "executor_default"),
-            ))
-        ) {
-          if (!reusable && !this.#vault.get(cred.id)?.usedBy.length) this.#vault.remove(cred.id);
-          if (TERMINAL_STATES.has(session.state)) return;
+          this.#repo.vaultCredential(cred.id)?.configRevision !== cred.configRevision ||
+          !this.#vault.ownsVerification(cred.id, probe)
+        )
+          throw new AuthSessionError(409, "verification_stale", "Credential changed during sign-in.");
+        if (bindingChanged(readDefault())) {
+          discardTemporary();
           throw new AuthSessionError(409, "binding_changed", "Executor binding changed during verification");
         }
         if (vr.status === "invalid" || (localGateway && vr.status !== "ok")) {
-          if (!reusable) this.#vault.remove(cred.id, { force: true });
+          discardTemporary();
           throw new AuthSessionError(
             400,
             "invalid_credentials",
@@ -968,6 +1147,7 @@ export class AgentAuthService {
       }
 
       if (!session.profileId && cred.id !== currentId) {
+        const updatedAt = Math.max(Date.now(), (existingDefault?.updatedAt ?? session.initialRemovedRevision ?? 0) + 1);
         this.#repo.write(() =>
           this.#repo.saveExecutorBinding({
             id: existingDefault?.id ?? `bind_${randomUUID().slice(0, 10)}`,
@@ -976,9 +1156,10 @@ export class AgentAuthService {
             target: { kind: "host_credential", credentialId: cred.id },
             envOverrides: existingDefault?.envOverrides ?? {},
             customBinary: existingDefault?.customBinary ?? null,
-            updatedAt: Date.now(),
+            updatedAt,
           }),
         );
+        session.loginUpdate = { bindingRevision: updatedAt, profileRevision: null };
       }
     }
 
@@ -1101,6 +1282,14 @@ export class AgentAuthService {
       env.NO_OPEN_BROWSER = "1";
     }
 
+    session.lease.check();
+    if (
+      !isDeepStrictEqual(
+        session.initialBinding,
+        this.#repo.executorBindings(req.executor).find((b) => b.scope.kind === "executor_default"),
+      )
+    )
+      throw new AuthSessionError(409, "account_changed", "The selected login changed during sign-in");
     ensureSpawnHelper();
     // node-pty accepts a verbatim Windows command line only through its string overload.
     const proc = pty.spawn(launch.binary, launch.windowsVerbatimArguments ? launch.args.join(" ") : [...launch.args], {
@@ -1125,7 +1314,11 @@ export class AgentAuthService {
     proc.onExit(({ exitCode }) => {
       session.pty = null;
       this.emit(session, { type: "auth.pty.exit", exitCode });
-      if (session.state === "cancelled" || session.state === "expired") return;
+      if (session.state === "cancelled" || session.state === "expired") {
+        session.cancelling = false;
+        if (!session.starting) session.lease.release();
+        return;
+      }
       if (exitCode === 0) {
         void this.completeSession(session).catch((err) => {
           this.transition(session, "failed", redact(err instanceof Error ? err.message : String(err)));
@@ -1286,18 +1479,25 @@ export class AgentAuthService {
   }
 
   private async terminateSession(s: LiveSession, state: "cancelled" | "expired", error: string | null): Promise<void> {
+    if (TERMINAL_STATES.has(s.state)) return;
+    s.cancelling = true;
     const handle = s.protocolHandle;
     this.transition(s, state, error);
     if (s.pty) {
       const proc = s.pty;
       s.pty = null;
       try {
+        // The CLI can still write until it actually exits. Its exit callback
+        // releases the location so a replacement sign-in cannot overlap.
         proc.kill();
+        return;
       } catch {
         // already exited
       }
     }
     if (handle) await handle.cancel().catch(() => undefined);
+    s.cancelling = false;
+    if (!s.starting) s.lease.release();
   }
 
   async close(): Promise<void> {

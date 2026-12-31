@@ -2,7 +2,7 @@
 // Previously queued Agent messages require an explicit action. In-flight sends
 // retain their command ID and authority for receipt lookup across reloads.
 import { cacheScopeKey, type HostStore, newCommandId } from "@ramulus/client";
-import type { AttachmentRef, CommandInput, Mention } from "@ramulus/core";
+import { AttachmentRef, type CommandInput, type Mention } from "@ramulus/core";
 import { createStore, useStore } from "zustand";
 
 export const OUTBOX_STORAGE_KEY = "ramulus.outbox.v1";
@@ -100,7 +100,9 @@ export interface OutboxPendingBlob {
   lqip?: string | null | undefined;
 }
 
-export interface OutboxMessage {
+type SendReview = Pick<CommandInput<"agent.send">, "resendOf" | "accountTransferConsent">;
+
+export interface OutboxMessage extends SendReview {
   /** Idempotent commandId passed to `agent.send`. */
   id: string;
   agentId: string;
@@ -109,6 +111,8 @@ export interface OutboxMessage {
   attachments?: AttachmentRef[] | undefined;
   /** Attachment blobs retained locally until the user sends the item. */
   pendingBlobs?: OutboxPendingBlob[] | undefined;
+  /** Ordered references for pendingBlobs in the last submitted command. Receipt checks never upload. */
+  uploadedAttachments?: AttachmentRef[];
   mode?: "queue" | "steer" | undefined;
   queuedAt: number;
   status: OutboxMessageStatus | "checking" | "unconfirmed";
@@ -116,8 +120,9 @@ export interface OutboxMessage {
   error?: string | null | undefined;
 }
 
-interface EnqueueOutboxInput {
+interface EnqueueOutboxInput extends SendReview {
   id?: string | undefined;
+  scopeKey?: string | undefined;
   agentId: string;
   text: string;
   mentions: Mention[];
@@ -131,6 +136,7 @@ interface OutboxStoreState {
   byAgent: Record<string, OutboxMessage[]>;
   answersByAgent: Record<string, OutboxAnswer[]>;
   enqueue(input: EnqueueOutboxInput): OutboxMessage;
+  recordUploads(attempt: OutboxMessage, uploaded: AttachmentRef[]): OutboxMessage | null;
   setMessageStatus(
     agentId: string,
     id: string,
@@ -207,8 +213,24 @@ function sanitizeStoredItems(raw: unknown): Record<string, OutboxMessage[]> {
       const text = typeof obj.text === "string" ? obj.text : "";
       const attachments = Array.isArray(obj.attachments) ? (obj.attachments as AttachmentRef[]) : undefined;
       const pendingBlobs = Array.isArray(obj.pendingBlobs) ? obj.pendingBlobs.filter(isValidPendingBlob) : undefined;
+      const uploaded =
+        pendingBlobs?.length && Array.isArray(obj.uploadedAttachments)
+          ? AttachmentRef.array().length(pendingBlobs.length).safeParse(obj.uploadedAttachments).data
+          : undefined;
       if (!id || seenIds.has(id)) continue;
       if (!text.trim() && !(attachments && attachments.length > 0) && !(pendingBlobs && pendingBlobs.length > 0))
+        continue;
+      // Never turn a corrupt review into a new, unguarded send.
+      const { resendOf, accountTransferConsent } = obj as SendReview;
+      if (
+        ("resendOf" in obj &&
+          (typeof resendOf?.turnId !== "string" ||
+            !resendOf.turnId ||
+            (resendOf.accountRevision !== null &&
+              (typeof resendOf.accountRevision !== "string" || !resendOf.accountRevision)))) ||
+        ("accountTransferConsent" in obj &&
+          (typeof accountTransferConsent?.reviewCommandId !== "string" || !accountTransferConsent.reviewCommandId))
+      )
         continue;
       seenIds.add(id);
       const mentions = Array.isArray(obj.mentions) ? obj.mentions.filter(isValidMention) : [];
@@ -216,7 +238,7 @@ function sanitizeStoredItems(raw: unknown): Record<string, OutboxMessage[]> {
       const rawStatus = obj.status;
       // Older clients also marked interrupted sends as queued. Never replay a
       // command that might already have a receipt under its pre-upgrade payload.
-      const attempted = obj.checkReceipt === true || "syncedDraftRevision" in obj;
+      const attempted = resendOf || accountTransferConsent || obj.checkReceipt === true || "syncedDraftRevision" in obj;
       const status: OutboxMessage["status"] =
         !attempted && (rawStatus === "failed" || rawStatus === "queued") ? rawStatus : "unconfirmed";
       const error = typeof obj.error === "string" ? obj.error : null;
@@ -226,9 +248,14 @@ function sanitizeStoredItems(raw: unknown): Record<string, OutboxMessage[]> {
         agentId,
         text,
         mentions,
+        ...(resendOf ? { resendOf: { turnId: resendOf.turnId, accountRevision: resendOf.accountRevision } } : {}),
+        ...(accountTransferConsent
+          ? { accountTransferConsent: { reviewCommandId: accountTransferConsent.reviewCommandId } }
+          : {}),
         ...(typeof obj.scopeKey === "string" ? { scopeKey: obj.scopeKey } : {}),
         ...(attachments?.length ? { attachments } : {}),
         ...(pendingBlobs?.length ? { pendingBlobs } : {}),
+        ...(uploaded ? { uploadedAttachments: uploaded } : {}),
         ...(mode ? { mode } : {}),
         queuedAt,
         status,
@@ -253,7 +280,7 @@ function readStorage(): Record<string, OutboxMessage[]> {
   }
 }
 
-function writeStorage(byAgent: Record<string, OutboxMessage[]>): void {
+function writeStorage(byAgent: Record<string, OutboxMessage[]>, requireSave = false): void {
   try {
     if (!activeOutboxStorageKey || typeof localStorage === "undefined") return;
     if (Object.keys(byAgent).length === 0) {
@@ -261,8 +288,9 @@ function writeStorage(byAgent: Record<string, OutboxMessage[]>): void {
     } else {
       localStorage.setItem(activeOutboxStorageKey, JSON.stringify(byAgent));
     }
-  } catch {
-    // Ignore storage quota / private browsing errors cleanly.
+  } catch (error) {
+    // Stop before dispatch if an interrupted send would lose its uploaded references.
+    if (requireSave) throw error;
   }
 }
 
@@ -270,6 +298,7 @@ function updateAgentList(
   byAgent: Record<string, OutboxMessage[]>,
   agentId: string,
   updater: (list: OutboxMessage[]) => OutboxMessage[],
+  requireSave = false,
 ): Record<string, OutboxMessage[]> {
   const cur = byAgent[agentId] ?? EMPTY_OUTBOX;
   const next = updater(cur);
@@ -277,7 +306,7 @@ function updateAgentList(
   const copy = { ...byAgent };
   if (next.length === 0) delete copy[agentId];
   else copy[agentId] = next;
-  writeStorage(copy);
+  writeStorage(copy, requireSave);
   return copy;
 }
 
@@ -381,11 +410,15 @@ export const outboxStore = createStore<OutboxStoreState>((set, get) => ({
       agentId: input.agentId,
       text: input.text,
       mentions: [...input.mentions],
+      ...(input.scopeKey ? { scopeKey: input.scopeKey } : {}),
+      ...(input.resendOf ? { resendOf: { ...input.resendOf } } : {}),
+      ...(input.accountTransferConsent ? { accountTransferConsent: { ...input.accountTransferConsent } } : {}),
       ...(input.attachments?.length ? { attachments: [...input.attachments] } : {}),
       ...(input.pendingBlobs?.length ? { pendingBlobs: [...input.pendingBlobs] } : {}),
       ...(input.mode ? { mode: input.mode } : {}),
       queuedAt: input.queuedAt ?? Date.now(),
-      status: "queued",
+      // Save the authority and complete attempt together before dispatch.
+      status: input.resendOf || input.accountTransferConsent ? "sending" : "queued",
       error: null,
     };
     set((s) => ({
@@ -395,6 +428,26 @@ export const outboxStore = createStore<OutboxStoreState>((set, get) => ({
       }),
     }));
     return item;
+  },
+
+  recordUploads(attempt, uploaded) {
+    const { agentId } = attempt;
+    if (
+      attempt.status !== "sending" ||
+      attempt.pendingBlobs?.length !== uploaded.length ||
+      !get().byAgent[agentId]?.includes(attempt)
+    )
+      return null;
+    const updated = { ...attempt, uploadedAttachments: [...uploaded] };
+    set((s) => ({
+      byAgent: updateAgentList(
+        s.byAgent,
+        agentId,
+        (list) => list.map((item) => (item === attempt ? updated : item)),
+        true,
+      ),
+    }));
+    return updated;
   },
 
   setMessageStatus(agentId, id, status, error, scopeKey) {

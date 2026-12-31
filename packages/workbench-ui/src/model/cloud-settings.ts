@@ -9,6 +9,7 @@ import {
 import type { ClientSettingOperation, SettingsReply } from "@ramulus/core";
 import type { ShellApi } from "../shell/api.ts";
 import type { Review } from "./client-settings.tsx";
+import { cloudSyncScope, isCurrentCloudLogin } from "./cloud-scope.ts";
 import { setCloudSyncSnapshot } from "./use-cloud-account.ts";
 import {
   VISIBLE_CLOUD_SYNC_NAMESPACES as categories,
@@ -30,10 +31,13 @@ export function reviewCloudSettings(
 ): Review | SettingsReply {
   const t = api.t;
   const nightly = isNightlyDistribution(api.platform);
-  const opts = nightly ? { distribution: "nightly" as const } : undefined;
+  const login = loadStoredCloudSession();
+  if (login?.user.id !== account || !isCurrentCloudLogin(login, cloud.controlPlaneUrl)) return conflict;
+  const opts = cloudSyncScope(api.platform, login);
   const read = () => loadLocalSyncState(account, opts);
   const current = read();
-  const unlocked = !!loadStoredSyncKey(account, opts);
+  const key = loadStoredSyncKey(account, opts);
+  const unlocked = !!key;
   const active = categories.filter((ns) => current.enabledNamespaces[ns]);
   const pending = current.pendingConflicts.filter((c) => active.includes(c.namespace));
   const reference = (c: (typeof pending)[number]) =>
@@ -62,7 +66,9 @@ export function reviewCloudSettings(
   if (!unlocked || loadStoredCloudSession()?.user.id !== account)
     return { result: "human_only", followUp: "data.cloudSync" };
   const valid = () =>
-    loadStoredCloudSession()?.user.id === account && JSON.stringify(read()) === JSON.stringify(current);
+    isCurrentCloudLogin(login, cloud.controlPlaneUrl) &&
+    JSON.stringify(loadStoredSyncKey(account, opts)) === JSON.stringify(key) &&
+    JSON.stringify(read()) === JSON.stringify(current);
   function commit(next: LocalSyncState) {
     saveLocalSyncState(account, next, opts);
     if (JSON.stringify(read()) !== JSON.stringify(next)) return false;

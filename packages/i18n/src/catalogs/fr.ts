@@ -1,18 +1,24 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // French (fr) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const fr: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -8897,6 +8903,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "Fenêtre de 7 jours",
   "usage.quotasWindow30d": "Fenêtre de 30 jours",
   "usage.quotasSourceLive": "Sonde en direct",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "En direct via {gateway}",
   "usage.quotasSourceNative": "CLI natif",
   "usage.quotasSourceProfile": "Profile isolé",
@@ -10865,6 +10872,15 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "Comptes natifs (bascule le compte CLI actif)",
   "accountChoice.find": "Chercher un compte",
   "accountChoice.unchanged": "Ces périmètres conservent leurs comptes par défaut : {scopes}",
+  "accountPoolRecovery.manual": "Vérifiez le quota auprès du fournisseur",
+  "accountPoolRecovery.previewModel": "Aperçu · {model}",
+  "accountPoolRecovery.ordinary": "Quota standard",
+  "accountPoolRecovery.initial": "Disponibles pour de nouvelles tâches · {count, number}",
+  "accountPoolRecovery.possible": "Comptes de secours après activation · {count, number}",
+  "accountPoolRecovery.first": "Premier relais · {name}",
+  "accountPoolRecovery.pending": "À revérifier",
+  "accountPoolRecovery.paidPaused": "Vérifiez les abonnements avant toute facturation à l’usage",
+  "accountPoolRecovery.unconfirmed": "Accès non confirmé. Réessayez la vérification.",
   "accountChoice.backups":
     "{count, plural, one {# compte de secours automatique} other {# comptes de secours automatiques}}",
   "accountChoice.endsOnLimit": "Pause au plafond du quota",
@@ -10890,7 +10906,20 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "Envoyé",
   "accountChoice.complete": "Terminé",
   "accountChoice.sharedLogin": "Connexion partagée",
+  ...accountActionMessages,
   "accountChoice.newChat": "Nouvelle conversation vide",
+  "accountChoice.otherHost": "Le compte précédent appartient à un autre Host. Choisissez un compte sur ce Host.",
+  "accountChoice.otherWorkspace":
+    "Le compte {account} était sélectionné dans « {workspace} ». Choisissez un compte pour cet espace de travail.",
+  "accountChoice.otherExecutor":
+    "Le compte {account} était sélectionné pour {executor}. Choisissez un compte pour cet agent.",
+  "accountChoice.savedReading": "Compte {n, number}",
+  "accountChoice.noOfflineReadings":
+    "Aucun relevé de quota enregistré. Rétablissez la connexion pour consulter les comptes.",
+  "accountChoice.none": "Aucun compte pour le moment. Ajoutez un compte pour commencer.",
+  "accountChoice.messageNotSent": "Message non envoyé",
+  "accountChoice.historyChanged":
+    "Le compte ou l’historique joint au message a changé. Vérifiez à nouveau le compte et le message.",
   "accountChoice.drift": "Le compte ou la portée a changé. Vérifiez et sélectionnez de nouveau.",
   "accountChoice.scheduleReview":
     "Rien n’a été envoyé. Dans la conversation, revenez au compte initial ou confirmez le transfert et envoyez un message vous-même. Reprenez ensuite la tâche.",
@@ -10915,12 +10944,16 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "Tous les services",
   "accountChoice.scope": "Choisir la portée",
   "accountChoice.duplicate": "Identité en double",
+  "accountChoice.noBillingProof": "Relais automatique indisponible. L’identité de facturation n’est pas vérifiée.",
   "accountChoice.billing": "Coût inconnu",
   "accountChoice.exhausted": "Quota épuisé",
   "accountChoice.upgrade": "Mettez à jour l’hôte pour modifier les comptes",
   "accountChoice.backup": "Configurer le secours",
   "accountChoice.policyBody":
-    "Les comptes sélectionnés peuvent partager les messages, les résumés de fichiers et les résultats des outils dans ce périmètre.",
+    "Partager les messages de ce périmètre. Autorisez les autres contenus pour chacun des deux comptes.",
+  "accountChoice.transfer.attachments": "Pièces jointes et résumés de fichiers",
+  "accountChoice.transfer.tools": "Appels d’outils et résultats",
+  "accountChoice.transfer.orchestration": "Tâches déléguées et rapports",
   "accountChoice.retryBinding": "Réessayer la liaison",
   "accountChoice.gateway": "Attribué par la passerelle · Coût inconnu",
   "accountChoice.hidden": "Compte réel non visible",

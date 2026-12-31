@@ -1,17 +1,23 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // en catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const en: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
   "window.new": "New Window",
@@ -6650,7 +6656,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "Signing out clears this browser’s session cookie; you will need a new pairing code or link to reconnect. Continue?",
   "shell.accountsShortcut": "Accounts & models",
-  "shell.accountsNeedsLogin": "{n} needs sign-in",
+  "shell.accountsNeedsLogin": "{n, plural, one {Sign in again to # account} other {Sign in again to # accounts}}",
   "newAgent.authOverride": "Account",
   "newAgent.authShort": "Auth",
   "newAgent.authOverrideDefault": "Default account",
@@ -8789,6 +8795,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "7-day window",
   "usage.quotasWindow30d": "30-day window",
   "usage.quotasSourceLive": "Live probe",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "Live via {gateway}",
   "usage.quotasSourceNative": "Native CLI",
   "usage.quotasSourceProfile": "Isolated profile",
@@ -10782,6 +10789,15 @@ export const en: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "Native accounts (switches active CLI account)",
   "accountChoice.find": "Search accounts",
   "accountChoice.unchanged": "These scopes keep their own defaults: {scopes}",
+  "accountPoolRecovery.manual": "Check quota with your provider",
+  "accountPoolRecovery.previewModel": "Preview · {model}",
+  "accountPoolRecovery.ordinary": "Standard quota",
+  "accountPoolRecovery.initial": "Eligible for new work · {count, number}",
+  "accountPoolRecovery.possible": "Eligible backups if enabled · {count, number}",
+  "accountPoolRecovery.first": "First backup · {name}",
+  "accountPoolRecovery.pending": "Recheck required",
+  "accountPoolRecovery.paidPaused": "Check subscriptions before using a metered account",
+  "accountPoolRecovery.unconfirmed": "Access remains unconfirmed. Try checking again.",
   "accountChoice.backups": "{count, plural, one {# automatic backup} other {# automatic backups}}",
   "accountChoice.endsOnLimit": "Pauses at the quota limit",
   "accountChoice.predicted": "Expected assignment · {name}",
@@ -10807,7 +10823,14 @@ export const en: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "Submitted",
   "accountChoice.complete": "Completed",
   "accountChoice.sharedLogin": "Shared login",
+  ...accountActionMessages,
   "accountChoice.newChat": "Start an empty chat",
+  "accountChoice.otherWorkspace": "{account} was selected in {workspace}. Choose an account for this workspace.",
+  "accountChoice.otherHost": "The previous account belongs to another Host. Choose an account on this Host.",
+  "accountChoice.otherExecutor": "{account} was selected for {executor}. Choose an account for this Agent.",
+  "accountChoice.messageNotSent": "Message not sent",
+  "accountChoice.historyChanged":
+    "The account or the history included with this message changed. Review the account and message again.",
   "accountChoice.drift": "The account or scope changed. Review and select again.",
   "accountChoice.scheduleReview":
     "Nothing was sent. Restore the original account in the conversation, or confirm the handoff and send a message yourself. Then resume this task.",
@@ -10825,17 +10848,24 @@ export const en: Record<keyof typeof zhCN, string> = {
   "accountChoice.inherit": "Restore inheritance",
   "accountChoice.impact": "Change the {executor} default for {scope} only. Pinned conversations stay unchanged.",
   "accountChoice.details": "Account details",
+  "accountChoice.savedReading": "Account {n, number}",
+  "accountChoice.noOfflineReadings": "Reconnect to view accounts. No saved quota readings are available.",
+  "accountChoice.none": "No accounts yet. Add an account to get started.",
   "accountChoice.empty": "No matching accounts",
   "accountChoice.manage": "Manage defaults",
   "accountChoice.serviceAll": "All services",
   "accountChoice.scope": "Choose authorization scope",
   "accountChoice.duplicate": "Duplicate identity",
+  "accountChoice.noBillingProof": "Automatic fallback unavailable. Billing identity is unverified.",
   "accountChoice.billing": "Unknown cost",
   "accountChoice.exhausted": "Quota exhausted",
   "accountChoice.upgrade": "Update the Host before changing account settings",
   "accountChoice.backup": "Set up backup",
   "accountChoice.policyBody":
-    "Conversations in this scope may share messages, file summaries and tool results between the selected accounts.",
+    "Share messages within this scope. Allow other content separately for each account on both sides of a handoff.",
+  "accountChoice.transfer.attachments": "Attachments and file summaries",
+  "accountChoice.transfer.tools": "Tool calls and results",
+  "accountChoice.transfer.orchestration": "Delegated tasks and reports",
   "accountChoice.retryBinding": "Retry binding",
   "accountChoice.gateway": "Assigned by gateway · Unknown cost",
   "accountChoice.hidden": "Actual account unavailable",
@@ -13103,7 +13133,7 @@ export const en: Record<keyof typeof zhCN, string> = {
     "Group OAuth accounts and API key fallbacks into one sticky pool. Ramulus switches automatically on rate limits or auth failures and continues mid-turn tasks with carried context.",
   "accounts.poolsCreate": "New Pool",
   "accounts.poolsEmpty":
-    "No account pools yet. Combine two or more accounts (or an API key fallback) to switch automatically on rate limits.",
+    "No pools yet. Add two accounts from the same organization, choose a scope and allow handoff for both.",
   "accounts.poolStrategyPriority": "Priority order",
   "accounts.poolStrategyPriorityDesc": "Choose available accounts in list order within each billing and quota tier.",
   "accounts.poolStrategyHeadroom": "Highest headroom",
@@ -13140,7 +13170,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "accounts.poolWizardBasicsSub":
     "Choose how to assign new conversations. Existing conversations keep their account while it remains eligible.",
   "accounts.poolWizardMembersSub":
-    "Pick accounts and decide whether to allow switching. Subscriptions come first. Metered backups need separate approval.",
+    "New pools default to one switch per turn on rate limits when a backup is eligible. Metered use needs separate approval.",
   "accounts.poolNameLabel": "Pool name",
   "accounts.poolNamePlaceholder": "e.g. Primary Codex Pool",
   "accounts.poolDefaultName": "{agent} Pool",
@@ -13154,10 +13184,10 @@ export const en: Record<keyof typeof zhCN, string> = {
   "accounts.poolRemoveMember": "Remove from pool",
   "accounts.poolAddMember": "Add",
   "accounts.poolFailoverSettings": "Failover guardrails",
-  "accounts.poolAutoRateLimit": "Auto-switch on rate limit (429 / quota)",
+  "accounts.poolAutoRateLimit": "Auto-switch on rate limits or exhausted quota",
   "accounts.poolAutoRateLimitDesc":
-    "Retry or continue only after an approved handoff. Pause if a tool outcome is unknown.",
-  "accounts.poolAutoAuth": "Auto-switch on auth failure (401 / expired)",
+    "Allow handoff for two accounts in the same organization. An unknown tool outcome pauses the turn.",
+  "accounts.poolAutoAuth": "Auto-switch on auth failure",
   "accounts.poolAutoAuthDesc": "Try an approved backup when sign-in expires. Pause if none is eligible.",
   "accounts.poolMaxSwitchesLabel": "Max switches per turn",
   "accounts.poolBindDefaultToggle": "Bind as default for this Agent",

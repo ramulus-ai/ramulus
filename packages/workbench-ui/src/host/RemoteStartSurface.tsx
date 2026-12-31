@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
 import { BrandMark, Icon } from "../icons.tsx";
-import { activeCloudUser, ensureFreshCloudSession, useCloudAccountState } from "../model/use-cloud-account.ts";
+import { activeCloudUser, freshDirectorySession, useCloudAccountState } from "../model/use-cloud-account.ts";
 import { WelcomeSignIn } from "../onboarding/WelcomeSignIn.tsx";
 import { copyClientText, openExternalUrl } from "../platform-io.ts";
 import { GitHubMark, openCloudSignInDialog } from "../settings/host/cloud-signin-lazy.tsx";
@@ -16,7 +16,7 @@ import { getDefaultDeviceName, triggerHaptic, useDeviceEnvironment } from "../sh
 import { useWebAppInstallation } from "../shell/window-actions.ts";
 import { deferredSurface, isChunkLoadError } from "../ui/lazy-chunk.tsx";
 import { CloudSandboxCard } from "./CloudSandboxCard.tsx";
-import { hasCloudRoute, recheckCloudHost } from "./cloud-host-setup.ts";
+import { hasCloudRoute, pairCloudHostWithReview, recheckCloudHost } from "./cloud-host-setup.ts";
 import { useCloudHostName } from "./display-names.ts";
 import { RemoteStartIcon } from "./RemoteStartIcon.tsx";
 
@@ -143,12 +143,18 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
     setCloudConnectingId(entry.hostId);
     try {
       if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
-      const fresh = await ensureFreshCloudSession();
+      const fresh = await freshDirectorySession(cloudAcct, entry);
       if (!fresh) {
         openCloudSignInDialog(api);
         return;
       }
-      await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
+      await pairCloudHostWithReview(
+        api,
+        pairCloudHost,
+        entry,
+        fresh.accessToken,
+        getDefaultDeviceName(env.os, env.formFactor),
+      );
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: cloudName(entry) }), { kind: "ok" });
     } catch (err) {
       api.overlays.toast(formatUserError(err, t), { kind: "err" });

@@ -1,7 +1,7 @@
 // Modular Cloud Account security, linked sign-in methods, active Cloud sessions,
 // and Cross-Device Web Push / Email Digest sections.
 // Reused across Settings › Ramulus Account, Settings › Notifications, and Settings › Device pairing.
-import { type CloudClient, createCloudClient } from "@ramulus/client";
+import { type CloudClient, cloudLoginKey, createCloudClient } from "@ramulus/client";
 import type {
   CloudAccountPreferences,
   CloudActiveSession,
@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { browserPushRegistration, supportsBrowserPush } from "../../model/browser-push.ts";
+import { isCurrentCloudLogin, useStoredCloudLogin } from "../../model/cloud-scope.ts";
 import {
   ensureFreshCloudSession,
   oauthRedirectUriForPlatform,
@@ -31,7 +32,8 @@ function useResolvedCloudAccess(
   distribution?: "nightly",
 ): { cloud: CloudClient; ensureAccessToken: () => Promise<string | null>; signedIn: boolean; isPaidPlan: boolean } {
   const acct = useCloudAccountState();
-  const controlPlaneUrl = acct.hostStatus?.controlPlaneUrl ?? undefined;
+  const login = useStoredCloudLogin();
+  const controlPlaneUrl = login?.controlPlaneUrl ?? acct.hostStatus?.controlPlaneUrl ?? undefined;
   const cloud = useMemo(
     () =>
       injectedCloud ??
@@ -42,18 +44,24 @@ function useResolvedCloudAccess(
   injectedTokenRef.current = injectedEnsureToken;
   const ensureAccessToken = useCallback(async () => {
     if (injectedTokenRef.current) return injectedTokenRef.current();
+    if (!isCurrentCloudLogin(login, cloud.controlPlaneUrl)) return null;
     const fresh = await ensureFreshCloudSession(cloud);
-    return fresh?.accessToken ?? null;
-  }, [cloud]);
-  const plan = acct.session?.user.plan ?? acct.hostStatus?.user?.plan ?? "free";
-  return { cloud, ensureAccessToken, signedIn: Boolean(acct.session), isPaidPlan: plan !== "free" };
+    return isCurrentCloudLogin(login, cloud.controlPlaneUrl) ? (fresh?.accessToken ?? null) : null;
+  }, [cloud, login]);
+  const plan = login?.user.plan ?? acct.hostStatus?.user?.plan ?? "free";
+  return { cloud, ensureAccessToken, signedIn: Boolean(login), isPaidPlan: plan !== "free" };
 }
 
 /**
  * Cross-Device Cloud Web Push (VAPID) & Email Alerts/Digests section.
  * Mounted directly inside Settings › Notifications so all notification preferences live in one place.
  */
-export function CloudPushAndEmailSection({
+export function CloudPushAndEmailSection(props: Parameters<typeof CloudPushAndEmailSectionForLogin>[0] = {}) {
+  const login = useStoredCloudLogin();
+  return <CloudPushAndEmailSectionForLogin key={cloudLoginKey(login) ?? "signed-out"} {...props} />;
+}
+
+function CloudPushAndEmailSectionForLogin({
   cloud: injectedCloud,
   ensureAccessToken: injectedEnsureToken,
   asSetSection = true,
@@ -315,7 +323,12 @@ export function CloudPushAndEmailSection({
 /**
  * Linked Sign-In Methods (GitHub / Google) section for Settings › Ramulus Account.
  */
-export function CloudLinkedProvidersSection({
+export function CloudLinkedProvidersSection(props: Parameters<typeof CloudLinkedProvidersSectionForLogin>[0] = {}) {
+  const login = useStoredCloudLogin();
+  return <CloudLinkedProvidersSectionForLogin key={cloudLoginKey(login) ?? "signed-out"} {...props} />;
+}
+
+function CloudLinkedProvidersSectionForLogin({
   cloud: injectedCloud,
   ensureAccessToken: injectedEnsureToken,
   providers = { github: true, google: true, email: true },
@@ -446,7 +459,12 @@ export function CloudLinkedProvidersSection({
 /**
  * Active Ramulus Account Sessions section (reused in Settings › Account and Settings › Device pairing).
  */
-export function CloudSessionsSection({
+export function CloudSessionsSection(props: Parameters<typeof CloudSessionsSectionForLogin>[0] = {}) {
+  const login = useStoredCloudLogin();
+  return <CloudSessionsSectionForLogin key={cloudLoginKey(login) ?? "signed-out"} {...props} />;
+}
+
+function CloudSessionsSectionForLogin({
   cloud: injectedCloud,
   ensureAccessToken: injectedEnsureToken,
   asSetSection = false,

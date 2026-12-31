@@ -384,15 +384,27 @@ export class DeviceAccess {
       .transaction(() => {
         const tokenHash = digest(input.deviceToken);
         const existing = this.db
-          .stmt<[string, number], GrantRecord>(
-            "SELECT token_hash, data, revoked_at FROM device_grants WHERE token_hash = ? AND expires_at > ?",
-          )
-          .get(tokenHash, now);
+          .stmt<[string], GrantRecord>("SELECT token_hash, data, revoked_at FROM device_grants WHERE token_hash = ?")
+          .get(tokenHash);
         if (existing) {
           if (existing.revoked_at !== null) return null;
           const grant = this.parseDeviceGrant(existing.data);
-          return grant && grant.devicePublicKey === input.devicePublicKey && grant.name === input.name ? grant : null;
+          return grant &&
+            grant.origin === "cloud" &&
+            grant.expiresAt > now &&
+            grant.devicePublicKey === input.devicePublicKey &&
+            grant.name === input.name
+            ? grant
+            : null;
         }
+        // Rotation replaces the token hash. A delayed original Cloud proof
+        // must not recreate the prior grant under the old device token.
+        if (
+          this.db
+            .stmt<[string]>("SELECT 1 FROM device_grants WHERE json_extract(data, '$.devicePublicKey') = ? LIMIT 1")
+            .get(input.devicePublicKey)
+        )
+          return null;
         const grant: DeviceGrant = {
           id: randomUUID(),
           name: input.name,

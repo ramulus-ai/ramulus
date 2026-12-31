@@ -24,7 +24,14 @@ it("reserves both Settings columns and keeps a pending first open dismissible", 
   const nav = ".app[data-settings='on'] > .set-veil > .set-nav";
   try {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
+    const opener = document.createElement("button");
+    opener.textContent = "Accounts & models";
+    view.container.querySelector("main.stage")!.append(opener);
+    opener.focus();
     open();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "关闭设置" }));
+    expect(screen.getByRole("dialog", { name: "设置 加载中…" }).contains(document.activeElement)).toBe(true);
+    expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull();
     expect(view.container.querySelector(`${nav} > [data-variant="sidebar"] .pending-row`)).toBeTruthy();
     expect(view.container.querySelector('.set-main .set-page > [data-variant="list"] .pending-row')).toBeTruthy();
     expect(view.container.querySelector(".set-veil :is(.spin, .brand-emblem, .brand-mark)")).toBeNull();
@@ -32,14 +39,26 @@ it("reserves both Settings columns and keeps a pending first open dismissible", 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(view.container.querySelector(".set-veil")).toBeNull();
 
+    expect(document.activeElement).toBe(opener);
     open();
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
     expect(view.container.querySelector(".set-veil")).toBeNull();
 
+    expect(document.activeElement).toBe(opener);
     open();
     release();
     await waitFor(() => expect(view.container.querySelector(`${nav} .set-search`)).toBeTruthy(), { timeout: 5000 });
     expect(view.container.querySelector(`${nav} .surface-pending`)).toBeNull();
+    expect(screen.getByRole("dialog", { name: "设置" }).contains(document.activeElement)).toBe(true);
+    expect(screen.queryByRole("dialog", { name: "设置 加载中…" })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).toBe(opener);
+
+    // Reopening during the exit transition reuses the mounted dialog.
+    open();
+    expect(document.activeElement?.closest(".set-veil")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).toBe(opener);
   } finally {
     release();
     view.unmount();

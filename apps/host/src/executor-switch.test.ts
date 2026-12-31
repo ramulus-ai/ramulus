@@ -16,6 +16,7 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { executeCommand } from "./application/commands.ts";
 import { createHost } from "./host.ts";
+import { handoffAccount } from "./testing/handoff-account.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -141,6 +142,7 @@ function createSwitchTestAdapter(
         binary: `/bin/${id}`,
         message: null,
         loginCommand: null,
+        auth: handoffAccount(id).auth,
         models: [
           {
             id: `${id}-default`,
@@ -289,6 +291,7 @@ describe("Mid-conversation in-place executor switching", () => {
 
     const beforeSwitch = host.repo.agent(agentId)!;
     expect(beforeSwitch.executor).toBe("claude");
+    expect(beforeSwitch.accountHistory).toEqual(handoffAccount("claude").accountHistory);
     expect(beforeSwitch.nativeRef).toEqual({ executor: "claude", nativeId: "claude-sess-1" });
     expect(beforeSwitch.lastContextUsage?.inputTokens).toBeGreaterThan(0);
     const turnsBefore = host.repo.turns(agentId).filter((t) => t.index > 0);
@@ -390,6 +393,7 @@ describe("Mid-conversation in-place executor switching", () => {
 
     expect(codex.opens).toHaveLength(1);
     expect(codex.opens[0]).toMatchObject({ kind: "start", nativeId: "codex-sess-1" });
+    expect(host.repo.agent(agentId)?.accountHistory).toEqual(handoffAccount("codex").accountHistory);
     expect(codex.sends[0]!.text).toContain("<carried_context ");
     expect(codex.sends[0]!.text).toContain("Turn 2: outline switch design");
     expect(codex.sends[0]!.text).toContain("Turn 3: implement in Codex");
@@ -488,6 +492,47 @@ describe("Mid-conversation in-place executor switching", () => {
       .agent(agentId)
       ?.nativeSessions?.find((s) => s.executor === "claude" && s.nativeId === "claude-sess-1");
     expect(finalClaudeSession?.lastSyncedTurnIndex).toBe(5);
+  });
+
+  it("rejects a changed destination owner before delivery and leaves the staged switch reversible", async () => {
+    const { host, cmd, wsId, codex } = await createSwitchHarness();
+    const created = await cmd({
+      type: "agent.create",
+      workspaceId: wsId,
+      executor: "claude",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      parentId: null,
+      text: "Private source history",
+      mentions: [],
+    });
+    const agentId = created.result!.agentId!;
+    await waitUntil(() => host.repo.agent(agentId)?.state === "idle");
+    const original = host.repo.agent(agentId)!;
+    const staged = await cmd({ type: "agent.switchExecutor", agentId, executor: "codex" });
+    expect(staged.status).toBe("accepted");
+
+    // Even a different workspace under the same organization needs a separate history decision.
+    const probe = codex.adapter.probe;
+    codex.adapter.probe = async (...args) => ({
+      ...(await probe(...args)),
+      auth: handoffAccount("codex", "workspace-2").auth,
+    });
+    await host.executors.refresh();
+    const rejected = await cmd({ type: "agent.send", agentId, mode: "queue", text: "Continue", mentions: [] });
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.error?.code).toBe("handoff_blocked");
+    expect(codex.opens).toHaveLength(0);
+    expect(codex.sends).toHaveLength(0);
+    expect(host.repo.pendingFollowUps(agentId)).toHaveLength(0);
+    expect(host.repo.agent(agentId)?.pendingExecutorSwitch?.itemId).toBe(staged.result!.itemId);
+    expect((await cmd({ type: "agent.switchExecutor", agentId, revert: true })).status).toBe("accepted");
+    expect(host.repo.agent(agentId)).toMatchObject({
+      executor: "claude",
+      nativeRef: original.nativeRef,
+      accountHistory: original.accountHistory,
+    });
   });
 
   it("supports chained uncommitted switches (A → B → C) and zero-cost undo back to A", async () => {

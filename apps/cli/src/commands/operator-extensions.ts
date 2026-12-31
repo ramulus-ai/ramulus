@@ -14,6 +14,7 @@ import {
 import { CliError } from "../framework/envelope.ts";
 import type { CommandRegistry, FlagDoc } from "../framework/registry.ts";
 import { cliText as t } from "../i18n.ts";
+import { loginHost } from "../login-receipt.ts";
 import { checked, invalid, management, missing, switches, values } from "./manage.ts";
 
 export function registerOperatorExtensions(registry: CommandRegistry) {
@@ -26,20 +27,24 @@ export function registerOperatorExtensions(registry: CommandRegistry) {
       name,
       summary,
       flags,
-      async ({ client, args, parsed }) => {
+      async ({ client, args, parsed, env }) => {
+        const loginAction = run === runAgentsLogoutCommand || run === runAgentsSwitchAccountCommand;
         if (isVault && args.length !== (name === "verify" || name === "remove" ? 1 : 0)) invalid("id");
         if (isVault && name === "add" && !parsed.flags.has("secret-stdin")) invalid("--secret-stdin");
-        const argv = isVault ? [name, ...args] : [...args];
+        const argv = isVault ? [name, ...args] : loginAction ? [] : [...args];
         for (const flag of flags) {
           for (const v of parsed.flags.get(flag.name) ?? []) {
             if (v === true) argv.push(`--${flag.name}`);
             else if (typeof v === "string") argv.push(`--${flag.name}=${v}`);
           }
         }
+        if (loginAction) argv.push("--", ...args);
         const lines: string[] = [],
           errors: string[] = [];
         let status = 0;
         const io: CliIo = {
+          env,
+          host: loginAction ? loginHost(parsed, env) : undefined,
           log: (l) => lines.push(l),
           error: (l) => errors.push(l),
           setExitCode: (n) => {
@@ -48,6 +53,22 @@ export function registerOperatorExtensions(registry: CommandRegistry) {
           readStdin: () => readStdinText(),
         };
         const data = await run(argv, client, io);
+        if (status && loginAction) {
+          const action = data as Awaited<ReturnType<typeof runAgentsLogoutCommand>>;
+          throw new CliError({
+            exitCode: status,
+            code: action.readback === "mismatch" ? "account_mismatch" : "outcome_unknown",
+            message: errors.join("\n") || summary,
+            commandId: action.commandId ?? null,
+            ...(action.nextAction ? { nextAction: action.nextAction } : {}),
+            detail: {
+              readback: action.readback,
+              localOnly: action.localOnly,
+              actual: action.actual,
+              loginReference: action.loginReference,
+            },
+          });
+        }
         if (status)
           throw new CliError({
             exitCode: status,
@@ -74,14 +95,14 @@ export function registerOperatorExtensions(registry: CommandRegistry) {
     "logout",
     t("Sign out a native account", "退出原生账号"),
     runAgentsLogoutCommand,
-    values("provider", "account-id", "profile"),
+    values("provider", "account-id", "profile", "organization", "workspace-account", "command-id"),
     true,
   );
   existing(
     "switch-account",
     t("Switch native account", "切换原生账号"),
     runAgentsSwitchAccountCommand,
-    values("provider", "workspace-account", "profile"),
+    values("provider", "workspace-account", "organization", "profile", "command-id"),
     true,
   );
   existing(
@@ -96,6 +117,8 @@ export function registerOperatorExtensions(registry: CommandRegistry) {
     true,
   );
   existing("status", t("Inspect vault status", "查看凭据库状态"), runVaultCommand, [], false);
+  existing("recheck", t("Recheck vault access", "重新检查凭据库"), runVaultCommand, [], true);
+  existing("restore", t("Restore the matching encrypted backup", "恢复同版本的加密备份"), runVaultCommand, [], true);
   existing("list", t("List credential summaries", "列出凭据摘要"), runVaultCommand, [], false);
   existing(
     "add",
@@ -105,7 +128,13 @@ export function registerOperatorExtensions(registry: CommandRegistry) {
     true,
   );
   existing("verify", t("Verify a credential", "验证凭据"), runVaultCommand, [], true);
-  existing("remove", t("Remove a credential", "移除凭据"), runVaultCommand, switches("force"), true);
+  existing(
+    "remove",
+    t("Remove a credential", "移除凭据"),
+    runVaultCommand,
+    [...switches("force"), ...values("review-version")],
+    true,
+  );
   for (const action of ["update", "rollback", "uninstall"] as const) {
     auth(
       action,

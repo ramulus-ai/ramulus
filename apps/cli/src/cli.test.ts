@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { LoginActionOptions } from "@ramulus/client/host-client";
 import { StudioRequest } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -2925,8 +2926,23 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       createdAt: 1,
       updatedAt: 1,
     }));
-    const logout = vi.fn(async () => ({ ok: true }));
-    const switchAccount = vi.fn(async () => ({ ok: true }));
+    const observed = async (...args: unknown[]) => {
+      const { commandId, register } = args.at(-1) as LoginActionOptions;
+      await register!({
+        commandId: commandId!,
+        executor: "codex",
+        hostId: "h1",
+        dataEpoch: "e1",
+        digest: "a".repeat(64),
+      });
+      return { ok: true, readback: "observed" };
+    };
+    const logout = vi.fn(observed);
+    const switchAccount = vi.fn(observed);
+    const writeOptions = expect.objectContaining({
+      commandId: expect.stringMatching(/^account-c-/),
+      register: expect.any(Function),
+    });
     const profiles = {
       list: vi.fn(async () => []),
       create: vi.fn(async () => ({
@@ -2949,7 +2965,23 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
     const fakeClient = {
       snapshot: vi.fn(async () => ({
         host: { kind: "local" },
+        executorBindings: [],
+        agentProfiles: [
+          {
+            id: "prof-1",
+            executor: "codex",
+            configRevision: "v1",
+            lastAccountSummary: {
+              id: "acct-1",
+              provider: "openai",
+              source: "isolated_profile",
+              isActive: true,
+              stableIdentity: true,
+            },
+          },
+        ],
         executors: [
+          { id: "codex", accountLifecycle: { targetedLogin: true, loginReceipt: true } },
           {
             id: "kimi",
             name: "Kimi Code",
@@ -2971,7 +3003,7 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
           },
         ],
       })),
-      agentAuth: { start, logout, switchAccount },
+      agentAuth: { start, logout, switchAccount, confirmLogin: vi.fn() },
       profiles,
     } as unknown as Parameters<typeof runAgentsLoginCommand>[1];
 
@@ -3013,19 +3045,49 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       fakeClient,
       io,
     );
-    expect(logout).toHaveBeenCalledWith("codex", "openai", "acct-1", "prof-1");
+    const review = {
+      activeAccountId: "acct-1",
+      activeProvider: "openai",
+      expectedProfileRevision: "v1",
+      expectedBindingRevision: null,
+      expectedCredentialRevision: null,
+      organizationId: null,
+      workspaceAccountId: null,
+    };
+    expect(logout).toHaveBeenCalledWith(
+      "codex",
+      "openai",
+      "acct-1",
+      "prof-1",
+      {
+        ...review,
+        targetOrganizationId: null,
+        targetWorkspaceAccountId: null,
+      },
+      writeOptions,
+    );
 
     await runAgentsSwitchAccountCommand(
       ["codex", "acct-2", "--provider", "openai", "--workspace-account", "ws-acct-9", "--profile", "prof-1"],
       fakeClient,
       io,
     );
-    expect(switchAccount).toHaveBeenCalledWith("codex", {
-      accountId: "acct-2",
-      provider: "openai",
-      workspaceAccountId: "ws-acct-9",
-      profileId: "prof-1",
-    });
+    expect(switchAccount).toHaveBeenCalledWith(
+      "codex",
+      {
+        accountId: "acct-2",
+        provider: "openai",
+        workspaceAccountId: "ws-acct-9",
+        organizationId: null,
+        expectedActiveAccountId: "acct-1",
+        expectedActiveProvider: "openai",
+        expectedActiveOrganizationId: null,
+        expectedActiveWorkspaceAccountId: null,
+        profileId: "prof-1",
+        review,
+      },
+      writeOptions,
+    );
 
     await runAgentsProfilesCommand(["create", "codex", "Work"], fakeClient, io);
     expect(profiles.create).toHaveBeenCalledWith({

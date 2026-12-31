@@ -11,6 +11,8 @@ export interface UseHostResourceOptions<T = unknown> {
   gcTimeMs?: number;
   tags?: readonly string[];
   enabled?: boolean;
+  /** Retry a failed passive read once when the browser reports restored connectivity. */
+  retryOnReconnect?: boolean;
   /** Keep the last resolved value visible while a new `key` loads instead of dropping `data` to `null`. */
   keepPreviousData?: boolean;
 }
@@ -59,6 +61,7 @@ export function useHostResource<T>(
   options?: UseHostResourceOptions<T>,
 ): HostResourceState<T> {
   const enabled = options?.enabled ?? true;
+  const retryOnReconnect = options?.retryOnReconnect ?? false;
   const keepPreviousData = options?.keepPreviousData ?? false;
   const staleTimeMs = options?.staleTimeMs;
   const gcTimeMs = options?.gcTimeMs;
@@ -181,6 +184,11 @@ export function useHostResource<T>(
 
     setStatus({ host, key, inFlight: true, refreshing: hadData, error: null });
 
+    // The Host event stream can stay live while an individual HTTP read fails.
+    // Keep this listener scoped to that failed read. Cold readers still share a flight.
+    const retryRead = () => {
+      if (active) void refresh(hadData);
+    };
     const onFailure = (err: unknown) => {
       if (!active) return;
       settleManual(false);
@@ -190,7 +198,11 @@ export function useHostResource<T>(
         );
         return;
       }
-      const keepCached = !isManual && isTransientHostReadError(err) && host.resources?.peek(key) != null;
+      const transient = isTransientHostReadError(err);
+      if (retryOnReconnect && transient && typeof window !== "undefined") {
+        window.addEventListener("online", retryRead, { once: true, signal: controller.signal });
+      }
+      const keepCached = !isManual && transient && host.resources?.peek(key) != null;
       const problem = classifyUserError(err);
       setStatus({
         host,
@@ -267,7 +279,7 @@ export function useHostResource<T>(
       settleManual(false);
       controller.abort();
     };
-  }, [cacheSnap, enabled, gcTimeMs, host, key, refreshReq, staleTimeMs, tagsKey]);
+  }, [cacheSnap, enabled, gcTimeMs, host, key, refresh, refreshReq, retryOnReconnect, staleTimeMs, tagsKey]);
 
   const sameKey = status.host === host && status.key === key;
   const hasCached = cached !== null;

@@ -6,6 +6,8 @@
 
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — Trusted management uses the `management.*` keys. Simplified Chinese has its own catalog entries. Other catalogs share English defaults from `device-messages.ts` and can override them per locale.
 
+Cloud connection upgrades use `cloudLifecycle.*` in `cloud-lifecycle-messages.ts` and `zh-CN.ts`. Keep recovery actions distinct in both languages. Checking an uncertain grant, ending an unissued pairing and starting a new pairing are separate user decisions. Preserve the Host name placeholder in the confirmation.
+
 [Video Studio](../../docs/site/en/guides/video-studio.md) uses `studio.*` keys for input consent, camera recovery, timeline edits, captions, mixing and export. Keep the Simplified Chinese controls and warnings aligned with English, including the difference between saved screen time and confirmed camera time. Use ICU plurals for counts and locale-aware formatting for gain, duration, frame rate and file size. Secondary locale catalogs can override the shared English messages.
 
 Locale negotiation, lazy-loaded catalog runtime, ICU MessageFormat formatting, locale-aware formatting helpers, and static i18n governance for Ramulus across 10 mainstream global locales (`zh-CN`, `zh-TW`, `en`, `ja`, `ko`, `es`, `fr`, `de`, `pt-BR`, and `ru`). Built on `i18next`, `i18next-icu`, and `intl-messageformat`.

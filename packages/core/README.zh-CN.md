@@ -4,6 +4,28 @@
 
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。
 
+可选的 `ExecutorInfo.accountLifecycle` 独立于 `accountRoutingVersion`，按操作声明能力。缺少标记时不提供对应操作。每次投递前都要比对所选主机、范围、身份和版本。子任务省略账号选择时可以继承父任务覆盖，显式 `null` 使用生效的默认规则。`inheritAuth` 保留启动选项，并向上查找认证规则。
+
+在所选执行器上，`accountLifecycle.loginReceipt` 表示支持核对原生账号切换和退出的回执，`accountLifecycle.poolCreateReceipt` 表示支持按调用方指定的命令编号创建账号池并核对回执。两个标记均为可选，不能从 `targetedLogin` 或 `poolModelPreview` 推断回执支持情况。
+
+设置发起登录时可用 `expectedLogin.sharedAccount` 传入已核对的共享身份，空值表示当时没有活动账号。可选的 `AuthSessionView.loginUpdate` 只含本次会话写入的修订，用于用户明确重试或改选登录方式。
+
+`probesSharedLogin` 判断执行器默认绑定能否代表共享登录。账号池须恰好拥有一个已启用的 `native_default` 成员，且没有其他成员。
+
+在同类额度观测内调用 `quotaWindowsForModel`。次数和余额保留原单位，不进入百分比排名。池计划中的 `selected` 表示按给定输入计算出的选择，点名预览使用 `predicted`。候选打平且缺少决定结果的活动租约计数时，计划省略预测。只有完整计数表中的缺项才能视为空闲。
+
+声明 `accountLifecycle.poolModelPreview` 的主机在创建或更新账号池时接受可选的 `previewModel`。主机用它核对开启自动切换的条件，不将它写入账号池。派发时重新核对实际模型。包含 `auto/` 路径段的网关组要求完整编号，后缀匹配不能在网关组与直连模型之间替换。
+
+账号复核返回 `409 command_conflict` 时，可在可选的错误明细中附带 `BindingReviewConflict`，列出受影响的字段及变更前后的类别。客户端须兼容没有明细的响应，重新提交之前先获取新预览。比较结果不授予编辑权限。
+
+`accountLifecycle.bindingLaunch` 表示支持 `ExecutorBindingLaunchUpdate`。该请求严格校验执行器、范围和原始 `expectedRevision`（空范围传 `null`），只允许修改 `customBinary` 和 `envPatch` 中指定的环境变量。省略的值保持不变，`null` 清除指定值。认证仍由绑定和复核接口管理。
+
+轮次可在打开会话前预留池成员。`submitted: false` 的预留不计入历史来源。旧版尝试按已提交处理。使用当前模型适用的未取整额度窗口做比较。补充余额、未知范围和预警均不能证明耗尽。按量备用需要与凭据版本一致的计费依据及单独授权。
+
+主机预览时，`activeLeaseCounts` 包含待派发的预留。可选的 `pendingDispatchOrder` 从一开始记录每名成员最后一次预留的顺序。轮转时，预留排在已记录的使用之后。预览保留原使用时间。派发时，`reservedMemberId` 让已接纳的请求在负载或轮转顺序变化时保留原选择。主机仍须核对资格、订阅优先级及所选额度策略。
+
+`paidFallbackExclusion` 为新分配和已有租约核对凭据修订、许可字段及工作区或项目范围。主机无法执行的费用上限需要重新复核。
+
 `ComputerCapabilities.viewerAnnotations` 独立于原生 `liveAnnotations`，表示支持在客户端会话画面内标注。启动实时引导时可提示模型即将打开会话画面。只有通过已鉴权的流发送 `overlay.viewer` 并登记当前 `geometryEpoch`，才会收到 `overlay.annotations.upsert` 和 `overlay.annotations.clear`。旧客户端可省略提示和登记。
 
 使用 HTTP 流时，`overlay.viewer` 的 `viewerId` 必须对应同一操作者、同一会话的特定 `stream-http` 响应。其他传输方式直接绑定当前连接。标注的 `ttlMs` 省略或为零时，五秒后自动过期。
@@ -120,6 +142,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 `HostBindingsDocument` 的可选字段 `aiSharing` 记录本设备的共享选择。待完成的注册可暂存首次选择，直到配对成功。该偏好不授予 Host 操作权限。
 
+账号生命周期更新在两种连接文档中增加了可选的 `pendingCloudClaims`。旧文档可省略此列表，编辑和回退时须保留已有列表。`prepared` 表示尚未发出请求。核实拒绝凭证后可标记为 `not_issued`。`submitted` 或缺少阶段字段的旧记录都需要核对原授权。待处理记录与设备凭据一起保存，直到恢复结果落盘或明确结束未签发的配对。[客户端迁移说明](../client/README.zh-CN.md)介绍存储适配器和绑定校验。
+
 `AgentAccessSummary.depth` 和 `Assignment.depth` 记录委派层级。Agent 树的深度、直属子 Agent 数和树内总数均无固定上限。
 
 可选字段 `Assignment.fromCompanionId` 记录发起委派的伙伴，其所属主机和数据世代由 `fromAgent` 确定。该字段仅用于展示，不授予任何 Agent 权限。
@@ -198,11 +222,15 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 `McpHealthReport` 的账号摘要限于该服务器的 MCP OAuth 账号和已配置的请求头账号。
 
+`AgentProfileReferences` 描述可见的绑定、池成员和会话。`source: "retained"` 表示更改默认账号后仍在占用档案。`blocked` 涵盖全部依赖，包括读取范围以外的依赖。
+
 `ProfileProbeResult` 通过 Host API 承载隔离 Agent Profile 的认证状态与账号摘要。
 
 `accounts.ts`、`model.ts`、`commands.ts` 与 `events.ts` 定义了本机多账号发现与凭据/刷新令牌安全导入契约（`DiscoveredAccountCandidate`、`ProfileImportPreviewResult`、`ProfileImportResult`、`AccountVaultRoutes.profileDiscover`/`profileImportPreview`/`profileImport`）以及单执行器账号池契约（`AccountPool`、`AccountPoolMember`、`AccountPoolMemberHealth`、`ExecutorBindingTarget` / `AgentAuthOverride` 的 `"account_pool"`、会话级粘性租约 `Agent.poolLease`、`AgentNativeSession.authTargetKey`、`agent.switchAccount`、`Snapshot.accountPools` 与 `pools.updated`）。
 
 `UsageExecutorQuota` 描述单个账号、Profile 或网关条目，额度列表与用量摘要共享这一契约。
+
+仅更新额度观测时，Host 可在 `executors.updated` 和 `profiles.updated` 中标记 `quotaObservation: true`。客户端仅在同一来源和授权下比较事件 `seq` 与额度响应的 `x-ramulus-seq`。无标记事件沿用完整失效规则。
 
 `quotaHeadroom` 取适用的数值窗口中剩余额度最低的一项。只要其中一个窗口到达重置时间，综合剩余额度就变为未知，直到收到新观测。仍有效的窗口用尽或服务商明确拒绝时，继续阻止选择。纯文本指标和仅适用于其他模型的窗口不参与计算。
 
@@ -342,6 +370,10 @@ Library 契约分别表达分配修订、核验后的原生写入和会话采纳
 `general.workbenchView` 作用于当前设备，默认使用对话。旧键 `general.mobileWorkbenchView` 仍接受 `threads` 和 `worktrees`，读取时返回当前设备实际使用的视图。
 
 操作者视图 `SessionIdentity` 和 `LibraryConsumers` 分别区分候选账号与已有租约、采用记录与未来分配。`PluginImpact` 携带不透明的复核版本。`McpHealthReport` 分别表示已观测工具和启用的子集，未知的启用清单可为 `null`。可选字段 `LibraryEntry.serverRedacted` 标记受保护连接设置的只读摘要。`McpLoginStatus` 只包含流程 ID、状态与过期时间。
+
+已有对话中的 `accountTransfer` 保存待确认的选择。手动发送时，`agent.send` 通过 `accountTransferConsent.reviewCommandId` 引用绑定到操作者的复核回执。编辑后需重新复核。新建对话的 `agent.create` 使用独立的 `carriedContextConsent`。选择不带历史时，在实际派发时记录 `accountContextStart`，以免后续重建时再次带入更早的轮次。明确重发时，通过 `resendOf` 标明原失败轮次与目标修订。
+
+只读核对回执时，在 `RECEIPT_MATCH_HEADER` 中发送 `v1.` 和原请求按 UTF-8 编码计算的小写 SHA-256 摘要。`commandReceiptPayload` 接收按模式规范化的命令，递归排序对象键，保持数组顺序。`accountWriteReceiptPayload` 将方法、路径、预期修订和正文编码为 JSON 元组。DELETE 的正文为空。复核变更使用带版本的原始 JSON 字节。只有匹配的 GET 响应才附加 `requestMatched: true`，已保存的 `Receipt` 格式不变。
 
 `AccountChange` 区分查询解析与复核后的绑定或账号池修改。`AccountImpact` 报告影响范围、回退绑定与已有租约引用。版本关联提案、Host 和相关记录。`selectExecutorBinding` 依次检查工作区、项目与执行器绑定。启动时会话覆盖优先。
 

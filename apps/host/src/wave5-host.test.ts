@@ -16,6 +16,7 @@ import {
   KOKORO_TTS_MODEL_ID,
   LOCAL_STT_MODELS,
   LocalVoiceStatus,
+  previewAccountPool,
   QWEN_TTS_MODEL_ID,
   Routes,
   UsageRoutes,
@@ -925,6 +926,7 @@ describe("Wave 5 Host Backend", () => {
 
       const summaryRes = await fetch(`${h.origin}${UsageRoutes.summary}?range=30d`, { headers: h.operator });
       expect(summaryRes.status).toBe(200);
+      expect(summaryRes.headers.get("x-ramulus-seq")).toMatch(/^\d+$/);
       const report = (await summaryRes.json()) as {
         totals: {
           turns: number;
@@ -972,20 +974,51 @@ describe("Wave 5 Host Backend", () => {
 
     it("shares live quota refreshes and keeps the probe joinable after one request disconnects", async () => {
       const adapter = createControlledAdapter("codex");
-      let markStarted!: () => void;
-      let finish!: () => void;
-      const started = new Promise<void>((resolve) => {
-        markStarted = resolve;
+      const ready = await adapter.probe();
+      adapter.probe = async () => ({
+        ...ready,
+        auth: {
+          topology: "single-account",
+          state: "authenticated",
+          activeAccountId: "quota-owner",
+          accounts: [
+            {
+              id: "quota-owner",
+              stableIdentity: true,
+              isActive: true,
+              provider: "openai",
+              source: "native_store",
+              authKind: "subscription_oauth",
+              status: "active",
+              email: null,
+              displayName: null,
+              orgOrWorkspace: null,
+              plan: null,
+              endpoint: null,
+              expiresAt: null,
+              rateLimits: null,
+            },
+          ],
+          canSwitchAccount: false,
+          canLogout: false,
+          supportsIsolatedProfiles: false,
+          methods: [],
+          manualCommand: null,
+          lastCheckedAt: Date.now(),
+        },
       });
+      let finish!: () => void;
       const pending = new Promise<null>((resolve) => {
         finish = () => resolve(null);
       });
-      const readRateLimits = vi.fn(() => {
-        markStarted();
-        return pending;
-      });
+      const readRateLimits = vi.fn(() => pending);
       adapter.auth = { readRateLimits };
-      const { host, origin, operator } = await startHarness({ hostOptions: { adapters: [adapter] } });
+      const { host, origin, operator } = await startHarness({
+        hostOptions: {
+          adapters: [adapter],
+          env: { RAMULUS_DISABLE_LOCAL_DISCOVERY: "1", RAMULUS_VAULT_FILE_ONLY: "1", PATH: "" },
+        },
+      });
       const workspaces = vi.spyOn(host.repo, "workspaces").mockReturnValue([]);
 
       const fast = await fetch(`${origin}${UsageRoutes.summary}?includeQuotas=0`, { headers: operator });
@@ -995,23 +1028,129 @@ describe("Wave 5 Host Backend", () => {
 
       const caller = new AbortController();
       const disconnected = host.usage.getSummary("30d", { source: "ramulus", refresh: true, signal: caller.signal });
-      await started;
-      expect(readRateLimits).toHaveBeenCalledTimes(1);
-      caller.abort();
-      await expect(disconnected).rejects.toThrow();
-
-      const reads = [
-        host.usage.getSummary("30d", { source: "ramulus", refresh: true }),
-        host.usage.getSummary("30d", { source: "ramulus" }),
-      ];
       try {
-        await Promise.resolve();
+        await vi.waitFor(() => expect(readRateLimits).toHaveBeenCalledTimes(1));
+        caller.abort();
+        await expect(disconnected).rejects.toThrow();
+
+        const reads = [
+          host.usage.getSummary("30d", { source: "ramulus", refresh: true }),
+          host.usage.getSummary("30d", { source: "ramulus" }),
+        ];
+        finish();
+        for (const result of await Promise.all(reads))
+          expect(result.quotas).toMatchObject([{ nativeAccountId: "quota-owner", readError: "unavailable" }]);
         expect(readRateLimits).toHaveBeenCalledTimes(1);
       } finally {
         finish();
         workspaces.mockRestore();
       }
-      await Promise.all(reads);
+    });
+
+    it("uses a fresh quota check for both the pool preview and the next dispatch, including recovery", async () => {
+      const adapter = createControlledAdapter("codex");
+      const { host, origin, operator } = await startHarness({
+        hostOptions: {
+          adapters: [adapter],
+          env: { RAMULUS_DISABLE_LOCAL_DISCOVERY: "1", RAMULUS_VAULT_FILE_ONLY: "1", PATH: "" },
+        },
+      });
+      const workspaceId = host.repo.workspaces()[0]!.id;
+      const profiles = await Promise.all(
+        ["First", "Second"].map((name) =>
+          host.profiles.create({ name, mode: "managed", executor: "codex", cloneBaseConfig: false }),
+        ),
+      );
+      const limits = (accountId: string, usedPercent: number) => ({
+        accountId,
+        updatedAt: Date.now(),
+        ordinaryUsageAllowed: true,
+        spendControlReached: false,
+        windows: [{ id: "hour", label: "Hour", usedPercent, resetsAt: null }],
+      });
+      host.repo.write(() => {
+        for (const profile of profiles)
+          host.repo.saveAgentProfile({
+            ...profile,
+            lastAccountSummary: {
+              id: profile.id,
+              provider: "openai",
+              source: "isolated_profile",
+              authKind: "subscription_oauth",
+              status: "active",
+              stableIdentity: true,
+              isActive: true,
+              organizationId: "team",
+              displayName: profile.name,
+              email: null,
+              plan: "Team",
+              orgOrWorkspace: null,
+              endpoint: null,
+              expiresAt: null,
+              rateLimits: limits(profile.id, 61),
+            },
+          });
+      });
+      const pool = host.accountPools.create({
+        executor: "codex",
+        name: "Quota dispatch",
+        strategy: "priority",
+        members: profiles.map((profile, priority) => ({
+          priority,
+          target: { kind: "isolated_profile", profileId: profile.id },
+        })),
+      });
+      let used = 100;
+      adapter.auth = {
+        readRateLimits: async (env) => {
+          const profile = profiles.find((candidate) => candidate.directory === env.CODEX_HOME);
+          return profile ? limits(profile.id, profile === profiles[0] ? used : 61) : null;
+        },
+      };
+      const events = vi.spyOn(host.repo, "emitProfilesUpdated");
+      for (const [index, expected] of [profiles[1]!, profiles[0]!].entries()) {
+        const beforeRead = host.repo.lastSeq();
+        const response = await fetch(`${origin}${UsageRoutes.quotas}?refresh=1`, { headers: operator });
+        expect(response.status).toBe(200);
+        const publishedAt = host.repo.eventsSince(beforeRead).find((e) => e.type === "profiles.updated");
+        expect(publishedAt).toMatchObject({ quotaObservation: true });
+        expect(Number(response.headers.get("x-ramulus-seq"))).toBeGreaterThanOrEqual(publishedAt!.seq);
+        expect(await response.json()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              profileId: profiles[0]!.id,
+              windows: [expect.objectContaining({ usedPercent: used })],
+            }),
+          ]),
+        );
+        const published = host.repo.agentProfiles();
+        const preview = previewAccountPool(pool, {
+          now: Date.now(),
+          workspaceId,
+          profile: (id) => published.find((profile) => profile.id === id),
+          credential: () => null,
+        });
+        expect(preview.selected?.targetKey).toBe(`profile:${expected.id}`);
+        expect(events).toHaveBeenCalledTimes(index + 1);
+        const receipt = await executeCommand(host, {
+          type: "agent.create",
+          commandId: `quota-dispatch-${index}`,
+          workspaceId,
+          executor: "codex",
+          model: null,
+          effort: null,
+          permissionMode: "ask",
+          parentId: null,
+          authBindingOverride: { kind: "account_pool", poolId: pool.id },
+          text: "Check allocation",
+          mentions: [],
+        });
+        expect(receipt.status).toBe("accepted");
+        await vi.waitFor(() => expect(adapter.sessions[index]?.sent).toHaveLength(1));
+        expect(adapter.sessions[index]?.options.env?.CODEX_HOME).toBe(expected.directory);
+        adapter.sessions[index]!.emit({ type: "turn.done", status: "completed", message: null });
+        used = 12;
+      }
     });
 
     it("estimates cost for unpriced turns, merges native CLI telemetry without double-counting, and respects workspace grants", async () => {
@@ -2008,6 +2147,63 @@ describe("Wave 5 Host Backend", () => {
   });
 
   describe("7. HTTP route access boundaries", () => {
+    it("binds quota reads and deliberate rechecks to the live human grant", async () => {
+      const h = await startHarness();
+      const headersFor = async (operate: boolean) => {
+        const invite = h.host.devices.issue({
+          scope: "selected_workspaces",
+          workspaceIds: [h.host.repo.workspaces()[0]!.id],
+          capabilities: operate ? ["read", "operate"] : ["read"],
+          relay: false,
+        });
+        const token = await redeemDevice(h.host.devices, invite, "Quota fixture");
+        return {
+          authorization: `Ramulus-Device ${token}`,
+          "x-ramulus-host": h.host.hostId,
+          "x-ramulus-epoch": h.host.identity.identity.dataEpoch,
+          "content-type": "application/json",
+        };
+      };
+      const reader = await headersFor(false);
+      const writer = await headersFor(true);
+      const quotas = vi.spyOn(h.host.usage, "getQuotas").mockResolvedValue([]);
+      const summary = vi.spyOn(h.host.usage, "getSummary");
+      const recheck = vi.spyOn(h.host.usage, "recheckGatewayQuota").mockResolvedValue("requested");
+      const selection = { gatewayKey: "gateway", quotaId: "one", recheckId: "approval" };
+      const post = (headers: Record<string, string>, body: unknown = selection) =>
+        fetch(h.origin + UsageRoutes.recheckQuota, { headers, method: "POST", body: JSON.stringify(body) });
+      for (const headers of [reader, writer]) {
+        expect((await fetch(h.origin + UsageRoutes.quotas, { headers })).status).toBe(200);
+        expect((await fetch(`${h.origin}${UsageRoutes.summary}?includeQuotas=0`, { headers })).status).toBe(200);
+        const options = summary.mock.calls.at(-1)?.[1];
+        const key = quotas.mock.calls.at(-1)?.[2];
+        expect(key).toBeTruthy();
+        expect(options?.quotaAuthorizationKey).toBe(key);
+        expect(options?.allowQuotaRecheck).toBe(headers === writer);
+        expect(quotas.mock.calls.at(-1)?.[3]).toBe(headers === writer);
+        expect(options?.allowedWorkspaceIds?.size).toBe(1);
+      }
+      expect(quotas.mock.calls[0]?.[2]).not.toBe(quotas.mock.calls[1]?.[2]);
+      expect((await post(reader)).status).toBe(403);
+      expect((await post(writer, { ...selection, provider: "forged" })).status).toBe(400);
+      expect(recheck).not.toHaveBeenCalled();
+      expect(await (await post(writer)).json()).toEqual({ status: "requested" });
+      expect(recheck.mock.calls[0]?.[2]).toBe(quotas.mock.calls[1]?.[2]);
+      const grant = h.host.devices.check(writer.authorization, false)!;
+      recheck.mockImplementationOnce(async (request) => {
+        expect(await request.authorize(selection.gatewayKey, undefined)).toBe(true);
+        h.host.devices.revoke(grant.id);
+        expect(await request.authorize(selection.gatewayKey, undefined)).toBe(false);
+        return "requested";
+      });
+      expect((await post(writer)).status).toBe(403);
+      quotas.mockImplementationOnce(async () => {
+        h.host.devices.revoke(h.host.devices.check(reader.authorization, false)!.id);
+        return [];
+      });
+      expect((await fetch(h.origin + UsageRoutes.quotas, { headers: reader })).status).toBe(403);
+    });
+
     it("returns 404 for removed personalization routes", async () => {
       const h = await startHarness();
       const project = h.host.repo.projects().find((p) => p.personal)!;

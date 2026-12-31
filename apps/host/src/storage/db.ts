@@ -2824,6 +2824,8 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
       "vault_credentials",
       "agent_profiles",
       "executor_bindings",
+      "account_pools",
+      "account_pool_member_health",
       "specs",
       "notifications",
       "user_preferences",

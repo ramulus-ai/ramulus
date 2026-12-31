@@ -12,6 +12,28 @@ function deferred<T>() {
 }
 
 describe("ResourceCache", () => {
+  it.each(["cancel", "fail", "unversioned"])(
+    "does not retain a fresh pre-event value after a %s read",
+    async (mode) => {
+      const cache = createResourceCache();
+      const key = "accountQuotas:scope";
+      cache.prime(key, ["old"]);
+      const waiting = deferred<string[]>();
+      const controller = new AbortController();
+      const result = cache
+        .read(key, () => waiting.promise, { force: true, signal: controller.signal })
+        .catch((error) => error.name);
+      cache.invalidate("accountQuotas:", { hard: true, observedSeq: 5 });
+      if (mode === "cancel") controller.abort();
+      if (mode === "fail") waiting.reject(new Error("unavailable"));
+      else waiting.resolve(["unproven"]);
+      expect(await result).toBe(mode === "fail" ? "Error" : "AbortError");
+      if (mode === "unversioned") expect(cache.peek(key)).toBeNull();
+      else expect(cache.peek(key)).toMatchObject({ data: ["old"], stale: true });
+      cache.clear();
+    },
+  );
+
   it.each(["owner", "caller"])("honors %s cancellation during synchronous request setup", async (source) => {
     const cache = createResourceCache({ maxEntries: 0 });
     const caller = new AbortController();

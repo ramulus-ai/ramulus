@@ -4,6 +4,28 @@
 
 [Team preview](../../docs/en/architecture/team-protocol.md) · The optional `requestHost` change stages an identity. `TeamRoute` carries only reviewed direct addresses. Single-origin registrations keep their original signature format. `src/teams.ts` defines the `team.v1` schemas, signing payload, policy lifetime and narrow shared commands.
 
+The optional `ExecutorInfo.accountLifecycle` flags advertise support for individual account operations independently of `accountRoutingVersion`. A missing flag leaves that operation unavailable. Compare the selected Host, scope, identity and revision at each delivery boundary. A child that omits a choice may inherit its parent’s override. Explicit `null` selects the effective default. `inheritAuth` keeps launch options while looking up authentication in the parent scope.
+
+On the selected executor, `accountLifecycle.loginReceipt` covers receipts for native account switches and sign-outs. `accountLifecycle.poolCreateReceipt` covers pool creation with a caller-supplied command ID. Both flags are optional. Neither `targetedLogin` nor `poolModelPreview` implies receipt support.
+
+A settings sign-in can include the reviewed shared identity in `expectedLogin.sharedAccount`. A null value records the absence of an active account. The optional `AuthSessionView.loginUpdate` contains only the revisions written by that session for a subsequent explicit retry or change of method.
+
+`probesSharedLogin` identifies which default bindings let an executor report the shared login. A pool qualifies only when its sole member is enabled and uses `native_default`.
+
+Use `quotaWindowsForModel` within each kind of quota observation. Counts and wallet balances retain their units and never enter percentage ranking. In pool plans, `selected` is the result of applying the supplied inputs. Use `predicted` for a named preview. The planner omits that prediction when a tie depends on missing live lease counts. Only a complete count map can treat absent entries as idle.
+
+Hosts with `accountLifecycle.poolModelPreview` accept an optional `previewModel` when creating or updating a pool. The model scopes the check for enabling automatic handoff and is never stored in the pool. Dispatch assesses its own model. A gateway group containing the `auto/` path segment requires its exact catalog ID. A suffix match cannot replace a group with a direct model or do the reverse.
+
+An account review may return a `BindingReviewConflict` in the optional detail of a `409 command_conflict` response. The comparison lists affected fields and their previous and current categories. Clients must accept missing details and request a new preview before resubmitting. The comparison cannot authorize an edit.
+
+`accountLifecycle.bindingLaunch` advertises `ExecutorBindingLaunchUpdate`. The strict request carries the executor, scope and original `expectedRevision` (`null` for an empty scope). It accepts only `customBinary` and changes to individual `envPatch` entries as edits. Omitted values stay intact and `null` clears the specified value. Authentication remains under the binding and review contracts.
+
+A turn can reserve a pool member before opening a session. `submitted: false` excludes that reservation from the sources of carried history. Legacy attempts count as submitted. Compare unrounded quota windows for the selected model. Supplemental balances, unknown scopes and warnings cannot establish exhaustion. Metered fallback requires billing evidence for the exact credential revision and separate permission.
+
+For a Host preview, `activeLeaseCounts` includes pending claims. The optional `pendingDispatchOrder` records each member's most recent pending position starting at one. Round robin ranks those positions after recorded uses. A preview leaves the recorded times untouched. At dispatch, `reservedMemberId` preserves an admitted choice across changes in load and rotation. Eligibility, subscription precedence and the selected quota strategy still apply.
+
+`paidFallbackExclusion` checks the credential revision, approval fields and workspace or project scope for both new allocations and existing leases. An unsupported spending limit requires a new review.
+
 `ComputerCapabilities.viewerAnnotations` advertises viewer-only guides separately from the native `liveAnnotations` flag. The optional Live start hint allows the model to prepare for a viewer before video arrives. Only `overlay.viewer` on the authenticated stream enables delivery for its current `geometryEpoch`. Existing `overlay.annotations.upsert` and `overlay.annotations.clear` controls carry updates. Older clients can omit the hint and subscription.
 
 For HTTP streaming, `overlay.viewer.viewerId` identifies the specific `stream-http` response owned by the same actor and session. Other transports use the connection itself. An omitted or zero `ttlMs` expires after five seconds.
@@ -120,6 +142,8 @@ An authenticated `routes=1` proof can also carry `HostProof.lan` for a grant tha
 
 The optional `aiSharing` flag in `HostBindingsDocument` records a device-wide sharing choice. A pending redemption can carry the initial decision until pairing succeeds. This preference grants no Host capabilities.
 
+The account lifecycle update adds optional `pendingCloudClaims` to both connection documents. Older documents can omit the list. Preserve it through edits and rollback. A `prepared` claim has never been sent. A verified refusal can mark it `not_issued`. A `submitted` claim or a legacy entry without a phase requires checking the original grant. Keep the record with the device credentials until durable recovery or an explicit end of an unissued attempt. The [Client migration guide](../client/README.md) covers the storage adapter and binding guards.
+
 `AgentAccessSummary.depth` and `Assignment.depth` record delegation depth. The Host imposes no fixed limit on depth, direct children or total tree size.
 
 The optional `Assignment.fromCompanionId` records the initiating Companion on the source Host and data epoch in `fromAgent`. This field is for display only and grants no Agent privileges.
@@ -198,11 +222,15 @@ Manual and automatic Plan runs carry the turn origin `schedule`. An adapter can 
 
 Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts and configured header accounts.
 
+`AgentProfileReferences` describes visible bindings, memberships and sessions. `source: "retained"` records ongoing use after a default change. `blocked` covers all dependencies, including those outside the reader’s scope.
+
 `ProfileProbeResult` carries an isolated Agent profile's authentication state and account summary over the Host API.
 
 `accounts.ts`, `model.ts`, `commands.ts` and `events.ts` define local multi-account discovery and safe credential/RT import contracts (`DiscoveredAccountCandidate`, `ProfileImportPreviewResult`, `ProfileImportResult`, `AccountVaultRoutes.profileDiscover`/`profileImportPreview`/`profileImport`) and single-executor account pools (`AccountPool`, `AccountPoolMember`, `AccountPoolMemberHealth`, `ExecutorBindingTarget` / `AgentAuthOverride` `"account_pool"`, per-conversation sticky `Agent.poolLease`, `AgentNativeSession.authTargetKey`, `agent.switchAccount`, `Snapshot.accountPools`, and `pools.updated`).
 
 `UsageExecutorQuota` describes a single account, profile or gateway entry. The quota list and usage summary share this contract.
+
+The Host may set `quotaObservation: true` on `executors.updated` and `profiles.updated` when only quota observations change. Compare the event `seq` with `x-ramulus-seq` on a quota response only within the same Host and grant. Unmarked events still invalidate the full account quota projection.
 
 `quotaHeadroom` uses the tightest applicable numeric window. Once any such window reaches its reset time the combined remainder is unknown until a new observation arrives. A current full window or an explicit provider denial still blocks selection. Text metrics and windows for a different model do not affect this decision.
 
@@ -342,6 +370,10 @@ The active instruction set comes first. Additional sets apply in the declared or
 `general.workbenchView` is device-scoped and defaults to Threads. The legacy `general.mobileWorkbenchView` key still accepts `threads` and `worktrees` and reports the effective device choice.
 
 The operator views `SessionIdentity` and `LibraryConsumers` distinguish a proposed account from a lease and a recorded adoption from a future assignment. `PluginImpact` carries an opaque review version. `McpHealthReport` keeps the observed tool list separate from the enabled subset. An unknown enabled subset is nullable. The optional `LibraryEntry.serverRedacted` marks a partial, read-only projection of protected connection settings. `McpLoginStatus` exposes the flow ID, state and expiry only.
+
+An existing conversation's `accountTransfer` holds a pending selection. Its `agent.send` approval references an operator-bound review receipt using `accountTransferConsent.reviewCommandId`. Edits require a new review. `agent.create` uses the separate `carriedContextConsent` contract. A fresh start stores `accountContextStart` on actual dispatch so later reconstruction cannot silently include earlier turns. Explicit resends identify the failed turn and destination revision through `resendOf`.
+
+For a read-only receipt check, send `RECEIPT_MATCH_HEADER` with `v1.` and a lowercase SHA-256 digest of the UTF-8 request representation. `commandReceiptPayload` takes a schema-normalized command and sorts object keys recursively, preserving array order. `accountWriteReceiptPayload` encodes the method, path, expected revision and body as a JSON tuple. DELETE uses an empty body. A reviewed change uses the exact versioned JSON bytes. Only a matching GET adds `requestMatched: true` to the response. The stored `Receipt` stays unchanged.
 
 The `AccountChange` contract distinguishes resolution from a reviewed binding or pool edit. `AccountImpact` reports affected scopes, fallback bindings and active lease references. The version binds the proposal to the Host and the relevant records. `selectExecutorBinding` uses workspace, project and executor scope in that order. Session overrides take precedence at launch.
 

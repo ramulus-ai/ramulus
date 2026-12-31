@@ -1,30 +1,93 @@
+import type { HostState } from "@ramulus/client";
 import {
+  type AccountSummary,
   type AgentAuthOverride,
   type AgentProfile,
   type ExecutorBindingScope,
   type ExecutorBindingTarget,
   type ExecutorInfo,
   effectiveAccountBinding,
+  getProviderLinks,
   isExecutorCompatibleWithProvider,
+  type UsageExecutorQuota,
+  uniqueActiveAccount,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { formatUserError } from "../../errors.ts";
+import {
+  type FocusEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useLocale, useT } from "../../i18n.tsx";
-import { Icon, ProviderLogo } from "../../icons.tsx";
-import { Disclosure } from "../../ui/Disclosure.tsx";
+import { Icon } from "../../icons.tsx";
+import { openExternalUrl } from "../../platform-io.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
-import { nativeTarget, switchSharedLogin } from "../../workbench/model/account-choice.ts";
+import { nativeTarget } from "../../workbench/model/account-choice.ts";
 import { type AccountPoolsSectionProps, openAccountPoolWizard } from "./AccountPoolsSection.tsx";
 import { type AccountRow, accountRows, accountSearchProps } from "./account-center.ts";
-import { accountLimits, quotaPercent, quotaSummary, quotaWindowLabel, remainingQuota } from "./account-quotas.ts";
-import { GatewayRepair } from "./GatewayRepair.tsx";
+import {
+  accountLimits,
+  accountStatus,
+  isPercentageWindow,
+  quotaPercent,
+  quotaReadNote,
+  quotaResetTime,
+  quotaSummary,
+  quotaWindowLabel,
+  quotaWindowScope,
+  quotaWindowValue,
+  remainingQuota,
+  sharedBalanceLabel,
+} from "./account-quotas.ts";
+import { bindingActions } from "./binding-actions.ts";
+
+import { PoolReviewNotices } from "./PoolReviewNotices.tsx";
 import { useAccountClock } from "./use-account-clock.ts";
 import "./account-center.css";
 
+function AccountMeter({ id, remaining, text }: { id: string; remaining: number; text: string }) {
+  return (
+    <div className="account-center-meter">
+      <meter className="sr-only" aria-labelledby={id} min={0} max={100} value={remaining} aria-valuetext={text} />
+      <span style={{ width: `${remaining}%` }} />
+    </div>
+  );
+}
+
+interface AccountControls {
+  loginStatus: AccountSummary["status"] | undefined;
+  canChat: boolean;
+  rank: number;
+  attention: boolean;
+  showReady: boolean;
+  identityId: string;
+  reading: ReactNode;
+  chat: ReactNode;
+  check: ReactNode;
+  menu: (anchor: HTMLElement) => MenuItem[];
+}
+
+export interface AccountSections {
+  matchingTools: Set<string>;
+  filtered: boolean;
+  upgradeId: string;
+  requiresUpgrade: boolean;
+  profiles: Map<string, AccountControls>;
+  credentials: Map<string, AccountControls>;
+  native: Map<AccountSummary, AccountControls>;
+  subscriptions: UsageExecutorQuota[];
+  focusProfile: (id: string) => React.RefObject<HTMLElement | null> | undefined;
+}
+
 interface AccountCenterProps extends AccountPoolsSectionProps {
-  hostKey: string;
-  local: boolean;
+  offlineReadings?: NonNullable<HostState["offlineAccountReadings"]>["rows"] | undefined;
   workspaceId: string | undefined;
   revealProfile: { id: string } | null;
   connected: boolean;
@@ -36,16 +99,13 @@ interface AccountCenterProps extends AccountPoolsSectionProps {
   onProbe: (profile: AgentProfile) => void;
   onAddProfile: (executor?: string) => void;
   onAddCredential: () => void;
-  onLogin: (row: AccountRow) => void;
-  onChat: (executor: ExecutorInfo, target: AgentAuthOverride) => void;
-  onEdit: (row: AccountRow) => void;
-  onAdvanced: () => void;
+  onChat: (executor: ExecutorInfo, target: AgentAuthOverride, chooseWorkspace: boolean) => void;
+  children: (sections: AccountSections) => ReactNode;
 }
 
 export function AccountCenter(props: AccountCenterProps) {
   const {
     api,
-    hostKey,
     executors,
     credentials,
     profiles,
@@ -67,14 +127,43 @@ export function AccountCenter(props: AccountCenterProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const search = useRef<HTMLInputElement>(null);
   const listId = useId();
+  // The center is keyed by its Host and grant. React keeps the same article
+  // when a filter is cleared. Remember only results the user interacted with.
+  const inspected = useRef<HTMLElement | null>(null);
+  const restoreInspected = (from: HTMLElement | null) => {
+    const row = inspected.current;
+    inspected.current = null;
+    if (!row?.isConnected) return;
+    requestAnimationFrame(() => {
+      if (!row.isConnected || row.closest("[inert]") || api.overlays.hasOverlay()) return;
+      if (document.activeElement !== from && document.activeElement !== document.body) return;
+      row.scrollIntoView?.({ block: "nearest", behavior: "instant" });
+      row.focus({ preventScroll: true });
+    });
+  };
   const revealed = useRef<AccountCenterProps["revealProfile"]>(null);
   const destination = useRef<HTMLElement>(null);
+  // The Host event can arrive after the request finishes. Restore focus only when the
+  // check itself disappears. A resolved row can also leave the Needs attention filter.
+  const checkTarget = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      if (document.activeElement !== button) return;
+      const row = button.closest("article");
+      requestAnimationFrame(() => {
+        if (document.activeElement !== document.body) return;
+        const target = row?.isConnected ? row : search.current;
+        if (target?.isConnected && !target.closest("[inert]")) target.focus();
+      });
+    };
+  }, []);
   const now = useAccountClock({ profiles, executors, quotas, pools });
   const rows = useMemo(
-    () => accountRows(executors, profiles, credentials, quotas ?? [], now),
+    () => accountRows(executors, profiles, credentials, quotas === undefined ? [] : quotas, now),
     [executors, profiles, credentials, quotas, now],
   );
-  const workspace = workspaces.find((item) => item.id === unscopeIdentifier(props.workspaceId ?? ""));
+  const workspaceId = unscopeIdentifier(props.workspaceId ?? "");
+  const workspace = workspaces.find((item) => item.id === workspaceId && !item.unavailable);
   const services = new Map(
     rows.map((row) => [
       row.service,
@@ -103,6 +192,19 @@ export function AccountCenter(props: AccountCenterProps) {
     return () => cancelAnimationFrame(frame);
   }, [api.overlays, props.revealProfile, rows, query, filter, selected]);
   const needle = query.trim().toLocaleLowerCase(locale);
+  const saved = !connected && !rows.length && props.offlineReadings?.length ? props.offlineReadings : undefined;
+  const lastSeen = saved
+    ?.map((reading, index) => {
+      const executor =
+        executors.find((item) => unscopeIdentifier(item.id) === reading.executor)?.name ?? reading.executor;
+      const name = reading.alias ?? t("accountChoice.savedReading", { n: index + 1 });
+      return { ...reading, executor, name, index };
+    })
+    .filter(
+      ({ name, executor }) =>
+        !needle || [name, executor].some((text) => text.toLocaleLowerCase(locale).includes(needle)),
+    );
+
   const scopes: { scope: ExecutorBindingScope; label: string }[] = [
     ...workspaces.map((item) => ({
       scope: { kind: "workspace" as const, workspaceId: item.id },
@@ -116,50 +218,79 @@ export function AccountCenter(props: AccountCenterProps) {
   ];
   const scopeName = (scope: ExecutorBindingScope) =>
     scopes.find((item) => JSON.stringify(item.scope) === JSON.stringify(scope))?.label ?? t("accountChoice.unknown");
-  const bindingName = (target?: ExecutorBindingTarget) => {
-    if (!target || target.kind === "native_default") return t("accounts.poolMemberNativeDefault");
-    if (target.kind === "account_pool")
-      return pools.find((item) => item.id === target.poolId)?.name ?? t("accountChoice.unknown");
-    if (target.kind === "host_credential")
-      return credentials.find((item) => item.id === target.credentialId)?.label ?? t("accountChoice.unknown");
-    if (target.kind === "isolated_profile")
-      return profiles.find((item) => item.id === target.profileId)?.name ?? t("accountChoice.unknown");
-    return t("accountChoice.shared");
-  };
+  const actions = bindingActions(props);
+  const { bindingName, change, supported, receipts, restore, check } = actions;
+  const pending = useSyncExternalStore(
+    receipts?.subscribe ?? (() => () => {}),
+    () => receipts?.snapshot(),
+    () => undefined,
+  );
+  const restoreReviews = useEffectEvent(restore);
+  useEffect(() => {
+    if (canAuth && connected && receipts && executors.length > 0) void restoreReviews();
+  }, [canAuth, connected, receipts, executors.length]);
   const isTarget = (row: AccountRow, target?: ExecutorBindingTarget) => {
     if (target?.kind === "host_credential") return target.credentialId === row.credential?.id;
     if (target?.kind === "isolated_profile") return target.profileId === row.profile?.id;
-    return (!target || target.kind === "native_default") && !row.profile && Boolean(row.account?.isActive);
+    return (
+      (!target || target.kind === "native_default") &&
+      !row.profile &&
+      !!row.account?.isActive &&
+      uniqueActiveAccount(row.executor?.auth) === row.account
+    );
   };
   const rule = (row: AccountRow) =>
     effectiveAccountBinding(bindings, unscopeIdentifier(row.executor?.id ?? ""), workspace?.id, workspace?.projectId);
-  const visible = rows.filter(
-    (row) =>
-      (!selected || row.service === selected) &&
-      (filter === "all" || row[filter] || (filter === "active" && isTarget(row, rule(row)?.target))) &&
-      (!needle ||
-        [
-          row.name,
-          row.organization,
-          row.serviceName,
-          row.provider,
-          row.endpoint,
-          row.executor?.name,
-          row.account?.email,
-          row.quota?.email,
-          row.quota?.gatewayLabel,
-          row.credential?.hint,
-        ].some((value) => value?.toLocaleLowerCase(locale).includes(needle))),
-  );
+  // A credential can be used by multiple executors. Never infer its scope from just the first compatible one.
+  const bindingsFor = (row: AccountRow) =>
+    bindings.filter(
+      (item) =>
+        !item.inheritAuth &&
+        isTarget(row, item.target) &&
+        (row.credential || item.executor === (row.profile?.executor ?? unscopeIdentifier(row.executor?.id ?? ""))),
+    );
+  const current = (row: AccountRow) =>
+    row.credential
+      ? bindingsFor(row).some(
+          (item) =>
+            effectiveAccountBinding(bindings, item.executor, workspace?.id, workspace?.projectId)?.id === item.id,
+        )
+      : isTarget(row, rule(row)?.target);
+  const defaults = new Set(rows.filter(current));
+  const visible = rows
+    .filter(
+      (row) =>
+        (!selected || row.service === selected) &&
+        (filter === "all" || row[filter] || (filter === "active" && defaults.has(row))) &&
+        (!needle ||
+          [
+            row.name,
+            row.profile?.executor,
+            row.profile?.authCredentialHint,
+            row.organization,
+            row.serviceName,
+            row.provider,
+            row.endpoint,
+            row.executor?.name,
+            row.account?.email,
+            row.account?.displayName,
+            row.quota?.email,
+            row.quota?.gatewayLabel,
+            row.credential?.hint,
+          ].some((value) => value?.toLocaleLowerCase(locale).includes(needle))),
+    )
+    .sort(
+      (before, after) =>
+        Number(defaults.has(after)) - Number(defaults.has(before)) || Number(after.active) - Number(before.active),
+    );
   const openDefault = (anchor: HTMLElement, row: AccountRow, executor: ExecutorInfo) => {
-    const client = targetClient.bindings;
     const executorId = unscopeIdentifier(executor.id);
     const target: ExecutorBindingTarget | null = row.profile
       ? { kind: "isolated_profile", profileId: row.profile.id }
       : row.credential
         ? { kind: "host_credential", credentialId: row.credential.id }
         : null;
-    if (!target || !client || !executor.accountRoutingVersion) return;
+    if (!target || !supported(executorId)) return;
     const options = scopes.map(({ scope, label }) => {
       const before = bindings.find(
         (binding) => binding.executor === executorId && JSON.stringify(binding.scope) === JSON.stringify(scope),
@@ -174,72 +305,16 @@ export function AccountCenter(props: AccountCenterProps) {
         parent,
       );
       const name = remove ? bindingName(inherited?.target) : row.name;
-      const impact = `${bindingName(before?.target ?? inherited?.target)} → ${name}`;
-      const unaffected = bindings.filter((item) => {
-        if (item.executor !== executorId || item === before || item.scope.kind === "executor_default") return false;
-        if (scope.kind === "executor_default") return true;
-        const child = item.scope;
-        return (
-          scope.kind === "project" &&
-          child.kind === "workspace" &&
-          workspaces.some((entry) => entry.id === child.workspaceId && entry.projectId === scope.projectId)
-        );
-      });
+      const impact = `${bindingName(before?.inheritAuth ? inherited?.target : (before?.target ?? inherited?.target))} → ${name}`;
       return {
         label,
         sub: remove ? `${t("accountChoice.inherit")} · ${name}` : impact,
         run: async () => {
-          if (
-            !(await api.overlays.confirm({
-              title: impact,
-              body: [
-                t("accountChoice.impact", { scope: label, executor: executor.name }),
-                !remove && (row.gateway ? t("accountChoice.gateway") : row.paid && t("accountChoice.cost")),
-                unaffected.length > 0 &&
-                  t("accountChoice.unchanged", { scopes: unaffected.map((item) => scopeName(item.scope)).join(" · ") }),
-              ]
-                .filter(Boolean)
-                .join("\n"),
-              ok: remove ? t("accountChoice.inherit") : t("accounts.profileBindDefault"),
-            }))
-          )
-            return;
+          setBusy(row.key);
           try {
-            if (remove && before) await client.remove(before.id, before.updatedAt);
-            const after = remove
-              ? null
-              : await client.upsert({
-                  executor: executorId,
-                  scope,
-                  target,
-                  ...(before ? { customBinary: before.customBinary, envOverrides: before.envOverrides } : {}),
-                  expectedRevision: before?.updatedAt ?? null,
-                });
-            api.overlays.toast(t("set.saved"), {
-              kind: "ok",
-              action: {
-                label: t("common.undo"),
-                run: () => {
-                  const undo = before
-                    ? client.upsert({
-                        executor: executorId,
-                        scope,
-                        target: before.target,
-                        customBinary: before.customBinary,
-                        envOverrides: before.envOverrides,
-                        expectedRevision: after?.updatedAt ?? null,
-                      })
-                    : after
-                      ? client.remove(after.id, after.updatedAt)
-                      : Promise.resolve();
-                  void undo
-                    .then(() => api.overlays.toast(t("set.saved"), { kind: "ok" }))
-                    .catch((error) => api.overlays.toast(formatUserError(error, t), { kind: "err" }));
-                },
-              },
-            });
-          } catch (error) {
-            api.overlays.toast(formatUserError(error, t), { kind: "err" });
+            await change(executorId, scope, remove ? null : target);
+          } finally {
+            setBusy(null);
           }
         },
       };
@@ -261,6 +336,7 @@ export function AccountCenter(props: AccountCenterProps) {
       projects,
       workspaces,
       bindings,
+      quotas,
       existingPools: pools,
       initialExecutor,
       ...(preferred ? { preferred } : {}),
@@ -280,19 +356,27 @@ export function AccountCenter(props: AccountCenterProps) {
       { label: t("accounts.poolWizardTitleNew"), icon: "plus", run: () => openAccountPoolWizard(api, options) },
     ]);
   };
-  const chooseExecutor = (anchor: HTMLElement, row: AccountRow, action: (item: ExecutorInfo) => void) => {
+  const compatibleExecutors = (row: AccountRow) => {
     const credential = row.credential;
-    if (!credential) {
-      if (row.executor) action(row.executor);
-      return;
-    }
-    const compatible = executors.filter(
+    if (!credential) return row.executor ? [row.executor] : [];
+    return executors.filter(
       (item) =>
         item.kind === "external" &&
         item.readiness.status !== "not-installed" &&
         item.accountRoutingVersion &&
+        item.accountLifecycle?.reviewedBindings &&
         isExecutorCompatibleWithProvider(unscopeIdentifier(item.id), credential.provider, credential.kind),
     );
+  };
+  const chooseExecutor = (
+    anchor: HTMLElement,
+    row: AccountRow,
+    compatible: ExecutorInfo[],
+    action: (item: ExecutorInfo) => void,
+  ) => {
+    const [first] = compatible;
+    if (!first) return;
+    if (!row.credential) return action(first);
     api.overlays.menu(
       anchor,
       compatible.map((item) => ({
@@ -320,8 +404,345 @@ export function AccountCenter(props: AccountCenterProps) {
     icon: "plus",
     run: () => api.openSettings("agents"),
   });
+
+  const filtered = Boolean(needle || selected || filter !== "all");
+  const capture = (event: FocusEvent<HTMLDivElement>) => {
+    const row = event.target.closest("article");
+    if (!row) return;
+    if (filtered) inspected.current = row;
+    // A dialog restores focus without scrolling, even if the settings pane
+    // shrank while it was open. Never move a button under a pressed pointer.
+    const action = event.target;
+    if (!(action instanceof HTMLButtonElement) || action.matches(":active")) return;
+    const pane = action.closest(".set-main")?.getBoundingClientRect();
+    if (!pane) return;
+    // The mobile settings header overlays the scrolling pane.
+    const header = action.closest(".set-veil")?.querySelector(".set-hd")?.getBoundingClientRect();
+    const rect = action.getBoundingClientRect();
+    if (rect.top < Math.max(pane.top, header?.bottom ?? pane.top) || rect.bottom > pane.bottom) {
+      action.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+    }
+  };
+  // A signed-out CLI has no account row, but it is still a sign-in destination.
+  const matchingTools = new Set(
+    !selected && filter === "all" && needle
+      ? executors
+          .filter(
+            (item) =>
+              item.kind === "external" &&
+              item.readiness.status !== "not-installed" &&
+              !item.auth?.accounts.length &&
+              [item.name, unscopeIdentifier(item.id)].some((value) => value.toLocaleLowerCase(locale).includes(needle)),
+          )
+          .map((item) => item.id)
+      : [],
+  );
+  const sections: AccountSections = {
+    matchingTools,
+    filtered,
+    upgradeId: `${listId}-upgrade`,
+    requiresUpgrade: false,
+    profiles: new Map(),
+    credentials: new Map(),
+    native: new Map(),
+    subscriptions: [],
+    focusProfile: (id) => (props.revealProfile?.id === id ? destination : undefined),
+  };
+  // A matching alternative also shows the current login in the tool header.
+  // Keep its cost and limits visible without offering chat for an unmatched account.
+  const context: AccountRow[] = [];
+  if (filtered) {
+    const tools = new Set(visible.filter((row) => row.account && !row.profile).map((row) => row.executor));
+    const matches = new Set(visible);
+    for (const row of rows) {
+      if (
+        row.account?.isActive &&
+        !row.profile &&
+        tools.has(row.executor) &&
+        !matches.has(row) &&
+        uniqueActiveAccount(row.executor?.auth) === row.account
+      ) {
+        context.push(row);
+      }
+    }
+  }
+  for (const [index, row] of [...visible, ...context].entries()) {
+    if (!row.profile && !row.credential && !row.account) {
+      if (row.quota) sections.subscriptions.push(row.quota);
+      continue;
+    }
+    const identityId = `${listId}-identity-${index}`;
+    const balanceId = `${listId}-balance-${index}`;
+    const noteId = `${listId}-note-${index}`;
+    const { executor, account, profile, credential, quota, incorrect, exhausted } = row;
+    const compatible = compatibleExecutors(row);
+    const limits = accountLimits(account, quotas === null ? null : quota, profile);
+    const summary = quotaSummary(t, locale, limits, null, now);
+    const links =
+      quota && quota.source !== "native_log" && quota.source !== "gateway_live"
+        ? getProviderLinks(quota.provider ?? quota.executor)
+        : undefined;
+    const billingUrl = links?.billingUrl ?? links?.apiKeyUrl;
+    const available = connected && canAuth && executor && executor.readiness.status !== "not-installed";
+    const enabled = credential
+      ? connected && canAuth && compatible.length > 0
+      : Boolean(available && executor.accountRoutingVersion && executor.accountLifecycle?.reviewedBindings);
+    const native = !row.gateway && !profile && account?.source === "native_store" && account.id ? account : null;
+    const target: AgentAuthOverride | null = profile
+      ? { kind: "isolated_profile", profileId: profile.id, expectedRevision: profile.configRevision ?? null }
+      : credential
+        ? {
+            kind: "host_credential",
+            credentialId: credential.id,
+            expectedRevision: credential.configRevision ?? null,
+          }
+        : native?.stableIdentity && executor?.auth?.canPinAccount
+          ? nativeTarget(native)
+          : null;
+    // Only the identity-matched reading selected by accountLimits can supersede the login summary.
+    const login = accountStatus(account, profile, now);
+    const loginStatus =
+      login !== "invalid" && limits === quota && quota?.status === "expired" && !quota.readError && !quota.readDeferred
+        ? "expired"
+        : login;
+    const issue = () => {
+      if (credential?.verifyStatus === "invalid") return t("accounts.vaultInvalid");
+      if (credential?.verifyStatus === "unverified") return t("accounts.vaultUnverified");
+      if (profile?.loginUnconfirmed) return t("accounts.profileUnconfirmed");
+      if (limits === quota && quota?.status === "error") return t("usage.quotasStatusError");
+      if (incorrect && !profile && !account?.isActive) {
+        if (loginStatus === "invalid") return t("accounts.profileAction.invalid");
+        if (loginStatus === "expired") return t("accounts.statusExpired");
+      }
+      if (exhausted && (!summary.exhausted || summary.remaining === 0)) return t("accountChoice.exhausted");
+      return null;
+    };
+    const probe = profile && canAuth && targetClient.profiles && !row.gateway ? profile : null;
+    const checking = loading || props.probingProfileId === profile?.id;
+    const checkBusy = loading || Boolean(props.probingProfileId);
+    const pendingLogin = Boolean(
+      probe?.loginUnconfirmed && (account || probe.importRecovery || probe.vaultSecretBacked),
+    );
+    const readNote = quotas === null ? t("quotaObservation.denied") : quotaReadNote(t, quota);
+    const missingReading =
+      account?.authKind === "subscription_oauth" &&
+      !limits?.windows.length &&
+      !limits?.balanceDisplay &&
+      !readNote &&
+      !summary.expired &&
+      !incorrect &&
+      !exhausted;
+    const recheck =
+      (probe || props.canRefresh) &&
+      (summary.expired || exhausted) &&
+      !incorrect &&
+      credential?.verifyStatus !== "invalid";
+    const statusCheck = probe && (pendingLogin || missingReading) && (
+      <button
+        key="profile-status"
+        ref={checkTarget}
+        type="button"
+        className="btn sm"
+        aria-describedby={`${identityId} ${balanceId} ${noteId}`}
+        aria-busy={checking}
+        disabled={!available}
+        aria-disabled={checkBusy || undefined}
+        onClick={() => {
+          if (!checkBusy) props.onProbe(probe);
+        }}
+      >
+        {t(checking ? "common.loading" : "accounts.profileProbe")}
+      </button>
+    );
+    // The representative executor on a credential row may predate reviewed bindings.
+    // Count only launchable choices, without changing the separate management actions.
+    const canChat = !exhausted && enabled;
+    const needsUpgrade = credential
+      ? compatible.length === 0
+      : !executor?.accountRoutingVersion || !executor.accountLifecycle?.reviewedBindings;
+    if (executor && needsUpgrade && (profile || credential || target)) sections.requiresUpgrade = true;
+    const start = (anchor: HTMLElement, choice: AgentAuthOverride) => {
+      const open = (chosen: ExecutorInfo) => props.onChat(chosen, choice, !workspace);
+      if (compatible.length === 1 && compatible[0]) open(compatible[0]);
+      else chooseExecutor(anchor, row, compatible, open);
+    };
+    const chat = target &&
+      executor &&
+      !incorrect &&
+      !exhausted &&
+      !pendingLogin &&
+      !profile?.loginUnconfirmed &&
+      !profile?.importRecovery &&
+      (account || credential) &&
+      credential?.verifyStatus !== "invalid" && (
+        <>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={!canChat || !workspace}
+            aria-haspopup={compatible.length > 1 ? "menu" : undefined}
+            aria-describedby={[identityId, limits && balanceId, needsUpgrade && sections.upgradeId]
+              .filter(Boolean)
+              .join(" ")}
+            onClick={(event) => start(event.currentTarget, target)}
+          >
+            {t("accounts.quotaActionChat")}
+          </button>
+          {!workspace && canChat && (
+            <button
+              type="button"
+              className="btn sm"
+              aria-haspopup={compatible.length > 1 ? "menu" : "dialog"}
+              aria-describedby={limits ? `${identityId} ${balanceId}` : identityId}
+              onClick={(event) => start(event.currentTarget, target)}
+            >
+              {t("draft.target.wsTitle")}
+            </button>
+          )}
+        </>
+      );
+
+    const observed = limits?.updatedAt;
+    const problem = issue();
+    const cost = credential && row.gateway ? t("accountChoice.gateway") : row.paid ? t("accountChoice.cost") : null;
+    const showBalance = !summary.missing || !(cost || missingReading || readNote || incorrect || problem);
+    const reading = (
+      <>
+        {((!!limits && showBalance) || readNote || (missingReading && !loading) || problem || exhausted || cost) && (
+          <div className="acct-reading">
+            <div className="account-center-balance">
+              <strong id={balanceId} aria-hidden={summary.remaining !== null}>
+                {showBalance ? summary.text : null}
+              </strong>
+              {summary.remaining !== null && (
+                <AccountMeter id={identityId} remaining={summary.remaining} text={summary.text} />
+              )}
+              <span id={noteId} className={problem ? "account-center-issue" : undefined}>
+                {[
+                  !connected && !summary.expired ? t("usage.quotasStatusStale") : null,
+                  cost,
+                  (!connected || summary.expired || quota?.readError) && observed
+                    ? t("goal.updatedAt", { time: quotaResetTime(locale, observed) })
+                    : null,
+                  problem,
+                  readNote,
+                  missingReading && !loading && t("quotaObservation.noReading"),
+                  sharedBalanceLabel(t, quota),
+                  summary.reset && t("accountChoice.reset", { time: summary.reset }),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            </div>
+            {limits?.windows.map((window) => {
+              const passed = window.resetsAt != null && window.resetsAt <= now;
+              const unread = window.notReadSince != null || limits.stale || passed;
+              const value = quotaWindowValue(t, locale, window);
+              const percentage = isPercentageWindow(window);
+              // The headline already carries the tightest window and its reset.
+              // Never merge windows across groups or billing scopes.
+              if (
+                !window.group &&
+                !quotaWindowScope(t, window) &&
+                !unread &&
+                !summary.expired &&
+                ((limits.windows.length === 1 && !limits.balanceDisplay) ||
+                  (percentage &&
+                    100 - window.usedPercent === summary.remaining &&
+                    summary.text.startsWith(`${quotaWindowLabel(t, window.label)} · `)))
+              )
+                return null;
+              const windowSummary = [
+                window.group,
+                quotaWindowLabel(t, window.label),
+                quotaWindowScope(t, window),
+                percentage && !unread ? remainingQuota(t, locale, 100 - window.usedPercent) : null,
+                unread
+                  ? !passed && t("usage.quotasStatusStale")
+                  : percentage
+                    ? t("accountChoice.used", { value: quotaPercent(window.usedPercent, locale) })
+                    : value,
+                window.resetsAt == null
+                  ? null
+                  : passed
+                    ? t("usage.quotasResetPassed")
+                    : t("accountChoice.reset", { time: quotaResetTime(locale, window.resetsAt) }),
+              ];
+              return <span key={window.id}>{windowSummary.filter(Boolean).join(" · ")}</span>;
+            })}
+            {limits?.balanceDisplay && limits.balanceDisplay !== summary.text && <span>{limits.balanceDisplay}</span>}
+          </div>
+        )}
+      </>
+    );
+    const check =
+      statusCheck ||
+      (recheck && (
+        <button
+          key="quota-check"
+          ref={checkTarget}
+          type="button"
+          className="btn sm"
+          aria-describedby={`${identityId} ${balanceId} ${noteId}`}
+          aria-busy={checking}
+          onClick={() => {
+            if (checkBusy) return;
+            if (probe) props.onProbe(probe);
+            else props.onRefresh();
+          }}
+          disabled={!connected}
+          aria-disabled={checkBusy || undefined}
+        >
+          {t(checking ? "common.loading" : "accountChoice.refresh")}
+        </button>
+      ));
+    const menu = (anchor: HTMLElement): MenuItem[] => {
+      const items: MenuItem[] = [];
+      if (canAuth && (credential || profile) && targetClient.bindings)
+        items.push({
+          label: t("accountChoice.manage"),
+          icon: "check",
+          disabled: !enabled || !!busy,
+          run: () => chooseExecutor(anchor, row, compatible, (chosen) => openDefault(anchor, row, chosen)),
+        });
+      if (canAuth && executor && targetClient.pools && (profile || credential))
+        items.push({
+          label: t("accountChoice.backup"),
+          disabled: !enabled,
+          icon: "plus",
+          run: () => chooseExecutor(anchor, row, compatible, (chosen) => openBackup(anchor, chosen, row)),
+        });
+      if (profile && billingUrl)
+        items.push({
+          label: t("accounts.quotaActionBilling"),
+          icon: "externalLink",
+          run: () => void openExternalUrl(billingUrl, api.platform),
+        });
+      return items;
+    };
+    const controls = {
+      identityId,
+      rank: index,
+      loginStatus,
+      canChat,
+      attention: row.attention,
+      showReady: !row.attention && !readNote && !missingReading && connected,
+      reading,
+      check: index < visible.length ? check : null,
+      chat: index < visible.length ? chat : null,
+      menu,
+    };
+    if (profile) sections.profiles.set(profile.id, controls);
+    else if (credential) sections.credentials.set(credential.id, controls);
+    else if (account) sections.native.set(account, controls);
+  }
   return (
-    <section className="account-center" aria-label={t("accountChoice.services")}>
+    <section
+      className="account-center"
+      data-setting="accounts.overview"
+      tabIndex={-1}
+      aria-label={t("accounts.overview")}
+    >
       <div className="account-center-tools account-center-top">
         <label className="account-center-search">
           <Icon name="search" cls="sm" />
@@ -329,10 +750,26 @@ export function AccountCenter(props: AccountCenterProps) {
             ref={search}
             aria-label={t("accountChoice.search")}
             aria-controls={listId}
-            {...accountSearchProps(query, setQuery)}
+            {...accountSearchProps(query, (value) => {
+              if (!value && query) restoreInspected(search.current);
+              else if (!query) inspected.current = null;
+              setQuery(value);
+            })}
             placeholder={t("accountChoice.find")}
           />
         </label>
+        {props.canRefresh && (
+          <button
+            type="button"
+            className="ibtn account-center-refresh"
+            aria-label={t(loading ? "common.loading" : "accountChoice.refresh")}
+            title={t(loading ? "common.loading" : "accountChoice.refresh")}
+            disabled={loading || !connected || Boolean(props.probingProfileId)}
+            onClick={props.onRefresh}
+          >
+            {loading ? <span className="spin" aria-hidden="true" /> : <Icon name="reload" cls="sm" />}
+          </button>
+        )}
         <button
           type="button"
           className="btn sm primary"
@@ -345,64 +782,102 @@ export function AccountCenter(props: AccountCenterProps) {
         </button>
       </div>
       <div className="account-center-tools account-center-filters">
-        <button
-          type="button"
-          className="btn sm"
-          aria-haspopup="menu"
-          onClick={(event) =>
-            api.overlays.menu(
-              event.currentTarget,
-              [["", t("accountChoice.serviceAll")] as const, ...services].map(([key, label]) => ({
-                label,
-                checked: key === selected,
-                run: () => setService(key),
-              })),
-            )
-          }
-        >
-          {services.get(selected) ?? t("accountChoice.serviceAll")} <Icon name="chev" cls="xs" />
-        </button>
-        {(["all", "active", "attention", "paid"] as const).map((key) => (
-          <button
-            type="button"
-            className={`btn xs ${filter === key ? "" : "ghost"}`}
-            key={key}
-            aria-pressed={filter === key}
-            onClick={() => setFilter(key)}
-          >
-            {key === "all"
-              ? t("usage.quotasFilterAll", { n: rows.length })
-              : t(
-                  key === "active"
-                    ? "accountChoice.active"
-                    : key === "paid"
-                      ? "accountChoice.paidFilter"
-                      : "accountChoice.attention",
-                )}
-          </button>
-        ))}
-        {props.canRefresh && (
-          <button
-            type="button"
-            className="btn xs ghost account-center-refresh"
-            disabled={loading || !connected || Boolean(props.probingProfileId)}
-            onClick={props.onRefresh}
-          >
-            {t(loading ? "common.loading" : "accountChoice.refresh")}
-          </button>
+        {!saved && (rows.length > 1 || filtered || rows.some((row) => row.attention)) && (
+          <>
+            {services.size > 1 && (
+              <button
+                type="button"
+                className="btn xs account-center-service"
+                aria-label={services.get(selected) ?? t("accountChoice.serviceAll")}
+                title={services.get(selected) ?? t("accountChoice.serviceAll")}
+                data-selected={selected ? true : undefined}
+                aria-haspopup="menu"
+                onClick={(event) => {
+                  const trigger = event.currentTarget;
+                  api.overlays.menu(
+                    trigger,
+                    [["", t("accountChoice.serviceAll")] as const, ...services].map(([key, label]) => ({
+                      label,
+                      checked: key === selected,
+                      run: () => {
+                        if (!key && selected) restoreInspected(trigger);
+                        setService(key);
+                      },
+                    })),
+                  );
+                }}
+              >
+                <Icon name="sliders" cls="sm" />
+                <span>{services.get(selected) ?? t("accountChoice.serviceAll")}</span>
+              </button>
+            )}
+            <div className="account-center-tabs">
+              {(["active", "attention", "paid"] as const).map((key) => {
+                const pressed = filter === key;
+                if (!pressed && !rows.some((row) => row[key] || (key === "active" && defaults.has(row)))) return null;
+                return (
+                  <button
+                    type="button"
+                    className={`btn xs ${pressed ? "" : "ghost"}`}
+                    key={key}
+                    aria-pressed={pressed}
+                    onClick={(event) => {
+                      if (pressed) restoreInspected(event.currentTarget);
+                      setFilter(pressed ? "all" : key);
+                    }}
+                  >
+                    {t(
+                      key === "active"
+                        ? "accountChoice.active"
+                        : key === "paid"
+                          ? "accountChoice.paidFilter"
+                          : "accountChoice.attention",
+                    )}
+                    {pressed && <Icon name="x" cls="xs" />}
+                  </button>
+                );
+              })}
+            </div>
+          </>
         )}
-        <button type="button" className="btn xs ghost" onClick={props.onAdvanced}>
-          {t("accountChoice.advanced")} <Icon name="chev" cls="xs" />
-        </button>
       </div>
       {!connected && (
         <p role="status" className="notice">
           {t("host.disconnected")}
         </p>
       )}
+      {canAuth && connected && (
+        <PoolReviewNotices owner={actions} api={api} pools={pools} targetClient={targetClient} />
+      )}
+      {canAuth &&
+        connected &&
+        pending?.map((item) => (
+          <div key={item.commandId} className="notice account-review-pending" role="status">
+            {item.record.executor} · {scopeName(item.record.scope)} ·{" "}
+            {t("accountAction.checkChange", { id: item.commandId })}{" "}
+            <button
+              type="button"
+              className="btn xs"
+              disabled={
+                Boolean(busy) ||
+                !(item.record.request ? targetClient.bindings?.recoverReview : targetClient.bindings?.confirmReview)
+              }
+              onClick={async () => {
+                setBusy(item.commandId);
+                try {
+                  await check(item);
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            >
+              {busy === item.commandId ? t("common.loading") : t("accountAction.checkReceipt")}
+            </button>
+          </div>
+        ))}
       {!workspace && (
         <p role="status" className="notice">
-          {t("draft.noWorkspaceBody")}
+          {t(workspaces.length ? "draft.target.allUnavailable" : "draft.noWorkspace")}
         </p>
       )}
       {props.error && (
@@ -413,351 +888,63 @@ export function AccountCenter(props: AccountCenterProps) {
           </button>
         </div>
       )}
-      <div id={listId} className="account-center-list" aria-busy={loading}>
-        {!visible.length && (
-          <div className="account-center-empty" role="status">
-            {loading ? t("common.loading") : rows.length ? t("accountChoice.empty") : t("accounts.profilesEmpty")}
-            {rows.length > 0 && (
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => {
-                  setQuery("");
-                  setFilter("all");
-                  setService("");
-                  search.current?.focus();
-                }}
-              >
-                {t("common.clear")}
-              </button>
-            )}
-          </div>
-        )}
-        {visible.map((row, index) => {
-          const identityId = `${listId}-identity-${index}`;
-          const balanceId = `${listId}-balance-${index}`;
-          const { executor, account, profile, credential, quota, incorrect, exhausted } = row;
-          const binding = rule(row);
-          const limits = accountLimits(account, quota);
-          const summary = quotaSummary(t, locale, limits, null, now);
-          const kind = row.gateway
-            ? t("accountChoice.gateway")
-            : row.paid
-              ? t("accountChoice.cost")
-              : profile
-                ? t("accounts.poolMemberProfile")
-                : account
-                  ? t("accountChoice.sharedLogin")
-                  : t("accountChoice.hidden");
-          const details = [
-            row.serviceName,
-            quota?.gatewayLabel,
-            row.endpoint,
-            row.organization,
-            account?.plan ?? quota?.plan,
-            credential?.hint,
-          ]
-            .filter(Boolean)
-            .join(" · ");
-          const available = connected && canAuth && executor && executor.readiness.status !== "not-installed";
-          const enabled = Boolean(available && executor.accountRoutingVersion);
-          const native = !row.gateway && !profile && account?.source === "native_store" && account.id ? account : null;
-          const target: AgentAuthOverride | null = profile
-            ? { kind: "isolated_profile", profileId: profile.id, expectedRevision: profile.configRevision ?? null }
-            : credential
-              ? {
-                  kind: "host_credential",
-                  credentialId: credential.id,
-                  expectedRevision: credential.configRevision ?? null,
-                }
-              : native?.stableIdentity && executor?.auth?.canPinAccount
-                ? nativeTarget(native)
-                : null;
-          const repair = row.gateway && !credential && incorrect;
-          const issue = () => {
-            if (credential?.verifyStatus === "invalid") return t("accounts.vaultInvalid");
-            if (credential?.verifyStatus === "unverified") return t("accounts.vaultUnverified");
-            if (profile?.loginUnconfirmed) return t("accounts.profileUnconfirmed");
-            if (quota?.status === "error") return t("usage.quotasStatusError");
-            if (incorrect) return t("accounts.statusExpired");
-            if (exhausted && (!summary.exhausted || summary.remaining === 0)) return t("accountChoice.exhausted");
-            return null;
-          };
-          const probe = profile && canAuth && targetClient.profiles && !row.gateway ? profile : null;
-          const checking = loading || props.probingProfileId === profile?.id;
-          const recheck =
-            (probe || props.canRefresh) &&
-            (summary.expired || exhausted) &&
-            !incorrect &&
-            credential?.verifyStatus !== "invalid";
-          const chat = target && executor && !incorrect && credential?.verifyStatus !== "invalid" && (
-            <button
-              type="button"
-              className="btn sm"
-              disabled={!enabled || !workspace || exhausted}
-              aria-describedby={`${identityId} ${balanceId}`}
-              onClick={(event) => chooseExecutor(event.currentTarget, row, (chosen) => props.onChat(chosen, target))}
-            >
-              {t("accounts.quotaActionChat")}
-            </button>
-          );
-          const active = isTarget(row, binding?.target);
-          const defaultText = active ? (binding ? scopeName(binding.scope) : t("accountChoice.activeRule")) : null;
-          const observed = limits?.updatedAt;
+      <div id={listId} className="account-settings-sections" aria-busy={loading} onFocusCapture={capture}>
+        {lastSeen?.map(({ index, executor, name, remaining, observedAt }) => {
+          const balance = remainingQuota(t, locale, remaining);
+          const nameId = `${listId}-saved-${index}`;
           return (
-            <article
-              key={row.key}
-              ref={profile && profile.id === props.revealProfile?.id ? destination : null}
-              tabIndex={-1}
-              className="account-center-row"
-              aria-label={row.name}
-            >
+            <article key={index} className="acct-saved-reading" aria-label={name}>
               <div className="account-center-main">
                 <span className="account-center-mark">
-                  <ProviderLogo provider={row.provider} kind={credential?.kind ?? "api_key"} />
+                  <Icon name="clock" />
                 </span>
-                <div className="account-center-id" id={identityId}>
-                  <strong>{row.name}</strong>
-                  <span>{details}</span>
-                  <span>{[kind, defaultText].filter(Boolean).join(" · ")}</span>
+                <div className="account-center-id" id={nameId}>
+                  <strong>{name}</strong>
+                  <span>{executor}</span>
                 </div>
                 <div className="account-center-balance">
-                  <strong id={balanceId} aria-hidden={summary.remaining !== null}>
-                    {summary.text}
-                  </strong>
-                  {summary.remaining !== null && (
-                    <div className="account-center-meter">
-                      <meter
-                        className="sr-only"
-                        aria-labelledby={identityId}
-                        min={0}
-                        max={100}
-                        value={summary.remaining}
-                        aria-valuetext={summary.text}
-                      />
-                      <span style={{ width: `${summary.remaining}%` }} />
-                    </div>
-                  )}
-                  <span>
-                    {[
-                      !connected && !summary.expired ? t("usage.quotasStatusStale") : null,
-                      summary.expired && observed
-                        ? t("goal.updatedAt", { time: new Date(observed).toLocaleString(locale) })
-                        : null,
-                      issue(),
-                      summary.reset && t("accountChoice.reset", { time: summary.reset }),
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </span>
+                  <strong aria-hidden={remaining !== null}>{balance}</strong>
+                  {remaining !== null && <AccountMeter id={nameId} remaining={remaining} text={balance} />}
                 </div>
-                <div className="account-center-actions">
-                  {repair ? null : !row.gateway && executor?.readiness.status === "not-installed" ? (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      aria-describedby={identityId}
-                      onClick={() => api.openSettings("agents")}
-                    >
-                      {t("agents.store.installSectionTitle")}
-                    </button>
-                  ) : recheck ? (
-                    <>
-                      <button
-                        type="button"
-                        className="btn sm"
-                        aria-describedby={`${identityId} ${balanceId}`}
-                        aria-busy={checking}
-                        onClick={() => (probe ? props.onProbe(probe) : props.onRefresh())}
-                        disabled={!connected || loading || Boolean(props.probingProfileId)}
-                      >
-                        {t(checking ? "common.loading" : "accountChoice.refresh")}
-                      </button>
-                      {!exhausted && chat}
-                    </>
-                  ) : (profile || native) && (incorrect || !account) ? (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      aria-describedby={identityId}
-                      onClick={() => props.onLogin(row)}
-                      disabled={!available}
-                    >
-                      {t("accounts.relogin")}
-                    </button>
-                  ) : credential?.verifyStatus === "invalid" ? (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      aria-describedby={identityId}
-                      disabled={!canAuth}
-                      onClick={() => props.onEdit(row)}
-                    >
-                      {t("accounts.vaultEdit")}
-                    </button>
-                  ) : chat ? (
-                    chat
-                  ) : native && executor?.auth?.canSwitchAccount && !native.isActive ? (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={!enabled || Boolean(busy)}
-                      aria-describedby={identityId}
-                      onClick={async () => {
-                        setBusy(row.key);
-                        try {
-                          const executorId = unscopeIdentifier(executor.id);
-                          if (await switchSharedLogin(api, hostKey, executor, executorId, native, props.workspaceId))
-                            props.onRefresh();
-                        } finally {
-                          setBusy(null);
-                        }
-                      }}
-                    >
-                      {t("accountChoice.shared")}
-                    </button>
-                  ) : executor?.manifest?.supportsIsolatedProfiles && native ? (
-                    <button
-                      className="btn sm"
-                      type="button"
-                      disabled={!available}
-                      aria-describedby={identityId}
-                      onClick={() => props.onAddProfile(unscopeIdentifier(executor.id))}
-                    >
-                      {t("accounts.profileAddAnother")}
-                    </button>
-                  ) : null}
-                </div>
+                <span className="account-center-actions set-sub">{t("usage.quotasStatusStale")}</span>
               </div>
-              {repair && (
-                <GatewayRepair
-                  local={props.local}
-                  quota={quota}
-                  context={`${identityId} ${balanceId}`}
-                  onRecheck={props.canRefresh && connected ? props.onRefresh : undefined}
-                  refreshing={loading}
-                />
-              )}
-              {executor && !executor.accountRoutingVersion && <p className="set-sub">{t("accountChoice.upgrade")}</p>}
-              <Disclosure
-                summary={
-                  <>
-                    {t("accountChoice.details")}
-                    <span className="sr-only"> · {row.name}</span>
-                  </>
-                }
-                className="account-center-detail"
-              >
-                <div className="account-center-info">
-                  <span>
-                    {[
-                      executor?.name,
-                      account?.email ?? quota?.email,
-                      account?.organizationId,
-                      !summary.expired && observed
-                        ? t("goal.updatedAt", { time: new Date(observed).toLocaleString(locale) })
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </span>
-                  {limits?.windows.map((window) => {
-                    const passed = window.resetsAt != null && window.resetsAt <= now;
-                    const used = t("accountChoice.used", { value: quotaPercent(window.usedPercent, locale) });
-                    const windowSummary = [
-                      quotaWindowLabel(t, window.label),
-                      !window.textOnly && !passed && !(limits === quota && quota?.stale)
-                        ? remainingQuota(t, locale, 100 - window.usedPercent)
-                        : null,
-                      window.textOnly ? window.displayValue : used,
-                      window.resetsAt == null
-                        ? null
-                        : passed
-                          ? t("usage.quotasResetPassed")
-                          : t("accountChoice.reset", { time: new Date(window.resetsAt).toLocaleString(locale) }),
-                    ];
-                    return <span key={window.id}>{windowSummary.filter(Boolean).join(" · ")}</span>;
-                  })}
-                  {credential && (
-                    <span>
-                      {executors
-                        .filter((item) =>
-                          isExecutorCompatibleWithProvider(
-                            unscopeIdentifier(item.id),
-                            credential.provider,
-                            credential.kind,
-                          ),
-                        )
-                        .map((item) => item.name)
-                        .join(" · ")}
-                    </span>
-                  )}
-                  {bindings
-                    .filter(
-                      (item) =>
-                        isTarget(row, item.target) &&
-                        (row.credential || item.executor === unscopeIdentifier(executor?.id ?? "")),
-                    )
-                    .map((item) => (
-                      <span key={item.id}>{[item.executor, scopeName(item.scope)].join(" · ")}</span>
-                    ))}
-                  <div className="account-center-tools">
-                    {canAuth && (native || profile) && (
-                      <button
-                        className="btn sm"
-                        type="button"
-                        aria-describedby={identityId}
-                        disabled={!available}
-                        onClick={() => props.onLogin(row)}
-                      >
-                        {t("accounts.relogin")}
-                      </button>
-                    )}
-                    {credential && credential.verifyStatus !== "invalid" && canAuth && (
-                      <button
-                        className="btn sm"
-                        type="button"
-                        aria-describedby={identityId}
-                        onClick={() => props.onEdit(row)}
-                      >
-                        {t("accounts.vaultEdit")}
-                      </button>
-                    )}
-                    {(credential || profile) && targetClient.bindings && (
-                      <button
-                        className="btn sm"
-                        type="button"
-                        aria-haspopup="menu"
-                        aria-describedby={identityId}
-                        disabled={!enabled}
-                        onClick={(event) => {
-                          const anchor = event.currentTarget;
-                          chooseExecutor(anchor, row, (chosen) => openDefault(anchor, row, chosen));
-                        }}
-                      >
-                        {t("accountChoice.manage")}
-                      </button>
-                    )}
-                    {executor && targetClient.pools && (profile || credential) && (
-                      <button
-                        className="btn sm"
-                        type="button"
-                        disabled={!enabled}
-                        aria-describedby={identityId}
-                        onClick={(event) => {
-                          const anchor = event.currentTarget;
-                          chooseExecutor(anchor, row, (chosen) => openBackup(anchor, chosen, row));
-                        }}
-                      >
-                        {t("accountChoice.backup")}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </Disclosure>
+              <div className="account-center-info account-center-detail">
+                <span>{t("goal.updatedAt", { time: new Date(observedAt).toLocaleString(locale) })}</span>
+              </div>
             </article>
           );
         })}
+        {!visible.length &&
+          !matchingTools.size &&
+          !lastSeen?.length &&
+          (filtered || !connected || loading || quotas === null) && (
+            <div className="account-center-empty" role="status">
+              {quotas === null && !rows.length && connected
+                ? t("accounts.readDenied")
+                : rows.length || saved
+                  ? t("accountChoice.empty")
+                  : !connected
+                    ? t("accountChoice.noOfflineReadings")
+                    : loading
+                      ? t("common.loading")
+                      : t("accountChoice.none")}
+              {Boolean(rows.length || saved) && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    setQuery("");
+                    setFilter("all");
+                    setService("");
+                    search.current?.focus();
+                  }}
+                >
+                  {t("common.clear")}
+                </button>
+              )}
+            </div>
+          )}
+        {!saved && props.children(sections)}
       </div>
     </section>
   );

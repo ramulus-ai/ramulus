@@ -106,6 +106,14 @@ A profile or account change invalidates previous references. Use `agent queue li
 
 Use `executors bindings resolve --workspace <workspaceId> --executor codex` to see the effective binding and the next inherited source. For a conversation use `agent identity`. `executors bindings set --input <file>`, `executors bindings remove <id>`, `executors pools update <id> --input <file>` and `executors pools remove <id>` accept `--dry-run`. Review affected workspaces, conversations, leases and fallback bindings. Replace `--dry-run` with `--if-version <version>` on the same request. A new review is required after a conflict. Legacy direct commands remain available.
 
+To remove a pool with `policy`, run `executors pools remove <id> --dry-run`, then replace `--dry-run` with `--if-version <version>`. Direct removal returns `409 pool_changed`. For `executors pools create --input <file>`, adding `--command-id account-c-<uuid>` requires `accountLifecycle.poolCreateReceipt` on the selected executor. Creation without an explicit ID remains compatible with older Hosts.
+
+A concurrent edit can return a `command_conflict` with a field comparison. A value may have changed even when the setting remains enabled. Check the current binding, run a new `--dry-run` without the old version or command ID, then confirm only the intended change. If the outcome is unknown, recover the original receipt before starting another edit.
+
+For these four reviewed writes, you can supply `--command-id account-c-<uuid>` or `--command-id c-<uuid>` together with `--if-version`. Keep the same ID, input and version when recovering an uncertain result. The CLI returns the command ID and checks the original receipt if the response is lost. An older Host that cannot provide a protocol 1 preview must be upgraded before review.
+
+For a direct `bindings set` that would replace an existing value, pass the original `updatedAt` from `executors bindings` as `expectedRevision` in the input. Use explicit `null` to create a binding in an empty scope, including after a removal. Without a revision, the Host permits first creation and edits that preserve all saved values. A conflict requires a fresh read and review.
+
 For a native browser or device login, `executors login-start <executor> --method <methodId> [--profile <id>] --json` returns a tracking ID. Use `executors login <executor> --resume <sessionId>` in a private terminal to continue the same interaction. Keep URLs and codes private. Use `login-status` or `login-cancel` with that ID for a redacted state. If the first response is lost, use `executors login-status --executor <id> [--profile <id>]` to recover the pending session ID without starting a new login. A null result only means no pending session was found. Recheck the account after a Host restart.
 
 ### Review native Library writes
@@ -140,7 +148,7 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 - Apply a tool selection with `--if-revision <revision>` in place of `--dry-run`. The local policy and cached inventory are separate. An unknown inventory stays unknown until an explicit `library mcp check <entryId>`. For either `library mcp` or `library connector` use `login-status <entryId> --flow-id <id>` or `cancel <entryId> --flow-id <id>`. Keep the authorization URL in the operator's session and sign in again if the server changes.
 - `agent identity` reports the configured source, inheritance and current lease without acquiring a lease. Preview inheritance with `agent configure <agentId> --account-input default --dry-run`. Check the lease after switching. An exhausted pool requires recovery or another authorized selection.
 - `agent config --explain` distinguishes the saved `stored.effort` from the effort observed for the indicated turn. If `observedTurn.model.effort` is null, check the native runtime before claiming that the turn used the saved value.
-- For `executors switch-account` and `executors logout`, inspect `readback` in the binary's JSON. `observed` confirms the requested state. A mismatch exits with code 1. For `unknown` or an absent field on older Hosts, check the native client before retrying. Refresh the executor probe after an external account change. A pinned account must match the active identity.
+- For `executors switch-account` and `executors logout`, [review the login location](#switch-or-sign-out-of-a-native-account) before writing. A pinned account must match the active identity.
 - Import preview parses the file without creating sessions. For a backup, provide the passphrase on stdin to verify the archive and inspect the affected data. Without the passphrase only the file size and mode are available. Replace `--dry-run` with `--if-version <version>` and supply the same archive, mode and passphrase to restore. Verify the resulting data before repeating an interrupted restore.
 
 ## Continue a session
@@ -222,6 +230,8 @@ On the owning Host, an operator or writable Companion Main turn can run `avatar 
 
 ## Connect to another Host
 
+Upgrade the CLI and target Host together for `ramulus cloud hosts`, `ramulus cloud mesh` and `ramulus cloud logout`. These commands read the binding revision before acting. If the Host lacks a revision or the binding changed, upgrade as needed and review `ramulus cloud status` before running the command again. `ramulus cloud logout --keep-remote` preserves the remote session. After interrupted peer pairing, inspect `ramulus cloud mesh --sync --json` results. A pending operation checks its original grant on the next explicit sync. A confirmed unissued operation ends without a second request. Preserve the Host's connection records through rollback.
+
 `ramulus host capacity` shows the active count and any queued work. `ramulus host recommend` reports estimated scheduling headroom. The Host uses these estimates to rank candidates and can dispatch more tasks even when headroom reaches zero. Scripts can read the numeric fields with `--json`.
 
 For a paired Host, pass an absolute path in the target system’s format. For example, `ramulus workspace locate 'D:\Work Trees\demo' --host studio` sends the Windows path unchanged from a macOS or Linux CLI. This also works for UNC shares. Relative paths still resolve from the local CLI working directory.
@@ -264,20 +274,71 @@ Replace `display:2` with the selected ID and stop with the start result's `data.
 
 ## Manage Agent software, accounts and Host Vault
 
-Agent software and account/vault commands work on `--host local` (via the loopback `Ramulus-Host` operator token) and on paired remote Hosts whose device grant includes `manage_software` or `manage_auth`.
+Use `--host local` with the loopback `Ramulus-Host` operator token for account, vault and Agent software management. On a paired remote Host, these management operations require the `admin` device capability. Listing installed Agent software also accepts `read`. The Host maps legacy `manage_auth` and `manage_software` entries to `admin` when loading old grants.
 
 - `pnpm ramulus agents` / `pnpm ramulus agents refresh [executor]`: list or re-probe executors and their native provenance/auth status. A targeted refresh uses the SDK timeout and reports a failed native probe as a command failure.
 - `pnpm ramulus agents software`: inspect installation provenance, installed vs latest version, and active software phase.
 - `pnpm ramulus agents check [executor]` checks official releases for one executor or all executors in batch. A single check waits up to one minute for the same operation to finish. Inspect `phase`, `latestVersion` and `checkedAt` before updating. A completed check can still have no result or retain a previous version during an outage.
 - `pnpm ramulus agents install <executor> [version]` / `update [executor] [version]` / `rollback <executor> [version]` / `uninstall <executor>` / `cancel <executor>`: run native-global-first or managed software lifecycle actions.
-- `pnpm ramulus agents accounts [executor] [--json]` / `login <executor> [--method <id>] [--profile <id>] [--secret-stdin]` / `logout <executor> [provider]` / `profiles [executor]`: inspect accounts & rate limits, start unified login flows, sign out, or list isolated profiles.
+- `pnpm ramulus agents accounts [executor] [--json]`, `login <executor> [--method <id>] [--profile <id>] [--secret-stdin]` and `profiles [executor]` inspect accounts and quotas, start a login and list isolated profiles.
 - `pnpm ramulus agents custom-list [--json]` / `custom-add <id> --command <cmd> [--name <name>] [--args ...] [--env K=V] [--icon <slug>] [--isolate-home]` / `custom-test <command> [--args ...]` / `custom-remove <id>`: register, live-test (`initialize` handshake), list, or remove Custom ACP executors on the selected Host.
 - `pnpm ramulus agents registry [query] [--refresh] [--json]` / `registry-install <registryId> [--channel binary|npx|uvx] [--id <customId>] [--overwrite]`: browse the official ACP Registry catalog and install verified binary, `npx`, or `uvx` ACP Agents in one command.
-- `pnpm ramulus vault status|list|add --label <name> --provider <provider> --secret-stdin|verify <id>|remove <id> [--force]`: inspect SecretVault protection level and local discovered AI services, add secrets safely via stdin, verify stored credentials live, or remove credentials (with 409 reference protection unless `--force`; plaintext secrets are never printed).
+- `pnpm ramulus vault status`, `list`, `add --label <name> --provider <provider> --secret-stdin` and `verify <id>` show Vault health and credential summaries, add a secret via stdin and check a credential online.
 
 With `--json`, vault and executor software commands return structured results. Pass credentials through `--secret-stdin`. Use `executors refresh <executor>` for a single probe and `executors update <executor> --when-idle` to queue one update. Failed runtime installation, MCP pre-installation, ACP handshake and profile import preview return a nonzero exit status.
 
 Use `pnpm ramulus agents login <executor> --method magpie_gateway` with `kilo`, `factory-droid` or `minimax-code`. The default is `http://127.0.0.1:3425/v1` on the selected Host. Override it with `--base-url` for another loopback listener. With this method, `--secret-stdin` supplies a gateway key for Kilo or the Factory account key for Droid. Droid and MiniMax require a keyless local gateway. Run `pnpm ramulus agents refresh <executor>` to reload the catalog. A saved gateway can still require `droid` sign-in. Use `pnpm ramulus agents logout <executor> magpie` to disconnect the default gateway and retain both the native login and the Vault entry.
+
+### Switch or sign out of a native account
+
+Run `ramulus executors accounts <executor> --json` and `ramulus executors profiles list <executor> --json` on the intended Host. Check the active account, provider, organization and workspace. A shared login change also affects external CLI sessions. Without `--profile` the command follows the executor default, including an isolated profile. An ambiguous or unconfirmed identity blocks the change. Update a Host that lacks `accountLifecycle.targetedLogin` before attempting a login, switch, logout or overwrite.
+
+```sh
+ramulus executors switch-account <executor> <accountId> --provider <provider> --profile <profileId> --json
+ramulus executors logout <executor> --provider <provider> --account-id <accountId> --profile <profileId> --json
+```
+
+Earlier CLI versions can still list accounts. If the Host returns `409 account_changed` because the command lacks the reviewed login or destination scope, upgrade the CLI, list accounts again and confirm the intended destination. Refreshing the Host alone cannot recover an earlier selection.
+
+Use `--organization <id>` and `--workspace-account <id>` to specify the target further. For a non-default profile, supply the switch target's provider and any organization and workspace IDs. Logout selects the active connection by default. To remove another OpenCode connection, supply both its provider and account ID. `executors logout <executor> magpie` disconnects the selected Host's default gateway only. Check `localOnly: true` in the response.
+
+The binary reports success only for `ok: true` with `readback: "observed"` in the intended scope. For `mismatch` (exit 1), compare `actual` when available. For `unknown` (exit 6), follow `nextAction` before attempting another change. If a command ID is returned, run `ramulus receipt get <commandId> --json`. An accepted receipt can still report an unconfirmed result. Recheck the same location with `executors profiles probe <profileId>` or `executors refresh <executor>`, then review the accounts again.
+
+`switch-account` and `logout` require `accountLifecycle.loginReceipt` whether the CLI generates the ID or you supply `--command-id account-c-<uuid>`. A lookup by ID alone is for inspection. If the response is lost, keep `loginReference` and follow `nextAction` without resubmitting. Run `ramulus receipt get <commandId> --login-reference <loginReference> --host <host> --json` with the original authorization. HTTP 401/403 can follow a write. Only a matching receipt confirming refusal before the write establishes `login_not_applied`.
+
+### Create an Agent with history
+
+Use `agent create --executor <id> --workspace <workspace> --carried-context-from <agentId> [--preset compact|standard|full] <prompt>`. This can start the Agent immediately if the Host needs no confirmation. Each attempt checks `accountLifecycle.carriedCreate` on that Host’s selected executor. If it is missing or false, the CLI stops before submitting (exit 5, `unsupported`). Check the executor and upgrade the target Host. Ordinary creation needs no extra lookup.
+
+1. If the Host returns `handoff_confirmation_required`, take the review ID from `error.commandId` in `--json` output. As the original operator on the same Host, inspect `ramulus receipt get <review-id> --json`. Keep the same `--host` selection throughout.
+2. Check the prompt, source, history cutoff (`receipt.result.through`), destination (`targetKind` and `targetReference`) and `billing`. A native destination may have an empty reference. Stop if you cannot identify the account or the Host returns `handoff_blocked`.
+3. Only after approval, repeat the exact creation request within five minutes. Set `--carried-context-review <review-id>` and replace any original `--command-id` with `--command-id <confirmCommandId>` from `receipt.result`. The CLI reads back the creation receipt before submitting. Only an operator can confirm. An `agent send` review and its `--account-review` flag apply only to that message.
+
+Changes to the prompt, history, preset or destination require fresh review. On exit 6, look up the original command ID for the interrupted step, including the confirmation ID if that step was interrupted. Never issue a new create to check the outcome.
+
+### Confirm a pending conversation handoff
+
+If a manual `agent send` returns `handoff_confirmation_required`, inspect `ramulus receipt get <review-id> --json` on the same Host as the same operator. Verify the destination with `agent identity`, the history cutoff, whether history is skipped, and the message itself. After approval, repeat the exact message and mode with `--account-review <review-id> --command-id <confirmCommandId>` within five minutes. A change to the draft, history or account requires another review. For an unknown outcome, look up the confirmation command ID. Never send a new message to check an earlier outcome.
+
+### Review a profile import
+
+Supply one private JSON request on stdin. Use `kind: "discovered"` with a `candidateId` from `executors profile-discover`, or `kind: "payload"` with `executor` and `rawPayload`. Keep secret material out of command arguments. Omit `targetProfileId` for a separate import. To overwrite a managed profile, set its exact `targetProfileId` **before preview**.
+
+1. Run `ramulus executors profile-import --input - --dry-run --json`. Check `data.matchedProfileId`, warnings and the counts of bindings, pools and conversations in `data.overwriteReview`.
+2. After review, supply the same input to `ramulus executors profile-import --input - --if-version <version> --json` using `data.overwriteReview.version`. The JSON field `overwriteVersion` also accepts this value. An older credential additionally requires `forceOverwrite: true`. Preview again after a conflict. Omit the version and force option for a new profile.
+3. If `data.profile.loginUnconfirmed` is true, run `executors profiles probe <profileId>` before using it. When `importRecovery.canRollback` is true, pass `{"rollbackImport":"<importRecovery.id>"}` to `executors profile-update <profileId> --input -` to undo that pending overwrite.
+
+Use `ramulus executors references <id> --kind profile --json` to check profile use. `retained` includes unresolved attempts and resumable native sessions. `blocked` can remain true when a dependency is outside your view. On an older Host, `complete: false` means the visible hints alone cannot establish that removal is safe.
+
+A running or unresolved attempt and a resumable native session can still hold the old profile after you change the default. Resolve those references and preview again. `forceOverwrite` only permits an older credential.
+
+The built-in Antigravity adapter cannot identify an isolated Google account. The Host returns `profile_identity_unsupported` before creating or overwriting a profile. Use the shared native login, or undo a pending overwrite with the original import ID.
+
+### Recover the Vault or remove a credential
+
+Use `ramulus vault status --json` to check `data.state`. For `recovery` or `fault`, preserve the files and run `ramulus vault recheck --json` to recheck access and pending changes. Only when `canRestore` is true, review the matching encrypted backup and run `ramulus vault restore --json` to restore it. Check for `ready` or `empty` before writing again.
+
+Use `ramulus vault remove <id>` for an unused credential. If it is referenced, inspect `usedBy` and `referenceVersion` for that credential in `ramulus vault list --json`. To remove it and release the reviewed bindings, run `ramulus vault remove <id> --force --review-version <referenceVersion>`. Protected dependencies still block removal. After a conflict, list and review the references again.
 
 ## WYSIWYG Native Library management
 

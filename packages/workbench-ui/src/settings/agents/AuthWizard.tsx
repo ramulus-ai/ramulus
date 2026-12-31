@@ -36,6 +36,8 @@ import {
   WizardToggleRow,
 } from "../../ui/Wizard.tsx";
 import { ImportCredentialWizardBody, isImportSupportedExecutor } from "../accounts/ProfileImportWizards.tsx";
+import { completedProfileTarget, type reviewSignIn } from "../accounts/sign-in.ts";
+import { useExistingCredentialBinding } from "../accounts/use-existing-credential-binding.ts";
 import { StepUpInlinePanel } from "../host/StepUpInlinePanel.tsx";
 import { AuthDeviceCode } from "./AuthDeviceCode.tsx";
 import { AuthCallbackRelay, AuthPtyView } from "./AuthPtyView.tsx";
@@ -56,11 +58,13 @@ export interface OpenAuthWizardOptions {
   profileId?: string | null;
   profileName?: string | undefined;
   profileMode?: "managed" | "external" | undefined;
+  /** Show the reviewed scope before starting even a single method. */
+  settingsLogin?: ReturnType<typeof reviewSignIn>;
   remoteHost?: boolean;
   onSuccess?: () => void;
   onSuccessClose?: () => void;
   donePrimaryLabel?: string;
-  onDonePrimary?: () => void;
+  onDonePrimary?: (session: AuthSessionView) => void;
 }
 
 function methodIcon({ channel, id }: AuthMethodDescriptor): IconName {
@@ -316,6 +320,7 @@ export function openAuthWizard(api: ShellApi, options: OpenAuthWizardOptions): v
         profileId={options.profileId ?? null}
         profileName={options.profileName}
         profileMode={options.profileMode}
+        settingsLogin={options.settingsLogin}
         remoteHost={effectiveRemote}
         onSuccess={() => {
           succeeded = true;
@@ -553,6 +558,7 @@ function AuthWizardBody({
   profileId,
   profileName,
   profileMode,
+  settingsLogin,
   remoteHost,
   onSuccess,
   donePrimaryLabel,
@@ -569,10 +575,11 @@ function AuthWizardBody({
   profileId: string | null;
   profileName?: string | undefined;
   profileMode?: "managed" | "external" | undefined;
+  settingsLogin?: OpenAuthWizardOptions["settingsLogin"];
   remoteHost: boolean;
   onSuccess?: (() => void) | undefined;
   donePrimaryLabel?: string | undefined;
-  onDonePrimary?: (() => void) | undefined;
+  onDonePrimary?: OpenAuthWizardOptions["onDonePrimary"];
   onActiveChange: (active: boolean) => void;
   close: () => void;
 }) {
@@ -660,10 +667,22 @@ function AuthWizardBody({
       (!profileId || (profileMode ?? profile?.mode) === "managed"),
   );
   const skipChoice =
+    !settingsLogin &&
     !profileId &&
     singleMethod &&
     ((!supportsImport && selectedMethod?.channel === "api_key") || !selectedMethod?.fields.length);
   const profileLabel = profileName ?? profile?.name ?? profileId;
+  const signInNote = profileId
+    ? profile?.lastAccountSummary
+      ? t("accounts.profileAction.replaceProfile")
+      : rawExecutorId === "agy"
+        ? t("accounts.profileGoogle")
+        : null
+    : settingsLogin
+      ? settingsLogin.replacesCredential
+        ? t("accounts.profileAction.boundLogin")
+        : t("accounts.profileAction.sharedLogin")
+      : null;
   const [step, setStep] = useState<0 | 1 | 2>(() => (skipChoice ? 1 : 0));
   const [importMode, setImportMode] = useState(false);
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(() => initFieldValues(methods[0]));
@@ -719,6 +738,9 @@ function AuthWizardBody({
   const sessionRef = useRef<AuthSessionView | null>(null);
   sessionRef.current = session;
   const succeededNotified = useRef(false);
+  // Retrying a failed attempt can legitimately advance the profile revision.
+  // Accept only the Host's own write for this wizard, never a later store value.
+  const expectedLogin = useRef(settingsLogin?.expectedLogin);
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
   const onSuccessRef = useRef(onSuccess);
@@ -729,6 +751,14 @@ function AuthWizardBody({
 
   const handleSessionUpdate = useCallback(
     (next: AuthSessionView) => {
+      if (
+        expectedLogin.current &&
+        next.loginUpdate &&
+        next.executor === rawExecutorId &&
+        (next.profileId ?? null) === (profileId ?? null)
+      ) {
+        expectedLogin.current = next.loginUpdate;
+      }
       setSession(next);
       setInterruptedSession(null);
       if (next.state === "succeeded") {
@@ -754,7 +784,7 @@ function AuthWizardBody({
         } else setError(next.error);
       }
     },
-    [t],
+    [profileId, rawExecutorId, t],
   );
 
   const sessionId = session?.id ?? null;
@@ -833,6 +863,7 @@ function AuthWizardBody({
         const created = await authClient.start({
           executor: rawExecutorId,
           methodId: targetMethod.id,
+          ...(expectedLogin.current && { expectedLogin: expectedLogin.current }),
           profileId,
           provider: inputs.provider ?? targetMethod.provider ?? null,
           inputs,
@@ -858,7 +889,12 @@ function AuthWizardBody({
             setStepUpGateTriggered(true);
           }
         }
-        if (mountedRef.current) setError(formatUserError(err, t));
+        if (mountedRef.current)
+          setError(
+            err instanceof HostRequestError && err.code === "account_changed"
+              ? t("accounts.profileAction.changed")
+              : formatUserError(err, t),
+          );
       } finally {
         startingRef.current = false;
         if (mountedRef.current) setBusy(false);
@@ -980,84 +1016,18 @@ function AuthWizardBody({
     );
   }, [compatibleVaultCreds, localServices, offersMagpie, selectedMethod?.id, rawExecutorId]);
 
-  const bindExistingCredential = useCallback(
-    async (cred: HostCredential) => {
-      if (startingRef.current || !client.bindings) return;
-      startingRef.current = true;
-      setBusy(true);
-      setError(null);
-      try {
-        let verifiedModels: number | null = null;
-        if (selectedMethod?.id === "magpie_gateway" && client.vault?.verify) {
-          const verified = await client.vault.verify(cred.id);
-          if (!verified.ok || !verified.models.length) {
-            if (mountedRef.current) setError(t("auth.magpieUnavailable"));
-            return;
-          }
-          verifiedModels = verified.models.length;
-          if (!mountedRef.current) return;
-        }
-        await client.bindings.upsert({
-          executor: rawExecutorId,
-          expectedRevision:
-            hostState?.executorBindings?.find(
-              (item) => item.executor === rawExecutorId && item.scope.kind === "executor_default",
-            )?.updatedAt ?? null,
-          scope: { kind: "executor_default" },
-          target: { kind: "host_credential", credentialId: cred.id },
-        });
-        if (!mountedRef.current) return;
-        api.overlays.toast(t("auth.gatewayQuickBound", { label: cred.label }), { kind: "ok" });
-        const now = Date.now();
-        handleSessionUpdate({
-          id: `bind-${cred.id}`,
-          executor: rawExecutorId,
-          profileId: null,
-          methodId: selectedMethod?.id ?? "api_key",
-          channel: "api_key",
-          state: "succeeded",
-          browserUrl: null,
-          deviceCode: null,
-          detectedAssist: null,
-          account: {
-            id: cred.id,
-            provider: cred.provider,
-            source: "host_vault",
-            authKind: cred.kind === "custom_gateway" ? "custom_gateway" : "api_key",
-            status: "active",
-            email: null,
-            displayName: cred.label,
-            orgOrWorkspace: null,
-            plan: null,
-            endpoint: cred.baseUrl,
-            expiresAt: null,
-            rateLimits: null,
-            isActive: true,
-          },
-          modelCount: verifiedModels,
-          warning: null,
-          error: null,
-          createdAt: now,
-          updatedAt: now,
-        });
-      } catch (err) {
-        if (mountedRef.current) setError(formatUserError(err, t));
-      } finally {
-        startingRef.current = false;
-        if (mountedRef.current) setBusy(false);
-      }
-    },
-    [
-      api.overlays,
-      client.bindings,
-      client.vault,
-      handleSessionUpdate,
-      hostState?.executorBindings,
-      rawExecutorId,
-      selectedMethod?.id,
-      t,
-    ],
-  );
+  const quick = useExistingCredentialBinding({
+    api,
+    client,
+    hostState,
+    executor: rawExecutorId,
+    methodId: selectedMethod?.id ?? "api_key",
+    startingRef,
+    mountedRef,
+    setBusy,
+    setError,
+    handleSessionUpdate,
+  });
 
   const prefillLocalService = useCallback(
     (svc: DiscoveredLocalService) => {
@@ -1097,6 +1067,7 @@ function AuthWizardBody({
       const created = await authClient.start({
         executor: rawExecutorId,
         methodId: selectedMethod?.id ?? "api_key",
+        ...(expectedLogin.current && { expectedLogin: expectedLogin.current }),
         profileId,
         provider: resolvedProvider,
         inputs,
@@ -1116,6 +1087,11 @@ function AuthWizardBody({
         if (api.platform.kind === "web") setStepUpGateTriggered(true);
       }
       if (mountedRef.current) {
+        if (err instanceof HostRequestError && err.code === "account_changed") {
+          setAllowSaveUnverified(false);
+          setError(t("accounts.profileAction.changed"));
+          return;
+        }
         const badGateway =
           selectedMethod?.id === "magpie_gateway" &&
           err instanceof HostRequestError &&
@@ -1169,16 +1145,26 @@ function AuthWizardBody({
       if (!mountedRef.current) return;
       if (
         result.state === "authenticated" &&
-        result.account?.status !== "expired" &&
-        result.account?.status !== "invalid"
+        result.account?.stableIdentity &&
+        result.account.status !== "expired" &&
+        result.account.status !== "invalid"
       ) {
-        handleSessionUpdate({
+        // A probe can detect a new account while the profile still awaits confirmation.
+        const profiles = await client.profiles.list(rawExecutorId);
+        if (!mountedRef.current) return;
+        const current = profiles.find((item) => item.id === profileId);
+        const checked = {
           ...session,
-          state: "succeeded",
+          state: "succeeded" as const,
           account: result.account,
           requiresLogin: false,
           error: null,
-        });
+        };
+        if (!completedProfileTarget(checked, current)) {
+          setError(t("accounts.profileUnconfirmed"));
+          return;
+        }
+        handleSessionUpdate(checked);
       } else {
         setError(t(result.state === "unauthenticated" ? "accounts.profileMissing" : "accounts.profileUnconfirmed"));
       }
@@ -1283,9 +1269,7 @@ function AuthWizardBody({
               </span>
               <WizardHead title={t("auth.chooseMethod")} />
             </div>
-            {profileId && rawExecutorId === "agy" ? (
-              <p className="auth-profile-help">{t("accounts.profileGoogle")}</p>
-            ) : null}
+            {signInNote && <p className="auth-profile-help">{signInNote}</p>}
             {methods.length ? (
               <WizardOptionGroup label={t("auth.chooseMethod")}>{primaryMethods.map(methodCard)}</WizardOptionGroup>
             ) : (
@@ -1370,8 +1354,8 @@ function AuthWizardBody({
                           type="button"
                           className="auth-gw-chip is-vault"
                           title={host ? `${cred.label} · ${host}` : cred.label}
-                          disabled={busy || !client.bindings}
-                          onClick={() => void bindExistingCredential(cred)}
+                          disabled={busy || !quick.supported || Boolean(quick.pending)}
+                          onClick={() => void quick.bindExistingCredential(cred)}
                         >
                           <span className="auth-gw-chip-main">
                             <b>{cred.label}</b>
@@ -1402,6 +1386,16 @@ function AuthWizardBody({
                     })}
                   </div>
                 </div>
+              ) : null}
+              {!profileId && compatibleVaultCreds.length > 0 && !quick.supported ? (
+                <div className="set-note" role="status">
+                  {t("accountChoice.upgrade")}
+                </div>
+              ) : null}
+              {quick.pending ? (
+                <button type="button" className="btn sm" disabled={busy} onClick={() => void quick.checkReceipt()}>
+                  {t("accountAction.checkReceipt")}
+                </button>
               ) : null}
               {error ? (
                 <div className="notice err" role="alert" ref={gatewayErrorRef}>
@@ -1459,7 +1453,7 @@ function AuthWizardBody({
                   <button
                     type="button"
                     className="btn sm"
-                    disabled={busy || !apiKeyCanSubmit}
+                    disabled={busy || Boolean(quick.pending) || !apiKeyCanSubmit}
                     onClick={() => void submitApiKey(false)}
                   >
                     {t("auth.saveAnyway")}
@@ -1479,7 +1473,7 @@ function AuthWizardBody({
                 }
                 primaryBusy={showBusy}
                 backDisabled={busy}
-                primaryDisabled={busy || !apiKeyCanSubmit}
+                primaryDisabled={busy || Boolean(quick.pending) || !apiKeyCanSubmit}
                 onPrimary={() => void submitApiKey(!showVaultSaveToggle || saveToVault)}
               />
             </>
@@ -1780,7 +1774,7 @@ function AuthWizardBody({
                 return;
               }
               close();
-              onDonePrimary?.();
+              if (session) onDonePrimary?.(session);
             }}
           />
         </>

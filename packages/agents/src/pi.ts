@@ -1049,8 +1049,7 @@ class PiSession implements AgentSession {
   #activeModel: JsonObject | null = null;
   #lastForkEntryId: string | null = null;
   #lastSeenForkTailId: string | null = null;
-  #turnOpeningEntryId: string | null = null;
-  #turnForkCaptured = false;
+  #turnForkSource: "stream" | "rpc" | null = null;
   #lastSessionName: string | null = null;
   #pendingSession: { id: string; file: string } | null = null;
   #lastInputTokens: number | null = null;
@@ -1508,8 +1507,7 @@ class PiSession implements AgentSession {
     this.#messages.clear();
     this.#tools.clear();
     this.#toolOutputPrev.clear();
-    this.#turnOpeningEntryId = null;
-    this.#turnForkCaptured = false;
+    this.#turnForkSource = null;
     this.#activeSubagents.clear();
     this.#subagentModels.clear();
     this.#nestedContainers.clear();
@@ -1641,7 +1639,7 @@ class PiSession implements AgentSession {
     try {
       const cmd = await this.#buildPromptCommand("steer", input);
       // Capture the turn-opening user entry before any mid-turn steer appends a newer user entry.
-      if (!this.#turnForkCaptured && !this.#turnOpeningEntryId) {
+      if (!this.#turnForkSource) {
         await this.#captureForkAnchor(this.#turn);
       }
       const message = str(cmd.message).trimStart();
@@ -2539,7 +2537,8 @@ class PiSession implements AgentSession {
           const entry = obj(frame.entry);
           const entryId = str(entry.id);
           if (entryId && entry.type === "message" && str(obj(entry.message).role) === "user") {
-            if (!this.#turnOpeningEntryId) this.#turnOpeningEntryId = entryId;
+            // Persist the opening entry before a disconnect can prevent agent_settled.
+            this.#publishForkAnchor(entryId, "stream");
             this.#lastSeenForkTailId = entryId;
           }
         }
@@ -2708,23 +2707,29 @@ class PiSession implements AgentSession {
     }
   }
 
+  #publishForkAnchor(entryId: string, source: "stream" | "rpc") {
+    if (this.#turnForkSource || !entryId || entryId === this.#lastForkEntryId) return;
+    this.#turnForkSource = source;
+    this.#lastForkEntryId = entryId;
+    this.#core.emit({ type: "turn.nativeAnchor", nativeEntryId: entryId });
+  }
+
   async #captureForkAnchor(turn: number): Promise<void> {
-    if (this.#proc.hasExited || this.#core.closing || turn !== this.#turn || !this.#core.turnActive) return;
-    if (this.#turnOpeningEntryId && !this.#turnForkCaptured) {
-      const entryId = this.#turnOpeningEntryId;
-      this.#turnForkCaptured = true;
-      if (entryId !== this.#lastForkEntryId) {
-        this.#lastForkEntryId = entryId;
-        this.#core.emit({ type: "turn.nativeAnchor", nativeEntryId: entryId });
-      }
+    // Streamed entries already advance the tail, including subsequent steers.
+    if (
+      this.#turnForkSource === "stream" ||
+      this.#proc.hasExited ||
+      this.#core.closing ||
+      turn !== this.#turn ||
+      !this.#core.turnActive
+    )
       return;
-    }
     try {
       const res = await this.#channel.command({ type: "get_fork_messages" }, 3_000);
       if (turn !== this.#turn || !this.#core.turnActive || this.#core.closing) return;
       const messages = arr(res.messages).map(obj);
       const latestEntryId = messages.length > 0 ? str(messages.at(-1)?.entryId) : "";
-      if (this.#turnForkCaptured) {
+      if (this.#turnForkSource) {
         // Turn-opening anchor was already emitted (e.g. before a mid-turn steer); advance the tail marker only.
         if (latestEntryId) this.#lastSeenForkTailId = latestEntryId;
         return;
@@ -2741,11 +2746,7 @@ class PiSession implements AgentSession {
         openingEntryId = latestEntryId;
       }
       if (latestEntryId) this.#lastSeenForkTailId = latestEntryId;
-      if (openingEntryId && openingEntryId !== this.#lastForkEntryId) {
-        this.#turnForkCaptured = true;
-        this.#lastForkEntryId = openingEntryId;
-        this.#core.emit({ type: "turn.nativeAnchor", nativeEntryId: openingEntryId });
-      }
+      this.#publishForkAnchor(openingEntryId, "rpc");
     } catch {
       // Non-fatal: failure or timeout querying fork messages must never fail turn completion.
     }

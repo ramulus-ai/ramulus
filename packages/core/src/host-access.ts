@@ -534,7 +534,27 @@ export const CachedHostTree = z.object({
 });
 export type CachedHostTree = z.infer<typeof CachedHostTree>;
 
+// Stored only alongside other device credentials, never in the tree cache.
+// Recovery checks the original device grant without repeating the Cloud claim.
+export const PendingCloudClaim = z.object({
+  operationId: Id,
+  // A missing phase is an older submission with unknown outcome.
+  phase: z.enum(["prepared", "submitted", "not_issued"]).optional(),
+  previousGrantId: Id.optional(),
+  hostId: Id,
+  dataEpoch: Id,
+  publicKey: Key,
+  accountId: z.string().min(1).max(128),
+  controlPlaneUrl: z.url(),
+  boundAt: z.number().int().nonnegative(),
+  name: z.string().min(1).max(80),
+  devicePublicKey: Key,
+  deviceToken: AccessSecret,
+});
+export type PendingCloudClaim = z.infer<typeof PendingCloudClaim>;
+
 export const HostBindingsDocument = z.object({
+  pendingCloudClaims: z.array(PendingCloudClaim).max(32).optional(),
   // Local device choice. Absent until a decision is saved. Never sent in a grant.
   aiSharing: z.boolean().optional(),
   hosts: z
@@ -572,6 +592,7 @@ export const HostConnections = z.object({
   hosts: z.array(z.object({ binding: RemoteHostBinding, enabled: z.boolean(), reviewId: Id.optional() })).max(32),
   reviews: z.array(ConnectionReview).max(32),
   pendingRotation: HostBindingsDocument.shape.pendingRotation,
+  pendingCloudClaims: HostBindingsDocument.shape.pendingCloudClaims,
 });
 export type HostConnections = z.infer<typeof HostConnections>;
 

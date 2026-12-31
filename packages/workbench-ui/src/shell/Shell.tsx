@@ -2,7 +2,7 @@
 // right sidebar, with the responsive seats of docs/en/architecture/clients.md.
 
 import { type CompanionPoseState, DEFAULT_COMPANION_APPEARANCE, ramulusSiteUrl } from "@ramulus/core";
-import { getLocaleMeta, LOCALE_META_LIST, loadCatalog } from "@ramulus/i18n/runtime";
+import { formatNumber, getLocaleMeta, LOCALE_META_LIST, loadCatalog } from "@ramulus/i18n/runtime";
 import {
   type CSSProperties,
   memo,
@@ -33,13 +33,15 @@ import {
 } from "../model/use-cloud-account.ts";
 import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
 import { openExternalUrl } from "../platform-io.ts";
+import { countExpiredLogins } from "../settings/accounts/account-quotas.ts";
+import { useAccountClock } from "../settings/accounts/use-account-clock.ts";
 import {
   GitHubMark,
   GoogleMark,
   openCloudSignInDialog,
   startCloudOAuthProvider,
 } from "../settings/host/cloud-signin-lazy.tsx";
-import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
+import { preloadSettingsPage, settingsHostKey } from "../settings/SettingsPages.tsx";
 import { type Group, activeKey as groupActiveKey, type LayoutNode, panes } from "../state/layout.ts";
 import {
   DEST_SHORTCUT_ID,
@@ -2165,7 +2167,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               }
             />
           )}
-          <SettingsOverlaySlot open={settingsOpen}>{settings}</SettingsOverlaySlot>
+          <SettingsOverlaySlot root={root} open={settingsOpen}>
+            {settings}
+          </SettingsOverlaySlot>
           {palette ? (
             <Suspense fallback={null}>
               <LazyPalette mode={palette} />
@@ -2363,8 +2367,45 @@ const KeepAliveStage = memo(function KeepAliveStage({
   );
 });
 
-function SettingsOverlaySlot({ open, children }: { open: boolean; children: ReactNode }) {
+function SettingsOverlaySlot({
+  root,
+  open,
+  children,
+}: {
+  root: RefObject<HTMLDivElement | null>;
+  open: boolean;
+  children: ReactNode;
+}) {
   const presence = usePresence(open, 150);
+  const ui = useUiStore();
+  const opener = useRef<{ element: HTMLElement; dest: DestId } | null>(null);
+  // Capture before the shell becomes inert, even if Settings first mounts a loading fallback.
+  useLayoutEffect(
+    () =>
+      ui.subscribe((next, previous) => {
+        if (previous.settings !== null || next.settings === null) return;
+        const active = document.activeElement;
+        if (!(active instanceof HTMLElement) || !root.current?.contains(active) || active.closest(".set-veil")) return;
+        opener.current = { element: active, dest: previous.dest };
+        active.blur();
+      }),
+    [root, ui],
+  );
+  useLayoutEffect(() => {
+    if (open) return;
+    const saved = opener.current;
+    opener.current = null;
+    const active = document.activeElement;
+    if (
+      saved &&
+      ui.getState().dest === saved.dest &&
+      root.current?.contains(saved.element) &&
+      !saved.element.closest("[inert]") &&
+      (!active || active === document.body || active.closest(".set-veil"))
+    ) {
+      saved.element.focus({ preventScroll: true });
+    }
+  }, [open, root, ui]);
   if (!presence.mounted) return null;
   return (
     <SettingsClosingContext.Provider value={presence.state === "closing"}>{children}</SettingsClosingContext.Provider>
@@ -3425,9 +3466,14 @@ function AvatarMenu({ close }: { close: () => void }) {
   const cloudUser = activeCloudUser(cloudAcct);
   const cloudDisabled = Boolean(cloudAcct.hostStatus && !cloudAcct.hostStatus.enabled);
   const updateAttention = useUpdateAttention();
-  const needsLoginCount = useHostTree(
-    (s) => s.executors.filter((e) => e.kind === "external" && e.readiness.status === "needs-login").length,
+  const hostKey = settingsHostKey(api.activeKey());
+  const directory = api.host.directory;
+  const executors = useHostTree((s) => (directory?.hostState ? directory.hostState(hostKey)?.executors : s.executors));
+  const profiles = useHostTree((s) =>
+    directory?.hostState ? directory.hostState(hostKey)?.agentProfiles : s.agentProfiles,
   );
+  const now = useAccountClock({ executors, profiles });
+  const needsLoginCount = countExpiredLogins(executors, profiles, now);
   const [view, setView] = useState<AvatarMenuView>("root");
   const rootRef = useRef<HTMLDivElement>(null);
   const layoutSig = `${prefs.rail.visible ? 1 : 0}:${tier}:${leftOpen ? 1 : 0}`;
@@ -3797,7 +3843,7 @@ function AvatarMenu({ close }: { close: () => void }) {
             >
               <i className="avm-att-dot" aria-hidden="true" />
               <span className="num" aria-hidden="true">
-                {needsLoginCount}
+                {formatNumber(needsLoginCount, resolvedLocale)}
               </span>
             </span>
           ) : null}

@@ -179,7 +179,18 @@ it("drops live and disk tool inventories when the selected credential changes or
     expect(host.mcpRouter.status().toolCount).toBe(0);
     expect(host.mcpHealth.getAllHealth().find((x) => x.entryId === id)?.status).toBe("unchecked");
     expect(await list()).toContain("selected__second");
-    host.vault.remove(key.id, { force: true });
+    expect(() => host.vault.remove(key.id, { force: true })).toThrow(
+      expect.objectContaining({ code: "account_referenced" }),
+    );
+    expect(await list()).toContain("selected__second");
+    const detached = await executeCommand(host, {
+      type: "library.remove",
+      commandId: "detach-router",
+      entryId: id,
+      revision: host.repo.libraryEntry(id)?.revision ?? 0,
+    });
+    expect(detached.status).toBe("accepted");
+    host.vault.remove(key.id);
     expect(await list()).not.toContain("selected__second");
     expect(host.mcpRouter.status().activeBackends).toEqual([]);
   } finally {

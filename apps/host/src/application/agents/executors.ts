@@ -5,6 +5,7 @@ import { stat } from "node:fs/promises";
 import { availableParallelism, loadavg } from "node:os";
 import { findAgentBinary, getAgentManifest, toManifestSummary, withDiscoveryPriority } from "@ramulus/agents";
 import {
+  type AccountSummary,
   type AgentAdapter,
   AgentFailure,
   type AgentManifestSummary,
@@ -14,9 +15,11 @@ import {
   type ModelEffortOptions,
   type ModelOption,
   projectCompactExecutor,
+  type RateLimitSummary,
   type Readiness,
   sortByExecutorOrder,
 } from "@ramulus/core";
+import { hostText } from "../../i18n.ts";
 import type { ExecutorEventStore } from "../ports.ts";
 import { binaryMatches, ExecutorCache } from "./executor-cache.ts";
 
@@ -50,7 +53,15 @@ const DEFAULT_PUBLISH_DEBOUNCE_MS = 150;
 const PREWARM_PUBLISH_DEBOUNCE_MS = 600;
 const REMOTE_REFRESH_COOLDOWN_MS = 2_000;
 
+export interface ExecutorQuotaUpdate {
+  account: AccountSummary;
+  rateLimits: RateLimitSummary;
+  status: "active" | "available" | "rate_limited";
+}
+
 export interface ExecutorProbeOptions {
+  /** The adapter sees a native store inside the selected profile directory. */
+  isolatedProfile?: boolean;
   env?: NodeJS.ProcessEnv;
   extraArgs?: string[];
   binaryOverride?: string | null;
@@ -174,13 +185,32 @@ function buildInfo(
   const caps = probedCaps ?? adapter.capabilities();
   return {
     accountRoutingVersion: 1,
+    accountLifecycle: {
+      carriedCreate: true,
+      pooledReadiness: true,
+      reviewedBindings: true,
+      bindingLaunch: true,
+      targetedLogin: true,
+      loginReceipt: true,
+      memberProbe: true,
+      poolModelPreview: true,
+      poolCreateReceipt: true,
+    },
     id: adapter.id,
     name: adapter.name,
     kind: adapter.kind ?? (adapter.id === "ramulus" ? "builtin" : "external"),
     protocol: adapter.protocol,
     ...(manifest ? { manifest } : {}),
     readiness: slimReadiness,
-    ...(auth ? { auth: { ...auth, canPinAccount: Boolean(adapter.auth?.pinAccount) } } : {}),
+    ...(auth
+      ? {
+          auth: {
+            ...auth,
+            canPinAccount:
+              Boolean(adapter.auth?.pinAccount) && !auth.accounts.some((item) => item.source === "isolated_profile"),
+          },
+        }
+      : {}),
     ...(environment !== undefined ? { environment } : {}),
     capabilities: caps,
   };
@@ -294,6 +324,25 @@ export class Executors {
     return sortByExecutorOrder([...this.infos.values()]);
   }
 
+  /** Only replace the observed account object. Preserve the login, readiness and model cache. */
+  publishQuotaObservations(updates: ReadonlyMap<string, ExecutorQuotaUpdate>, notify: boolean) {
+    const replaced = new Map<NonNullable<ExecutorInfo["auth"]>, NonNullable<ExecutorInfo["auth"]>>();
+    if (this.closed) return replaced;
+    for (const [id, update] of updates) {
+      const info = this.infos.get(id);
+      const auth = info?.auth;
+      if (!info || !auth?.accounts.includes(update.account)) continue;
+      const accounts = auth.accounts.map((account) =>
+        account === update.account ? { ...account, rateLimits: update.rateLimits, status: update.status } : account,
+      );
+      const next = { ...auth, accounts };
+      replaced.set(auth, next);
+      this.infos.set(id, { ...info, auth: next });
+    }
+    if (replaced.size && notify) this.publish({ quotaObservation: true });
+    return replaced;
+  }
+
   /** Synchronously registers an adapter during Host startup hydration (before initial probe). */
   registerAdapterSync(adapter: AgentAdapter): void {
     if (this.closed) return;
@@ -337,6 +386,7 @@ export class Executors {
   }
 
   private resolveAdapterProbe(id: ExecutorId): {
+    isolatedProfile: boolean;
     env: NodeJS.ProcessEnv | undefined;
     probeOptions: { extraArgs?: string[]; binaryOverride?: string | null } | undefined;
     extraArgs: string[] | undefined;
@@ -353,7 +403,7 @@ export class Executors {
             ...(binaryOverride !== undefined ? { binaryOverride } : {}),
           }
         : undefined;
-    return { env, probeOptions, extraArgs, binaryOverride };
+    return { env, probeOptions, extraArgs, binaryOverride, isolatedProfile: resolved?.isolatedProfile === true };
   }
 
   async modelEffortOptions(
@@ -553,6 +603,49 @@ export class Executors {
     return result;
   }
 
+  // Resolving the default login can fail before we even call the adapter.
+  // Keep an independently verified installation available for explicit logins
+  // without probing another account or carrying over the default's catalog.
+  private async blockedDefault(id: ExecutorId): Promise<Readiness | null> {
+    const previous = this.infos.get(id)?.readiness;
+    if (previous?.status === "unsupported") return previous;
+    let binary: string;
+    if (this.locateBinary) {
+      const path = await this.locateBinary(id);
+      if (path === undefined) return null;
+      if (path === null) {
+        return {
+          ...errorReadiness(hostText("Install the executor to continue.", "请先安装执行器。")),
+          status: "not-installed",
+        };
+      }
+      binary = path;
+    } else {
+      // Embedded adapters can supply a virtual path. If a real executable was
+      // observed, its fingerprint must still match the successful probe.
+      if (previous?.status === "not-installed") return previous;
+      const cached = this.cache.get(id);
+      if (
+        !previous?.binary ||
+        !["ready", "partial", "needs-login"].includes(previous.status) ||
+        previous.catalogFallback ||
+        previous.probeFailure ||
+        !cached ||
+        cached.readiness.binary !== previous.binary ||
+        (cached.binaryMtimeMs !== null && !binaryMatches(cached))
+      )
+        return null;
+      binary = previous.binary;
+    }
+    return {
+      ...errorReadiness(
+        hostText("Check the default account or select another account.", "请检查默认账号或选择其他账号。"),
+      ),
+      status: "needs-login",
+      binary,
+    };
+  }
+
   private async runProbe(
     adapter: AgentAdapter,
     controller: AbortController,
@@ -573,11 +666,31 @@ export class Executors {
     );
     timer.unref();
     let readiness: Readiness | null;
+    let resolving = true;
     try {
-      const { env, probeOptions } = this.resolveAdapterProbe(adapter.id);
+      const { env, probeOptions, isolatedProfile } = this.resolveAdapterProbe(adapter.id);
+      resolving = false;
       readiness = await Promise.race([probe.call(adapter, signal, env, probeOptions), stopped]);
-    } catch {
+      if (isolatedProfile && readiness?.auth) {
+        readiness = {
+          ...readiness,
+          auth: {
+            ...readiness.auth,
+            accounts: readiness.auth.accounts.map((account) =>
+              account.source === "native_store" ? { ...account, source: "isolated_profile" } : account,
+            ),
+          },
+        };
+      }
+    } catch (error) {
       readiness = { ...errorReadiness("Agent discovery failed"), probeFailure: "handshake" };
+      if (
+        resolving &&
+        error instanceof AgentFailure &&
+        (error.code === "auth_required" || error.code === "rate_limited")
+      ) {
+        readiness = (await Promise.race([this.blockedDefault(adapter.id), stopped]).catch(() => null)) ?? readiness;
+      }
     } finally {
       clearTimeout(timer);
     }
@@ -1120,12 +1233,12 @@ export class Executors {
     this.infos.set(adapter.id, info);
   }
 
-  private publish() {
+  private publish(origin?: { quotaObservation: true }) {
     if (this.closed) return;
     // Persist compact events once for all transports. A single Pi catalog can contain
     // hundreds of models, most of which do not change during other Agents' probes.
     const executors = this.list().map((info) => projectCompactExecutor(info));
-    this.repo.write(() => this.repo.executorsChanged({ type: "executors.updated", executors }));
+    this.repo.write(() => this.repo.executorsChanged({ type: "executors.updated", executors, ...origin }));
   }
 
   // Only pace native startup work during an interactive turn.

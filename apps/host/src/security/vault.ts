@@ -2,7 +2,7 @@
 // master key backed by macOS Keychain / Linux Secret Service / Windows DPAPI / explicit key file / 0o600 keyfile fallback.
 // Plaintext secrets NEVER leave the Host process or appear in logs/events/snapshots.
 import { execFileSync } from "node:child_process";
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -27,8 +27,11 @@ import {
   type VaultSecurityLevel,
   type Workspace,
 } from "@ramulus/core";
+import { PROFILE_OAUTH_VAULT_NAMESPACE } from "../agents/profiles.ts";
+import { restoreBindingInheritance } from "../application/agents/account-change.ts";
 import type { Repo } from "../storage/repo.ts";
 import { newId } from "../util/ids.ts";
+import { generation, VaultJournal } from "./vault-journal.ts";
 
 interface EncryptedVaultFile {
   v: 1;
@@ -310,6 +313,7 @@ function loadOrCreateMasterKey(
   dataDir: string,
   hostId: string,
   env: NodeJS.ProcessEnv,
+  allowCreate: boolean,
 ): { key: Buffer; securityLevel: VaultSecurityLevel } {
   // 1. Explicit external key file (headless servers / Docker secrets / tests)
   const keyFileEnv = env.RAMULUS_VAULT_KEY_FILE?.trim();
@@ -317,14 +321,15 @@ function loadOrCreateMasterKey(
     if (existsSync(keyFileEnv)) {
       const hex = readFileSync(keyFileEnv, "utf8").trim();
       const buf = Buffer.from(hex, "hex");
-      if (buf.length === 32) return { key: buf, securityLevel: "external_env_key" };
+      if (/^[0-9a-f]{64}$/i.test(hex)) return { key: buf, securityLevel: "external_env_key" };
       throw new Error(
         `RAMULUS_VAULT_KEY_FILE (${keyFileEnv}) does not contain a valid 32-byte hex key; refusing to overwrite`,
       );
     }
+    if (!allowCreate) throw new Error("Missing external vault key");
     mkdirSync(dirname(keyFileEnv), { recursive: true, mode: 0o700 });
     const created = randomBytes(32);
-    writeFileSync(keyFileEnv, `${created.toString("hex")}\n`, { mode: 0o600 });
+    writeFileSync(keyFileEnv, `${created.toString("hex")}\n`, { mode: 0o600, flag: "wx", flush: true });
     return { key: created, securityLevel: "external_env_key" };
   }
 
@@ -340,7 +345,7 @@ function loadOrCreateMasterKey(
   if (!skipOsKeyring && process.platform === "darwin") {
     const keychain = loadOrCreateMacosKeychainMasterKey(accountName, {
       env,
-      allowCreate: !hasLocalKeyFile,
+      allowCreate: allowCreate && !hasLocalKeyFile,
     });
     if (keychain) return keychain;
   }
@@ -374,7 +379,7 @@ function loadOrCreateMasterKey(
         // Try next service or create below
       }
     }
-    if (!hasLocalKeyFile) {
+    if (allowCreate && !hasLocalKeyFile) {
       try {
         const created = randomBytes(32);
         execFileSync(
@@ -390,7 +395,7 @@ function loadOrCreateMasterKey(
   }
 
   // 4. Windows DPAPI (ProtectedData CurrentUser via PowerShell stdin/stdout)
-  if (!skipOsKeyring && process.platform === "win32") {
+  if (!skipOsKeyring && process.platform === "win32" && (allowCreate || existsSync(join(dataDir, "vault.dpapi")))) {
     const dpapi = loadOrCreateWindowsDpapiMasterKey(dataDir);
     if (dpapi) return dpapi;
   }
@@ -399,22 +404,14 @@ function loadOrCreateMasterKey(
   if (existsSync(keyFilePath)) {
     const hex = readFileSync(keyFilePath, "utf8").trim();
     const buf = Buffer.from(hex, "hex");
-    if (buf.length === 32) return { key: buf, securityLevel: "file_protected" };
-    // Never silently clobber an existing malformed vault.key; preserve a copy for manual inspection/recovery.
-    const backupPath = `${keyFilePath}.corrupt-${Date.now()}`;
-    try {
-      renameSync(keyFilePath, backupPath);
-      console.error(
-        `[vault] Quarantined malformed vault.key to ${backupPath} before generating a fresh key (existing vault.enc may require manual recovery)`,
-      );
-    } catch (err) {
-      console.error("[vault] Failed to quarantine malformed vault.key:", err);
-    }
+    if (/^[0-9a-f]{64}$/i.test(hex)) return { key: buf, securityLevel: "file_protected" };
+    throw new Error("Invalid vault key");
   }
+  if (!allowCreate) throw new Error("Missing vault key");
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const created = randomBytes(32);
   const tmp = `${keyFilePath}.${randomUUID()}.tmp`;
-  writeFileSync(tmp, `${created.toString("hex")}\n`, { mode: 0o600 });
+  writeFileSync(tmp, `${created.toString("hex")}\n`, { mode: 0o600, flag: "wx", flush: true });
   renameSync(tmp, keyFilePath);
   try {
     chmodSync(keyFilePath, 0o600);
@@ -454,31 +451,113 @@ function rejectClaudeOAuthAsApiKey(
 }
 
 export class SecretVault {
-  readonly securityLevel: VaultSecurityLevel;
+  #securityLevel: VaultSecurityLevel = "file_protected";
   readonly #repo: Repo;
-  readonly #vaultPath: string;
-  readonly #masterKey: Buffer;
+  readonly #journal: VaultJournal;
+  readonly #hostId: string;
+  readonly #loadKey: (allowCreate: boolean) => { key: Buffer; securityLevel: VaultSecurityLevel };
+  #masterKey: Buffer | null = null;
   #secrets: VaultPayload = {};
   #cachedSecretValues: string[] | null = null;
   #unregisterRedactor: (() => void) | null = null;
+  #state: "empty" | "ready" | "recovery" | "fault" = "fault";
+  #generation: string | null = null;
+  #restore: { generation: string; damaged: string | null } | null = null;
+  #working = false;
+  #closed = false;
+  readonly #probes = new Map<string, symbol>();
 
   constructor(dataDir: string, hostId: string, repo: Repo, env: NodeJS.ProcessEnv = process.env) {
     this.#repo = repo;
-    this.#vaultPath = join(dataDir, "vault.enc");
-    const loaded = loadOrCreateMasterKey(dataDir, hostId, env);
-    this.#masterKey = loaded.key;
-    this.securityLevel = loaded.securityLevel;
-    this.#loadEncrypted();
+    this.#hostId = hostId;
+    this.#journal = new VaultJournal(join(dataDir, "vault.enc"));
+    this.#loadKey = (allowCreate) => loadOrCreateMasterKey(dataDir, hostId, env, allowCreate);
+    this.recover("recheck");
     this.#unregisterRedactor = registerSecretRedactor(() => this.#allSecretValues());
     this.#repo.setVaultCredentialsEnricher((credentials) => this.enrich(credentials));
   }
 
+  get securityLevel() {
+    return this.#securityLevel;
+  }
+
+  get available() {
+    return !this.#closed && (this.#state === "empty" || this.#state === "ready");
+  }
+
+  get health() {
+    return { state: this.#state, canRestore: this.#restore !== null };
+  }
+
+  #assertAvailable(): void {
+    if (!this.available)
+      throw new SecretVaultError(409, "vault_unavailable", "Recheck the protected vault before continuing.");
+  }
+
+  #lock(state: "fault" | "recovery"): void {
+    this.#state = state;
+    this.#probes.clear();
+    this.#secrets = {};
+    this.#cachedSecretValues = null;
+    this.#masterKey?.fill(0);
+    this.#masterKey = null;
+    this.#restore = null;
+  }
+
+  /** Never authorize a restore from a client path or from another SQLite generation. */
+  recover(action: "recheck" | "restore"): void {
+    if (this.#closed || this.#working || (action === "restore" && !this.#restore))
+      throw new SecretVaultError(409, "vault_conflict", "Recheck the vault before retrying.");
+    const consent = this.#restore;
+    this.#lock("recovery");
+    try {
+      const committed = this.#repo.vaultGeneration();
+      this.#journal.reconcile(committed);
+      let data = this.#journal.current();
+      const empty =
+        data === null && committed === null && this.#journal.backup() === null && !this.#repo.hasVaultDependencies();
+      if (data === null && !empty && !committed) return;
+      const loaded = this.#loadKey(empty);
+      this.#masterKey = loaded.key;
+      this.#securityLevel = loaded.securityLevel;
+      if (empty) {
+        this.#generation = null;
+        this.#state = "empty";
+        return;
+      }
+      if (committed && generation(data) !== committed) {
+        const backup = this.#journal.backup();
+        if (!backup || generation(backup) !== committed) return;
+        this.#decrypt(backup);
+        if (action !== "restore" || consent?.generation !== committed || consent.damaged !== data) {
+          this.#restore = { generation: committed, damaged: data };
+          return;
+        }
+        this.#journal.restore(backup, data);
+        data = this.#journal.current();
+        if (data !== backup) return;
+      }
+      if (data === null) return;
+      const records = this.#decrypt(data);
+      if (!committed && !this.#hasLegacySecrets(records)) return;
+      this.#journal.ensureBackup(data);
+      const id = generation(data);
+      if (!committed) this.#repo.write(() => this.#repo.setKv("vault.generation", id));
+      this.#generation = id;
+      this.#secrets = records;
+      this.#state = "ready";
+    } catch {
+      // Do not emit filesystem paths, provider errors or key material into Host diagnostics.
+      this.#lock("fault");
+    }
+  }
+
   close(): void {
+    this.#closed = true;
     this.#repo.setVaultCredentialsEnricher(null);
     this.#unregisterRedactor?.();
     this.#unregisterRedactor = null;
-    this.#secrets = {};
-    this.#cachedSecretValues = null;
+    this.#lock("fault");
   }
 
   #allSecretValues(): string[] {
@@ -496,60 +575,113 @@ export class SecretVault {
     return out;
   }
 
-  #loadEncrypted(): void {
-    this.#cachedSecretValues = null;
-    if (!existsSync(this.#vaultPath)) {
-      this.#secrets = {};
-      return;
+  // Before adopting an unversioned file, check only dependencies proved by SQLite.
+  // Matching IDs cannot distinguish two versions of the same secret.
+  #hasLegacySecrets(records: VaultPayload): boolean {
+    const has = (namespace: string, key: string) => {
+      const values = records[`__internal__:${namespace}`]?.secrets;
+      return !!values && Object.hasOwn(values, key) && !!values[key]?.trim();
+    };
+    for (const profile of this.#repo.agentProfiles()) {
+      if (profile.vaultSecretBacked && !has(PROFILE_OAUTH_VAULT_NAMESPACE, profile.id)) return false;
     }
-    try {
-      const parsed = JSON.parse(readFileSync(this.#vaultPath, "utf8")) as EncryptedVaultFile;
-      if (parsed.v !== 1 || !parsed.iv || !parsed.tag || !parsed.ciphertext) {
-        throw new Error("Unsupported vault file format");
-      }
-      const decipher = createDecipheriv("aes-256-gcm", this.#masterKey, Buffer.from(parsed.iv, "base64"));
-      decipher.setAuthTag(Buffer.from(parsed.tag, "base64"));
-      const plain = Buffer.concat([
-        decipher.update(Buffer.from(parsed.ciphertext, "base64")),
-        decipher.final(),
-      ]).toString("utf8");
-      this.#secrets = JSON.parse(plain) as VaultPayload;
-    } catch (err) {
-      console.error("[vault] Failed to decrypt vault.enc:", err instanceof Error ? err.message : String(err));
-      this.#secrets = {};
-    }
+    if (this.#repo.peerHosts().some((peer) => peer.paired) && !has("host-connections", "state")) return false;
+    // Older user sessions can have an access token alone. Managed Hosts use a Host token.
+    return (
+      has("cloud-account", "hostToken") ||
+      has("cloud-account", "refreshToken") ||
+      has("cloud-account", "accessToken") ||
+      !this.#repo.db.stmt<[], { slot: number }>("SELECT slot FROM cloud_binding WHERE slot = 1").get()
+    );
   }
 
-  #persistEncrypted(): void {
-    this.#cachedSecretValues = null;
+  #decrypt(data: string): VaultPayload {
+    const parsed = JSON.parse(data) as EncryptedVaultFile;
+    if (parsed.v !== 1 || !parsed.iv || !parsed.tag || !parsed.ciphertext || !this.#masterKey) {
+      throw new Error("Unsupported vault file format");
+    }
+    const decipher = createDecipheriv("aes-256-gcm", this.#masterKey, Buffer.from(parsed.iv, "base64"), {
+      authTagLength: 16,
+    });
+    decipher.setAuthTag(Buffer.from(parsed.tag, "base64"));
+    const plain = Buffer.concat([decipher.update(Buffer.from(parsed.ciphertext, "base64")), decipher.final()]);
+    const records = JSON.parse(plain.toString("utf8")) as VaultPayload;
+    const dictionary = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
+    const strings = (value: object) => dictionary(value) && Object.values(value).every((v) => typeof v === "string");
+    if (!dictionary(records)) throw new Error("Invalid vault payload");
+    const ids = new Set(this.#repo.vaultCredentials().map((cred) => cred.id));
+    for (const [id, record] of Object.entries(records)) {
+      if (
+        (!id.startsWith("__internal__:") && !ids.delete(id)) ||
+        !strings(record.secrets) ||
+        (record.headers !== undefined && !strings(record.headers)) ||
+        (record.metadata !== undefined && !strings(record.metadata))
+      )
+        throw new Error("Inconsistent vault payload");
+    }
+    if (ids.size) throw new Error("Missing vault payload");
+    return records;
+  }
+
+  #encrypt(): string {
+    if (!this.#masterKey) throw new Error("Missing vault key");
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", this.#masterKey, iv);
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(this.#secrets), "utf8"), cipher.final()]);
-    const tag = cipher.getAuthTag();
     const file: EncryptedVaultFile = {
       v: 1,
       iv: iv.toString("base64"),
-      tag: tag.toString("base64"),
+      tag: cipher.getAuthTag().toString("base64"),
       ciphertext: ciphertext.toString("base64"),
     };
-    mkdirSync(dirname(this.#vaultPath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.#vaultPath}.${randomUUID()}.tmp`;
-    try {
-      writeFileSync(tmp, JSON.stringify(file), { mode: 0o600 });
-      renameSync(tmp, this.#vaultPath);
-      try {
-        chmodSync(this.#vaultPath, 0o600);
-      } catch {
-        // ignore
+    return JSON.stringify(file);
+  }
+
+  /** Copy on first write. Nested changes prepare one envelope after all metadata and references have been written. */
+  #edit(fn: () => void): void {
+    this.#assertAvailable();
+    this.#repo.write(() => {
+      if (!this.#working) {
+        const before = this.#secrets;
+        const previous = this.#generation;
+        let next: string | null = null;
+        this.#working = true;
+        this.#secrets = { ...before };
+        this.#repo.afterRollback(() => {
+          this.#working = false;
+          this.#secrets = before;
+          this.#cachedSecretValues = null;
+          try {
+            this.#journal.reconcile(this.#repo.vaultGeneration());
+            if (this.#repo.vaultGeneration() !== previous || generation(this.#journal.current()) !== previous)
+              this.#lock("recovery");
+          } catch {
+            this.#lock("recovery");
+          }
+        });
+        this.#repo.beforeCommit(() => {
+          if (this.#repo.vaultGeneration() !== previous)
+            throw new SecretVaultError(409, "vault_conflict", "Vault changed. Recheck before saving.");
+          const data = this.#encrypt();
+          this.#decrypt(data);
+          next = generation(data);
+          this.#journal.prepare(previous, data);
+          this.#repo.setKv("vault.generation", next);
+        });
+        this.#repo.afterCommit(() => {
+          this.#working = false;
+          this.#generation = next;
+          this.#state = "ready";
+          try {
+            this.#journal.reconcile(next);
+          } catch {
+            this.#lock("recovery");
+          }
+        });
       }
-    } catch (error) {
-      try {
-        unlinkSync(tmp);
-      } catch {
-        // ignore
-      }
-      throw error;
-    }
+      this.#cachedSecretValues = null;
+      fn();
+    });
   }
 
   private buildUsageIndex(preloaded?: {
@@ -559,7 +691,7 @@ export class SecretVault {
     workspaces?: readonly Workspace[];
   }): {
     bindingsByCred: Map<string, ExecutorBinding[]>;
-    mcpRefsByCred: Map<string, CredentialUsageRef[]>;
+    dependencies: Map<string, CredentialUsageRef[]>;
     projectsById: Map<string, Project>;
     workspacesById: Map<string, Workspace>;
   } {
@@ -575,29 +707,63 @@ export class SecretVault {
       else if (binding.scope.kind === "workspace") needsWorkspaces = true;
     }
 
-    const mcpRefsByCred = new Map<string, CredentialUsageRef[]>();
+    const dependencies = new Map<string, CredentialUsageRef[]>();
+    const add = (id: string, ref: CredentialUsageRef) => {
+      const list = dependencies.get(id) ?? [];
+      if (!list.some((item) => item.kind === ref.kind && item.dependency === ref.dependency && item.id === ref.id))
+        list.push(ref);
+      dependencies.set(id, list);
+    };
     for (const entry of preloaded?.library ?? this.#repo.library()) {
       if (entry.resource.kind !== "mcp") continue;
       const srv = entry.resource.server;
-      const credIds = new Set<string>();
-      if (srv.transport === "http" || srv.transport === "sse") {
-        if (srv.bearerCredentialId) credIds.add(srv.bearerCredentialId);
-        if (srv.oauth?.clientSecretCredentialId) credIds.add(srv.oauth.clientSecretCredentialId);
-        for (const h of srv.headers ?? []) {
-          if (h.credentialId) credIds.add(h.credentialId);
+      const ids = new Set<string>();
+      if (srv.transport === "stdio") {
+        for (const config of [srv, srv.localOverride]) {
+          for (const item of config?.env ?? []) if (item.credentialId) ids.add(item.credentialId);
+          for (const arg of config?.args ?? []) {
+            for (const match of arg.matchAll(/vault:([A-Za-z0-9_-]+):[A-Za-z0-9_.-]+/g))
+              if (match[1]) ids.add(match[1]);
+          }
         }
-      } else if (srv.transport === "stdio") {
-        for (const envVar of srv.env) {
-          if (envVar.credentialId) credIds.add(envVar.credentialId);
+      } else {
+        if (srv.oauth?.clientSecretCredentialId) ids.add(srv.oauth.clientSecretCredentialId);
+        for (const account of [srv, ...(srv.headerAccounts ?? [])]) {
+          if (account.bearerCredentialId) ids.add(account.bearerCredentialId);
+          for (const h of account.headers ?? []) if (h.credentialId) ids.add(h.credentialId);
         }
       }
-      if (credIds.size === 0) continue;
-      const ref: CredentialUsageRef = { kind: "mcp", id: entry.id, label: `MCP: ${entry.resource.name}` };
-      for (const credId of credIds) {
-        const list = mcpRefsByCred.get(credId);
-        if (list) list.push(ref);
-        else mcpRefsByCred.set(credId, [ref]);
-      }
+      for (const id of ids) add(id, { kind: "mcp", id: entry.id, label: `MCP: ${entry.resource.name}` });
+    }
+    for (const pool of this.#repo.accountPools()) {
+      const ref: CredentialUsageRef = { kind: "builtin_engine", dependency: "pool", id: pool.id, label: pool.name };
+      for (const { target } of pool.members) if (target.kind === "host_credential") add(target.credentialId, ref);
+      for (const target of pool.policy?.paidFallbacks ?? []) add(target.credentialId, ref);
+      for (const target of pool.policy?.contextTransfer ?? [])
+        if (target.targetKey.startsWith("cred:")) add(target.targetKey.slice(5), ref);
+    }
+    // Session names and private Companion configuration must never appear in a vault event.
+    for (const { credential, running } of this.#repo.vaultSessionReferences()) {
+      const dependency = running ? "running" : "session";
+      add(credential, { kind: "builtin_engine", dependency, id: dependency, label: dependency });
+    }
+    for (const rule of this.#repo.companionTriggers()) {
+      if (rule.source.type === "webhook")
+        add(rule.source.secretCredentialId, {
+          kind: "builtin_engine",
+          dependency: "webhook",
+          id: "webhook",
+          label: "Webhook",
+        });
+    }
+    for (const rule of this.#repo.companionNotificationRules()) {
+      if (rule.outboundWebhookCredentialId)
+        add(rule.outboundWebhookCredentialId, {
+          kind: "builtin_engine",
+          dependency: "notification",
+          id: "notification",
+          label: "Notification",
+        });
     }
 
     const projectsById = needsProjects
@@ -607,75 +773,43 @@ export class SecretVault {
       ? new Map((preloaded?.workspaces ?? this.#repo.workspaces()).map((w) => [w.id, w]))
       : new Map<string, Workspace>();
 
-    return { bindingsByCred, mcpRefsByCred, projectsById, workspacesById };
+    return { bindingsByCred, dependencies, projectsById, workspacesById };
   }
 
-  private computeUsageRefs(
-    credentialId: string,
-    _cred: HostCredential,
-    index?: ReturnType<SecretVault["buildUsageIndex"]>,
-  ): CredentialUsageRef[] {
+  private references(cred: HostCredential, index = this.buildUsageIndex()) {
+    const credentialId = cred.id;
     const refs: CredentialUsageRef[] = [];
-    if (index) {
-      for (const binding of index.bindingsByCred.get(credentialId) ?? []) {
-        if (binding.scope.kind === "executor_default") {
-          refs.push({ kind: "executor", id: binding.executor, label: `${binding.executor} default` });
-        } else if (binding.scope.kind === "project") {
-          const proj = index.projectsById.get(binding.scope.projectId);
-          refs.push({
-            kind: "project",
-            id: binding.scope.projectId,
-            label: `${binding.executor} · ${proj?.name ?? "Project"}`,
-          });
-        } else {
-          const ws = index.workspacesById.get(binding.scope.workspaceId);
-          refs.push({
-            kind: "workspace",
-            id: binding.scope.workspaceId,
-            label: `${binding.executor} · ${ws?.name ?? "Workspace"}`,
-          });
-        }
-      }
-      for (const mcpRef of index.mcpRefsByCred.get(credentialId) ?? []) {
-        refs.push(mcpRef);
-      }
-    } else {
-      for (const binding of this.#repo.executorBindings()) {
-        if (binding.target.kind === "host_credential" && binding.target.credentialId === credentialId) {
-          if (binding.scope.kind === "executor_default") {
-            refs.push({ kind: "executor", id: binding.executor, label: `${binding.executor} default` });
-          } else if (binding.scope.kind === "project") {
-            const proj = this.#repo.project(binding.scope.projectId);
-            refs.push({
-              kind: "project",
-              id: binding.scope.projectId,
-              label: `${binding.executor} · ${proj?.name ?? "Project"}`,
-            });
-          } else {
-            const ws = this.#repo.workspace(binding.scope.workspaceId);
-            refs.push({
-              kind: "workspace",
-              id: binding.scope.workspaceId,
-              label: `${binding.executor} · ${ws?.name ?? "Workspace"}`,
-            });
-          }
-        }
-      }
-      for (const entry of this.#repo.library()) {
-        if (entry.resource.kind !== "mcp") continue;
-        const srv = entry.resource.server;
-        const used =
-          ((srv.transport === "http" || srv.transport === "sse") &&
-            (srv.bearerCredentialId === credentialId ||
-              srv.oauth?.clientSecretCredentialId === credentialId ||
-              (srv.headers ?? []).some((h) => h.credentialId === credentialId))) ||
-          (srv.transport === "stdio" && srv.env.some((e) => e.credentialId === credentialId));
-        if (used) {
-          refs.push({ kind: "mcp", id: entry.id, label: `MCP: ${entry.resource.name}` });
-        }
+    for (const binding of index.bindingsByCred.get(credentialId) ?? []) {
+      if (binding.scope.kind === "executor_default") {
+        refs.push({ kind: "executor", id: binding.executor, label: `${binding.executor} default` });
+      } else if (binding.scope.kind === "project") {
+        const proj = index.projectsById.get(binding.scope.projectId);
+        refs.push({
+          kind: "project",
+          id: binding.scope.projectId,
+          label: `${binding.executor} · ${proj?.name ?? "Project"}`,
+        });
+      } else {
+        const ws = index.workspacesById.get(binding.scope.workspaceId);
+        refs.push({
+          kind: "workspace",
+          id: binding.scope.workspaceId,
+          label: `${binding.executor} · ${ws?.name ?? "Workspace"}`,
+        });
       }
     }
-    return refs;
+
+    refs.push(...(index.dependencies.get(credentialId) ?? []));
+    const bindings = (index.bindingsByCred.get(credentialId) ?? []).map(({ id, updatedAt, scope, executor }) => [
+      id,
+      updatedAt,
+      scope,
+      executor,
+    ]);
+    const referenceVersion = createHash("sha256")
+      .update(JSON.stringify([this.#hostId, credentialId, cred.configRevision, cred.label, bindings, refs]))
+      .digest("hex");
+    return { usedBy: refs, referenceVersion };
   }
 
   private gatewayHint(cred: HostCredential): Pick<HostCredential, "gatewayAuth"> {
@@ -702,7 +836,7 @@ export class SecretVault {
     return credentials.map((cred) => ({
       ...cred,
       ...this.gatewayHint(cred),
-      usedBy: this.computeUsageRefs(cred.id, cred, index),
+      ...this.references(cred, index),
     }));
   }
 
@@ -717,7 +851,7 @@ export class SecretVault {
 
   get(id: string): HostCredential | null {
     const cred = this.#repo.vaultCredential(id);
-    return cred ? { ...cred, ...this.gatewayHint(cred), usedBy: this.computeUsageRefs(cred.id, cred) } : null;
+    return cred ? { ...cred, ...this.gatewayHint(cred), ...this.references(cred) } : null;
   }
 
   /** Host-internal secret reader. Never serialize its return value to HTTP/SSE/SQLite. */
@@ -747,31 +881,15 @@ export class SecretVault {
     } else {
       nextSecrets[key] = value;
     }
-    if (Object.keys(nextSecrets).length === 0) {
-      delete this.#secrets[bucketKey];
-    } else {
-      this.#secrets[bucketKey] = { secrets: nextSecrets };
-    }
-    try {
-      this.#persistEncrypted();
-    } catch (error) {
-      if (current) this.#secrets[bucketKey] = current;
-      else delete this.#secrets[bucketKey];
-      throw error;
-    }
+    this.#edit(() => {
+      if (Object.keys(nextSecrets).length === 0) delete this.#secrets[bucketKey];
+      else this.#secrets[bucketKey] = { secrets: nextSecrets };
+    });
   }
 
-  /** Synchronous outer write. Vault records are replaced, never mutated in place.
-   * Compensate a rejected SQLite publication, including a failed COMMIT. */
   publishWithSecrets<T>(publish: () => T extends PromiseLike<unknown> ? never : T): T {
-    const before = { ...this.#secrets };
-    try {
-      return this.#repo.write(publish);
-    } catch (error) {
-      this.#secrets = before;
-      this.#persistEncrypted();
-      throw error;
-    }
+    this.#assertAvailable();
+    return this.#repo.write(publish);
   }
 
   create(input: HostCredentialInput): HostCredential {
@@ -800,15 +918,19 @@ export class SecretVault {
       createdAt: now,
       updatedAt: now,
     };
-    this.#secrets[id] = record;
-    this.#persistEncrypted();
-    this.#repo.write(() => this.#repo.saveVaultCredential(cred));
+    this.#edit(() => {
+      this.#secrets[id] = record;
+      this.#repo.saveVaultCredential(cred);
+    });
     return this.get(id) ?? cred;
   }
 
   update(id: string, patch: HostCredentialUpdate): HostCredential {
     const existing = this.#repo.vaultCredential(id);
     if (!existing) throw new SecretVaultError(404, "not_found", "Credential not found");
+    this.#assertAvailable();
+    if (patch.expectedRevision !== undefined && (existing.configRevision ?? null) !== patch.expectedRevision)
+      throw new SecretVaultError(409, "credential_changed", "Review the current credential before saving.");
     rejectClaudeOAuthAsApiKey(existing.kind, patch);
     const currentSecrets = this.#secrets[id] ?? { secrets: {} };
     const nextSecrets: StoredSecretRecord = {
@@ -824,73 +946,85 @@ export class SecretVault {
       (patch.region !== undefined && patch.region !== existing.region);
     const next: HostCredential = {
       ...existing,
-      ...(configChanged ? { configRevision: randomUUID(), organizationId: undefined } : {}),
+      ...(configChanged
+        ? {
+            configRevision: randomUUID(),
+            organizationId: undefined,
+            billingEvidence: undefined,
+            lastVerifiedAt: null,
+            lastVerifyError: null,
+            verifyStatus: "unverified" as const,
+          }
+        : {}),
       label: patch.label ?? existing.label,
       provider: patch.provider ?? existing.provider,
       baseUrl: patch.baseUrl !== undefined ? patch.baseUrl : existing.baseUrl,
       region: patch.region !== undefined ? patch.region : existing.region,
       headerNames: Object.keys(nextSecrets.headers ?? {}),
       hint: patch.secrets ? maskSecretHint(existing.kind, nextSecrets.secrets, nextSecrets.metadata) : existing.hint,
-      verifyStatus: patch.secrets || patch.baseUrl !== undefined ? "unverified" : existing.verifyStatus,
       updatedAt: Date.now(),
     };
-    this.#secrets[id] = nextSecrets;
-    this.#persistEncrypted();
-    this.#repo.write(() => this.#repo.saveVaultCredential(next));
+    this.#edit(() => {
+      this.#secrets[id] = nextSecrets;
+      this.#repo.saveVaultCredential(next);
+    });
     return this.get(id) ?? next;
   }
 
-  remove(id: string, options?: { force?: boolean }): boolean {
-    const existing = this.#repo.vaultCredential(id);
-    if (!existing) return false;
-    if (
-      this.#repo
-        .accountPools()
-        .some((pool) =>
-          pool.members.some(({ target }) => target.kind === "host_credential" && target.credentialId === id),
-        ) ||
-      this.#repo
-        .agents()
-        .some(
-          (agent) =>
-            agent.poolLease?.targetKey === `cred:${id}` ||
-            (agent.authBindingOverride?.kind === "host_credential" && agent.authBindingOverride.credentialId === id),
-        )
-    ) {
-      throw new SecretVaultError(
-        409,
-        "account_referenced",
-        "Review conversations and pools before deleting this credential.",
-      );
-    }
-    const blockingRefs = this.computeUsageRefs(id, existing).filter((ref) => ref.kind !== "builtin_engine");
-    if (blockingRefs.length > 0 && !options?.force) {
-      throw new SecretVaultError(
-        409,
-        "credential_in_use",
-        "This credential is still in use; detach references or pass force=true to delete it",
-        blockingRefs,
-      );
-    }
-    delete this.#secrets[id];
-    this.#persistEncrypted();
-    this.#repo.write(() => {
-      // Detach bindings that pointed to this credential so nothing dangles
-      for (const binding of this.#repo.executorBindings()) {
-        if (binding.target.kind === "host_credential" && binding.target.credentialId === id) {
-          this.#repo.deleteExecutorBinding(binding.id);
-        }
-      }
-      this.#repo.deleteVaultCredential(id);
+  remove(id: string, options?: { force?: boolean; referenceVersion?: string | undefined }): boolean {
+    this.#assertAvailable();
+    return this.#repo.write(() => {
+      const existing = this.#repo.vaultCredential(id);
+      if (!existing) return false;
+      const index = this.buildUsageIndex();
+      const { usedBy, referenceVersion } = this.references(existing, index);
+      if (usedBy.some((ref) => ref.kind === "mcp" || ref.dependency))
+        throw new SecretVaultError(
+          409,
+          "account_referenced",
+          "Release the protected dependencies before deleting this credential.",
+          usedBy,
+        );
+      if (
+        (options?.referenceVersion !== undefined || (options?.force && usedBy.length)) &&
+        options?.referenceVersion !== referenceVersion
+      )
+        throw new SecretVaultError(
+          409,
+          "credential_changed",
+          "Review the current credential and bindings before deleting.",
+          usedBy,
+        );
+      if (usedBy.length && !options?.force)
+        throw new SecretVaultError(
+          409,
+          "credential_in_use",
+          "Review the current bindings before deleting this credential.",
+          usedBy,
+        );
+      this.#edit(() => {
+        delete this.#secrets[id];
+        this.#probes.delete(id);
+        for (const binding of index.bindingsByCred.get(id) ?? []) restoreBindingInheritance(this.#repo, binding);
+        this.#repo.deleteVaultCredential(id);
+      });
+      return true;
     });
-    return true;
   }
 
-  async verify(id: string, signal?: AbortSignal): Promise<CredentialVerifyResult> {
+  /** Keep the last owner until replacement so a late sign-in cannot clean up a separately verified record. */
+  ownsVerification(id: string, probe: symbol): boolean {
+    return this.available && this.#probes.get(id) === probe;
+  }
+
+  async verify(id: string, signal?: AbortSignal, probe = Symbol()): Promise<CredentialVerifyResult> {
     const cred = this.#repo.vaultCredential(id);
     if (!cred) throw new SecretVaultError(404, "not_found", "Credential not found");
+    this.#assertAvailable();
     const stored = this.#secrets[id];
-    const checkedAt = Date.now();
+    if (!stored) throw new SecretVaultError(409, "vault_unavailable", "Credential data is unavailable");
+    this.#probes.set(id, probe);
+    const checkedAt = Math.max(Date.now(), cred.lastVerifiedAt ?? 0);
     const apiKey = stored?.secrets.apiKey ?? stored?.secrets.token ?? stored?.secrets.bearerToken ?? "";
     const headers = stored?.headers ?? {};
 
@@ -930,7 +1064,7 @@ export class SecretVault {
           result = {
             ok: false,
             status: error instanceof AgentError && error.code === "auth_required" ? "invalid" : "unverified",
-            message: error instanceof AgentError ? error.message : "Unable to load the local Magpie catalog",
+            message: "Unable to load the local Magpie catalog",
             models: [],
             checkedAt,
           };
@@ -959,11 +1093,11 @@ export class SecretVault {
             checkedAt,
           };
         } else {
-          const txt = await res.text().catch(() => "");
+          await res.body?.cancel().catch(() => {});
           result = {
             ok: false,
             status: res.status === 401 || res.status === 403 ? "invalid" : "unverified",
-            message: `HTTP ${res.status}: ${txt.slice(0, 160) || res.statusText}`,
+            message: `HTTP ${res.status}`,
             models: [],
             checkedAt,
           };
@@ -990,11 +1124,11 @@ export class SecretVault {
             checkedAt,
           };
         } else {
-          const txt = await res.text().catch(() => "");
+          await res.body?.cancel().catch(() => {});
           result = {
             ok: false,
             status: res.status === 400 || res.status === 401 || res.status === 403 ? "invalid" : "unverified",
-            message: `HTTP ${res.status}: ${txt.slice(0, 160) || res.statusText}`,
+            message: `HTTP ${res.status}`,
             models: [],
             checkedAt,
           };
@@ -1028,11 +1162,11 @@ export class SecretVault {
             checkedAt,
           };
         } else {
-          const txt = await res.text().catch(() => "");
+          await res.body?.cancel().catch(() => {});
           result = {
             ok: false,
             status: res.status === 401 || res.status === 403 ? "invalid" : "unverified",
-            message: `HTTP ${res.status}: ${txt.slice(0, 160) || res.statusText}`,
+            message: `HTTP ${res.status}`,
             models: [],
             checkedAt,
           };
@@ -1073,21 +1207,21 @@ export class SecretVault {
             checkedAt,
           };
         } else {
-          const txt = await res.text().catch(() => "");
+          await res.body?.cancel().catch(() => {});
           result = {
             ok: false,
             status: res.status === 401 || res.status === 403 ? "invalid" : "unverified",
-            message: `HTTP ${res.status}: ${txt.slice(0, 160) || res.statusText}`,
+            message: `HTTP ${res.status}`,
             models: [],
             checkedAt,
           };
         }
       }
-    } catch (error) {
+    } catch {
       result = {
         ok: false,
         status: "unverified",
-        message: error instanceof Error ? error.message : String(error),
+        message: "Credential verification could not reach the provider",
         models: [],
         checkedAt,
       };
@@ -1095,13 +1229,15 @@ export class SecretVault {
 
     this.#repo.write(() => {
       const current = this.#repo.vaultCredential(id);
-      if (!current || current.configRevision !== cred.configRevision) return;
+      const owned = this.#probes.get(id) === probe;
+      if (!owned || signal?.aborted || !this.available || !current || current.configRevision !== cred.configRevision)
+        throw new SecretVaultError(409, "verification_stale", "Credential verification has been superseded.");
       this.#repo.saveVaultCredential({
         ...current,
         verifyStatus: result.status,
         lastVerifiedAt: checkedAt,
         lastVerifyError: result.ok ? null : result.message,
-        updatedAt: checkedAt,
+        updatedAt: Math.max(current.updatedAt, checkedAt),
       });
     });
     return result;

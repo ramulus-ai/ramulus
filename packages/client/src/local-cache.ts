@@ -22,6 +22,11 @@ import {
   Turn,
 } from "@ramulus/core";
 import { z } from "zod";
+import { AccountReadings } from "./usage-reads.ts";
+
+// This optional client-only projection is outside both the Host tree and the ETag response body.
+const StoredTree = CachedHostTree.extend({ accountReadings: AccountReadings.optional().catch(undefined) });
+type StoredTree = z.infer<typeof StoredTree>;
 
 export interface CacheScope {
   hostId: string;
@@ -88,7 +93,7 @@ interface MediaMemEntry {
 }
 
 export interface CachedTreeRecord {
-  tree: CachedHostTree;
+  tree: StoredTree;
   snapshot?: Snapshot | undefined;
   etag?: string | undefined;
   snapshotPath?: string | undefined;
@@ -97,7 +102,7 @@ export interface CachedTreeRecord {
 interface TreeMemEntry {
   key: string;
   scope: string;
-  tree: CachedHostTree;
+  tree: StoredTree;
   snapshot?: Snapshot | undefined;
   etag?: string | undefined;
   snapshotPath?: string | undefined;
@@ -358,7 +363,7 @@ export interface ClientCacheStorage {
   /** True only after this record has committed to IndexedDB and is still current. */
   putTree(
     key: string,
-    tree: CachedHostTree,
+    tree: StoredTree,
     extra?: { snapshot?: Snapshot; etag?: string; snapshotPath?: string },
   ): Promise<boolean>;
   deleteTree(key: string): Promise<void>;
@@ -372,6 +377,12 @@ export interface ClientCacheStorage {
   peekKnowledge?<T>(scope: CacheScope, key: string): T | null;
   getKnowledge?<T>(scope: CacheScope, key: string): Promise<T | null>;
   putKnowledge?(scope: CacheScope, key: string, data: unknown): Promise<void>;
+  /** @internal Read the original requests, or synchronously edit the latest list in one durable transaction. */
+  updateBindingReviews?(
+    scope: CacheScope,
+    authority: string,
+    update?: (current: readonly unknown[]) => readonly unknown[] | undefined,
+  ): Promise<readonly unknown[]>;
   /** Companion v2.0 (`ramulus-companion-v1`) scoped offline cache & outbox methods. */
   peekCompanionSummaries?(scope: CacheScope): CachedCompanionSummariesRecord | null;
   getCompanionSummaries?(scope: CacheScope): Promise<CachedCompanionSummariesRecord | null>;
@@ -960,7 +971,45 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     }
   }
 
+  // Use the v1 key so an upgrade can still recover the original payload byte for byte.
+  // Bypass the Knowledge memory tier, TTL and LRU. Keep the scope index for authorization purges.
+  const updateBindingReviews: NonNullable<ClientCacheStorage["updateBindingReviews"]> = async (
+    scope,
+    authority,
+    update,
+  ) => {
+    const generation = readGeneration;
+    const scopeKey = cacheScopeKey(scope);
+    const key = `${scopeKey}|binding-reviews:v1:${authority}`;
+    const db = await getKnowledgeDb();
+    if (!db || generation !== readGeneration) throw new Error("Binding review storage unavailable");
+    const tx = update
+      ? db.transaction("docs", "readwrite", { durability: "strict" })
+      : db.transaction("docs", "readonly");
+    const store = tx.objectStore("docs");
+    const done = idbTxDone(tx);
+    try {
+      const row = await idbReq(store.get(key));
+      if (row !== undefined && (row.scope !== scopeKey || !Array.isArray(row.data)))
+        throw new Error("Invalid binding review storage");
+      const current: readonly unknown[] = row?.data ?? [];
+      const next = update?.(current);
+      if (next) {
+        if (next.length) store.put({ key, scope: scopeKey, data: next, cachedAt: Date.now() });
+        else store.delete(key);
+      }
+      await done;
+      if (next) knowledgeMem.delete(key);
+      return next ?? current;
+    } catch (error) {
+      // A request can fail before the transaction's abort event.
+      await done.catch(() => {});
+      throw error;
+    }
+  };
+
   return {
+    ...(!options?.disableIdb && { updateBindingReviews }),
     peekConversation(scope, agentId) {
       const scopeKey = cacheScopeKey(scope);
       const key = `${scopeKey}|${agentId}`;
@@ -1158,7 +1207,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         if (generation !== readGeneration) return null;
         if (treeMem.has(key)) return this.peekTreeRecord?.(key) ?? null;
         if (!raw || typeof raw !== "object") return null;
-        const parsed = CachedHostTree.safeParse(raw);
+        const parsed = StoredTree.safeParse(raw);
         if (!parsed.success || now - parsed.data.observedAt > MAX_TREE_AGE_MS) {
           deleteKeyBestEffort(db, "trees", key);
           return null;
@@ -1515,7 +1564,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         const tx = db.transaction("docs", "readwrite");
         const store = tx.objectStore("docs");
         store.put(entry);
-        const count = (await idbReq(store.count())) as number;
+        const count = await idbReq(store.index("lastAccess").count());
         if (count > MAX_CACHED_KNOWLEDGE) {
           let toEvict = count - MAX_CACHED_KNOWLEDGE;
           await new Promise<void>((resolve, reject) => {

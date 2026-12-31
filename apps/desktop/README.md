@@ -45,6 +45,8 @@ The [AI account center](../../docs/en/product/ai-account-center.md) uses the tru
 
 Diagnostics export masks email addresses, common token assignments and recognized JSON fields for account identity, prompts, messages, attachments, file contents and tool output. It drops any partial first line when reading a log tail. Review the archive before sharing it. Third-party logs may contain private information in other formats.
 
+When the local Host health check fails, the archive records `doctor_unavailable`. The exporter also removes raw text from legacy runtime log lines for late rate limit, billing and authentication errors.
+
 **Settings → Appearance → Ambient backdrop** offers Mica on Windows 11 22H2 and later. Windows draws it from the desktop wallpaper and can substitute a solid color. Switching to another backdrop or setting both translucency controls to zero restores the opaque window background and releases Mica. Linux uses the built-in backdrops and local photos independently of the window manager. Solid remains the default on both platforms.
 
 On Windows and Linux the Workbench shares its header with the window controls. Linux follows the desktop's button placement. Press and release `Alt` on its own to open the native application menu. Windows also has a menu button on the left. Hover over or click a category to see its commands and shortcuts in the Workbench theme. At phone widths the button opens the native menu. Drag an empty part of the header to move the window. At phone widths, drag the space beside the window buttons above the navigation controls.
@@ -84,6 +86,8 @@ With **Keep running in menu bar / tray on close** enabled (the default), **Close
 For a different port, set `RAMULUS_HOST_URL` to the matching loopback HTTP origin. Set `RAMULUS_HOME` to the same home as the Host when reusing a running instance. Desktop authenticates the loopback listener before requesting Host data with the local operator credential.
 
 The local Host service owns Desktop and CLI pairing records. Desktop reads the shared connections on startup and revalidates them when the window returns to focus. New pairings connect immediately. Replacing a pairing preserves its connection switch, alias, and an available preferred route.
+
+Upgrade Desktop and its local Host together before changing the Cloud account. The Host owns renewal after Desktop delegates the login. If the binding changed or the previous renewal is uncertain, check the local account and sign in again. Existing device aliases stay in the shared registry. To sync one, sign in to the intended account and enter it again. Keep the registry across restarts or rollback. Choose **Connect** to check the original grant. End a confirmed unissued pairing before starting another. Expired or revoked access requires a new invitation.
 
 Managed Host listens on loopback by default. Set `RAMULUS_HOST_LISTEN=0.0.0.0` with an IPv4 local origin, or `RAMULUS_HOST_LISTEN=::` with an IPv6 local origin, to listen on local network interfaces. Configure advertised HTTPS LAN or Tailscale origins separately on the Host.
 

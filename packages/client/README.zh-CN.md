@@ -4,7 +4,11 @@
 
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 云配对和团队连接共用自动选路。`activeOrigin` 返回实际连接地址。团队会话只使用本机确认的线路和成员自己的设备密钥。`createTeamServiceClient` 支持服务密钥或异步凭据提供函数。每次请求只取一次凭据，用于账号认证与设备证明。调用方需将凭据提供函数绑定到可信签发方。`generateTeamDevice` 与 `createTeamConnection` 负责 Host 直连会话、受限读取与收据恢复。
 
+工作台通过 `observeAssetCreation` 在创建资料库条目、工作区或伙伴前记录本地账号范围。与请求匹配的成功回执提供新编号。主机不会接收云登录信息。记录归属失败时保留原回执。可选的 `HostState.libraryIndex` 索引随资料库投影及其顺序更新，便于先筛选编号与修订再读取条目。处理范围包含工作区登记、批量新增、原生导入、技能安装及已核对的资料库编辑。中断时客户端在内存中保留至多 64 条原命令引用以供回执恢复。注销观察器后不再恢复这些归属记录。
+
 `ComputerStatus.startupBlocker` 为可选字段。Computer 不可用时，Linux 主机可以返回 `no-display`（无桌面会话）或 `disabled`（关闭自动启动）。旧版主机会省略该字段，保留原有的重连行为。客户端可根据可选的 `ComputerStatus.starting` 标记复查启动进度，无需再次请求启动。
+
+Web 与移动端在持有本地存储写锁时调用 `mergeHostBinding`，传入当前文档、主机编号、本页面上次读取的记录和拟写入记录。省略拟写入记录只移除已核对的那台主机。遇到 `host_connections_changed` 时，先重新加载设备列表，再核对变更。其他写入必须保留 `pendingCloudClaims`。
 
 实时画面显示首帧后，客户端通过 `overlay.viewer` 订阅引导标记。使用 HTTP 流时，SDK 通过 Host 响应头 `x-ramulus-viewer-id` 将订阅绑定到该画面流，按顺序发送显示和隐藏事件。流关闭后订阅失效。旧版 Host 未返回该响应头时，SDK 会跳过订阅。
 
@@ -28,7 +32,7 @@ Host 声明 `androidSnapshots` 能力时，调用 `nativeDevices.snapshots(id, a
 
 SDK 通过 `GET /api/system/doctor?catalog=2` 获取含 jq 的运行时诊断，通过 `GET /api/system/cli/native?catalog=2` 获取外部工具列表。旧版 Host 可以返回原有清单。仅在响应声明 `batchInstall` 时提供批量安装。旧版 Host 仍可使用已有单项计划和官方指南。响应丢失时通过原有标识查询 `nativeDevices.result`，结果不明时先重新检测再决定是否重试。
 
-[AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)按主机和授权隔离缓存观测。绑定、账号池或共享登录变更的响应丢失时，SDK 核对原始命令回执并回读资源。
+[AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)按主机和授权隔离缓存观测。经复核的绑定和账号池变更将结果保存在原始命令回执中。其他账号写入还可能需要回读资源。
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 配对设备通过目标主机的 `deviceGrant` 和 `deviceManagement` 操作，结果不明时按回执编号与索引核对。本机机主通过 `deviceAccess.reviewManagement` 处理登记请求。
 
@@ -86,6 +90,31 @@ Android 原生客户端通过 `withLocalNetworkAccess` 在私网短码领取和�
 
 本机回环操作端通过 `localCloudAccess` 获取同一次桌面登录的访问凭据。本地持久化的 `hostManaged` 标记防止将原始登录凭据再次用于直接向云端续期。独立登录的浏览器和移动端仍分别续期。
 
+**尚未发布的账号生命周期更新所需的云端 SDK 迁移**
+
+一键配对至少需要六参数版 `claimCloudHost` 接口。原来传入三至五个参数的调用（包括 `claimCloudHost(entry, accessToken, deviceName)`）可按下例迁移。使用默认传输或不传取消信号时，在相应位置传入 `undefined`。JavaScript 调用方缺少 `CloudClaimStorage` 时会在探测前收到 `cloud_claim_storage_required`。
+
+```ts
+const storage: CloudClaimStorage = {
+  read: () => registry.read(),
+  update: async (change) => {
+    await registry.update((current) => ({
+      ...current,
+      pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+    }));
+  },
+  commit: (binding) => directory.add(binding, true),
+};
+
+const binding = await claimCloudHost(entry, accessToken, deviceName, undefined, undefined, storage);
+```
+
+三个方法须使用同一份持久化设备登记表。`registry.update` 须在各窗口间串行执行，并读取最新文档。`directory.add` 应在绑定落盘后才返回。待处理配对与设备凭据一起保存，不进入目录树、日志或导出。浏览器客户端在配对或续期前须用 `saveStoredCloudSession` 保存当前登录。Host 对等组网适配器自行核验并传入所属账号。若旧登录的续期归属不明，请重新登录后再续期。
+
+遇到 `CloudClaimNotIssuedError` 时可经用户确认调用 `end()`。用户再次选择「一键连接」才能重新开始。遇到 `cloud_claim_pending` 时保留原文档，等用户再次选择「一键连接」后调用同一接口核对原设备。旧版 Host 缺少拒绝凭证时，结果仍待核对。授权过期、撤销或不匹配时，请申请新邀请。恢复前升级两端，回退期间完整保留凭据登记表。
+
+绑定和解绑时，将核对过的 Host 状态中的 `(await client.getCloudAccount()).binding` 作为 `expectedBinding` 传入。两个组网方法均用最后一个参数传入该值。按账号读取目录时用 `listCloudAccountHosts(signal, binding)`。旧式无校验参数的读取会列出 Host 当前账号的目录。若状态缺少绑定校验信息，请升级 Host 后再修改。绑定变化或 Host 重启后，刷新状态并重新核对。
+
 连接和已认证的复查会按当前设备授权校验 Host 签名的 Tailscale HTTPS 地址。目录先保存变更再探测，保留手动选路偏好，地址不可达时仍可使用 Relay。`RemoteHostBinding.syncedTailscaleOrigin` 区分自动同步和邀请中手动指定的地址，防止延迟的云端目录覆盖同步结果。
 
 目录只接受已配对 Host 签名且当前设备授权允许的局域网地址更新。更新先保存，再探测新地址。云端心跳漏报局域网时，保留已保存的地址。在 Wi-Fi 下使用自动模式时，客户端会对新的私有局域网地址进行两次验证，确认是同一个正在运行的 Host 实例后，再从正常的 Tailscale 或 Relay 连接切换过去。地址不可达时保留原连接，手动指定的路径保持不变。
@@ -128,7 +157,13 @@ E2EE 同步引擎支持按安装隔离的 Nightly 授权、按分类筛选并使
 
 Nightly 读取偏好和条件写入时会固定所选 Host。带 `baseRevision` 的 PATCH 不会降级为无条件 PUT。版本过期时返回 `409 preferences_changed`。加密同步的调用方可在每次拉取、上传和冲突重试前重新检查授权。
 
-`getUsageQuotas` 用于读取单个 Host 的账号与订阅用量详情。Workbench 按 Host 与授权上下文将该列表缓存 30 秒，并在执行器、Profile 或 Vault 事件到达时使其失效。Host 目录透传可选的刷新标志，用户主动复查时可以请求新观测，日常读取不强制探测。
+工作台按 Host、数据代次与授权缓存 `getUsageQuotas` 的结果 30 秒。普通额度和用量汇总读取按客户端、授权和完整查询参数共享在途请求。每个调用方可独立取消等待，最后一方取消时才会停止底层请求。解析绑定、预览变更、发现账号或预览导入保留该请求。主动刷新、写入或清除缓存会结束共享，失败后可立即重试。
+
+账号页可随授权范围内的离线树保留最多 256 条展示记录。SDK 保存执行器、符合条件的短档案别名、可比较时的剩余百分比和原观测时间。记录不含账号标识、路由、凭据、管理操作或原始报错，沿用树的过期和清理规则。重连时以主机返回的状态替换离线展示，账号变化时使其失效。`readBindingConflict` 只接受支持的比较字段，遇到无法识别的错误明细时不返回比较结果。
+
+额度读取本身可能产生标记为 `quotaObservation` 的事件。SDK 仅保留响应头 `x-ramulus-seq` 已覆盖该事件的结果。登录、绑定、凭据或无标记的变更仍使相关额度失效。事件游标断档后，重新同步时丢弃该来源的额度、凭据库状态和用量汇总，防止迟到的旧读取写回。
+
+客户端收到登录或配置变化后，新的额度读取与含额度的汇总请求不再复用变更前的请求。原调用方仍可完成读取。多个状态仓库共享同一客户端时，同一个变更事件只重置一次请求合并。指定 `includeQuotas: false` 的汇总仍可复用在途请求。
 
 `getUsageSummary({ includeQuotas: false })` 请求汇总时无需等待账号探测。旧版 Host 仍可能返回额度。收到带用量的轮次结束事件时，客户端会将该 Host 各时间范围和来源的缓存汇总标记为过期。
 
@@ -246,6 +281,8 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 支持延迟加载快照时，同源 Web（含 localhost）和非本地配置档统一请求 `?compact=1&deferHeavy=1&deferSetup=1&archivedLimit=15`。原生本地客户端保持 `?compact=1&archivedLimit=200`。已配对的回环路由忽略浏览器对外网质量的估计。上次打开的标签页可通过精确匹配 Host、数据代次和授权范围，优先连接对应的 Host。
 
 视图可通过 `ensureDeferredSnapshot(signal, groups)` 选择 `activity`、`accounts` 或 `library`，并发请求共用正在读取的分组。旧版 Host 可以返回完整数据。精简快照的首次空闲加载只取活动和账号。即使在 localhost 上，资料库正文也等到相关视图或同步请求时再取。弱网下的首次空闲加载会等待 12 秒，若页面隐藏、尚未连上或前台请求仍在进行，就继续推迟。精简刷新会保留已加载的分组并在后台重新校验。`ensureExecutorSetup(hostKey)` 仅为指定 Host 上标识和版本均匹配的执行器补齐登录表单与环境信息。
+
+打开会话时，调用 `HostDirectory.ensureHostAccounts(key)` 加载所属 Host 的账号数据，通过 `hostState(key)?.accountsHydrated` 判断是否就绪。单 Host 存储使用 `ensureDeferredSnapshot(undefined, ["accounts"])`。省流模式下也会执行这些显式读取，并发请求共享同一次读取，已加载的分组可直接复用。即使活动或资料库数据仍在加载，已确认的空账号分组也算就绪。目录只向所选 Host 发起请求并返回其错误。读取失败后可重试。清除作用域缓存或在事件游标断档后收到精简快照时，账号分组会重新标记为未就绪。
 
 在已知 Host、数据代次和授权的情况下，客户端可在该范围的文档缓存中为每种分组组合各保留一份不超过 2 MiB 的延迟加载响应（7 天，共享 64 个条目）。读取缓存最多等待 60 毫秒，数据结构通过校验且 Host 返回 `304` 确认 ETag 后才能复用内容。新响应会替换旧记录，清理授权范围时会删除对应缓存。
 
@@ -387,7 +424,25 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 操作者可用 `agentIdentity` 和 `libraryConsumers` 检查身份与采用情况。目录按所属 Host 标记会话、工作区与执行器 ID，拒绝混用不同 Host 的启动解析或会话比较。账号引用和窗口连接使用所属 Host 的客户端。`libraryPluginChange` 省略版本时预览受影响条目。`libraryMcpOAuthStatus` 只查指定流程，不会重新发起登录。`previewChats` 和 `previewBackup` 由服务端校验，复核后把版本交给 `restoreReviewed`。接口不可用时保留草稿并报告缺失的能力。
 
-在目标 Host 上，`bindings.review` 接收解析请求或拟议的绑定、账号池变更。省略版本查看影响范围，带上返回的版本并提交相同提案即可应用。过期版本需重新复核。原生登录状态查询与取消沿用原 `agentAuth` 会话 ID。
+应用账号或账号池变更至少需要复核协议 1。缺少该协议的旧客户端需要升级。SDK 在预览时协商协议，默认用 `newAccountCommandId()` 生成命令编号。需要持久保存恢复信息时，提交前调用一次这个公开函数，将返回的 `account-c-…` 编号和带版本的原始请求或脱敏引用一起保存。这个格式也兼容早期支持协议 1 的主机。新版主机的复核接口还接受显式传入的 `newCommandId()` 编号（`c-…`）。SDK 原样发送编号，两种格式对应不同回执，恢复时不要增删前缀。缺少 SubtleCrypto 的普通 HTTP 客户端仍对原始请求字节使用同一 SHA-256 摘要。
+
+调用 `pools.create(input, commandId?)` 时，显式编号须符合 `newAccountCommandId()` 的格式。若所选执行器不支持 `accountLifecycle.poolCreateReceipt`，SDK 会在 POST 前以 `409 unsupported` 拒绝带编号的调用。省略编号时沿用旧行为。使用 `pools.create(input, commandId, { register, isCurrent })` 在写前保存脱敏的 `PoolCreateReference`。响应丢失后用 `pools.confirmCreate(reference)` 只读核对池编号及创建时的修订，核对不会执行绑定。移除带 `policy` 的池时，通过 `bindings.review` 预览并提交 `removePool`。
+
+调用 `agentAuth.switchAccount` 和 `agentAuth.logout` 时，传入服务商、账号 ID 和确认时的 `LoginReview`。操作隔离登录还需指定所选档案 ID。切换时传入目标的 `organizationId` 与 `workspaceAccountId`，移除另一条连接时在复核信息中提供 `targetOrganizationId` 与 `targetWorkspaceAccountId`，缺失的维度用 `null` 表示。旧调用形式仍可编译，要求这些字段的 Host 会对不完整的请求返回 `409 account_changed`。刷新相关视图后重新确认。
+
+这两项操作传入 `register` 或显式 `commandId` 时，除 `targetedLogin` 外还要求 `accountLifecycle.loginReceipt`。用 `register` 在发送前保存脱敏的 `LoginActionReference`。响应丢失或收到 HTTP 401/403 时保留引用，在原 Host、数据代次和授权下调用 `agentAuth.confirmLogin(reference)`。此只读核对要求 `requestMatched: true`。只有回执明确确认写前拒绝，才能判为 `login_not_applied`。结果未知时保留待核对状态，勿重发。
+
+`profiles.references(id, signal)` 读取 Host 当前阻止删除的依赖。旧版 Host 缺少接口时无法判断占用情况。实际删除时还会重新核对全部引用。
+
+在目标 Host 上，先检查 `ExecutorInfo.accountLifecycle?.reviewedBindings` 再提供复核变更操作。调用 `bindings.review(input)` 时省略版本可解析绑定或预览绑定、账号池变更。确认返回 `reviewProtocol: 1` 后，将返回的版本加入原提案，通过 `bindings.review(input, signal, commandId)` 提交。过期版本需重新复核。`bindings.remove` 通过复核解绑恢复认证继承，同时保留自定义启动设置。原生登录状态查询与取消沿用原 `agentAuth` 会话 ID。
+
+应用响应丢失时，SDK 会查询原始回执，避免重复写入。请保留带版本的原始输入、JSON 字段顺序和原命令编号。遇到 `CommandOutcomeUnknownError` 时，使用其中的 `commandId`，在相同 Host、数据代次和授权下调用 `bindings.recoverReview(commandId, input, signal)`。此只读查询会核验已接受的回执、载荷摘要和复核结果。仅当匹配的结果为 `applied` 或 `unchanged` 时才确认完成。无法核实的操作应保留为待核对。
+
+指定原生账号、编辑或移除池时，对带版本的最终请求调用 `accountReviewDigest(input)`，将 `AccountReviewReference` 与命令编号一起保存。在相同授权下调用 `bindings.confirmReview(commandId, reference, signal)`，只读一次原回执。核对主机、数据代次、请求摘要、动作、执行器、版本和范围或池编号，不返回目标或撤销操作。恢复记录不保存账号身份、成员清单或策略。
+
+用 `getReceipt(id)` 查看回执。核对待确认的 `agent.create` 或 `agent.send` 时，保留原命令和授权范围。将保存的原授权范围作为第三个参数传给 `recoverSubmission(command, signal, original)` 或存储的 `recoverReceipt(command, signal, original)`。绑定原配对设备的客户端也可以沿用其固定身份。多主机目录调用 `recoverOn(key, reference, commandId, command)`。目录沿用发送时的本地编号、提及和附件映射。核对只在 GET 请求头携带请求摘要，需要主机明确确认匹配。回执缺失或无法核实、主机、数据代次或授权变化，以及旧主机无法确认匹配时，均保留待核对状态。不得自动重复写入。
+
+修改启动设置前，先检查 `accountLifecycle.bindingLaunch`，再调用 `bindings.updateLaunch({ executor, scope, expectedRevision, envPatch, customBinary })`。只传改动的设置，逐项用 `null` 清除指定环境变量或程序路径，省略账号目标。以开始编辑时的 `updatedAt` 作为 `expectedRevision`，当时该范围没有绑定则传 `null`。新建的启动配置继承认证。直接调用 `bindings.upsert` 覆写已有值或重新使用已移除绑定的范围时也需要修订号。收到 `409 binding_changed` 后保留编辑内容，核对最新绑定再提交。
 
 连接器请求区分省略目标与显式空数组。核对登录结果时同时匹配资源和流程。查询伙伴连接状态、连接应用和刷新应用时传入带 Host 限定的 `companionId`。目录将请求路由到伙伴所属的本机 Host，发送前移除路由提示。原生切换或退出缺少 `readback` 时结果未知。更新账号池后按返回的成员 ID 核对租约。
 

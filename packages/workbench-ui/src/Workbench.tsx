@@ -1,6 +1,12 @@
 // <Workbench store platform />: the shared Workbench mounted by Desktop, Mobile and Web/H5.
 
-import { consumePendingOAuthPkce, createCloudClient, type HostStore, loadStoredCloudSession } from "@ramulus/client";
+import {
+  cloudLoginKey,
+  consumePendingOAuthPkce,
+  createCloudClient,
+  type HostStore,
+  loadStoredCloudSession,
+} from "@ramulus/client";
 import {
   type CompanionMessageRef,
   companionPreviewText,
@@ -40,6 +46,7 @@ import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
 import { I18nProvider, useResolvedLocale, useT } from "./i18n.tsx";
 import { useStableAgents } from "./model/agent-projection.ts";
+import { cloudDistribution } from "./model/cloud-scope.ts";
 import { isVirtualFileRoot } from "./model/file-reference.ts";
 import { purgeGitHubAvatars } from "./model/github-avatar.ts";
 import { quickEntryCatalog, quickEntryCompanions, quickEntryConfig, quickEntryWorkspace } from "./model/quick-entry.ts";
@@ -48,6 +55,7 @@ import { useSettingsControl } from "./model/settings-control.ts";
 import {
   bindLocalHostToCloudOnce,
   broadcastCloudAuthUpdated,
+  publishCloudLogin,
   refreshCloudDirectoryAndHeal,
   useCloudDirectoryRouteHealing,
 } from "./model/use-cloud-account.ts";
@@ -1064,7 +1072,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   // Sync portable preferences with Host, run independent Layer 1 Cloud Host route self-healing,
   // run optional Layer 2 Zero-Knowledge E2EE Cloud Sync, and dispatch notifications.
   usePreferencesSync(store, ui, platform);
-  useCloudDirectoryRouteHealing(store, isRemoteOnlyPlatform(platform), platform.distribution === "nightly");
+  useCloudDirectoryRouteHealing(store, isRemoteOnlyPlatform(platform), cloudDistribution(platform));
   useCloudE2eeSync(store, ui, platform);
   useAgentNotifications(
     platform,
@@ -1298,7 +1306,11 @@ function Root({
           });
           return;
         }
-        const cloud = createCloudClient(platform.distribution === "nightly" ? { distribution: "nightly" } : undefined);
+        const priorLogin = cloudLoginKey(loadStoredCloudSession());
+        const cloud = createCloudClient({
+          ...(platform.distribution === "nightly" && { distribution: "nightly" as const }),
+          ...(pkce.controlPlaneUrl && { controlPlaneUrl: pkce.controlPlaneUrl }),
+        });
         const deviceLabel =
           platform.kind === "desktop"
             ? "Ramulus Desktop"
@@ -1313,10 +1325,12 @@ function Root({
             deviceName: deviceLabel,
           })
           .then(async (session) => {
-            broadcastCloudAuthUpdated({ session });
-            if (!isRemoteOnlyPlatform(platform) && store.client.bindCloudAccount) {
+            if (!(await publishCloudLogin(priorLogin, { ...session, controlPlaneUrl: cloud.controlPlaneUrl }))) return;
+            const signedIn = cloudLoginKey(loadStoredCloudSession());
+            let bound = false;
+            if (!isRemoteOnlyPlatform(platform) && store.client.localCloudAccess && store.client.bindCloudAccount) {
               try {
-                await bindLocalHostToCloudOnce(store.client, session, cloud.controlPlaneUrl);
+                bound = Boolean(await bindLocalHostToCloudOnce(store.client, session, cloud.controlPlaneUrl));
               } catch {
                 // User can retry binding explicitly in Account settings
               }
@@ -1326,13 +1340,14 @@ function Root({
               alsoProbeVault: true,
               ...(platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
             });
+            if (!signedIn || signedIn !== cloudLoginKey(loadStoredCloudSession())) return;
             api.overlays.toast(tRef.current("cloudAccount.signedInToast", { name: session.user.displayName }), {
               kind: "ok",
             });
             if (!wasOnboarding) {
               api.openSettings(isRemoteOnlyPlatform(platform) ? "host" : "account");
             }
-            if (!isRemoteOnlyPlatform(platform)) {
+            if (bound) {
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             }
           })
@@ -1682,7 +1697,8 @@ function Root({
         const stored = loadStoredCloudSession();
         if (stored) {
           void bindLocalHostToCloudOnce(store.client, stored)
-            .then(() => {
+            .then((bound) => {
+              if (!bound) return;
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             })
             .catch(() => {});
@@ -1722,7 +1738,8 @@ function Root({
         const stored = loadStoredCloudSession();
         if (stored && !isRemoteOnlyPlatform(platform) && store.client.bindCloudAccount) {
           void bindLocalHostToCloudOnce(store.client, stored)
-            .then(() => {
+            .then((bound) => {
+              if (!bound) return;
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             })
             .catch(() => {});

@@ -14,6 +14,8 @@ import {
 import { arch, cpus, platform } from "node:os";
 import { join } from "node:path";
 import {
+  CloudClaimNotIssuedError,
+  type CloudClaimStorage,
   claimCloudHost,
   createRemoteHostConnection,
   type HostClient,
@@ -38,6 +40,7 @@ import type {
   HostCompanionDefaults,
   HostConnections,
   PeerHostSummary,
+  PendingCloudClaim,
   Receipt,
   SchedulingCandidate,
   SchedulingRecommendation,
@@ -709,7 +712,11 @@ export class PeerHostManager {
    * Zero-QR Cloud Peer Mesh auto-peering: verifies a same-account mesh-opted-in Host via Ed25519
    * `POST /api/host/cloud-claim` using the owner's Cloud access token and mounts it as a trusted Peer.
    */
-  async addCloudMeshPeer(input: { entry: CloudHostDirectoryEntry; accessToken: string }): Promise<PeerHostSummary> {
+  async addCloudMeshPeer(input: {
+    entry: CloudHostDirectoryEntry;
+    accessToken: string;
+    storage: Pick<CloudClaimStorage, "owner" | "update"> & { read(): PendingCloudClaim[] };
+  }): Promise<PeerHostSummary> {
     const { entry, accessToken } = input;
     if (entry.hostId === this.hostId) {
       throw new CommandError("invalid", "Cannot add the local Host as its own Peer");
@@ -727,10 +734,29 @@ export class PeerHostManager {
       `mesh:${this.hostName}`,
       this.routeFetch,
       AbortSignal.timeout(12_000),
-    );
-    const alias = (entry.name.trim() || binding.hostId).slice(0, 64);
-    const stored: StoredPeerBinding = { alias, enabled: true, binding };
-    this.writeBindingFile(stored);
+      {
+        ...input.storage,
+        read: async () => {
+          const saved = this.readBindingFile(entry.hostId);
+          return { pendingCloudClaims: input.storage.read(), hosts: saved ? [saved] : [] };
+        },
+        commit: async (binding) => {
+          input.storage.owner?.assertCurrent();
+          const alias = (entry.name.trim() || binding.hostId).slice(0, 64);
+          this.writeBindingFile({ alias, enabled: true, binding });
+        },
+      },
+    ).catch(async (error: unknown) => {
+      if (!(error instanceof CloudClaimNotIssuedError)) throw error;
+      // Mesh sync is an explicit action. End only a proven unissued attempt
+      // and report failure. A subsequent sync requires a new user action.
+      await error.end();
+      throw new HostRequestError(409, "cloud_claim_ended", "Review the account before syncing again");
+    });
+    input.storage.owner?.assertCurrent();
+    const stored = this.readBindingFile(binding.hostId);
+    if (!stored || stored.binding.token !== binding.token)
+      throw new CommandError("invalid", "Check the saved mesh connection");
     return this.mountPeer(stored, true);
   }
 

@@ -106,6 +106,14 @@ ramulus executors models codex
 
 用 `executors bindings resolve --workspace <workspaceId> --executor codex` 查看生效绑定及下一层继承来源，指定会话用 `agent identity`。对 `executors bindings set --input <file>`、`executors bindings remove <id>`、`executors pools update <id> --input <file>` 和 `executors pools remove <id>` 加上 `--dry-run`，复核受影响的工作区、会话、租约和回退绑定。提交相同请求时把 `--dry-run` 换成 `--if-version <version>`。发生冲突后重新预览。保留旧版直接提交命令。
 
+移除带 `policy` 的账号池时，先运行 `executors pools remove <id> --dry-run`，复核后把 `--dry-run` 换成 `--if-version <version>`。直接移除会返回 `409 pool_changed`。`executors pools create --input <file>` 加上 `--command-id account-c-<uuid>` 时，所选执行器须支持 `accountLifecycle.poolCreateReceipt`。创建时省略编号仍兼容旧版 Host。
+
+发生并发编辑时，`command_conflict` 可附带字段对比。配置仍为已设置时，内容也可能已更换。先核对当前绑定，移除旧版本和命令编号后重新执行 `--dry-run`，再确认需要的变更。结果不明时，先查询原命令回执再发起新编辑。
+
+这四项复核写入可以在 `--if-version` 之外指定 `--command-id account-c-<uuid>` 或 `--command-id c-<uuid>`。结果不明时保留原编号、输入和版本。CLI 返回命令编号，响应丢失时核对原回执。旧主机若无法提供协议 1 预览，请先升级再复核。
+
+直接用 `bindings set` 覆写已有值时，将 `executors bindings` 返回的原始 `updatedAt` 作为输入中的 `expectedRevision`。在空范围新建或移除后重建绑定时显式传 `null`。未带修订号时，主机只允许首次创建和保留全部已有值的编辑。发生冲突后需重新读取并复核。
+
 原生浏览器或设备码登录可通过 `executors login-start <executor> --method <methodId> [--profile <id>] --json` 取得跟踪 ID。在私密终端使用 `executors login <executor> --resume <sessionId>` 继续原登录。不要分享链接和验证码。用同一 ID 调用 `login-status` 或 `login-cancel` 查看脱敏状态。如果发起时的响应丢失，用 `executors login-status --executor <id> [--profile <id>]` 找回待处理的会话 ID，无需重复发起登录。空结果仅表示未找到待处理会话。Host 重启后重新核对账号。
 
 ### 复核资源库原生写入
@@ -140,7 +148,7 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 - 将 `--dry-run` 换为 `--if-revision <revision>` 提交工具选择。本地策略和缓存清单分开显示。清单未知时可主动运行 `library mcp check <entryId>`。在 `library mcp` 或 `library connector` 后使用 `login-status <entryId> --flow-id <id>` 或 `cancel <entryId> --flow-id <id>`。授权链接仅留在操作者会话内，服务地址变化后重新登录。
 - `agent identity` 显示已配置来源、继承关系与当前租约，查询本身不占用租约。用 `agent configure <agentId> --account-input default --dry-run` 预览继承。切换后核对租约。账号池耗尽时等待恢复或另选获准的账号。
 - `agent config --explain` 分别显示已保存的 `stored.effort` 和指定轮次实际观测到的推理强度。若 `observedTurn.model.effort` 为 null，需通过原生运行时核实该轮是否采用了保存值。
-- 执行 `executors switch-account` 或 `executors logout` 后检查命令行 JSON 输出的 `readback`。`observed` 表示已确认目标状态。结果不符时退出码为 1。若为 `unknown` 或旧 Host 省略该字段，重试前先在原生客户端复核。在外部更换账号后刷新执行器探测。锁定的账号须与当前身份一致。
+- 使用 `executors switch-account` 或 `executors logout` 前，先[核对登录位置](#切换或退出原生账号)。锁定的账号须与当前身份一致。
 - 导入预览解析文件，不创建会话。备份预览从标准输入读取口令以校验存档并展示影响范围。缺少口令时只能查看文件大小和模式。恢复时保持文件、模式和口令一致，将 `--dry-run` 换为 `--if-version <version>`。恢复中断后先核对数据，再决定是否重试。
 
 ## 接续会话
@@ -222,6 +230,8 @@ Nightly 版本使用独立的 `ramulus-nightly` 命令、`~/.ramulus-nightly` �
 
 ## 连接到其他 Host
 
+使用 `ramulus cloud hosts`、`ramulus cloud mesh` 和 `ramulus cloud logout` 前，请一并升级 CLI 与目标 Host。这些命令会先读取绑定修订号。若 Host 不提供修订号或绑定已更改，请按需升级，通过 `ramulus cloud status` 核对后再执行命令。`ramulus cloud logout --keep-remote` 会保留远端会话。对等主机配对中断后，请查看 `ramulus cloud mesh --sync --json` 的结果。下次手动同步时，待处理配对仅核对原授权。确认未签发的配对会结束，本次不会再次申请。回退时请保留 Host 的连接记录。
+
 `ramulus host capacity` 显示活跃任务数，有任务排队时还会显示排队数。`ramulus host recommend` 显示预估的调度余量。Host 用估算值对候选主机排序，余量为零时仍可派发新任务。脚本可以通过 `--json` 读取数值字段。
 
 操作已配对的 Host 时，请按目标系统的格式传入绝对路径。例如，在 macOS 或 Linux 上执行 `ramulus workspace locate 'D:\Work Trees\demo' --host studio`，CLI 会原样发送 Windows 路径。UNC 共享路径也适用。相对路径仍按本机 CLI 的工作目录解析。
@@ -264,20 +274,71 @@ ramulus computer record stop <sessionId> --json
 
 ## 管理 Agent 软件、账号与 Host Vault
 
-Agent 软件及账号/保险库命令适用于 `--host local`（通过回环 `Ramulus-Host` 操作者令牌）以及设备授权包含 `manage_software` 或 `manage_auth` 的已配对远程 Host。
+管理账号、凭据保险库和 Agent 软件时，可使用 `--host local` 及回环 `Ramulus-Host` 操作者令牌。在已配对的远程 Host 上，这些管理操作需要设备具备 `admin` 权限。列出已安装的 Agent 软件也接受 `read` 权限。Host 读取旧版设备授权时将 `manage_auth` 和 `manage_software` 映射为 `admin`。
 
 - `pnpm ramulus agents` / `pnpm ramulus agents refresh [executor]`：列出或重新探测执行器及其原生安装来源与认证状态。单个执行器的刷新沿用 SDK 超时设置，原生探测失败时命令会报告失败。
 - `pnpm ramulus agents software`：查看安装来源、当前版本与最新版本，以及正在进行的软件操作阶段。
 - `pnpm ramulus agents check [executor]` 检查单个或全部执行器的官方最新版本。单项检查会等待同一操作结束，最长一分钟。升级前请核对 `phase`、`latestVersion` 和 `checkedAt`。若版本源暂时不可用，检查结束后仍可能没有结果，或保留上次已知版本。
 - `pnpm ramulus agents install <executor> [version]` / `update [executor] [version]` / `rollback <executor> [version]` / `uninstall <executor>` / `cancel <executor>`：执行原生全局优先或受管沙箱模式的软件生命周期操作。
-- `pnpm ramulus agents accounts [executor] [--json]` / `login <executor> [--method <id>] [--profile <id>] [--secret-stdin]` / `logout <executor> [provider]` / `profiles [executor]`：查看账号与额度限流、发起统一登录流程、登出或列出隔离账号配置档。
+- `pnpm ramulus agents accounts [executor] [--json]`、`login <executor> [--method <id>] [--profile <id>] [--secret-stdin]` 和 `profiles [executor]` 分别用于查看账号与额度、发起登录和列出隔离档案。
 - `pnpm ramulus agents custom-list [--json]` / `custom-add <id> --command <cmd> [--name <name>] [--args ...] [--env K=V] [--icon <slug>] [--isolate-home]` / `custom-test <command> [--args ...]` / `custom-remove <id>`：在所选 Host 上注册、实测（`initialize` 握手）、列出或移除自定义 ACP 执行器。
 - `pnpm ramulus agents registry [query] [--refresh] [--json]` / `registry-install <registryId> [--channel binary|npx|uvx] [--id <customId>] [--overwrite]`：浏览官方 ACP Registry 目录并一键安装经过校验的二进制、`npx` 或 `uvx` 形式 ACP Agent。
-- `pnpm ramulus vault status|list|add --label <name> --provider <provider> --secret-stdin|verify <id>|remove <id> [--force]`：查看 `SecretVault` 保护等级与本机发现的 AI 服务、通过 stdin 安全录入密钥、在线校验已存凭据或删除凭据（被引用时返回 409 保护，除非传入 `--force`；永不打印明文密钥）。
+- `pnpm ramulus vault status`、`list`、`add --label <name> --provider <provider> --secret-stdin` 和 `verify <id>` 分别用于查看凭据库状态、列出凭据摘要、通过标准输入添加密钥和在线校验凭据。
 
 使用 `--json` 时，凭据库和执行器软件命令返回结构化结果。通过 `--secret-stdin` 传入凭据。用 `executors refresh <executor>` 刷新单个执行器，用 `executors update <executor> --when-idle` 在空闲时更新指定执行器。运行时安装、MCP 预安装、ACP 握手或档案导入预览失败时，命令以非零状态退出。
 
 在 `pnpm ramulus agents login <executor> --method magpie_gateway` 中使用 `kilo`、`factory-droid` 或 `minimax-code`。默认连接所选 Host 上的 `http://127.0.0.1:3425/v1`，可用 `--base-url` 指定其他回环服务。使用这种方式时，`--secret-stdin` 对 Kilo 传入网关密钥，对 Droid 传入 Factory 账号密钥。Droid 和 MiniMax 要求本地网关无需密钥。运行 `pnpm ramulus agents refresh <executor>` 重新加载目录。网关保存后仍可能需要通过 `droid` 登录。执行 `pnpm ramulus agents logout <executor> magpie` 可断开默认网关，保留原生登录和保险库凭据。
+
+### 切换或退出原生账号
+
+在目标 Host 上运行 `ramulus executors accounts <executor> --json` 和 `ramulus executors profiles list <executor> --json`，核对活动账号、服务商、组织和工作区。更改共享登录也会影响外部 CLI 会话。省略 `--profile` 时，命令遵循执行器默认设置，包括默认的隔离档案。身份有歧义或尚未确认时会阻止更改。如果 Host 不支持 `accountLifecycle.targetedLogin`，请先升级再登录、切换、退出或覆盖档案。
+
+```sh
+ramulus executors switch-account <executor> <accountId> --provider <provider> --profile <profileId> --json
+ramulus executors logout <executor> --provider <provider> --account-id <accountId> --profile <profileId> --json
+```
+
+旧版 CLI 仍可列出账号。若命令缺少登录复核信息或目标范围，Host 将返回 `409 account_changed`。请升级 CLI，重新列出账号并确认目标。仅刷新 Host 无法还原原先的选择。
+
+可用 `--organization <id>` 和 `--workspace-account <id>` 进一步指定目标。切换非默认档案中的账号时，请提供目标服务商以及适用的组织和工作区 ID。退出命令默认选择活动连接。移除另一条 OpenCode 连接时，须同时提供其服务商和账号 ID。`executors logout <executor> magpie` 只断开所选 Host 的默认网关，请核对响应中的 `localOnly: true`。
+
+命令行程序仅在作用范围一致且返回 `ok: true` 和 `readback: "observed"` 时报告成功。`mismatch`（退出码 1）表示结果不符，请核对返回的 `actual`（如有）。遇到 `unknown`（退出码 6），请先按 `nextAction` 复查。若返回了命令 ID，运行 `ramulus receipt get <commandId> --json`。已接受的回执仍可能显示结果待确认。用 `executors profiles probe <profileId>` 或 `executors refresh <executor>` 复查同一登录位置，再次核对账号。
+
+`switch-account` 和 `logout` 均要求 `accountLifecycle.loginReceipt`。编号可由 CLI 生成，也可用 `--command-id account-c-<uuid>` 指定。单凭编号只能查看回执。响应丢失时请保留 `loginReference`，按 `nextAction` 使用原授权运行 `ramulus receipt get <commandId> --login-reference <loginReference> --host <host> --json` 核对，勿重发。HTTP 401/403 也可能发生在写入之后。只有匹配原请求的回执确认写前拒绝，才能判为 `login_not_applied`。
+
+### 携带历史新建 Agent
+
+使用 `agent create --executor <执行器> --workspace <工作区> --carried-context-from <来源 Agent 编号> [--preset compact|standard|full] <首条消息>`。Host 判断无需确认时，首个请求就可能启动 Agent。每次提交前，CLI 都会检查目标 Host 上所选执行器的 `accountLifecycle.carriedCreate`。字段缺失或为假时，CLI 在提交前停止（退出码 5，`unsupported`）。请核对执行器并升级目标 Host。普通新建不增加读取。
+
+1. 收到 `handoff_confirmation_required` 时，从 `--json` 输出的 `error.commandId` 取得复核号。用原操作者身份在同一 Host 运行 `ramulus receipt get <复核号> --json`。全程保持相同的 `--host` 选择。
+2. 核对首条消息、来源、历史截止轮次（`receipt.result.through`）、目标（`targetKind` 和 `targetReference`）及计费方式（`billing`）。原生账号的目标引用可能为空。无法确认目标账号或遇到 `handoff_blocked` 时请停止。
+3. 仅在确认后，于五分钟内重提完全相同的创建请求。加上 `--carried-context-review <复核号>`，并用 `receipt.result` 中的确认命令号指定 `--command-id <confirmCommandId>`，替换原有的命令号。CLI 会在提交前读回创建复核回执。只有操作者可以确认。`agent send` 的复核和 `--account-review` 仅用于对应消息。
+
+正文、历史、预设或目标变化后须重新复核。退出码为 6 时，按中断步骤的原命令号查询回执。若中断发生在确认阶段，使用确认命令号。切勿通过再次新建来检查结果。
+
+### 确认已有对话的交接
+
+手动运行 `agent send` 收到 `handoff_confirmation_required` 时，用同一操作者在原主机执行 `ramulus receipt get <复核编号> --json`。通过 `agent identity` 核实目的账号，检查截止轮次、是否跳过历史以及消息内容。确认后，在五分钟内以相同正文和模式执行原命令，带上 `--account-review <复核编号> --command-id <confirmCommandId>`。改稿、历史变化或换号后需要重新复核。如果结果未知，用确认命令编号查回执，切勿另发消息来检查上一次的结果。
+
+### 复核档案导入
+
+通过标准输入传入一份私密 JSON 请求。使用 `kind: "discovered"` 时提供 `executors profile-discover` 返回的 `candidateId`，使用 `kind: "payload"` 时提供 `executor` 和 `rawPayload`。切勿把密钥放入命令行参数。单独导入时省略 `targetProfileId`。如需覆盖托管档案，请在**预览前**指定准确的 `targetProfileId`。
+
+1. 运行 `ramulus executors profile-import --input - --dry-run --json`。核对 `data.matchedProfileId`、警告以及 `data.overwriteReview` 中的绑定、账号池和会话数量。
+2. 复核后，向 `ramulus executors profile-import --input - --if-version <version> --json` 传入相同内容，版本取自 `data.overwriteReview.version`。也可通过 JSON 字段 `overwriteVersion` 传入该值。导入较旧凭据还需设置 `forceOverwrite: true`。遇到冲突后重新预览。新建档案时省略版本和强制覆盖选项。
+3. 若 `data.profile.loginUnconfirmed` 为真，使用前请运行 `executors profiles probe <profileId>`。若 `importRecovery.canRollback` 为真，可向 `executors profile-update <profileId> --input -` 传入 `{"rollbackImport":"<importRecovery.id>"}`，撤销本次待确认的覆盖。
+
+运行 `ramulus executors references <id> --kind profile --json` 核对档案引用。`retained` 包括未决尝试和可恢复的原生会话。依赖超出可见范围时，`blocked` 仍可能为真。旧版 Host 返回的线索若标为 `complete: false`，不能据此判断可否删除。
+
+更改默认账号后，运行中或结果未确认的尝试、可恢复的原生会话仍可能占用原档案。解除这些引用后请重新预览。`forceOverwrite` 仅允许导入较旧的凭据。
+
+内置 Antigravity 适配器无法核实隔离的 Google 账号。主机会在创建或覆盖档案前返回 `profile_identity_unsupported`。请使用共享原生登录，或用原导入编号撤销待确认的覆盖。
+
+### 恢复凭据库或移除凭据
+
+运行 `ramulus vault status --json` 查看 `data.state`。如为 `recovery` 或 `fault`，请保留原文件，运行 `ramulus vault recheck --json` 复查访问权限和未决变更。仅当 `canRestore` 为真时，核对同版本的加密备份并运行 `ramulus vault restore --json` 恢复。再次写入前请确认状态为 `ready` 或 `empty`。
+
+用 `ramulus vault remove <id>` 移除未使用的凭据。已有引用时，请在 `ramulus vault list --json` 中核对该凭据的 `usedBy` 和 `referenceVersion`。如需移除凭据并解除已复核的绑定，运行 `ramulus vault remove <id> --force --review-version <referenceVersion>`。受保护的依赖仍会阻止移除。遇到冲突后，请重新列出并复核引用。
 
 ## 所见即所得原生能力库管理
 

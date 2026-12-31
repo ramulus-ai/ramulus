@@ -1,3 +1,5 @@
+import { cloudLifecycleMessages } from "./cloud-lifecycle-messages.ts";
+
 export const deviceMessages = {
   "team.myMachines": "Add from my Hosts",
   "team.prepareHost": "Request to add",
@@ -174,6 +176,19 @@ export const deviceMessages = {
   "team.select": "Choose team",
   "team.newTeam": "Create or join",
   "team.notice": "Team service unavailable. Host access follows the last valid policy.",
+  "carriedCreate.title": "Share history with another account?",
+  "carriedCreate.body":
+    "{name} ({billing}) belongs to the same organization. This first message will share the selected history through turn {through, number}, including any file summaries, tool results and attachments. Permission applies only to this send.",
+  "carriedCreate.subscription": "Subscription",
+  "carriedCreate.sendOnce": "Allow once and send",
+  "carriedCreate.unavailable": "History can’t be shared",
+  "carriedCreate.blocked":
+    "The Host couldn’t verify every source and the destination in the same organization. Nothing was sent. Your draft is still here.",
+  "carriedCreate.upgrade": "Update the Host to verify the destination before sharing history.",
+  "carriedCreate.multiple":
+    "Review one conversation at a time. Remove material from other conversations before sending.",
+  "carriedCreate.changed": "The draft or account changed. Review it and send again.",
+  ...cloudLifecycleMessages,
   "studio.chunks.legacy":
     "Single-file camera recording stops near 248 MiB per take. Pause between sections or turn off the camera.",
   "studio.chunks.limited": "Camera limit 248 MiB · Pause between sections",

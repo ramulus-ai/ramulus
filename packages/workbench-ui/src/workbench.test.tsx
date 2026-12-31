@@ -340,14 +340,15 @@ describe("<Workbench> with the fixture client", () => {
     const submissions: { id: string; input: object }[] = [];
     let accepted: Receipt | null = null;
     const release = deferred();
-    const lookup = vi.fn(async (id: string) => {
-      if (!accepted || accepted.commandId !== id) return null;
+    const lookup = vi.fn<NonNullable<HostClient["recoverSubmission"]>>(async ({ commandId }) => {
+      if (!accepted || accepted.commandId !== commandId) return null;
       await release.promise;
       return accepted;
     });
     const client: HostClient = {
       ...fixture,
-      getReceipt: lookup,
+      getReceipt: vi.fn(async () => null),
+      recoverSubmission: lookup,
       async command(type, input, id) {
         const receipt = await fixture.command(type, input, id);
         if (type === "agent.create" && id) {
@@ -386,7 +387,9 @@ describe("<Workbench> with the fixture client", () => {
       await act(async () => release.resolve());
       await waitFor(() => expect(screen.queryByText("正在确认是否已发送")).toBeNull());
       expect(submissions).toHaveLength(1);
-      expect(lookup.mock.calls.map(([id]) => id)).toEqual([submissions[0]?.id, submissions[0]?.id]);
+      const original = { ...submissions[0]?.input, type: "agent.create", commandId: submissions[0]?.id };
+      expect(lookup.mock.calls.map(([command]) => command)).toEqual([original, original]);
+      expect(client.getReceipt).not.toHaveBeenCalled();
       expect(screen.getByRole("textbox", { name: "消息输入" }).textContent).toBe("Next local draft");
     } finally {
       cleanup();

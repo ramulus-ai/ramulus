@@ -9,6 +9,7 @@ import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
 import { selectWorktrees } from "../shell/navigation.test-support.ts";
+import { draftBlobStore } from "../state/draft-store.ts";
 import { outboxStore } from "../state/outbox-store.ts";
 import { isMacPlatform } from "../state/shortcuts.ts";
 import { Workbench } from "../Workbench.tsx";
@@ -1161,8 +1162,12 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
   it("checks the original queued command after an uncertain send without dispatching other items", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const send = vi.spyOn(client, "command");
-    const lookup = vi.fn<NonNullable<typeof client.getReceipt>>().mockResolvedValue(null);
-    client.getReceipt = lookup;
+    const lookup = vi.fn<NonNullable<typeof client.recoverSubmission>>().mockResolvedValue(null);
+    client.getReceipt = vi.fn(async () => null);
+    client.recoverSubmission = lookup;
+    const upload = vi.spyOn(client, "uploadAttachment");
+    const blobKey = "queued-attachment";
+    await draftBlobStore.put("agent:a-wiki", blobKey, new Blob(["queued"]));
     const store = createHostStore(client, { reconnectDelayMs: 25 });
     const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
     try {
@@ -1171,7 +1176,19 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
       act(() => {
         for (const id of ["c-old-first", "c-old-second"]) {
-          outboxStore.getState().enqueue({ id, text: id, agentId: "a-wiki", mentions: [] });
+          outboxStore.getState().enqueue({
+            id,
+            text: id,
+            agentId: "a-wiki",
+            mentions: [],
+            ...(id === "c-old-first"
+              ? {
+                  pendingBlobs: [
+                    { blobKey, workspaceId: "w-main", kind: "file" as const, name: "queued.txt", mime: "text/plain" },
+                  ],
+                }
+              : {}),
+          });
         }
       });
       const row = (await screen.findByText("c-old-first")).closest<HTMLElement>(".outbox-row")!;
@@ -1180,7 +1197,10 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       fireEvent.click(await within(row).findByText("检查回执"));
       expect(await within(row).findByText("尚未找到原请求回执。")).toBeTruthy();
       expect(lookup).toHaveBeenCalledTimes(1);
-      expect(lookup.mock.calls[0]?.[0]).toBe("c-old-first");
+      const sent = send.mock.calls.find(([type]) => type === "agent.send")!;
+      expect(sent[1]).toMatchObject({ attachments: [expect.objectContaining({ name: "queued.txt" })] });
+      const original = { type: sent[0], ...sent[1], commandId: sent[2] };
+      expect(lookup.mock.calls[0]?.[0]).toEqual(original);
       expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(1);
       expect(
         outboxStore
@@ -1197,7 +1217,9 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       });
       fireEvent.click(within(row).getByText("检查回执"));
       await waitFor(() => expect(screen.queryByText("c-old-first")).toBeNull());
-      expect(lookup.mock.calls.map(([id]) => id)).toEqual(["c-old-first", "c-old-first"]);
+      expect(lookup.mock.calls.map(([command]) => command)).toEqual([original, original]);
+      expect(client.getReceipt).not.toHaveBeenCalled();
+      expect(upload).toHaveBeenCalledTimes(1);
       expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(1);
       expect(
         outboxStore
@@ -1207,6 +1229,88 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       ).toEqual(["c-old-second"]);
     } finally {
       view.unmount();
+      await draftBlobStore.remove(blobKey);
+      outboxStore.getState().clearAll();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("never adopts today's authorization on a second check of an unscoped legacy delivery", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const send = vi.spyOn(client, "command");
+    const lookup = vi.fn<NonNullable<typeof client.recoverSubmission>>().mockResolvedValue(null);
+    client.recoverSubmission = lookup;
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    const target = "a-wiki",
+      id = "c-legacy-unscoped";
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
+      act(() => {
+        const box = outboxStore.getState();
+        box.enqueue({ agentId: target, id, text: id, mentions: [] });
+        box.setMessageStatus(target, id, "unconfirmed");
+      });
+      for (let i = 0; i < 2; i++) {
+        const row = (await screen.findByText(id)).closest<HTMLElement>(".outbox-row")!;
+        fireEvent.click(await within(row).findByText("检查回执"));
+        await waitFor(() => expect(outboxStore.getState().listForAgent(target)[0]?.error).toBeTruthy());
+        const saved = outboxStore.getState().listForAgent(target)[0];
+        expect(saved?.status).toBe("unconfirmed");
+        expect(saved?.scopeKey).toBeUndefined();
+      }
+      expect(lookup).not.toHaveBeenCalled();
+      expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(0);
+    } finally {
+      view.unmount();
+      outboxStore.getState().clearAll();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("stops a queued attachment before any lookup or upload when the last file belongs to a different workspace", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const command = vi.spyOn(client, "command");
+    const upload = vi.spyOn(client, "uploadAttachment");
+    client.checkAttachmentByHash = vi.fn(async () => null);
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    const target = "a-wiki",
+      blobKey = "controlled-local-file",
+      text = "mixed upload";
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
+      await draftBlobStore.put("agent:a-wiki", blobKey, new Blob(["file"]));
+      act(() => {
+        outboxStore.getState().enqueue({
+          agentId: target,
+          text,
+          mentions: [],
+          pendingBlobs: ["w-main", "other~w-main"].map((workspaceId) => ({
+            workspaceId,
+            blobKey,
+            kind: "file",
+            name: "local.txt",
+            mime: "text/plain",
+            sha256: "b".repeat(64),
+          })),
+        });
+      });
+      const row = (await screen.findByText(text)).closest<HTMLElement>(".outbox-row")!;
+      fireEvent.click(within(row).getByText("发送"));
+      await waitFor(() => expect(outboxStore.getState().listForAgent(target)[0]?.status).toBe("failed"));
+      expect(client.checkAttachmentByHash).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+      expect(command.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(0);
+    } finally {
+      view.unmount();
+      await draftBlobStore.remove(blobKey);
       outboxStore.getState().clearAll();
       store.stop();
       client.dispose();

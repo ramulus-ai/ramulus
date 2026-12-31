@@ -1,4 +1,5 @@
 import {
+  assertPendingRegistration,
   assertReviewedDeviceGrant,
   claimCloudHost,
   createHostClient,
@@ -10,6 +11,7 @@ import {
   prepareDeviceRedemption,
   prepareHostTokenRotation,
   RELAY_STALE_IDLE_MS,
+  reconcileCloudClaims,
   redeemHostInvitation,
   rotateHostToken,
 } from "@ramulus/client";
@@ -119,6 +121,13 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   const store = createHostDirectoryStore(client, defaultRouteFetch, {
     sharedSse: !!bridge.desktop?.windows,
     initialHosts: legacy?.hosts ?? [],
+    reconcileCloudClaims: (hosts, current) =>
+      reconcileCloudClaims(connections, hosts, current, async (change) => {
+        await registry.update(change);
+        // A concurrent revision may include other devices. Adopt it through
+        // the regular directory refresh after this binding change finishes.
+        refreshBindingsInBackground();
+      }),
     async saveBinding(key, row) {
       const known = connections?.hosts.find(({ binding }) => binding.hostId === key);
       connections = await registry.update((current) => {
@@ -218,7 +227,18 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   function pendingReview() {
     return connections?.reviews[0] ?? null;
   }
-  async function resumePending() {
+  function displayedRegistration() {
+    const review = pendingReview();
+    return review
+      ? { invitation: review.invitation, input: review.input, name: review.preview.name }
+      : (legacy?.pending ?? null);
+  }
+  function assertReview(current: HostConnections, expected: HostConnections["reviews"][number] | null) {
+    if (JSON.stringify(current.reviews[0] ?? null) !== JSON.stringify(expected))
+      throw new HostRequestError(409, "host_connections_changed", "The original Host review is no longer available");
+  }
+  async function resumePending(expected = displayedRegistration()) {
+    assertPendingRegistration(displayedRegistration(), expected);
     const review = pendingReview();
     const pending = review ?? legacy?.pending;
     if (!pending) throw new Error("No pending Host registration to resume");
@@ -228,14 +248,16 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       defaultRouteFetch,
       undefined,
       review?.preview.name ?? legacy?.pending?.name,
+      async () => assertReview(await registry.read(), review),
     );
     if (review) assertReviewedDeviceGrant(binding, review.preview);
     connections = await registry.update((current) => {
       const reviewId = pending.invitation.id;
-      if (current.hosts.some((row) => row.reviewId === reviewId)) return current;
-      if (review && !current.reviews.some(({ invitation }) => invitation.id === reviewId)) {
-        throw new HostRequestError(409, "host_connections_changed", "The original Host review is no longer available");
-      }
+      assertReview(current, review);
+      const installed = current.hosts.find((row) => row.reviewId === reviewId);
+      if (installed && installed.binding.token !== binding.token)
+        throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+      if (installed) return current;
       const previous = current.hosts.find((row) => row.binding.hostId === binding.hostId);
       const alias = review?.alias ?? previous?.binding.alias;
       const priorMode = previous?.binding.mode;
@@ -257,7 +279,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
         ...(current.pendingRotation?.hostId === binding.hostId && { pendingRotation: undefined }),
       };
     });
-    if (legacy?.pending) {
+    if (!review && legacy?.pending) {
       legacy = { ...legacy, pending: null };
       await bridge.saveHostBindings(JSON.stringify(legacy));
     }
@@ -453,22 +475,18 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       inspect: (invitation, signal) => inspectHostInvitation(invitation, defaultRouteFetch, signal),
       claimByShortCode: (address, shortCode, signal) =>
         inspectHostByShortCode(address, shortCode, defaultRouteFetch, signal),
-      pending: () => {
-        const review = pendingReview();
-        return review
-          ? { invitation: review.invitation, input: review.input, name: review.preview.name }
-          : (legacy?.pending ?? null);
-      },
+      pending: displayedRegistration,
       pendingRotation: () => connections?.pendingRotation?.hostId ?? null,
-      resume: () => pairOnce(resumePending),
-      discardPending: () =>
+      resume: (expected = displayedRegistration()) => pairOnce(() => resumePending(expected)),
+      discardPending: (expected = displayedRegistration()) =>
         pairOnce(async () => {
-          const reviewId = pendingReview()?.invitation.id;
-          if (reviewId) {
-            connections = await registry.update((current) => ({
-              ...current,
-              reviews: current.reviews.filter(({ invitation }) => invitation.id !== reviewId),
-            }));
+          assertPendingRegistration(displayedRegistration(), expected);
+          const review = pendingReview();
+          if (review) {
+            connections = await registry.update((current) => {
+              assertReview(current, review);
+              return { ...current, reviews: current.reviews.slice(1) };
+            });
           } else if (legacy) {
             legacy = { ...legacy, pending: null };
             await bridge.saveHostBindings(JSON.stringify(legacy));
@@ -494,8 +512,16 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
           if (local?.host?.id === entry.hostId) {
             throw new Error("This Host is already connected locally");
           }
-          const binding = await claimCloudHost(entry, accessToken, deviceName, defaultRouteFetch);
-          await store.directory.add(binding, true);
+          const binding = await claimCloudHost(entry, accessToken, deviceName, defaultRouteFetch, undefined, {
+            read: () => registry.read(),
+            update: async (change) => {
+              connections = await registry.update((current) => ({
+                ...current,
+                pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+              }));
+            },
+            commit: (binding) => store.directory.add(binding, true),
+          });
           return binding.hostId;
         }),
       async rotate(key) {

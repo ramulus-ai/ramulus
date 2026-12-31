@@ -9,6 +9,7 @@ import { getRequestListener } from "@hono/node-server";
 import {
   CloudAccountRoutes,
   cloudClaimProofPayload,
+  cloudClaimRefusalPayload,
   cloudHostBindProofPayload,
   HostAccessRoutes,
   Routes,
@@ -213,6 +214,7 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
         method: "POST",
         headers: opHeaders,
         body: JSON.stringify({
+          expectedBinding: beforeStatus.binding,
           accessToken: aliceAccessJwt,
           refreshToken: "rmr_secret_refresh_token_never_in_sqlite",
           expiresAt: now + 15 * 60 * 1000,
@@ -297,6 +299,25 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
       });
       expect(bobRes.status).toBe(403);
       expect(bobRes.headers.get("access-control-allow-origin")).toBe("*");
+      const { error } = (await bobRes.json()) as { error: { code: string; detail: { refusal: string } } };
+      expect(error.code).toBe("cloud_account_mismatch");
+      expect(JSON.stringify(error)).not.toContain(bobAccessJwt);
+      expect(JSON.stringify(error)).not.toContain(deviceToken);
+      const hostVerifier = createPublicKey({ key: Buffer.from(hostKey, "base64url"), format: "der", type: "spki" });
+      const verifiesRefusal = (accessToken: string) =>
+        verify(
+          null,
+          cloudClaimRefusalPayload(
+            host.hostId,
+            host.identity.identity.dataEpoch,
+            { ...claimPayload, proof, accessToken },
+            error.code,
+          ),
+          hostVerifier,
+          Buffer.from(error.detail.refusal, "base64url"),
+        );
+      expect(verifiesRefusal(bobAccessJwt)).toBe(true);
+      expect(verifiesRefusal(aliceAccessJwt)).toBe(false);
 
       // Now Alice's own JWT -> 200 DeviceGrant!
       const aliceRes = await fetch(`${baseUrl}${HostAccessRoutes.cloudClaim}`, {
@@ -330,11 +351,33 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
       });
       expect(sessionRes.status).toBe(204);
 
+      const issued = host.devices.issueForVerifiedCloudOwner({ ...claimPayload, proof }, false);
+      expect(issued).toMatchObject(grant);
+      expect(host.devices.issueForVerifiedCloudOwner({ ...claimPayload, proof }, false, issued?.expiresAt)).toBeNull();
+      if (issued) {
+        expect(
+          host.devices.rotate(issued.id, `Ramulus-Device ${deviceToken}`, randomBytes(32).toString("base64url")),
+        ).toBe(true);
+        expect(host.devices.issueForVerifiedCloudOwner({ ...claimPayload, proof }, false)).toBeNull();
+        host.devices.revoke(issued.id);
+      }
+      expect(host.devices.issueForVerifiedCloudOwner({ ...claimPayload, proof }, false)).toBeNull();
+
+      for (const expectedBinding of [undefined, beforeStatus.binding]) {
+        const denied = await fetch(`${baseUrl}${CloudAccountRoutes.unbind}`, {
+          method: "POST",
+          headers: opHeaders,
+          body: JSON.stringify({ expectedBinding, revokeRemote: true }),
+        });
+        expect(denied.status).toBe(409);
+        expect(host.cloudAccount.getStatus().bound).toBe(true);
+      }
+
       // Unbind cleans up remote directory + Vault secrets + SQLite row.
       const unbindRes = await fetch(`${baseUrl}${CloudAccountRoutes.unbind}`, {
         method: "POST",
         headers: opHeaders,
-        body: JSON.stringify({ revokeRemote: true }),
+        body: JSON.stringify({ expectedBinding: host.cloudAccount.getStatus().binding, revokeRemote: true }),
       });
       expect(unbindRes.status).toBe(200);
       expect(deletedRemoteHostId).toBe(host.hostId);
@@ -430,6 +473,7 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
     let conflict = false;
     let unauthorized = 0;
     let posts = 0;
+    let onDirectoryRequest: (() => void) | undefined;
     const rotations: string[] = [];
     let lastAuth: string | null = null;
     const host = await createHost(
@@ -470,6 +514,7 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
             if (failures) throw new TypeError("offline");
             return Response.json({ ok: lastAuth === `Bearer ${current.accessToken}` });
           }
+          if (url.endsWith("/v1/hosts") || init?.method === "DELETE") onDirectoryRequest?.();
           return Response.json({ hosts: [] });
         },
       },
@@ -601,6 +646,44 @@ describe("CloudAccountService & POST /api/host/cloud-claim", () => {
       await host.cloudAccount.bind({ ...current, controlPlaneUrl: origin });
       expect(await host.cloudAccount.sendHeartbeat()).toBe(true);
       expect((await local()).status).toBe(401);
+      const bindOther = (accountId: string) =>
+        host.cloudAccount.bootstrapManagedHost({
+          accountId,
+          controlPlaneOrigin: origin,
+          jwksJson: JSON.stringify(keys.jwks),
+          hostToken: `managed-${accountId}`,
+        });
+      const expected = host.cloudAccount.getStatus().binding;
+      onDirectoryRequest = () => bindOther("second");
+      await expect(host.cloudAccount.listHosts(expected)).rejects.toMatchObject({ code: "cloud_binding_changed" });
+      const second = host.cloudAccount.getStatus().binding;
+      expect(second?.accountId).toBe("second");
+      await expect(host.cloudAccount.unbind({ expectedBinding: expected })).rejects.toMatchObject({
+        code: "cloud_binding_changed",
+      });
+      onDirectoryRequest = () => bindOther("third");
+      await expect(host.cloudAccount.unbind({ expectedBinding: second })).rejects.toMatchObject({
+        code: "cloud_binding_changed",
+      });
+      expect(host.cloudAccount.getStatus().user?.id).toBe("third");
+      expect(host.vault.readInternalSecret("cloud-account", "hostToken")).toBe("managed-third");
+      const prior = host.cloudAccount.getStatus().binding;
+      const publish = vi.spyOn(host.vault, "publishWithSecrets").mockImplementationOnce(() => {
+        throw new Error("publication failed");
+      });
+      try {
+        await expect(host.cloudAccount.unbind({ expectedBinding: prior, revokeRemote: false })).rejects.toThrow(
+          "publication failed",
+        );
+        expect(host.cloudAccount.getStatus().binding).toEqual(prior);
+        expect(host.vault.readInternalSecret("cloud-account", "hostToken")).toBe("managed-third");
+      } finally {
+        publish.mockRestore();
+      }
+      bindOther("third");
+      await expect(host.cloudAccount.unbind({ expectedBinding: prior, revokeRemote: false })).rejects.toMatchObject({
+        code: "cloud_binding_changed",
+      });
       await host.cloudAccount.unbind({ revokeRemote: false });
       expect(await host.cloudAccount.localAccess(proof)).toBeNull();
     } finally {

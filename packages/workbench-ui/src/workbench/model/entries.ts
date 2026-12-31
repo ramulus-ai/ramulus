@@ -178,7 +178,7 @@ export type Entry =
   | { k: "plan"; id: string; item: ItemOf<"plan"> }
   | { k: "approval"; id: string; item: ItemOf<"permission_request"> }
   | { k: "question"; id: string; item: ItemOf<"question"> }
-  | { k: "fail"; id: string; item: ItemOf<"error">; hasToolOutput?: boolean }
+  | { k: "fail"; id: string; item: ItemOf<"error">; hasToolOutput?: boolean; failedBeforeDispatch?: boolean }
   | { k: "note"; id: string; item: ItemOf<"note">; compaction?: ReturnType<typeof parseCompactionNote> }
   | { k: "delegation"; id: string; items: ItemOf<"delegation">[] }
   | { k: "agentReport"; id: string; item: ItemOf<"agent_report"> }
@@ -948,6 +948,10 @@ export function buildTurnEntries(
           k: "fail",
           id: it.id,
           item: it,
+          failedBeforeDispatch:
+            turn.status === "failed" &&
+            turn.nativeDispatched === false &&
+            !turn.accountAttempts?.some((attempt) => attempt.submitted !== false),
           hasToolOutput: items.some((candidate) => candidate.kind === "tool_call"),
         });
         break;

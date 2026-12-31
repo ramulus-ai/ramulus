@@ -17,10 +17,46 @@ export const AuthSessionState = z.enum([
 ]);
 export type AuthSessionState = z.infer<typeof AuthSessionState>;
 
+const SignInRevisions = z.strictObject({
+  bindingRevision: z.number().int().nullable(),
+  profileRevision: z.string().nullable(),
+});
+
+// A shared CLI may change accounts without changing a Ramulus binding.
+// Keep only identity fields, never display data, secrets or usage readings.
+const SharedLogin = AccountSummary.pick({
+  id: true,
+  provider: true,
+  source: true,
+  authKind: true,
+  endpoint: true,
+}).extend({
+  organizationId: z.string().nullable(),
+  workspaceAccountId: z.string().nullable(),
+  stableIdentity: z.boolean().nullable(),
+});
+
+export function sharedLoginIdentity(account: AccountSummary | null): z.infer<typeof SharedLogin> | null {
+  if (!account) return null;
+  const { id, provider, source, authKind, endpoint } = account;
+  return {
+    id,
+    provider,
+    source,
+    authKind,
+    endpoint,
+    organizationId: account.organizationId ?? null,
+    workspaceAccountId: account.workspaceAccountId ?? null,
+    stableIdentity: account.stableIdentity ?? null,
+  };
+}
+
 export const AuthSessionStartRequest = z.object({
   executor: ExecutorId,
   methodId: z.string().min(1).max(128),
   profileId: Id.nullable().default(null),
+  /** Versions observed on the selected Host before submitting a sign-in. */
+  expectedLogin: SignInRevisions.extend({ sharedAccount: SharedLogin.nullable().optional() }).optional(),
   provider: z.string().trim().max(64).nullable().default(null),
   /** Form/credential fields submitted over HTTPS/loopback. Never logged or persisted verbatim. */
   inputs: z.record(z.string().min(1).max(64), z.string().max(8192)).default({}),
@@ -66,6 +102,8 @@ export const AuthSessionView = z.object({
   modelCount: z.number().int().nullable(),
   /** A model gateway was saved but native Agent authentication is still required. */
   requiresLogin: z.boolean().optional(),
+  /** Revisions advanced by this session itself. Never sampled from a later snapshot. */
+  loginUpdate: SignInRevisions.optional(),
   warning: z.string().nullable().optional(),
   error: z.string().nullable(),
   createdAt: z.number().int(),

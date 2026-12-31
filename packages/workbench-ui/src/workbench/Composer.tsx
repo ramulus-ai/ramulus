@@ -184,7 +184,7 @@ import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 import { useComposerDictation } from "./use-composer-dictation.ts";
 import { type LinkedControlState, type TriggerCandidate, useComposerTriggers } from "./use-composer-triggers.ts";
-import { useDraftSubmission } from "./use-draft-submission.ts";
+import { type SubmitMeta, useDraftSubmission } from "./use-draft-submission.ts";
 import { useEffortShortcut } from "./use-effort-shortcut.ts";
 import { useActiveExecutorCatalog, useExecutorInventory } from "./use-executor-catalog.ts";
 import { useNow } from "./use-now.ts";
@@ -302,6 +302,9 @@ export interface ComposerProps {
   isolatedProfileName?: string | null;
   accountNotice?: ReactNode;
   accountProfile?: AgentProfile | undefined;
+  independentCredential?: boolean;
+  reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
+  reviewAccountSend?: SubmitMeta["reviewAccountSend"];
   onCompact?: (instructions?: string) => Promise<void> | void;
   nativeGoal?: Agent["nativeGoal"];
   agentState?: Agent["state"];
@@ -665,9 +668,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const execId = p.fixedExecutor ?? p.current?.executor ?? prefs.executor;
   const exec = executors.find((e) => e.id === execId);
   const gates = composerGates(exec, { running: p.running, accountProfile: p.accountProfile });
+  const sendReady =
+    gates.send.enabled || (exec?.readiness.status === "needs-login" && p.independentCredential === true);
   const probing = exec?.readiness.status === "probing";
   const showProbe = useDelayedPending(probing);
-  const showReadiness = !gates.send.enabled && !!exec && (!probing || showProbe);
+  const showReadiness = !sendReady && !!exec && (!probing || showProbe);
   // Preserve the stored selection (including native nulls). Catalog values are presentation only.
   const selection = p.current ?? prefs;
   const model = resolveModel(exec, selection.model, selection.effort);
@@ -1046,7 +1051,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         submission.live &&
         !submission.pending &&
         !p.blocked &&
-        gates.send.enabled));
+        sendReady));
 
   // ── Attachment ingestion: images (with hash dedupe + LQIP + high-DPI thumb) & files ──
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -1668,6 +1673,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 computerSessionId: _session,
                 attachments: _attachments,
                 carriedContext: _context,
+                carriedContextConsent: _consent,
                 ...rest
               }) => rest)(template)
             : null;
@@ -1994,14 +2000,16 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 
     for (const mat of materials) {
       if (mat.kind === "context_bundle") {
-        if (!carriedContext) {
-          carriedContext = {
-            sourceAgentId: mat.sourceAgentId,
-            upToTurnId: mat.upToTurnId ?? null,
-            preset: mat.preset,
-            markdownOverride: mat.markdown,
-          };
+        if (carriedContext) {
+          submission.setError({ message: t("carriedCreate.multiple"), unknown: false });
+          return;
         }
+        carriedContext = {
+          sourceAgentId: mat.sourceAgentId,
+          upToTurnId: mat.upToTurnId ?? null,
+          preset: mat.preset,
+          markdownOverride: mat.markdown,
+        };
       } else if (mat.kind === "capture") {
         if (mat.url || mat.selector || mat.note) {
           const parts = [
@@ -2017,6 +2025,36 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       }
     }
 
+    // Quoted messages already appear in composedText. Preserve their provenance
+    // without attaching any additional transcript to a quote-only first message.
+    if (p.newDraft) {
+      for (const mat of materials) {
+        if (mat.kind !== "snippet") continue;
+        if (!mat.sourceAgentId) {
+          if (mat.sourceKind !== "conversation" && mat.sourceKind !== "history") continue;
+          submission.setError({ message: t("carriedCreate.blocked"), unknown: false });
+          return;
+        }
+        if (
+          carriedContext &&
+          (carriedContext.sourceAgentId !== mat.sourceAgentId ||
+            carriedContext.upToTurnId !== (mat.sourceTurnId ?? null))
+        ) {
+          submission.setError({ message: t("carriedCreate.multiple"), unknown: false });
+          return;
+        }
+        carriedContext ??= {
+          sourceAgentId: mat.sourceAgentId,
+          upToTurnId: mat.sourceTurnId ?? null,
+          preset: "compact",
+          markdownOverride: "",
+        };
+      }
+      if (carriedContext && exec?.accountLifecycle?.carriedCreate !== true) {
+        submission.setError({ message: t("carriedCreate.upgrade"), unknown: false });
+        return;
+      }
+    }
     const composedText = [rawText, ...snippetBlocks].filter(Boolean).join("\n\n");
     const knownSlash = slash.commands.map((c) => ({
       name: c.name,
@@ -2117,7 +2155,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           },
           commandId,
         ),
-      { rawDraft: rawText, materialIds, beforeAccept: p.beforeAccept },
+      {
+        rawDraft: rawText,
+        materialIds,
+        beforeAccept: p.beforeAccept,
+        reviewCarriedCreate: p.reviewCarriedCreate,
+        reviewAccountSend: p.reviewAccountSend,
+      },
     );
   };
 
@@ -3766,15 +3810,15 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             <div className="blocked-note" role="status">
               <Icon name="info" cls="xs" />
               <span>
-                {t(
-                  submission.authorityChanged
-                    ? "err.hostResourceMissing"
-                    : submission.pending.outcomeUnknown
-                      ? "turn.unknownBadge"
-                      : submission.unrecorded
-                        ? "host.receiptNotFound"
-                        : "composer.checkingSend",
-                )}
+                {!submission.authorityChanged && !submission.pending.checkingReceipt && submission.error?.unknown
+                  ? submission.error.message
+                  : t(
+                      submission.authorityChanged
+                        ? "err.hostResourceMissing"
+                        : submission.pending.outcomeUnknown && !submission.pending.checkingReceipt
+                          ? "turn.unknownBadge"
+                          : "composer.checkingSend",
+                    )}
               </span>
               {!submission.authorityChanged && !submission.pending.checkingReceipt && (
                 <button
@@ -3784,11 +3828,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   onClick={() => void submission.submit()}
                 >
                   {t("queue.checkReceipt")}
-                </button>
-              )}
-              {!submission.authorityChanged && submission.unrecorded && (
-                <button type="button" className="link-btn" onClick={() => submission.discard()}>
-                  {t("common.cancel")}
                 </button>
               )}
             </div>

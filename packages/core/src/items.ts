@@ -48,6 +48,8 @@ export const TurnRetryNotice = z.object({
 export type TurnRetryNotice = z.infer<typeof TurnRetryNotice>;
 
 export const TurnAccountAttempt = z.object({
+  /** False while opening the session. Only an attempted delivery can extend account history. */
+  submitted: z.boolean().optional(),
   source: z.enum(["conversation", "workspace", "project", "executor_default", "native"]),
   route: z.enum(["isolated_profile", "host_credential", "native_account", "native_default", "gateway"]),
   reference: Id.nullable(),
@@ -159,6 +161,19 @@ export const Item = z.discriminatedUnion("kind", [
       .optional(),
     /** A blocking answer must reach the worker before its assignment can finish implicitly. */
     replyToQuestionId: Id.optional(),
+    /** Host-captured handoff evidence. Revalidate against live records at delivery. */
+    accountProvenance: z
+      .object({
+        sources: z
+          .array(z.object({ agentId: Id, throughTurnId: Id, evidence: Id }))
+          .min(1)
+          .max(3),
+        callerAgentId: Id.nullable(),
+        requiresGrant: z.literal(true).optional(),
+        targetStamp: Id,
+        questionId: Id.optional(),
+      })
+      .optional(),
     /** Optional queue action kind; defaults to ordinary user message when omitted. */
     action: z.enum(["message", "compact"]).optional(),
     text: z.string(),

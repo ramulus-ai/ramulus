@@ -54,7 +54,7 @@ export function redactDiagnosticsText(raw: string): string {
 }
 
 const privateField =
-  /^(?:accountid|workspaceaccountid|organizationid|orgorworkspace|email|displayname|accountlabel|profilename|conversationtitle|prompt|usermessage|messages|content|attachments|filecontents?|toolinput|tooloutput|toolresult|cookies?)$/iu;
+  /^(?:triedidentities|accountid|workspaceaccountid|organizationid|orgorworkspace|email|displayname|accountlabel|profilename|conversationtitle|prompt|usermessage|messages|content|attachments|filecontents?|toolinput|tooloutput|toolresult|cookies?)$/iu;
 
 function redactRecord(raw: string, depth: number): string | null {
   let record: unknown;
@@ -90,6 +90,8 @@ function redactRecord(raw: string, depth: number): string | null {
 function redactText(raw: string): string {
   return (
     raw
+      // Legacy Host builds appended raw provider text to late account errors.
+      .replace(/(\[runtime\] [^:\r\n]+: (?:auth_required|rate_limited|billing_required)):[^\r\n]*/giu, "$1")
       .replace(
         /("(?:accountId|workspaceAccountId|organizationId|orgOrWorkspace|email|displayName|accountLabel|profileName|conversationTitle|prompt|userMessage|fileContents?|toolOutput)"\s*:\s*)"(?:[^"\\]|\\.)*"/giu,
         '$1"[REDACTED]"',
@@ -378,11 +380,10 @@ export async function collectDiagnosticsEntries(options: CollectDiagnosticsOptio
           mtime: now,
         });
       }
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+    } catch {
       entries.push({
         name: "doctor-error.json",
-        data: redactDiagnosticsText(`${JSON.stringify({ error: msg }, null, 2)}\n`),
+        data: `${JSON.stringify({ error: "doctor_unavailable" }, null, 2)}\n`,
         mtime: now,
       });
     }

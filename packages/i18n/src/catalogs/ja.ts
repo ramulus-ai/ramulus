@@ -1,18 +1,24 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Japanese (ja) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ja: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -8652,6 +8658,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "7 日間枠",
   "usage.quotasWindow30d": "30 日間枠",
   "usage.quotasSourceLive": "ライブ計測",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "{gateway} 経由でリアルタイム取得",
   "usage.quotasSourceNative": "ネイティブ CLI",
   "usage.quotasSourceProfile": "分離 Profile",
@@ -10567,6 +10574,15 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "ネイティブアカウント（使用中の CLI アカウントを切り替えます）",
   "accountChoice.find": "アカウントを検索",
   "accountChoice.unchanged": "個別の既定を維持する範囲：{scopes}",
+  "accountPoolRecovery.manual": "プロバイダーで利用枠を確認してください",
+  "accountPoolRecovery.previewModel": "プレビュー · {model}",
+  "accountPoolRecovery.ordinary": "通常枠",
+  "accountPoolRecovery.initial": "新規割り当て可能 · {count, number}",
+  "accountPoolRecovery.possible": "有効にした場合の引き継ぎ先 · {count, number}",
+  "accountPoolRecovery.first": "最初の予備 · {name}",
+  "accountPoolRecovery.pending": "再確認が必要",
+  "accountPoolRecovery.paidPaused": "従量課金を使う前にサブスクリプションを確認してください",
+  "accountPoolRecovery.unconfirmed": "利用可否が不明です。再確認してください。",
   "accountChoice.backups": "自動切り替え可能な予備アカウント {count} 件",
   "accountChoice.endsOnLimit": "上限に達すると一時停止",
   "accountChoice.predicted": "割り当て予定 · {name}",
@@ -10590,7 +10606,19 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "送信済み",
   "accountChoice.complete": "完了",
   "accountChoice.sharedLogin": "共有ログイン",
+  ...accountActionMessages,
   "accountChoice.newChat": "空の会話を開始",
+  "accountChoice.otherHost": "以前のアカウントは別のホストのものです。このホストのアカウントを選択してください。",
+  "accountChoice.otherWorkspace":
+    "ワークスペース「{workspace}」では {account} を選択していました。このワークスペースのアカウントを選択してください。",
+  "accountChoice.otherExecutor":
+    "{executor} では {account} を選択していました。このエージェントのアカウントを選択してください。",
+  "accountChoice.savedReading": "アカウント {n, number}",
+  "accountChoice.noOfflineReadings": "保存済みの利用枠の記録がありません。再接続するとアカウントを確認できます。",
+  "accountChoice.none": "アカウントがありません。アカウントを追加して始めましょう。",
+  "accountChoice.messageNotSent": "メッセージは未送信です",
+  "accountChoice.historyChanged":
+    "アカウントまたはメッセージに含める履歴が変更されました。アカウントとメッセージを再確認してください。",
   "accountChoice.drift": "アカウントか範囲が変わりました。確認して選び直してください。",
   "accountChoice.scheduleReview":
     "まだ送信していません。会話で元のアカウントに戻すか、引き継ぎを確認して手動でメッセージを送信してから、タスクを再開してください。",
@@ -10613,12 +10641,16 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "全サービス",
   "accountChoice.scope": "許可範囲を選択",
   "accountChoice.duplicate": "同一アカウント",
+  "accountChoice.noBillingProof": "請求先を確認できないため、自動切り替えは利用できません。",
   "accountChoice.billing": "料金不明",
   "accountChoice.exhausted": "残量なし",
   "accountChoice.upgrade": "設定を変更するにはホストを更新してください",
   "accountChoice.backup": "予備を設定",
   "accountChoice.policyBody":
-    "この範囲の会話では、選択したアカウント間でメッセージ、ファイルの要約、ツールの結果を共有できます。",
+    "この範囲のメッセージを共有します。その他の内容は引き継ぐ双方のアカウントで個別に許可します。",
+  "accountChoice.transfer.attachments": "添付ファイルとファイルの概要",
+  "accountChoice.transfer.tools": "ツールの呼び出しと結果",
+  "accountChoice.transfer.orchestration": "委任したタスクとレポート",
   "accountChoice.retryBinding": "再度関連付ける",
   "accountChoice.gateway": "ゲートウェイが割り当て · 料金不明",
   "accountChoice.hidden": "実際のアカウントは不明",

@@ -2,6 +2,7 @@ import { configuredTailscaleOrigin } from "@ramulus/core";
 import "./host-connections.css";
 import {
   claimHostInvitationByShortCode,
+  cloudLoginKey,
   encodeHostInvitation,
   encodeHostInvitationDeepLink,
   encodeHostInvitationWebLink,
@@ -49,15 +50,16 @@ import { AccessButton } from "../../device-management/DevicePanel.tsx";
 import { OwnerReview } from "../../device-management/OwnerReview.tsx";
 import { formatRelayRuntimeError, formatUserError } from "../../errors.ts";
 import { DirectStatus } from "../../host/ConnectionHealth.tsx";
-import { hasCloudRoute, recheckCloudHost } from "../../host/cloud-host-setup.ts";
+import { hasCloudRoute, pairCloudHostWithReview, recheckCloudHost } from "../../host/cloud-host-setup.ts";
 import { useCloudHostName, useHostLabels } from "../../host/display-names.ts";
 import { connectionPath, directDisplayState, missingLanRoute, rttQuality } from "../../host/use-connection-state.ts";
 import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon, type IconName } from "../../icons.tsx";
+import { useStoredCloudLogin } from "../../model/cloud-scope.ts";
 import {
   activeCloudUser,
-  ensureFreshCloudSession,
+  freshDirectorySession,
   refreshCloudDirectoryAndHeal,
   useCloudAccountState,
 } from "../../model/use-cloud-account.ts";
@@ -511,9 +513,17 @@ export function PairHostFlow({
   const [shortCode, setShortCode] = useState("");
   const [invite, setInvite] = useState(() => initialInvite?.trim() ?? "");
   const [name, setName] = useState(() => getDefaultDeviceName(env.os, env.formFactor));
+  const aliasOwner = cloudLoginKey(useStoredCloudLogin());
   const [alias, setAlias] = useState("");
   const [inspected, setInspected] = useState<InspectedInvitation>();
   const [pairedResult, setPairedResult] = useState<{ key: string; name: string } | null>(null);
+  const lastAliasOwner = useRef(aliasOwner);
+  useLayoutEffect(() => {
+    if (lastAliasOwner.current === aliasOwner) return;
+    lastAliasOwner.current = aliasOwner;
+    setAlias("");
+    setPairedResult(null);
+  }, [aliasOwner]);
   const [operation, setOperation] = useState<"inspect" | "pair" | "decode" | "discard" | null>(null);
   const busy = operation !== null;
   useEffect(() => {
@@ -737,12 +747,14 @@ export function PairHostFlow({
     setOperation("pair");
     try {
       if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
-      const active = await ensureFreshCloudSession();
+      const active = await freshDirectorySession(cloudAcct, entry);
       if (!active || active.user.id !== stored.user.id) {
         if (mountedRef.current) setError(t("cloudAccount.signInCta"));
         return;
       }
-      const key = await remote.pairCloudHost(
+      const key = await pairCloudHostWithReview(
+        api,
+        remote.pairCloudHost,
         entry,
         active.accessToken,
         name.trim() || getDefaultDeviceName(env.os, env.formFactor),
@@ -956,7 +968,7 @@ export function PairHostFlow({
       setOperation("pair");
       setError("");
       try {
-        const key = await remote.resume();
+        const key = await remote.resume(pending);
         if (!mountedRef.current) return;
         await handleCompletePairing(key, pending.name);
       } catch (err) {
@@ -976,7 +988,8 @@ export function PairHostFlow({
             : inspected;
         const key = askAiSharing ? await remote.pair(reviewed, name, shareWithAi) : await remote.pair(reviewed, name);
         if (!mountedRef.current) return;
-        const trimmedAlias = alias.trim();
+        const aliasCurrent = () => aliasOwner === cloudLoginKey(loadStoredCloudSession());
+        const trimmedAlias = aliasCurrent() && (!aliasOwner || api.host.directory?.setCloudAliases) ? alias.trim() : "";
         if (trimmedAlias) {
           try {
             if (api.host.directory?.setAlias) {
@@ -988,7 +1001,7 @@ export function PairHostFlow({
             // Alias persistence is non-fatal after successful pairing.
           }
         }
-        await handleCompletePairing(key, trimmedAlias || inspected.preview.name);
+        await handleCompletePairing(key, (aliasCurrent() && trimmedAlias) || inspected.preview.name);
       } catch (err) {
         if (mountedRef.current) setError(formatUserError(err, t));
       } finally {
@@ -1067,7 +1080,7 @@ export function PairHostFlow({
                     if (!ok) return;
                     setOperation("discard");
                     try {
-                      await remote.discardPending();
+                      await remote.discardPending(pending);
                       setInspected(undefined);
                       setInvite("");
                       setError("");
@@ -1447,7 +1460,9 @@ export function PairHostFlow({
 
           <div className="host-confirm-names">
             <div className="field">
-              <label htmlFor={aliasId}>{t("host.pair.aliasOptional")}</label>
+              <label htmlFor={aliasId}>
+                {t(aliasOwner ? "cloudLifecycle.aliasOptional" : "host.pair.aliasOptional")}
+              </label>
               <input
                 id={aliasId}
                 className="input"
@@ -1456,7 +1471,7 @@ export function PairHostFlow({
                 onChange={(event) => setAlias(event.target.value)}
                 maxLength={80}
               />
-              <span className="help">{t("host.pair.aliasOptionalHint")}</span>
+              <span className="help">{t(aliasOwner ? "cloudLifecycle.aliasHint" : "host.pair.aliasOptionalHint")}</span>
             </div>
             <div className="field">
               <label htmlFor={inputId}>{t("host.deviceName")}</label>
@@ -2177,18 +2192,20 @@ function HostDetailSheet({
   const remote = api.platform.remoteHosts;
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const aliasInputId = useId();
+  const aliasOwner = cloudLoginKey(useStoredCloudLogin());
   const [aliasDraft, setAliasDraft] = useState(source.alias ?? "");
   const [pendingScope, setPendingScope] = useState<string | null>(null);
   const [savingAlias, setSavingAlias] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  const prevAliasSourceRef = useRef({ key: source.key, alias: source.alias });
-  useEffect(() => {
-    if (prevAliasSourceRef.current.key === source.key && prevAliasSourceRef.current.alias === source.alias) return;
-    prevAliasSourceRef.current = { key: source.key, alias: source.alias };
-    setAliasDraft(source.alias ?? "");
-  }, [source.key, source.alias]);
+  const prevAliasSourceRef = useRef({ key: source.key, alias: source.alias, aliasOwner });
+  useLayoutEffect(() => {
+    const previous = prevAliasSourceRef.current;
+    prevAliasSourceRef.current = { key: source.key, alias: source.alias, aliasOwner };
+    // A draft can outlive an account switch even if both accounts have no alias.
+    setAliasDraft(previous.aliasOwner !== aliasOwner && previous.alias === source.alias ? "" : (source.alias ?? ""));
+  }, [source.key, source.alias, aliasOwner]);
 
   useEffect(
     () => () => {
@@ -2229,7 +2246,7 @@ function HostDetailSheet({
       repairHostName: displayName,
       onPaired: onSelectHost,
     });
-  const canSetAlias = Boolean(dir?.setAlias || remote?.setAlias);
+  const canSetAlias = Boolean((!aliasOwner || dir?.setCloudAliases) && (dir?.setAlias || remote?.setAlias));
   const routes = useMemo(() => buildRouteDiagnostics(source), [source]);
   const missingLan = missingLanRoute(source, t);
 
@@ -2266,7 +2283,7 @@ function HostDetailSheet({
 
   const saveAlias = async (nextRaw: string | null) => {
     const clean = nextRaw?.trim() || null;
-    if (!canSetAlias || savingAlias) return;
+    if (!canSetAlias || savingAlias || aliasOwner !== cloudLoginKey(loadStoredCloudSession())) return;
     setSavingAlias(true);
     try {
       if (dir?.setAlias) {
@@ -2274,11 +2291,12 @@ function HostDetailSheet({
       } else if (remote?.setAlias) {
         await remote.setAlias(source.key, clean);
       }
+      if (aliasOwner !== cloudLoginKey(loadStoredCloudSession())) return;
       setAliasDraft(clean ?? "");
       triggerHaptic(api.platform, api.ui, "selection");
       api.overlays.toast(t(clean ? "host.detail.aliasSaved" : "host.detail.aliasCleared"), { kind: "ok" });
     } catch (err) {
-      api.overlays.toast(message(err), { kind: "err" });
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setSavingAlias(false);
     }
@@ -2801,7 +2819,7 @@ function HostDetailSheet({
                 <div className="set-row host-alias-row">
                   <div className="rt">
                     <label htmlFor={aliasInputId} className="host-alias-lbl">
-                      {t("host.detail.aliasLabel")}
+                      {t(aliasOwner ? "cloudLifecycle.aliasLabel" : "host.detail.aliasLabel")}
                     </label>
                     <div className="host-alias-controls">
                       <input

@@ -6,6 +6,30 @@
 
 IndexedDB 在本机保存设备密钥与获权地址。连接和授权范围有效期间，未发送的草稿按工作区和对话分别保留在内存中。切换到文件页会保留草稿，断开连接或失去访问权限会清除草稿。
 
+可携带资产同步在本次安装中为新建的资料库条目、工作区蓝图来源及伙伴形象来源记录不透明的归属标识。键包含主机、资产类型与编号，归属标识对应服务、发行渠道和云用户。退出会撤销访问，保留归属。存储不可用、登录过期或变更、旧资产没有归属记录时，相关资产只保留在本地。若要同步未归属资产，请核对内容后在目标账号登录时新建副本。只有匹配的资料库更新回执才能推进本地归属修订。不同的修订会暂停上传，避免发出删除请求。云端记录仍使用各账号独立的保险库。
+
+账号管理与对话共用所选主机的账号投影。延迟读取要区分加载中、不可用与空结果，重连期间保留草稿。核对已复核变更的结果时沿用原命令编号与载荷。改选账号、确认交接、重新发送分别由用户发起。参见[账号选择与对话路由](../../docs/zh-CN/product/ai-account-center.md)。
+
+手动解除冷却后，如果主机返回待复查状态，成员行和通知会引导用户重新检查，或向服务商核实额度。
+
+对话运行或等待答复时，费用提示跟随本轮已确认的按量分配。额度变化可能使下一轮需要重新复核。工作台在保留本轮提示之前核对账号、凭据修订、账号池和成员。
+
+离线重开后，账号与模型页以只读方式显示上次记录的剩余百分比与观测时间，并标明快照已过时。切换执行器或工作区时草稿可继续编辑，仅在同一主机和授权仍允许查看时提示原选择。所选档案的当前模型确认已达上限时，恢复可用前无法提交。遇到绑定冲突时，若主机仍保有原预览的比较信息，工作台会逐项列出变化。请核对最新设置后再确认修改。
+
+从账号页添加工作区时沿用原主机标识与引用，登记完成后回到账号选择器，由用户明确选定工作区。另开草稿前须重查当前主机、授权及目标修订。复查池成员时，同时核对账号整体状态以及对应模型和成员修订的限制。
+
+共享登录切换会核对打开确认框时显示的服务商、账号、组织、工作区和默认绑定修订。没有工作区时也会明确核对空值。切换后核实登录状态，若与目标不同则显示实际账号。
+
+默认探测使用隔离档案时，账号选择器只展示一次该档案。在账号与模型中核对该档案的登录位置。旧版 Host 可能把这些登录标为共享，选择器也会核对默认绑定。
+
+账号页和用量页读取遇到网络错误时，在浏览器恢复在线后按当前主机和授权核对失败的读取。恢复时不会重新提交变更，也不会再次发起上游探测。
+
+共享登录切换无法确认时，快捷入口提供针对原主机和执行器的状态复查。复查只刷新当前选择，不会再次切换。刷新替换原控件后，若用户未主动移到别处，焦点回到相应操作或对应的设置项。
+
+应用复核过的绑定、修改或移除账号池前，账号中心按主机、数据代次和授权将原操作登记到 IndexedDB。不同标签页在单个事务内占用对应绑定范围或账号池。本地存储不可用、主机数据代次或授权信息不完整或不一致、客户端无法核对所需的回执时，都会停止提交。撤销也需单独登记。重开页面后，未确认的变更可点**核对结果**，包括最后一个账号池已移除的情形。该操作只读原回执。普通缓存淘汰保留这些记录，确认、明确拒绝或清除授权时移除。原生目标和池策略仅保留摘要，重开的记录不能恢复撤销操作。
+
+Agent 高级设置要求所选主机同时支持 `reviewedBindings` 和 `bindingLaunch`。编辑器只提交修改过的代理或程序路径，以及开始编辑时显示的修订号。出现并发编辑时保留本地草稿，用户主动重新加载才会放弃草稿并读取最新绑定。只改程序路径会分别保留 HTTP 和 HTTPS 代理。
+
 在电脑页面，在线数量统计已连接的主机。各设备卡片单独显示桌面服务状态。Linux 主机报告无法自动启动时，卡片和会话向导都会说明如何在主机端恢复服务。点击“重新检测”只刷新状态，不会重启驱动。如果主机报告驱动仍在启动，设备卡片和向导会自动复查，直到启动完成或超时。
 
 实时引导的目标选择器区分系统桌面标注、仅在 Ramulus 实时画面内标注和语言引导。临时标记与助手光标共用画面的缩放和定位。几何版本变化、引导被打断、断线或隐藏画面时会清除标记。刷新目标列表会更新提示，不会自动开始共享。
@@ -40,9 +64,11 @@ Android 设备或 iOS 模拟器的预览会占满当前窗格。点击设备名�
 
 [@Arvindvincentz](https://github.com/Arvindvincentz) 是 Android 投屏与控制功能的共同作者，在 [#365](https://github.com/ramulus-ai/ramulus/pull/365) 中提交了最初的 ADB 实现。[#475](https://github.com/ramulus-ai/ramulus/pull/475) 将 Android 设备和 iOS 模拟器整合到了同一个「移动设备」视图中。
 
-**设置 → 原生 CLI 工具** 提供官方下载入口、可复制的检查命令和相关技能。角标统计所选 Host 缺失和仅在 SDK 中找到的命令。设置按 Host 与授权上下文共享请求，内存结果在 30 秒内有效，闲置两分钟后回收。技能变更后缓存会失效。配置后可手动刷新。检测不验证账号或设备访问权限。在技能编辑器中选择原生工具，即可将声明写入 `SKILL.md`。
+**设置 → 原生 CLI 工具** 提供官方下载入口、可复制的检查命令和相关技能。角标统计所选 Host 缺失和仅在 SDK 中找到的命令。配对设备打开账号设置时仅复用已有角标，进入原生 CLI 工具页后才会请求需要操作者权限的清单。设置按 Host 与授权上下文共享请求，内存结果在 30 秒内有效，闲置两分钟后回收。技能变更后缓存会失效。配置后可手动刷新。检测不验证账号或设备访问权限。在技能编辑器中选择原生工具，即可将声明写入 `SKILL.md`。
 
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)与用量页共用剩余额度和修复操作。各对话草稿单独保留选择，作用范围限定到工作区和主机授权。
+
+头像菜单显示设置页目标主机上已过期或失效的订阅登录数量。菜单从本地投影读取原生账号和已确认档案，不主动探测已安装的工具。未配置的工具、待确认导入、API 密钥和额度限制均不计入重登数量。
 
 本地输入框偏好和已关闭的草稿会保留所选目标的引用，或非空草稿上次核对的默认规则。恢复时核对工作区、项目、主机授权、执行器和适用的账号版本。默认规则变化时需要重新选择。清空草稿会移除默认预览。提交时主机会再次核对预期规则。
 
@@ -103,6 +129,10 @@ Android 设备或 iOS 模拟器的预览会占满当前窗格。点击设备名�
 当前路径与延迟取自设备的实际连接。目录更新滞后时会显示最后更新时间。本机账号卡片展示心跳故障，并在登录失效时提供重新登录入口，保留已有设备授权。
 
 设备登录链接会在「设置 → Ramulus 账号」中预填登录码。请核对两台设备上的登录码，再允许或拒绝登录。授权后，账号页会在短时间内自动刷新。在线但没有可用连接方式的未配对主机会显示「待设置」。在那台主机上配置远程访问后，可点「重新检查」刷新列表。只有点「一键连接」才会申请配对。批量连接会跳过尚未就绪的主机。
+
+**云账号升级。** 本机同步设置、密钥、便携数据和主机别名编辑按服务、已安装的发行渠道（Stable、Beta 或 Nightly）及用户分别保存。升级后首次登录不会接管归属不明的缓存或共享设备别名。退出登录后可查看仅保存在设备上的别名。如需同步，请在目标账号下重新输入别名，解锁同步库并启用主机别名和上传。切换账号会清空打开的别名草稿，并使待确认操作失效。回退时请保留原浏览器或应用数据。
+
+云端配对中断后，选择「一键连接」核对原授权。若请求尚未发出或已核实签发前的拒绝凭证，可选择「结束配对」。重新开始需再次选择「一键连接」。若授权已过期或撤销，请向主机所有者申请新邀请。若账号操作无法核实当前绑定，请升级主机。
 
 当云端目录滞后时，账号页显示已连接设备的路径。在「我的 Host › 连接路径与诊断」中点击「测试全部路径」可发起已认证的复查。如果原邀请未包含 Tailscale，Host 操作者可在「已授权设备」中补充授权，无需再次邀请。
 
@@ -246,7 +276,7 @@ Agent 详情中，同一执行器的每个原生会话只显示一次，当前�
 
 通过外壳直达指定设置页时，目标页及样式会与设置对话框并行加载。手机默认进入设置目录时，跳过通用页预加载。导航、键盘聚焦和悬停复用同一份模块加载任务。
 
-设置中的账号与模型页按服务展示身份、套餐、额度窗口和重置时间。从用量页进入会保留当前主机。高级管理保留本机档案发现与批量导入（`ProfileImportWizards.tsx`）、登录向导（`AuthWizard`）和账号池编辑器（`AccountPoolsSection.tsx`）。对话菜单区分所选规则、预计分配和本轮记录。通过 `agent.switchAccount` 交接已有历史前会核对组织并确认目标。
+账号与模型页直接列出原生登录、凭据与网关、隔离账号及账号池。搜索和筛选就地更新各区。与登录匹配的额度及重置时间紧跟身份，无法归属的订阅单独列出。主机支持回执时，切换登录、退出与新建池都会先在当前授权分区登记。重新打开页面可核对原结果，核对不会重放操作或创建绑定。从用量页进入会保留当前主机。页面提供本机档案发现与批量导入（`ProfileImportWizards.tsx`）、登录向导（`AuthWizard`）和账号池编辑器（`AccountPoolsSection.tsx`）。对话菜单区分所选规则、预计分配和本轮记录。通过 `agent.switchAccount` 交接已有历史前会核对组织并确认目标。
 
 「用量与预算」刷新时保留上次匹配的结果。内存缓存按 Host、授权、时间范围、来源、UTC 偏移和本地日期隔离。汇总通常在 30 秒内直接复用，无订阅者 30 分钟后清除。默认的「仅 Ramulus」视图单独加载账号额度。对话底部显示整轮的精确用量，输入已包含缓存命中。
 
@@ -308,7 +338,9 @@ Windows 和 Linux 桌面端根据 Electron 提供的顶栏可用区域为窗口�
 
 包入口负责将平台适配层与 Host 绑定组合到 Workbench 中。`shell/` 掌管导航、窗组（针对上下文跳转与辅助视图默认采用智能分屏打开，可在 Settings › General 的 `openMode` 中配置）、有界的保活舞台/标签页池（`MAX_KEEP_ALIVE_TABS = 3`、`MAX_KEEP_ALIVE_BROWSERS = 6`，在切换期间保留当前与近期的 `agent:*`/`file:*`/`diff:*`/`term:*`/`computer:*` 与 `browser:*` 标签页，在 `KeepAliveStage` 中优先保留含浏览器标签的作用域，将每个保活的 Electron 浏览器面板锚定到扁平 `.grp-panes` 层中的对应窗格，在分屏、合并、互换与标签重排时保持网页 DOM 原位，同时在跨过 720px 移动端断点时保留分屏窗格）以及槽位。`workbench/`、`destinations/` 与 `settings/` 中的各功能模块提供各自的视图与交互规则，通过 `useHostTree` 订阅结构化 Host 更新（将流式增量严格隔离到活跃的 `useConversation` 视图与记忆化的 `<Composer>` 中），并通过 `model/use-host-resource.ts` 读取按需 Host 资源（带同步 `peek()` 的 `host.resources` SWR）。UI 状态持久化（`state/ui-store.ts`）采用脏检查 + 300ms 防抖的 `localStorage` 写入（指针拖拽调整尺寸期间仅操作 DOM，在 `pointerup` 时一次性提交，并自动清理孤立标签页元数据）。投影与布局规则保留在功能模块或其纯模型内。`ui/` 提供共享控件、浮层、统一的 `<Disclosure>` 原语（`ui/Disclosure.tsx`）、引导式向导原语（`ui/Wizard.tsx`、`ui/form-dialog.tsx`）以及共享的零闪屏/动效原语（`ui/KeepAlivePanels.tsx` 的有界 LRU `content-visibility: hidden` 面板栈及 `PanelVisibilityContext`、滚动位置保存/恢复与方向性 WAAPI 显现；`ui/use-sliding-thumb.ts` 严格按激活键变化触发、基于布局盒测量的 GPU 滑动胶囊指示器；`ui/use-delayed-pending.ts` 的 150ms 快速加载骨架屏/微调器抑制；`ui/use-presence.ts` 为 Settings/BottomSheet/Inspector 关闭退场保留挂载；以及跨键切换时平滑驻留的 `useHostResource({ keepPreviousData })`）。`styles/` 提供设计 Token、六套亮/暗调色板（`ramulus`、`paper`、`rose`、`iris`、`slate`、`neutral`）、四层半透明材质系统（macOS 新配置默认轻透，其他客户端默认实色）、运行时分层、历史记录中合为单张静态 SVG 的 `ThreadIcons`，以及只改变变换和透明度的循环动画（页面隐藏或原生窗口隐藏、最小化时暂停，窗口失焦但仍可见时继续播放）、径向主题切换过渡（`theme-transition.ts`）与壳层样式，具体功能样式按其服务界面局部归属。视觉语言、半透明层级与交互界面文法详见 [DESIGN.zh-CN.md](../../DESIGN.zh-CN.md)。
 
-输入框（`workbench/Composer.tsx`、`workbench/ComposerEditor.tsx`、`workbench/ComposerTriggerPop.tsx`、`workbench/PermPicker.tsx`、`workbench/use-slash-commands.ts`、`workbench/use-composer-triggers.ts`、`workbench/model/slash-router.ts`、`workbench/ContextRing.tsx`）基于极简的单层 `@tiptap/core` 编辑器，支持 5 种语义原子胶囊（带 Git 状态点的 `@file` / `#diff`、`@agent`、`@worktree`、`/skill` 与句首 `/command`）、用于高亮活跃触发符与 IME 感知的幽灵参数提示（Ghost Argument Hints）的 ProseMirror 装饰器、50ms Safari/iOS WebKit `compositionend` IME 防抖、统一的 Tier-4 磨砂玻璃 `@`/`/`/`#` 触发浮层（支持快捷切换标签页、子串匹配高亮、关联 `/model`/`/effort`/`/fast`/`/permissions` 控件上的实时当前值徽章）、本地优先 SWR 原生斜杠命令水合（`GET /api/workspaces/:id/slash-commands` + SSE `commands`）、带哈希去重的剪贴板图片粘贴与拖拽上传、超过 25 行或 1500 字符的粘贴折叠芯片、300ms 防抖草稿持久化（`state/draft-store.ts`）+ IndexedDB `DraftBlobStore` + 按 Workspace 隔离的新建 Agent 草稿暂存恢复（`newDraftStash`）、分层且经 Host 同步的 Agent/模型/推理深度/Fast 档位记忆（`state/composer-memory.ts`、`settings/ComposerMemorySection.tsx` —— 记住每个 Workspace 的首选执行器并回退到全局默认、通过 `rawExecutorKey` 跨 Host 记住各执行器的首选模型、按 `(executor, model)` 记住推理深度与 Fast 档位、可选的对话驱动模型/档位学习且不劫持默认执行器、支持在 `AgentPicker`/`ModelPicker`/`DraftOrchPickers` 中显式固定，以及按草稿持久化 Suite/Profile/权限状态，同时让全新草稿默认使用标准全能力 Workspace 会话，除非显式指定）、可展开至 55vh 的编辑区（`⇧⌘E`）、可配置的 `Enter`/`⌘Enter` 发送键、空输入框按 `↑` 回溯历史输入、点击紧凑纯图标权限芯片打开的 Tier-4 磨砂玻璃 `PermPicker` 浮层（由 Settings › Agent Permissions 的 `settings/PermissionsPage.tsx` 与 `state/permissions.ts` 支撑，支持即时生效的在线切换并自动批准新覆盖的待审请求、Host 默认权限、可配置的完全访问确认，以及按工作区与所属 Host 保存的权限记忆），以及真实的 `agent.usage` 上下文占用环。未发送的文本保存在本机。若关闭的新建 Agent 草稿需要手动恢复，可在空输入框的「＋」菜单中使用[本机恢复](../../docs/zh-CN/architecture/retire-draft-sync.md)。在收到 Host 回执前，本地草稿旁始终保留原始命令 ID 与负载；若响应丢失，恢复操作会向来源 Host 查询该回执；若查无回执，可通过独立确认提交完全一致的原始请求；返回未知 Agent 结果的回执则会单独明确提示。
+输入框（`workbench/Composer.tsx`、`workbench/ComposerEditor.tsx`、`workbench/ComposerTriggerPop.tsx`、`workbench/PermPicker.tsx`、`workbench/use-slash-commands.ts`、`workbench/use-composer-triggers.ts`、`workbench/model/slash-router.ts`、`workbench/ContextRing.tsx`）基于极简的单层 `@tiptap/core` 编辑器，支持 5 种语义原子胶囊（带 Git 状态点的 `@file` / `#diff`、`@agent`、`@worktree`、`/skill` 与句首 `/command`）、用于高亮活跃触发符与 IME 感知的幽灵参数提示（Ghost Argument Hints）的 ProseMirror 装饰器、50ms Safari/iOS WebKit `compositionend` IME 防抖、统一的 Tier-4 磨砂玻璃 `@`/`/`/`#` 触发浮层（支持快捷切换标签页、子串匹配高亮、关联 `/model`/`/effort`/`/fast`/`/permissions` 控件上的实时当前值徽章）、本地优先 SWR 原生斜杠命令水合（`GET /api/workspaces/:id/slash-commands` + SSE `commands`）、带哈希去重的剪贴板图片粘贴与拖拽上传、超过 25 行或 1500 字符的粘贴折叠芯片、300ms 防抖草稿持久化（`state/draft-store.ts`）+ IndexedDB `DraftBlobStore` + 按 Workspace 隔离的新建 Agent 草稿暂存恢复（`newDraftStash`）、分层且经 Host 同步的 Agent/模型/推理深度/Fast 档位记忆（`state/composer-memory.ts`、`settings/ComposerMemorySection.tsx` —— 记住每个 Workspace 的首选执行器并回退到全局默认、通过 `rawExecutorKey` 跨 Host 记住各执行器的首选模型、按 `(executor, model)` 记住推理深度与 Fast 档位、可选的对话驱动模型/档位学习且不劫持默认执行器、支持在 `AgentPicker`/`ModelPicker`/`DraftOrchPickers` 中显式固定，以及按草稿持久化 Suite/Profile/权限状态，同时让全新草稿默认使用标准全能力 Workspace 会话，除非显式指定）、可展开至 55vh 的编辑区（`⇧⌘E`）、可配置的 `Enter`/`⌘Enter` 发送键、空输入框按 `↑` 回溯历史输入、点击紧凑纯图标权限芯片打开的 Tier-4 磨砂玻璃 `PermPicker` 浮层（由 Settings › Agent Permissions 的 `settings/PermissionsPage.tsx` 与 `state/permissions.ts` 支撑，支持即时生效的在线切换并自动批准新覆盖的待审请求、Host 默认权限、可配置的完全访问确认，以及按工作区与所属 Host 保存的权限记忆），以及真实的 `agent.usage` 上下文占用环。未发送的文本保存在本机。若关闭的新建 Agent 草稿需要手动恢复，可在空输入框的「＋」菜单中使用[本机恢复](../../docs/zh-CN/architecture/retire-draft-sync.md)。
+
+创建对话或发送消息时，工作台保留原命令编号、载荷和授权范围。响应丢失后，「检查回执」只在原主机核对这次提交，不会重发消息。回执缺失、无权查看、执行结果未知或旧主机无法核对载荷时，原提交仍待确认，后续编辑的草稿会保留。队列查重或上传前会确认所有文件均属会话工作区，发送前按顺序保存上传得到的附件引用。保存失败时停止发送。
 
 压缩完成后，上下文详情和输入框圆环浮层显示压缩前后的窗口用量。新用量尚未上报时，两处均隐藏旧百分比和容量警告，并提示正在等待用量更新。
 

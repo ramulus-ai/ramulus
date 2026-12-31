@@ -20,12 +20,16 @@ import { createHostClient } from "@ramulus/client";
 import {
   AccountVaultRoutes,
   AuthSessionRoutes,
+  accountWriteReceiptPayload,
   ConnectivityRoutes,
   deviceProofPayload,
+  HostAccessRoutes,
   type HostInvitation,
+  RECEIPT_MATCH_HEADER,
   Routes,
+  sharedLoginIdentity,
 } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { profileLaunchConfig } from "./agents/profiles.ts";
 import {
   buildAllowlistedPtyArgs,
@@ -37,6 +41,8 @@ import { executeCommand } from "./application/commands.ts";
 import { createHost } from "./host.ts";
 import { createApp } from "./server.ts";
 import { createControlledAdapter, fullCaps } from "./testing/controlled-adapter.ts";
+import { deferredProvider } from "./testing/deferred-provider.ts";
+import { handoffAccount } from "./testing/handoff-account.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -115,7 +121,98 @@ async function redeemDevice(
   return input.deviceToken;
 }
 
+async function loginDevice({ host, origin }: Awaited<ReturnType<typeof startFixture>>) {
+  const token = await redeemDevice(
+    host.devices,
+    host.devices.issue({ scope: "full", capabilities: ["read", "admin"], workspaceIds: [], relay: false }),
+    "Login manager",
+  );
+  const headers = {
+    "x-ramulus-host": host.hostId,
+    "x-ramulus-epoch": host.identity.identity.dataEpoch,
+    authorization: `Ramulus-Device ${token}`,
+    "content-type": "application/json",
+  };
+  const grant = host.devices.check(headers.authorization, false);
+  if (!grant) throw new Error("Missing management grant");
+  const admin = (enabled: boolean) => {
+    host.devices.updateGrant(grant.id, { capabilities: enabled ? ["read", "admin"] : ["read"] });
+  };
+  const request = (path: string, input: unknown) => {
+    const id = `account-c-${crypto.randomUUID()}`;
+    const body = JSON.stringify(input);
+    const digest = createHash("sha256")
+      .update(accountWriteReceiptPayload("POST", path, undefined, body))
+      .digest("hex");
+    return {
+      id,
+      send: (payload = body) => fetch(`${origin}${path}?commandId=${id}`, { method: "POST", headers, body: payload }),
+      check: (as: Record<string, string> = headers) =>
+        fetch(origin + HostAccessRoutes.receipt(id), { headers: { ...as, [RECEIPT_MATCH_HEADER]: `v1.${digest}` } }),
+    };
+  };
+  return { request, admin, grantId: grant.id };
+}
+
+async function nativeLoginFixture() {
+  const adapter = createControlledAdapter("codex");
+  const { auth } = handoffAccount("codex");
+  auth.canLogout = true;
+  const probe = adapter.probe.bind(adapter);
+  adapter.probe = async (...args) => ({ ...(await probe(...args)), auth });
+  const fixture = await startFixture({ adapter });
+  const device = await loginDevice(fixture);
+  const active = auth.accounts[0]!;
+  const input = {
+    accountId: active.id,
+    provider: active.provider,
+    review: {
+      activeAccountId: active.id,
+      activeProvider: active.provider,
+      expectedBindingRevision: null,
+      expectedProfileRevision: null,
+      organizationId: active.organizationId ?? null,
+      workspaceAccountId: active.workspaceAccountId ?? null,
+    },
+  };
+  const logout = () => device.request(AccountVaultRoutes.executorAccountLogout("codex"), input);
+  return { ...fixture, device, input, logout };
+}
+
 describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => {
+  it("checks the live account management grant when an open editor saves after a downgrade", async () => {
+    const { host, origin, wsId } = await startFixture();
+    const owner = createHostClient({ baseUrl: origin, token: host.token });
+    const editor = await redeemDevice(
+      host.devices,
+      host.devices.issue({ scope: "full", capabilities: ["read", "admin"], workspaceIds: [], relay: false }),
+      "Account editor",
+    );
+    const grant = host.devices.list().find((device) => device.name === "Account editor");
+    if (!grant || !owner.deviceAccess?.update) throw new Error("Missing fixture editor");
+    const save = (scope: { kind: "executor_default" } | { kind: "workspace"; workspaceId: string }) =>
+      fetch(origin + AccountVaultRoutes.bindings, {
+        method: "POST",
+        headers: {
+          "x-ramulus-host": host.hostId,
+          "x-ramulus-epoch": host.identity.identity.dataEpoch,
+          authorization: `Ramulus-Device ${editor}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ executor: "codex", scope, target: { kind: "native_default" } }),
+      });
+    expect((await save({ kind: "executor_default" })).status).toBe(200);
+    const before = host.repo.executorBindings("codex");
+    expect(before).toHaveLength(1);
+    const scope = { kind: "workspace" as const, workspaceId: wsId };
+    await owner.deviceAccess.update(grant.id, { capabilities: ["read"] });
+    expect((await save(scope)).status).toBe(403);
+    expect(host.repo.executorBindings("codex")).toEqual(before);
+    await owner.deviceAccess.update(grant.id, { capabilities: ["read", "admin"] });
+    expect((await save(scope)).status).toBe(200);
+    expect(host.repo.executorBindings("codex")).toHaveLength(2);
+  });
+
   it("keeps the default catalog during workspace edits and metadata checks, invalidating only its launch configuration", async () => {
     const h = await startFixture();
     const { host } = h;
@@ -234,7 +331,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     expect(lastVaultEvent?.find((c) => c.id === created.id)?.usedBy.some((u) => u.kind === "executor")).toBe(true);
 
     const listRes = await fetch(h.origin + AccountVaultRoutes.vaultCredentials, { headers: h.operator });
-    const items = (await listRes.json()) as Array<{ id: string; usedBy: unknown[] }>;
+    const items = (await listRes.json()) as Array<{ id: string; usedBy: unknown[]; referenceVersion: string }>;
     expect(items.find((i) => i.id === created.id)?.usedBy.length).toBeGreaterThan(0);
 
     // Deleting credential while bound returns 409 credential_in_use with usedBy refs
@@ -247,14 +344,263 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     expect(conflictBody.error.code).toBe("credential_in_use");
     expect(conflictBody.usedBy.some((u) => u.kind === "executor")).toBe(true);
 
-    // Deleting credential with ?force=true detaches bindings cleanly
-    const delRes = await fetch(`${h.origin}${AccountVaultRoutes.vaultCredential(created.id)}?force=true`, {
+    const version = items.find((item) => item.id === created.id)?.referenceVersion;
+    expect(version).toHaveLength(64);
+    const target = `${h.origin}${AccountVaultRoutes.vaultCredential(created.id)}?force=true`;
+    for (const suffix of ["", "&referenceVersion=stale"]) {
+      const denied = await fetch(target + suffix, { method: "DELETE", headers: h.operator });
+      expect(denied.status).toBe(409);
+      expect(h.host.repo.executorBindings()).toHaveLength(1);
+    }
+    const delRes = await fetch(`${target}&referenceVersion=${version}`, {
       method: "DELETE",
       headers: h.operator,
     });
     expect(delRes.status).toBe(200);
     expect(h.host.repo.executorBindings()).toHaveLength(0);
   });
+
+  it.each(["base", "inactive", "local", "argument"])(
+    "respects %s MCP references in review and force removal",
+    async (kind) => {
+      const h = await startFixture();
+      const client = createHostClient({ baseUrl: h.origin, token: h.host.token });
+      if (!client.vault) throw new Error("Missing vault");
+      const { id } = await client.vault.create({
+        kind: "mcp_secret",
+        provider: "test",
+        label: kind,
+        secrets: { value: "fixture" },
+      });
+      const server =
+        kind === "base" || kind === "inactive"
+          ? {
+              transport: "http" as const,
+              url: "https://example.invalid/mcp",
+              bearerTokenEnv: null,
+              ...(kind === "base"
+                ? { bearerCredentialId: id }
+                : {
+                    headerAccounts: [{ id: "inactive", label: "Fixture", headers: [], bearerCredentialId: id }],
+                  }),
+            }
+          : {
+              transport: "stdio" as const,
+              command: "fixture-disabled",
+              args: kind === "argument" ? [`vault:${id}:value`] : [],
+              env: [],
+              ...(kind === "local"
+                ? {
+                    localOverride: {
+                      command: "fixture-disabled",
+                      args: [],
+                      env: [{ name: "DEMO", variable: "DEMO", credentialId: id }],
+                    },
+                  }
+                : {}),
+            };
+      const added = await client.command("library.add", {
+        resource: { kind: "mcp", name: `sample-${kind}`, server },
+        targets: [],
+      });
+      const entryId = added.result?.entryId;
+      if (!entryId) throw new Error("No MCP entry");
+      const review = (await client.vault.list()).find((c) => c.id === id);
+      expect(review?.usedBy).toMatchObject([{ kind: "mcp", id: entryId }]);
+      await expect(
+        client.vault.remove(id, { force: true, referenceVersion: review?.referenceVersion }),
+      ).rejects.toMatchObject({ status: 409, code: "account_referenced" });
+      expect(h.host.vault.get(id)).not.toBeNull();
+      const removed = await client.command("library.remove", {
+        entryId,
+        revision: h.host.repo.libraryEntry(entryId)?.revision ?? 0,
+      });
+      expect(removed.status).toBe("accepted");
+      await client.vault.remove(id);
+      expect(h.host.vault.get(id)).toBeNull();
+    },
+  );
+
+  it.each([200, 401])("rejects stale API-key sign-in when the target changed before HTTP %i", async (status) => {
+    const h = await startFixture();
+    const client = createHostClient({ baseUrl: h.origin, token: h.host.token });
+    if (!client.vault || !client.agentAuth || !client.bindings) throw new Error("Missing account API");
+    const original = globalThis.fetch;
+    const response = deferredProvider<Response>();
+    const started = deferredProvider<void>();
+    globalThis.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.origin === h.origin) return original(input, init);
+      if (url.host === "fixture.invalid") {
+        started.resolve();
+        return response.promise;
+      }
+      return Promise.reject(new Error("External traffic disabled"));
+    };
+    try {
+      const login = client.agentAuth.start({
+        executor: "codex",
+        methodId: "api_key",
+        provider: "openai",
+        inputs: { apiKey: "test-old", baseUrl: "https://fixture.invalid/v1" },
+        verify: true,
+      });
+      await started.promise;
+      const [pending] = await client.vault.list();
+      if (!pending) throw new Error("No pending credential");
+      const rotated = await client.vault.update(pending.id, { secrets: { apiKey: "test-replacement" } });
+      response.resolve(Response.json({ data: [] }, { status }));
+      await expect(login).rejects.toMatchObject({ status: 409, code: "verification_stale" });
+      expect((await client.vault.list())[0]).toMatchObject({
+        configRevision: rotated.configRevision,
+        verifyStatus: "unverified",
+      });
+      expect(await client.bindings.list("codex")).toEqual([]);
+      expect(h.host.vault.readSecrets(pending.id)?.secrets.apiKey).toBe("test-replacement");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it("does not apply a delayed verification after a paired operator loses access", async () => {
+    const { host, origin } = await startFixture();
+    const device = await redeemDevice(
+      host.devices,
+      host.devices.issue({
+        scope: "full",
+        capabilities: ["read", "admin"],
+        workspaceIds: [],
+        relay: false,
+      }),
+      "Review",
+    );
+    const owner = host.devices.list().find((d) => d.name === "Review");
+    if (!owner) throw new Error("Missing paired device");
+    const credential = host.vault.create({
+      kind: "api_key",
+      provider: "openai",
+      label: "Example",
+      baseUrl: "https://fixture.invalid/v1",
+      secrets: { apiKey: "test-verify" },
+    });
+    const original = globalThis.fetch;
+    const response = deferredProvider<Response>(),
+      started = deferredProvider<void>();
+    globalThis.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      if (url.origin === origin) return original(input, init);
+      if (url.host !== "fixture.invalid") return Promise.reject(new Error("Unexpected request"));
+      started.resolve();
+      return response.promise.then((res) => res.clone());
+    };
+    try {
+      const verification = fetch(`${origin}${AccountVaultRoutes.vaultCredential(credential.id)}/verify`, {
+        method: "POST",
+        headers: {
+          "x-ramulus-host": host.hostId,
+          "x-ramulus-epoch": host.identity.identity.dataEpoch,
+          "content-type": "application/json",
+          authorization: `Ramulus-Device ${device}`,
+        },
+      });
+      await started.promise;
+      expect(host.devices.revoke(owner.id)).toBe(true);
+      response.resolve(Response.json({ data: [] }));
+      expect((await verification).status).toBe(403);
+      expect(host.vault.get(credential.id)?.lastVerifiedAt).toBeNull();
+      expect((await host.vault.verify(credential.id)).status).toBe("ok");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  const races = ["cancel", "other-probe", "changed-default", "restored", "referenced", "revoked"];
+  it.each(races.flatMap((mode) => [200, 401].map((status) => ({ mode, status }))))(
+    "protects staged API-key sign-in on $mode before HTTP $status",
+    async ({ mode, status }) => {
+      const fixture = await startFixture();
+      const { host, origin } = fixture;
+      const device = mode === "revoked" ? await loginDevice(fixture) : null;
+      const response = deferredProvider<Response>(),
+        started = deferredProvider<void>();
+      const original = globalThis.fetch;
+      let count = 0;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input.toString());
+        if (url.origin === origin) return original(input, init);
+        if (url.host !== "fixture.invalid") throw new Error("Unexpected request");
+        if (++count > 1) return Response.json({ data: [] });
+        started.resolve();
+        return response.promise;
+      };
+      try {
+        const request = {
+          executor: "codex",
+          methodId: "api_key",
+          provider: "openai",
+          inputs: { apiKey: "test-staged", baseUrl: "https://fixture.invalid/v1" },
+          verify: true,
+          expectedLogin: { bindingRevision: null, profileRevision: null },
+        } as const;
+        const login = device
+          ? device.request(AuthSessionRoutes.create, request).send()
+          : host.authService.start(request);
+        await started.promise;
+        const pending = host.authService.pending("codex");
+        const [staged] = host.vault.list();
+        if (!pending || !staged) throw new Error("Missing staged login");
+        const revision = Date.now() + 60_000;
+        if (device) {
+          expect(host.devices.revoke(device.grantId)).toBe(true);
+        } else if (mode === "changed-default" || mode === "restored" || mode === "referenced") {
+          host.repo.write(() =>
+            host.repo.saveExecutorBinding({
+              id: "replacement",
+              executor: "codex",
+              scope: { kind: "executor_default" },
+              target:
+                mode === "referenced"
+                  ? { kind: "host_credential", credentialId: staged.id }
+                  : { kind: "native_default" },
+              customBinary: null,
+              envOverrides: {},
+              updatedAt: revision,
+            }),
+          );
+          if (mode === "restored") host.repo.write(() => host.repo.deleteExecutorBinding("replacement"));
+        } else {
+          if (mode === "other-probe") await host.vault.verify(staged.id);
+          await host.authService.cancel(pending.id);
+        }
+        response.resolve(Response.json({ data: [] }, { status }));
+        const replaced = mode === "changed-default" || mode === "referenced";
+        if (device) await expect(login).resolves.toMatchObject({ status: 403 });
+        else if (replaced || mode === "restored")
+          await expect(login).rejects.toMatchObject({ status: 409, code: "binding_changed" });
+        else await expect(login).resolves.toMatchObject({ state: "cancelled" });
+        expect(host.repo.executorBindings().map((b) => b.id)).toEqual(replaced ? ["replacement"] : []);
+        if (mode === "referenced") {
+          expect(host.vault.get(staged.id)?.usedBy).toHaveLength(1);
+        } else {
+          expect(host.vault.list().map((c) => c.verifyStatus)).toEqual(mode === "other-probe" ? ["ok"] : []);
+        }
+        if (mode === "restored") {
+          const scope = { kind: "executor_default" } as const;
+          expect(host.repo.removedBindingRevision("codex", scope)).toBe(revision);
+          const retry = await host.authService.start(request);
+          expect(retry.state).toBe("succeeded");
+          expect(retry.loginUpdate?.bindingRevision).toBeGreaterThan(revision);
+          expect(host.repo.removedBindingRevision("codex", scope)).toBeNull();
+          expect(host.repo.executorBindings()[0]?.target).toEqual({
+            kind: "host_credential",
+            credentialId: host.vault.list()[0]?.id,
+          });
+        }
+      } finally {
+        globalThis.fetch = original;
+      }
+    },
+  );
 
   it("creates isolated profiles with 0o700 + cloneBaseConfig (excluding auth/sessions) and preserves mounted external dirs on delete", async () => {
     const h = await startFixture();
@@ -413,7 +759,8 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     await expect(previous).rejects.toMatchObject({ code: "profile_changed" });
     const initialRevision = host.profiles.get(first.id)?.configRevision;
     await expect(login(first.id)).resolves.toMatchObject({ state: "succeeded" });
-    expect(host.profiles.get(first.id)).toMatchObject({ configRevision: initialRevision, loginUnconfirmed: false });
+    expect(host.profiles.get(first.id)?.configRevision).not.toBe(initialRevision);
+    expect(host.profiles.get(first.id)?.loginUnconfirmed).toBe(false);
     await expect(login(second.id)).resolves.toMatchObject({ state: "failed", profileId: second.id, account: null });
     secondState = "unknown";
     await expect(login(second.id)).resolves.toMatchObject({ state: "failed", profileId: second.id, account: null });
@@ -471,7 +818,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     await expect(aborting).rejects.toThrow();
     expect(probeSignal?.aborted).toBe(false);
     finish();
-    await expect(staying).resolves.toEqual({ state: "authenticated", account: null });
+    await expect(staying).resolves.toEqual({ state: "unknown", account: null });
 
     pending = new Promise<void>((resolve) => {
       finish = resolve;
@@ -482,6 +829,177 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     finish();
     await expect(removing).rejects.toMatchObject({ status: 404 });
     expect(host.repo.agentProfile(profile.id)).toBeNull();
+  });
+
+  it("binds pre-write login rejections to the reviewed request even across a grant change", async () => {
+    const { host, adapter, origin, device, input, logout } = await nativeLoginFixture();
+    const client = createHostClient({ baseUrl: origin, token: host.token });
+    const { executors } = await client.snapshot();
+    expect(executors.find((item) => item.id === "codex")?.accountLifecycle?.loginReceipt).toBe(true);
+    const write = vi.fn(async () => {});
+    adapter.auth = { switchAccount: write, logout: write };
+    const stale = device.request(AccountVaultRoutes.executorAccountSwitch("codex"), {
+      ...input,
+      review: { ...input.review, expectedBindingRevision: 123 },
+    });
+    expect((await stale.send()).status).toBe(409);
+    expect(await (await stale.check()).json()).toMatchObject({
+      requestMatched: true,
+      status: "rejected",
+      result: null,
+      error: { code: "account_changed" },
+    });
+    expect(await (await stale.send()).json()).toMatchObject({ error: { code: "account_changed" } });
+    expect(await (await stale.send("{}")).json()).toMatchObject({ error: { code: "command_conflict" } });
+
+    const probe = adapter.probe.bind(adapter);
+    vi.spyOn(adapter, "probe").mockImplementationOnce(async (...args) => {
+      device.admin(false);
+      device.admin(true);
+      return probe(...args);
+    });
+    const interrupted = logout();
+    expect((await interrupted.send()).status).toBe(403);
+    expect(await (await interrupted.check()).json()).toMatchObject({
+      requestMatched: true,
+      status: "rejected",
+      error: { code: "forbidden" },
+    });
+    expect((await interrupted.send()).status).toBe(409);
+    expect(host.repo.receiptBinding(interrupted.id)?.authorityId).toBe(device.grantId);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("keeps a refused native logout rejected even when an external change leaves the login empty", async () => {
+    const { adapter, input, logout } = await nativeLoginFixture();
+    const probe = adapter.probe.bind(adapter);
+    const refuse = vi.fn(async () => "account_changed" as const);
+    adapter.auth = { logout: refuse };
+    adapter.probe = async (...args) => {
+      const result = await probe(...args);
+      if (!refuse.mock.calls.length) return result;
+      return {
+        ...result,
+        auth: { ...result.auth!, state: "unauthenticated", activeAccountId: null, accounts: [] },
+      };
+    };
+    const action = logout();
+    expect((await action.send()).status).toBe(409);
+    expect(refuse).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expectedAccount: expect.objectContaining({
+          id: input.accountId,
+          provider: input.provider,
+          organizationId: input.review.organizationId,
+          workspaceAccountId: input.review.workspaceAccountId,
+        }),
+      }),
+    );
+    expect(await (await action.check()).json()).toMatchObject({
+      requestMatched: true,
+      status: "rejected",
+      error: { code: "account_changed" },
+    });
+    expect((await action.send()).status).toBe(409);
+    expect(refuse).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["observed", "mismatch", "unknown"] as const)(
+    "withholds a %s native readback after downgrade and checks it only under the original grant",
+    async (readback) => {
+      const { host, adapter, device, operator, logout } = await nativeLoginFixture();
+      const action = logout();
+      let duplicate: unknown;
+      const write = vi.fn(async () => {
+        duplicate = await (await action.send()).json();
+        throw new Error("private adapter reply lost");
+      });
+      adapter.auth = { logout: write };
+      // Cover loss during the final refresh as well as during the native read itself.
+      if (readback === "mismatch") {
+        vi.spyOn(host.executors, "refreshOne").mockImplementationOnce(async () => {
+          device.admin(false);
+        });
+      }
+      const probe = adapter.probe.bind(adapter);
+      adapter.probe = async (...args) => {
+        const result = await probe(...args);
+        if (!write.mock.calls.length || readback === "mismatch") return result;
+        device.admin(false);
+        if (readback === "unknown") throw new Error("private probe failed");
+        return {
+          ...result,
+          auth: { ...result.auth!, state: "unauthenticated", activeAccountId: null, accounts: [] },
+        };
+      };
+
+      const response = await action.send();
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: { code: "forbidden", message: expect.any(String) } });
+      expect(duplicate).toMatchObject({ error: { code: "outcome_unknown" } });
+      expect((await action.check()).status).toBe(404);
+      expect((await action.check(operator)).status).toBe(404);
+      expect((await action.send()).status).toBe(403);
+      device.admin(true);
+      expect(host.repo.receiptBinding(action.id)?.authorityId).toBe(device.grantId);
+      const receipt = await (await action.check()).json();
+      expect(receipt).toMatchObject({ requestMatched: true, commandId: action.id });
+      expect(JSON.stringify(receipt)).not.toMatch(/private|member-1|org-1|workspace-1|Fixture/);
+      const replay = await action.send();
+      if (readback === "unknown") {
+        expect(receipt).toMatchObject({ status: "rejected", result: null, error: { code: "outcome_unknown" } });
+        expect(replay.status).toBe(409);
+      } else {
+        expect(receipt).toEqual({
+          at: expect.any(Number),
+          commandId: action.id,
+          requestMatched: true,
+          status: "accepted",
+          error: null,
+          result: { executor: "codex", readback },
+        });
+        expect(await replay.json()).toMatchObject({ ok: readback === "observed", readback });
+      }
+      expect(write).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not dispatch without a reservation or retry a native change after receipt storage fails", async () => {
+    const { adapter, host, logout } = await nativeLoginFixture();
+    const write = vi.fn(async () => {});
+    adapter.auth = { logout: write };
+    const { db } = host.repo;
+    db.exec(`CREATE TEMP TRIGGER fail_admission BEFORE INSERT ON receipts
+      BEGIN SELECT RAISE(ABORT, 'private storage error'); END;`);
+    const refused = logout();
+    expect((await refused.send()).status).toBe(503);
+    db.exec("DROP TRIGGER fail_admission");
+    expect(host.repo.receiptBinding(refused.id)).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+
+    db.exec(`CREATE TEMP TRIGGER skip_reservation BEFORE INSERT ON receipts
+      BEGIN SELECT RAISE(IGNORE); END;`);
+    const missing = logout();
+    expect((await missing.send()).status).toBe(503);
+    db.exec("DROP TRIGGER skip_reservation");
+    expect(host.repo.receipt(missing.id)).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+
+    db.exec(`CREATE TEMP TRIGGER fail_readback BEFORE UPDATE ON receipts
+      BEGIN SELECT RAISE(ABORT, 'private storage error'); END;`);
+    const action = logout();
+    const response = await action.send();
+    db.exec("DROP TRIGGER fail_readback");
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toMatch(/private|member-1|org-1|workspace-1|Fixture/);
+    expect(await (await action.check()).json()).toMatchObject({
+      requestMatched: true,
+      status: "rejected",
+      result: null,
+      error: { code: "outcome_unknown" },
+    });
+    expect((await action.send()).status).toBe(409);
+    expect(write).toHaveBeenCalledTimes(1);
   });
 
   it("refreshes warm snapshots across native account switches without changing the model catalog", async () => {
@@ -500,23 +1018,22 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
         manualCommand: null,
         methods: [],
         lastCheckedAt: 100,
-        accounts: [
-          {
-            id: selected,
-            provider: "openai",
-            source: "native_store",
-            authKind: "subscription_oauth",
-            status: "active",
-            email: null,
-            displayName: null,
-            orgOrWorkspace: null,
-            plan: null,
-            endpoint: null,
-            expiresAt: null,
-            rateLimits: null,
-            isActive: true,
-          },
-        ],
+        accounts: ["first", "second"].map((id) => ({
+          id,
+          stableIdentity: true,
+          provider: "openai",
+          source: "native_store",
+          authKind: "subscription_oauth",
+          status: "active",
+          email: null,
+          displayName: null,
+          orgOrWorkspace: null,
+          plan: null,
+          endpoint: null,
+          expiresAt: null,
+          rateLimits: null,
+          isActive: id === selected,
+        })),
       },
     });
     adapter.auth = {
@@ -538,10 +1055,26 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
         null,
       );
     expect(pinned().resolvedTargetKey).toBe("native:first");
-    expect((await client.agentAuth!.switchAccount("codex", { accountId: "second" })).readback).toBe("observed");
+    const reviewed = (activeAccountId: string) => ({
+      activeAccountId,
+      activeProvider: "openai",
+      organizationId: null,
+      workspaceAccountId: null,
+      expectedBindingRevision: null,
+      expectedProfileRevision: null,
+      targetOrganizationId: null,
+      targetWorkspaceAccountId: null,
+    });
+    const switchTo = (from: string, accountId: string) =>
+      client.agentAuth!.switchAccount("codex", { accountId, provider: "openai", review: reviewed(from) });
+    await expect(client.agentAuth!.switchAccount("codex", { accountId: "second" })).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(selected).toBe("first");
+    expect((await switchTo("first", "second")).readback).toBe("observed");
     expect(await read()).toBe("second");
     expect(pinned).toThrow(/native account/);
-    await client.agentAuth!.switchAccount("codex", { accountId: "first" });
+    await switchTo("second", "first");
     expect(await read()).toBe("first");
     let logoutCalls = 0;
     adapter.auth = {
@@ -559,25 +1092,176 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
       expect(res.status).toBe(400);
     }
     expect(logoutCalls).toBe(0);
-    expect((await client.agentAuth!.switchAccount("codex", { accountId: "second" })).readback).toBe("mismatch");
-    expect((await client.agentAuth!.logout("codex")).readback).toBe("mismatch");
+    expect((await switchTo("first", "second")).readback).toBe("mismatch");
+    await expect(client.agentAuth!.logout("codex")).rejects.toMatchObject({ status: 409 });
+    expect(logoutCalls).toBe(0);
+    await expect(client.agentAuth!.logout("codex", "openai", "first")).rejects.toMatchObject({ status: 409 });
+    expect(logoutCalls).toBe(0);
+    const mismatch = await client.agentAuth!.logout("codex", "openai", "first", null, reviewed("first"));
+    expect(mismatch).toMatchObject({ ok: false, readback: "mismatch", actual: { id: "first" } });
     expect(logoutCalls).toBe(1);
-    const profile = await client.profiles!.create({
+    expect(await read()).toBe("first");
+    const commandId = `account-c-${crypto.randomUUID()}`;
+    const retry = (accountId = "first") =>
+      fetch(`${h.origin}${AccountVaultRoutes.executorAccountLogout("codex")}?commandId=${commandId}`, {
+        method: "POST",
+        headers: h.operator,
+        body: JSON.stringify({ provider: "openai", accountId, review: reviewed("first") }),
+      });
+    expect(await (await retry()).json()).toMatchObject({ ok: false, readback: "mismatch", actual: { id: "first" } });
+    expect(h.host.repo.receipt(commandId)?.result).toEqual({ executor: "codex", readback: "mismatch" });
+    const replay = await (await retry()).json();
+    expect(replay).toMatchObject({ ok: false, readback: "mismatch" });
+    expect(replay).not.toHaveProperty("actual");
+    expect((await retry("second")).status).toBe(409);
+    expect(logoutCalls).toBe(2);
+    for (const [route, accountId] of [
+      [AccountVaultRoutes.executorAccountSwitch("codex"), "second"],
+      [AccountVaultRoutes.executorAccountLogout("codex"), "first"],
+    ] as const) {
+      const response = await fetch(h.origin + route, {
+        method: "POST",
+        headers: h.operator,
+        body: JSON.stringify({ accountId, provider: "openai", review: reviewed("first") }),
+      });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ error: { code: "account_mismatch" } });
+    }
+    expect(logoutCalls).toBe(3);
+    expect(await read()).toBe("first");
+  });
+
+  it("targets only the reviewed isolated login and fences concurrent writes, workspace changes and lost responses", async () => {
+    const adapter = createControlledAdapter("codex");
+    const native = adapter.probe.bind(adapter);
+    let directory = "";
+    let isolated: string | null = "B";
+    let workspace = "team";
+    let lost = false;
+    let entered!: () => void;
+    let release!: () => void;
+    const writing = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const waitForRelease = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const writes: string[] = [];
+    const summary = (id: string) => ({
+      id,
+      provider: "openai",
+      stableIdentity: true,
+      source: "native_store" as const,
+      authKind: "subscription_oauth" as const,
+      status: "active" as const,
+      email: null,
+      displayName: null,
+      orgOrWorkspace: null,
+      workspaceAccountId: workspace,
+      plan: null,
+      endpoint: null,
+      expiresAt: null,
+      rateLimits: null,
+      isActive: true,
+    });
+    adapter.probe = async (...args) => {
+      const scoped = !!directory && args[1]?.CODEX_HOME === directory;
+      const active = scoped ? isolated : "A";
+      return {
+        ...(await native(...args)),
+        auth: {
+          topology: "single-account",
+          state: scoped && lost ? "unknown" : active ? "authenticated" : "unauthenticated",
+          accounts: active ? [summary(active)] : [],
+          activeAccountId: active,
+          canSwitchAccount: false,
+          canLogout: true,
+          supportsIsolatedProfiles: true,
+          methods: [],
+          manualCommand: null,
+          lastCheckedAt: Date.now(),
+        },
+      };
+    };
+    adapter.auth = {
+      probeProfile: async () =>
+        isolated ? { state: "authenticated", account: summary(isolated) } : { state: "unauthenticated", account: null },
+      logout: async ({ env }) => {
+        writes.push(env.CODEX_HOME ?? "shared");
+        entered();
+        await waitForRelease;
+        if (writes.length === 1) {
+          lost = true;
+          throw new Error("adapter reply lost");
+        }
+        isolated = null;
+      },
+    };
+    const { host, origin } = await startFixture({ adapter });
+    const client = createHostClient({ baseUrl: origin, token: host.token });
+    const profile = await host.profiles.create({
       executor: "codex",
       mode: "managed",
-      name: "test",
+      name: "isolated",
       cloneBaseConfig: false,
     });
-    expect(
-      (await client.agentAuth!.switchAccount("codex", { accountId: "first", profileId: profile.id })).readback,
-    ).toBe("unknown");
-    adapter.auth.probeProfile = async () => ({ state: "unauthenticated", account: null });
-    expect((await client.agentAuth!.logout("codex", null, null, profile.id)).readback).toBe("observed");
-    adapter.auth.logout = async () => {
-      h.host.profiles.update(profile.id, { envOverrides: { EXAMPLE_SETTING: "new" } });
+    directory = profile.directory;
+    await host.profiles.probe(profile.id);
+    const binding = {
+      id: "default-login",
+      executor: "codex",
+      scope: { kind: "executor_default" as const },
+      target: { kind: "isolated_profile" as const, profileId: profile.id },
+      envOverrides: {},
+      customBinary: null,
+      updatedAt: 11,
     };
-    expect((await client.agentAuth!.logout("codex", null, null, profile.id)).readback).toBe("unknown");
-    expect(await read()).toBe("first");
+    host.repo.write(() => host.repo.saveExecutorBinding(binding));
+    const review = () => ({
+      expectedBindingRevision: binding.updatedAt,
+      expectedProfileRevision: host.profiles.get(profile.id)!.configRevision!,
+      organizationId: null,
+      workspaceAccountId: "team",
+      activeAccountId: "B",
+      activeProvider: "openai",
+    });
+    const logout = (version = review()) => client.agentAuth!.logout("codex", "openai", "B", profile.id, version);
+    await expect(client.agentAuth!.logout("codex", "openai", "B")).rejects.toMatchObject({ status: 409 });
+    await expect(logout({ ...review(), expectedProfileRevision: "stale" })).rejects.toMatchObject({ status: 409 });
+    workspace = "other";
+    await expect(logout()).rejects.toMatchObject({ status: 409 });
+    workspace = "team";
+    isolated = "C";
+    await expect(logout()).rejects.toMatchObject({ status: 409 });
+    expect(writes).toHaveLength(0);
+    isolated = "B";
+    const stale = review();
+    const changed = logout(stale);
+    await Promise.race([
+      writing,
+      changed.then(() => {
+        throw new Error("No native logout");
+      }),
+    ]);
+    try {
+      await expect(logout()).rejects.toMatchObject({ status: 409 });
+      expect(() => host.profiles.update(profile.id, { name: "concurrent" })).toThrow();
+      await expect(
+        host.authService.start({ executor: "codex", profileId: profile.id, methodId: "chatgpt_oauth" }),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(writes).toEqual([directory]);
+    } finally {
+      release();
+    }
+    await expect(changed).resolves.toMatchObject({ ok: false, readback: "unknown" });
+    expect(host.profiles.get(profile.id)).toMatchObject({ loginUnconfirmed: true, lastAccountSummary: null });
+    lost = false;
+    await host.profiles.probe(profile.id);
+    await expect(logout(stale)).rejects.toMatchObject({ status: 409 });
+    await expect(logout()).resolves.toMatchObject({ ok: true, readback: "observed" });
+    expect(writes).toEqual([directory, directory]);
+    expect(host.profiles.get(profile.id)).toMatchObject({ loginUnconfirmed: true, lastAccountSummary: null });
+    expect((await adapter.probe(undefined, {})).auth?.activeAccountId).toBe("A");
   });
 
   it("ignores a late device approval after cancellation without replacing the new sign-in", async () => {
@@ -613,6 +1297,103 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     await auth.cancel(second.id);
     expect(cancellations).toBe(2);
     expect(auth.pending("codex")).toBeNull();
+  });
+
+  it("rejects a new external login when the reviewed shared login was empty", async () => {
+    const adapter = createControlledAdapter("codex");
+    const native = adapter.probe.bind(adapter);
+    const { auth } = handoffAccount("codex");
+    const empty = { ...auth, state: "unauthenticated" as const, accounts: [], activeAccountId: null };
+    let observed: typeof auth | undefined = empty;
+    adapter.probe = async (...args) => {
+      const info = await native(...args);
+      if (observed) return { ...info, auth: observed };
+      const { auth: _auth, ...withoutAuth } = info;
+      return withoutAuth;
+    };
+    const start = vi.fn(async () => ({
+      browserUrl: null,
+      deviceCode: { verificationUrl: "https://example.invalid/device", userCode: "DEMO", expiresAt: null },
+      completed: new Promise<never>(() => {}),
+      cancel: async () => {},
+    }));
+    adapter.auth = { startProtocolLogin: start };
+    const { host, origin } = await startFixture({ adapter });
+    const client = createHostClient({ baseUrl: origin, token: host.token });
+    const input = {
+      executor: "codex",
+      methodId: "chatgpt_device_code",
+      expectedLogin: { bindingRevision: null, profileRevision: null, sharedAccount: null },
+    };
+    for (const state of [auth, { ...empty, state: "unknown" as const }, undefined]) {
+      observed = state;
+      await expect(client.agentAuth!.start(input)).rejects.toMatchObject({ code: "account_changed" });
+      expect(start).not.toHaveBeenCalled();
+    }
+    observed = empty;
+    const allowed = await client.agentAuth!.start(input);
+    expect(start).toHaveBeenCalledOnce();
+    await client.agentAuth!.cancel(allowed.id);
+  });
+
+  it("rejects changed shared identities and accepts only the sign-in session's own profile revision on retry", async () => {
+    const adapter = createControlledAdapter("codex");
+    const native = adapter.probe.bind(adapter);
+    const { auth } = handoffAccount("codex");
+    adapter.probe = async (...args) => ({
+      ...(await native(...args)),
+      auth: { ...auth, supportsIsolatedProfiles: true },
+    });
+    const start = vi.fn(async () => ({
+      browserUrl: null,
+      deviceCode: { verificationUrl: "https://example.invalid/device", userCode: "DEMO", expiresAt: null },
+      completed: new Promise<never>(() => {}),
+      cancel: async () => {},
+    }));
+    adapter.auth = { startProtocolLogin: start };
+    const { host, origin } = await startFixture({ adapter });
+    const client = createHostClient({ baseUrl: origin, token: host.token });
+    const input = { executor: "codex", methodId: "chatgpt_device_code" };
+    const sharedAccount = sharedLoginIdentity({ ...auth.accounts[0]!, organizationId: "another" });
+    for (const methodId of ["chatgpt_device_code", "api_key"]) {
+      await expect(
+        client.agentAuth!.start({
+          ...input,
+          methodId,
+          expectedLogin: { bindingRevision: null, profileRevision: null, sharedAccount },
+        }),
+      ).rejects.toMatchObject({ code: "account_changed" });
+    }
+    expect(start).not.toHaveBeenCalled();
+    const profile = await host.profiles.create({
+      executor: "codex",
+      mode: "managed",
+      name: "Retry",
+      cloneBaseConfig: false,
+    });
+    const reviewed = {
+      ...input,
+      profileId: profile.id,
+      expectedLogin: { bindingRevision: null, profileRevision: profile.configRevision! },
+    };
+    start.mockRejectedValueOnce(new Error("Adapter could not start"));
+    const failure = await client.agentAuth!.start(reviewed);
+    expect(failure.state).toBe("failed");
+    expect(failure.loginUpdate?.profileRevision).toBe(host.profiles.get(profile.id)?.configRevision);
+    const session = await client.agentAuth!.start({ ...reviewed, expectedLogin: failure.loginUpdate! });
+    const update = session.loginUpdate!;
+    expect(update.profileRevision).toBe(host.profiles.get(profile.id)?.configRevision);
+    expect(update.profileRevision).not.toBe(profile.configRevision);
+    await client.agentAuth!.cancel(session.id);
+    await expect(client.agentAuth!.start(reviewed)).rejects.toMatchObject({ code: "account_changed" });
+    const second = await client.agentAuth!.start({ ...reviewed, expectedLogin: update });
+    await client.agentAuth!.cancel(second.id);
+    expect(start).toHaveBeenCalledTimes(3);
+    host.profiles.update(profile.id, { envOverrides: { CONFIG: "changed" } });
+    await expect(client.agentAuth!.start({ ...reviewed, expectedLogin: second.loginUpdate! })).rejects.toMatchObject({
+      code: "account_changed",
+    });
+    expect(start).toHaveBeenCalledTimes(3);
   });
 
   it("enforces manage_auth on remote devices, single-flight auth sessions, and SSRF-hardened loopback callback relay", async () => {
@@ -832,6 +1613,13 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
 
   it("persists turn usage, handles auth_required hot recovery, and supports compact/fork/resetNativeSession/importNativeSession", async () => {
     const adapter = createControlledAdapter("codex", { ...fullCaps, fork: true });
+    const probe = adapter.probe;
+    const login = deferredProvider<void>();
+    let holdLogin = false;
+    adapter.probe = async (...args) => {
+      if (holdLogin) await login.promise;
+      return { ...(await probe(...args)), auth: handoffAccount("codex").auth };
+    };
     const origStart = adapter.start.bind(adapter);
     let closedCount = 0;
     let compactedCount = 0;
@@ -899,8 +1687,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     });
     session.emit({ type: "turn.done", status: "completed", message: null });
 
-    // Wait for turn to finish and verify usage persisted
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.waitFor(() => expect(h.host.repo.agent(agentId)?.state).toBe("idle"), { timeout: 5000 });
     const agentAfter = h.host.repo.agent(agentId);
     expect(agentAfter?.lastContextUsage?.inputTokens).toBe(1200);
     expect(agentAfter?.lastContextUsage?.contextWindow).toBe(128_000);
@@ -936,6 +1723,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     });
     expect(send2.status).toBe("accepted");
     await adapter.waitForSend(1, 2);
+    holdLogin = true;
     session.emit({
       type: "error",
       code: "auth_required",
@@ -943,7 +1731,27 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
       retryable: false,
     });
     session.emit({ type: "turn.done", status: "failed", message: "401 Unauthorized: token expired" });
-    await new Promise((r) => setTimeout(r, 50));
+    const nativeRef = { executor: "codex", nativeId: "native-ref-1" };
+    const importHistory = (commandId: string) =>
+      executeCommand(h.host, {
+        type: "agent.importNativeSession",
+        commandId,
+        workspaceId: h.wsId,
+        nativeRef,
+        permissionMode: "ask",
+      });
+    const readiness = () => h.host.executors.info("codex")?.readiness.status;
+    try {
+      await vi.waitFor(() => expect(readiness()).toBe("needs-login"), { timeout: 5000 });
+      await expect(importHistory("c-before-login")).resolves.toMatchObject({
+        status: "rejected",
+        error: { code: "auth_required" },
+      });
+      expect(h.host.repo.agentByNativeRef(h.wsId, "codex", nativeRef.nativeId)).toBeNull();
+    } finally {
+      login.resolve();
+    }
+    await vi.waitFor(() => expect(readiness()).toBe("ready"), { timeout: 8000 });
 
     const items = h.host.repo.items(agentId);
     const errItem = items.find((i) => i.kind === "error" && i.recoveryAction === "reauth");
@@ -963,13 +1771,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     );
 
     // Import native session pulls CLI history into a new Agent
-    const importRes = await executeCommand(h.host, {
-      type: "agent.importNativeSession",
-      commandId: "c-import",
-      workspaceId: h.wsId,
-      nativeRef: { executor: "codex", nativeId: "native-ref-1" },
-      permissionMode: "ask",
-    });
+    const importRes = await importHistory("c-import");
     expect(importRes.status).toBe("accepted");
     const importedId = importRes.result?.agentId;
     if (!importedId) throw new Error("Missing imported agentId");
@@ -984,6 +1786,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
         userText: "Finish while disconnected",
         assistantText: "Recovered answer from native CLI transcript",
         status: "completed",
+        nativeTerminal: "completed",
         timestamp: null,
       },
     ];
@@ -1130,6 +1933,87 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     ]);
   });
 
+  it("authorizes Magpie before detach and after refresh, committing the local receipt with the binding", async () => {
+    const executor = "kilo";
+    const fixture = await startFixture({ adapter: createControlledAdapter(executor) });
+    const { host } = fixture;
+    const device = await loginDevice(fixture);
+    const credential = host.vault.create({
+      label: "Private gateway",
+      kind: "custom_gateway",
+      provider: "magpie",
+      secrets: { apiKey: "fixture-only" },
+    });
+    const binding = {
+      id: "gateway-binding",
+      executor,
+      scope: { kind: "executor_default" as const },
+      target: { kind: "host_credential" as const, credentialId: credential.id },
+      envOverrides: {},
+      customBinary: null,
+      updatedAt: 10,
+    };
+    host.repo.write(() => host.repo.saveExecutorBinding(binding));
+    const disconnect = () =>
+      device.request(AccountVaultRoutes.executorAccountLogout(executor), {
+        provider: "magpie",
+        accountId: credential.id,
+        review: {
+          activeProvider: "magpie",
+          activeAccountId: credential.id,
+          expectedBindingRevision: binding.updatedAt,
+          expectedProfileRevision: null,
+          expectedCredentialRevision: credential.configRevision,
+          organizationId: null,
+          workspaceAccountId: null,
+        },
+      });
+
+    const detach = vi.spyOn(host.authService, "disconnectMagpie");
+    const acquire = host.profiles.acquireLogin.bind(host.profiles);
+    vi.spyOn(host.profiles, "acquireLogin").mockImplementationOnce((...args) => {
+      const lease = acquire(...args);
+      device.admin(false);
+      return lease;
+    });
+    const denied = disconnect();
+    expect((await denied.send()).status).toBe(403);
+    expect(detach).not.toHaveBeenCalled();
+    device.admin(true);
+    expect(await (await denied.check()).json()).toMatchObject({
+      requestMatched: true,
+      status: "rejected",
+      error: { code: "forbidden" },
+    });
+    expect(host.repo.executorBinding(binding.id)).toEqual(binding);
+
+    host.repo.db.exec(`CREATE TEMP TRIGGER fail_detach BEFORE UPDATE ON receipts
+      BEGIN SELECT RAISE(ABORT, 'private storage error'); END;`);
+    const failed = disconnect();
+    expect((await failed.send()).status).toBe(503);
+    host.repo.db.exec("DROP TRIGGER fail_detach");
+    expect(host.repo.executorBinding(binding.id)).toEqual(binding);
+    expect((await failed.send()).status).toBe(409);
+    expect(detach).toHaveBeenCalledTimes(1);
+
+    vi.spyOn(host.executors, "refreshOne").mockImplementationOnce(async () => {
+      device.admin(false);
+    });
+    const action = disconnect();
+    const response = await action.send();
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: { code: "forbidden", message: expect.any(String) } });
+    expect(host.repo.executorBinding(binding.id)).toBeNull();
+    expect((await action.check()).status).toBe(404);
+    device.admin(true);
+    const result = { executor, readback: "observed", localOnly: "true" };
+    expect(await (await action.check()).json()).toMatchObject({ requestMatched: true, status: "accepted", result });
+    expect(host.repo.receipt(action.id)?.result).toEqual(result);
+    expect(await (await action.send()).json()).toMatchObject({ ok: true, localOnly: true, readback: "observed" });
+    expect(detach).toHaveBeenCalledTimes(2);
+    expect(host.vault.get(credential.id)).not.toBeNull();
+  });
+
   it("keeps the Factory account credential separate from the Magpie catalog and its authentication", async () => {
     const adapter = createControlledAdapter("factory-droid");
     adapter.probe = async () => ({
@@ -1207,8 +2091,12 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     ).rejects.toMatchObject({ code: "invalid_credentials" });
     const session = await host.authService.start({ ...gateway, inputs: { baseUrl, factoryApiKey } });
     expect(session).toMatchObject({ state: "succeeded", requiresLogin: true, modelCount: 1 });
+    expect(session.loginUpdate).toEqual({ bindingRevision: expect.any(Number), profileRevision: null });
     expect(JSON.stringify(session)).not.toContain(factoryApiKey);
-    const auth = host.authResolver.resolveForTarget(target, null);
+    // Local catalog access does not establish a Factory account. Discovery receives
+    // the settings needed to verify it, while a turn must wait for sign-in.
+    expect(() => host.authResolver.resolveForTarget(target, null)).toThrow(/selected account/);
+    const auth = host.authResolver.resolveForProbe(target.executor);
     expect(auth.env).toMatchObject({
       FACTORY_API_KEY: factoryApiKey,
       RAMULUS_MAGPIE_ACP_URL: baseUrl,
@@ -1231,17 +2119,40 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     expect(host.repo.executorBindings(target.executor)[0]?.target).toEqual(bound);
     const reuse = host.authResolver.resolveForTarget({ ...target, executor: "kilo", authBindingOverride: bound }, null);
     expect(JSON.stringify(reuse)).not.toContain(factoryApiKey);
-    const disconnect = () =>
-      fetch(origin + AccountVaultRoutes.executorAccountLogout(target.executor), {
+    const commandId = `account-c-${crypto.randomUUID()}`;
+    const review = {
+      activeAccountId: bound.credentialId,
+      activeProvider: "magpie",
+      organizationId: null,
+      workspaceAccountId: null,
+      expectedBindingRevision: host.repo.executorBindings(target.executor)[0]!.updatedAt,
+      expectedProfileRevision: null,
+      expectedCredentialRevision: host.repo.vaultCredential(bound.credentialId)?.configRevision ?? null,
+    };
+    const disconnect = (id = commandId, selection: typeof review | null = review) =>
+      fetch(`${origin}${AccountVaultRoutes.executorAccountLogout(target.executor)}?commandId=${id}`, {
         method: "POST",
         headers: operator,
-        body: JSON.stringify({ provider: "magpie", accountId: bound.credentialId }),
+        body: JSON.stringify({ provider: "magpie", accountId: bound.credentialId, review: selection ?? undefined }),
       });
     // No native logout API is present on this adapter. Only the exact binding can be removed.
-    expect((await disconnect()).status).toBe(200);
+    expect((await disconnect(`account-c-${crypto.randomUUID()}`, null)).status).toBe(409);
+    expect(
+      (await disconnect(`account-c-${crypto.randomUUID()}`, { ...review, expectedCredentialRevision: "old" })).status,
+    ).toBe(409);
+    expect(host.repo.executorBindings(target.executor)[0]?.target).toEqual(bound);
+    const detached = await disconnect();
+    expect(detached.status).toBe(200);
+    expect(await detached.json()).toMatchObject({ ok: true, localOnly: true, readback: "observed" });
     expect(host.repo.executorBindings(target.executor)).toEqual([]);
     expect(host.vault.get(bound.credentialId)).not.toBeNull();
-    expect((await disconnect()).status).toBe(409);
+    expect(host.repo.receipt(commandId)?.result).toEqual({
+      executor: target.executor,
+      readback: "observed",
+      localOnly: "true",
+    });
+    expect(await (await disconnect()).json()).toMatchObject({ ok: true, localOnly: true, readback: "observed" });
+    expect((await disconnect(`account-c-${crypto.randomUUID()}`)).status).toBe(409);
     accept = true;
     await host.authService.start({ ...gateway, inputs: { baseUrl, apiKey: "magpie", factoryApiKey } });
     expect(host.repo.vaultCredentials()).toHaveLength(1);
@@ -1293,6 +2204,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
         accounts: [
           {
             id: "acct-oauth",
+            stableIdentity: true,
             provider: "openai",
             source: "native_store",
             authKind: "subscription_oauth",
@@ -1450,7 +2362,9 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     expect(openaiHitCount).toBe(hitsBefore);
 
     // 5. MCP OAuth stores tokens in internal vault secrets and never pollutes Vault list
-    h.host.vault.setInternalSecret("mcp-oauth", "mcp-entry-1", JSON.stringify({ activeId: "a1", accounts: [] }));
+    h.host.vault.publishWithSecrets(() => {
+      h.host.vault.setInternalSecret("mcp-oauth", "mcp-entry-1", JSON.stringify({ activeId: "a1", accounts: [] }));
+    });
     expect(h.host.vault.list().some((c) => c.provider.startsWith("mcp-oauth:"))).toBe(false);
   });
 
@@ -1590,14 +2504,34 @@ if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "true") process.exit(3);
     const adapter = createControlledAdapter("agy");
     const probe = adapter.probe.bind(adapter);
     let status: "needs-login" | "ready" | "error" = "needs-login";
+    let subject: string | null = null;
     adapter.probe = async (...args) => ({
       ...(await probe(...args)),
       status,
       auth: {
         topology: "single-account",
         state: status === "ready" ? "authenticated" : status === "error" ? "unknown" : "unauthenticated",
-        accounts: [],
-        activeAccountId: null,
+        accounts: subject
+          ? [
+              {
+                id: subject,
+                stableIdentity: true,
+                provider: "google",
+                source: "native_store",
+                authKind: "subscription_oauth",
+                status: "active",
+                email: null,
+                displayName: null,
+                orgOrWorkspace: null,
+                plan: null,
+                endpoint: null,
+                expiresAt: null,
+                rateLimits: null,
+                isActive: true,
+              },
+            ]
+          : [],
+        activeAccountId: subject,
         canLogout: false,
         canSwitchAccount: false,
         supportsIsolatedProfiles: true,
@@ -1668,9 +2602,17 @@ if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "true") process.exit(3);
     await expect(login("oauth-personal")).resolves.toMatchObject({ state: "failed", requiresLogin: true });
     expect(host.repo.executorBindings("agy")[0]).toEqual(binding);
     status = "ready";
+    // Readiness and a CLI placeholder are insufficient to replace the active Vault binding.
+    await expect(login("auth_pty")).resolves.toMatchObject({ state: "failed" });
+    expect(host.repo.executorBindings("agy")[0]).toEqual(binding);
+    subject = "agy-account";
+    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "failed" });
+    expect(host.repo.executorBindings("agy")[0]).toEqual(binding);
+    subject = "verified-google-subject";
     await expect(login("auth_pty")).resolves.toMatchObject({ state: "succeeded" });
     expect(host.repo.executorBindings("agy")).toHaveLength(0);
-    // The selected profile is not proof of a new native sign-in, and must remain selected.
+    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "succeeded" });
+    // A selected profile requires an explicit target even when the shared login is ready.
     const profile = await host.profiles.create({
       executor: "agy",
       name: "Selected",
@@ -1685,9 +2627,9 @@ if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "true") process.exit(3);
       return nativeProbe(...args);
     };
     status = "needs-login";
-    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "failed", requiresLogin: true });
+    await expect(login("oauth-personal")).rejects.toMatchObject({ status: 409, code: "account_changed" });
     status = "ready";
-    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "succeeded" });
+    await expect(login("oauth-personal")).rejects.toMatchObject({ status: 409, code: "account_changed" });
     expect(host.repo.executorBindings("agy")[0]).toEqual(selected);
   });
 
@@ -1735,6 +2677,7 @@ if (args[0] === "login" && args.includes("--device-code")) {
         accounts: [
           {
             id: "github:octocat",
+            stableIdentity: true,
             provider: "github",
             source: "native_store",
             authKind: "subscription_oauth",
@@ -1844,7 +2787,7 @@ if (args[0] === "login" && args.includes("--device-code")) {
 const args = process.argv.slice(2);
 if (args[0] === "login" && args.includes("--device-auth")) {
   process.stdout.write("Visit https://x.ai/device and enter code: GROK-1234\\n");
-  setTimeout(() => process.exit(0), 60);
+  process.stdin.resume();
 } else {
   process.exit(1);
 }
@@ -1867,7 +2810,23 @@ if (args[0] === "login" && args.includes("--device-auth")) {
     expect(grokDevRes.status).toBe(201);
     const grokDev = (await grokDevRes.json()) as { id: string; channel: string };
     expect(grokDev.channel).toBe("cli_device_code");
-    await fetch(hGrok.origin + AuthSessionRoutes.cancel(grokDev.id), { method: "POST", headers: hGrok.operator });
+    // Cancellation marks the session terminal before the PTY exits and releases the native login location.
+    let deviceExited = false;
+    const device = hGrok.host.authService.subscribe(grokDev.id, (event) => {
+      if (event.type === "auth.pty.exit") deviceExited = true;
+    });
+    try {
+      expect(device).not.toBeNull();
+      const cancelled = await fetch(hGrok.origin + AuthSessionRoutes.cancel(grokDev.id), {
+        method: "POST",
+        headers: hGrok.operator,
+      });
+      expect(cancelled.status).toBe(200);
+      await expect(cancelled.json()).resolves.toMatchObject({ id: grokDev.id, state: "cancelled" });
+      await expect.poll(() => deviceExited, { timeout: 5_000 }).toBe(true);
+    } finally {
+      device?.unsubscribe();
+    }
 
     // Fallback provider mapping when methodProvider is null: grok -> xai, hermes -> openrouter, hermes_portal -> nous
     const grokKeyRes = await fetch(hGrok.origin + AuthSessionRoutes.create, {

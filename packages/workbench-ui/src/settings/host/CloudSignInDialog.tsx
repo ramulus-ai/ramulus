@@ -4,7 +4,13 @@ import { configuredTailscaleOrigin } from "@ramulus/core";
 // Strictly optional: zero forced sign-in walls anywhere in the Workbench.
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import "./ramulus-account.css";
-import { type CloudClient, createCloudClient, savePendingOAuthPkce } from "@ramulus/client";
+import {
+  type CloudClient,
+  cloudLoginKey,
+  createCloudClient,
+  loadStoredCloudSession,
+  savePendingOAuthPkce,
+} from "@ramulus/client";
 import {
   type CloudHostDirectoryEntry,
   type CloudOAuthProvider,
@@ -17,16 +23,17 @@ import {
 } from "@ramulus/core";
 import { type FormEvent, type MouseEvent as RMouseEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { formatUserError } from "../../errors.ts";
-import { hasCloudRoute, recheckCloudHost } from "../../host/cloud-host-setup.ts";
+import { hasCloudRoute, pairCloudHostWithReview, recheckCloudHost } from "../../host/cloud-host-setup.ts";
 import { useCloudHostName } from "../../host/display-names.ts";
 import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import {
   bindLocalHostToCloudOnce,
-  broadcastCloudAuthUpdated,
+  freshDirectorySession,
   getCloudAccountSnapshot,
   oauthRedirectUriForPlatform,
+  publishCloudLogin,
   refreshCloudDirectoryAndHeal,
   setCloudHostStatusSnapshot,
   useCloudAccountState,
@@ -126,6 +133,7 @@ export async function startCloudOAuthProvider(
   const pkce = await cloud.prepareOAuthPkce(provider, redirectUri, clientKind);
   savePendingOAuthPkce({
     provider,
+    controlPlaneUrl: cloud.controlPlaneUrl,
     codeVerifier: pkce.codeVerifier,
     state: pkce.state,
     redirectUri: pkce.redirectUri,
@@ -266,6 +274,7 @@ export function CloudSignInMethods({
     setError(null);
     setOtpBusy(true);
     try {
+      const priorLogin = cloudLoginKey(loadStoredCloudSession());
       const nextSession = await cloud.verifyEmailOtp({
         challengeId: otpChallengeId,
         email: otpEmail,
@@ -273,7 +282,7 @@ export function CloudSignInMethods({
         deviceName: getDefaultDeviceName(env.os, env.formFactor),
         clientKind: api.platform.kind === "desktop" ? "desktop" : api.platform.kind === "mobile" ? "mobile" : "web",
       });
-      broadcastCloudAuthUpdated({ session: nextSession });
+      if (!(await publishCloudLogin(priorLogin, { ...nextSession, controlPlaneUrl: cloud.controlPlaneUrl }))) return;
       setShowEmailForm(false);
       setOtpChallengeId(null);
       setOtpCode("");
@@ -842,7 +851,15 @@ function CloudSignInDialogBody({
     setConnectingId(entry.hostId);
     try {
       if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
-      const key = await pairCloudHost(entry, acct.session.accessToken, getDefaultDeviceName(env.os, env.formFactor));
+      const fresh = await freshDirectorySession(acct, entry);
+      if (!fresh) return setConnectError(t("cloudLifecycle.changed"));
+      const key = await pairCloudHostWithReview(
+        api,
+        pairCloudHost,
+        entry,
+        fresh.accessToken,
+        getDefaultDeviceName(env.os, env.formFactor),
+      );
       onPaired?.(key);
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: cloudName(entry) }), { kind: "ok" });
       if (connectableHosts.length <= 1) close();

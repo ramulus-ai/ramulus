@@ -13,13 +13,13 @@ import {
   type CachedHostTree,
   type CarriedContextBundle,
   type CloudBindingStatus,
-  type CloudBindRequest,
   type CloudDeviceFlowPollResult,
   type CloudDeviceFlowStart,
   type CloudHostDirectoryEntry,
   type CloudProvidersDiscovery,
-  type CloudUnbindRequest,
+  type Command,
   type CommandInput,
+  type CommandOf,
   type CommandType,
   type CompanionArtifact,
   type CompanionDelegation,
@@ -131,6 +131,7 @@ import {
   type CompanionClient,
   type CompanionDelegationTarget,
   type ContextBundleQueryOptions,
+  captureAssetCreation,
   type GenuiReadOptions,
   type HistoryClient,
   type HistorySearchQuery,
@@ -138,12 +139,16 @@ import {
   type HostClient,
   HostRequestError,
   newCommandId,
+  recoverAssetCreation,
+  trackLibraryImport,
 } from "./host-client.ts";
 import type { LinkQualitySummary, LowBandwidthMode } from "./link-quality.ts";
 import {
   type CachedCompanionHotMemoryRecord,
+  type CacheScope,
   type CompanionLocalDraft,
   type CompanionOutboxItem,
+  cacheScopeKey,
   createClientCacheStorage,
   detectStreamProfile,
   inferDirectRouteKind,
@@ -208,6 +213,8 @@ export interface HostSourceSummary {
   host: Host | null;
   name: string | null;
   alias?: string | undefined;
+  /** Displayed from the active Cloud partition, never a device-owned alias. */
+  cloudAlias?: boolean;
   publicKey?: string | undefined;
   routeEndpoints?: readonly { kind: RouteKind; origin: string }[] | undefined;
   local: boolean;
@@ -256,8 +263,13 @@ export interface HostDirectory {
   /** Prefer the Host key or the exact scoped source of a saved tab on startup and resume. */
   setPriorityHostKey?(key: string | null): void;
   setAlias(key: string, alias: string | null): Promise<void>;
+  /** An empty signed-in partition hides device aliases. Only null returns to device-local edits. */
+  setCloudAliases?(
+    aliases: Readonly<Record<string, string>> | null,
+    edit?: (key: string, alias: string | null) => void,
+  ): void;
   /** Auto-heals stale LAN/Tailscale/Relay routes for already-paired Hosts whose Ed25519 identity matches the Cloud Host Directory. */
-  reconcileCloudHostRoutes?(cloudHosts: readonly CloudHostDirectoryEntry[]): Promise<number>;
+  reconcileCloudHostRoutes?(cloudHosts: readonly CloudHostDirectoryEntry[], current?: () => boolean): Promise<number>;
   recheck(key?: string, options?: { reason?: "periodic" | "network" | "manual" }): Promise<void>;
   /** Suspends active SSE streams and timers while backgrounded (e.g. mobile OS background grace expiry). */
   suspend?(): void;
@@ -275,12 +287,19 @@ export interface HostDirectory {
     commandId?: string,
     reference?: string,
   ): Promise<Receipt>;
-  recoverOn(key: string, reference: string, commandId: string): Promise<Receipt | null>;
+  recoverOn(
+    key: string,
+    reference: string,
+    commandId: string,
+    submission?: CommandOf<"agent.create" | "agent.send">,
+  ): Promise<Receipt | null>;
   executors(key: string): ExecutorInfo[];
   clientForHost?(key: string): HostClient | undefined;
   /** Returns a Host-scoped ComputerClient (targeting `key` for status/targets/displays/openSession while preserving scoped session IDs). */
   computerForHost?(key: string): ComputerClient | undefined;
   hostState?(key: string): HostState | undefined;
+  /** Load the selected Host's account group and surface its own authorization or read error. */
+  ensureHostAccounts?(key: string): Promise<void>;
   refreshExecutors?(key?: string): Promise<void>;
   refreshExecutor?(
     key: string,
@@ -710,6 +729,7 @@ export function createHostDirectoryStore(
     initialHosts?: HostRows;
     saveBindings?: (rows: HostRows) => Promise<void>;
     saveBinding?: (key: string, row?: HostRows[number]) => Promise<void>;
+    reconcileCloudClaims?: (hosts: readonly CloudHostDirectoryEntry[], current: () => boolean) => Promise<void>;
     saveTree?: (binding: RemoteHostBinding, cached: CachedHostTree | undefined) => void;
     remoteOnly?: boolean;
     beforeRemoteCommand?: (review: RemoteCommandReview) => void | Promise<void>;
@@ -722,12 +742,17 @@ export function createHostDirectoryStore(
   const cache = createClientCacheStorage();
   const resources = createResourceCache();
   const entries = new Map<string, Entry>();
+  let cloudAliases: Map<string, string> | null = null;
+  let editCloudAlias: ((key: string, alias: string | null) => void) | undefined;
+  const displayAlias = (entry: Entry) =>
+    entry.binding && (cloudAliases ? cloudAliases.get(entry.key) : entry.binding.alias);
   const wsFilesInvalidatedListeners = new Set<WorkspaceFilesInvalidatedListener>();
 
   function forwardResourceInvalidation(entry: Entry, prefixOrTag: string, invOpts?: ResourceInvalidationOptions) {
-    if (prefixOrTag === "usageSummary:") {
+    if (prefixOrTag === "usageSummary:" || prefixOrTag === "vault:status") {
       const scope = sourceId(entry.store.getState(), entry.binding) ?? entry.key;
-      resources.invalidate(`usageSummary:${scope}:`, invOpts);
+      const prefix = prefixOrTag === "vault:status" ? "vault:status:" : prefixOrTag;
+      resources.invalidate(`${prefix}${scope}:`, invOpts);
       return;
     }
     if (prefixOrTag === "accountQuotas:") {
@@ -806,6 +831,13 @@ export function createHostDirectoryStore(
     const isPrimary = activePrimaryEntry() === entry;
     resources.invalidateWhere(
       (key, tags) => {
+        if (
+          src &&
+          (key.startsWith(`accountQuotas:${src}:`) ||
+            key.startsWith(`vault:status:${src}:`) ||
+            key.startsWith(`usageSummary:${src}:`))
+        )
+          return true;
         if (matchesToken(key)) return true;
         for (const tag of tags) {
           if (matchesToken(tag)) return true;
@@ -896,6 +928,7 @@ export function createHostDirectoryStore(
   const memoCompositeProjects = createMemo<CompositeProject[]>();
   const memoAgents = createMemo<HostState["agents"]>();
   const memoLibrary = createMemo<HostState["library"]>();
+  const memoLibraryIndex = createMemo<NonNullable<HostState["libraryIndex"]>>();
   const memoSchedules = createMemo<HostState["schedules"]>();
   const memoRuns = createMemo<HostState["runs"]>();
   const memoAssignments = createMemo<Assignment[]>();
@@ -1802,6 +1835,8 @@ export function createHostDirectoryStore(
         host,
         entry.enabled,
         entry.binding,
+        cloudAliases !== null,
+        displayAlias(entry),
         path,
         directState,
         directDiagnostics?.state,
@@ -1838,7 +1873,7 @@ export function createHostDirectoryStore(
         local: !entry.binding,
         enabled: entry.enabled,
         name: raw.host?.name ?? entry.binding?.name ?? null,
-        ...(entry.binding?.alias ? { alias: entry.binding.alias } : {}),
+        ...(displayAlias(entry) ? { alias: displayAlias(entry), ...(cloudAliases && { cloudAlias: true }) } : {}),
         ...(entry.binding?.publicKey ? { publicKey: entry.binding.publicKey } : {}),
         ...(entry.binding
           ? {
@@ -2278,6 +2313,7 @@ export function createHostDirectoryStore(
       agents,
       ...(archivedAgentTotal !== undefined ? { archivedAgentTotal } : {}),
       library,
+      libraryIndex: memoLibraryIndex([library], () => library.map(({ id, revision }) => ({ id, revision }))),
       conversations,
       schedules,
       runs,
@@ -3433,8 +3469,8 @@ export function createHostDirectoryStore(
     }
   }
 
-  async function send<T extends CommandType>(entry: Entry, type: T, input: CommandInput<T>, commandId?: string) {
-    assertConnected(entry);
+  // A recovery digest must use exactly the local identifiers and mention text sent on the wire.
+  function prepareCommand<T extends CommandType>(entry: Entry, type: T, input: CommandInput<T>) {
     const entryHostId = entry.binding?.hostId ?? entry.store.getState().host?.id;
     const topTargetHostId =
       typeof (input as Record<string, unknown>).targetHostId === "string"
@@ -3555,11 +3591,14 @@ export function createHostDirectoryStore(
         if ((m?.kind !== "agent" && m?.kind !== "worktree") || !m.ref || !m.ref.includes("~")) return m;
         try {
           const res = resolve(m.ref);
+          if ((type === "agent.send" || type === "agent.create") && res.entry !== entry)
+            throw new HostRequestError(400, "cross_host_resource", "Mention belongs to a different Host");
           if (textHolder && typeof textHolder.text === "string" && textHolder.text.includes(`@${m.ref}`)) {
             textHolder.text = textHolder.text.replaceAll(`@${m.ref}`, `@${res.value}`);
           }
           return { ...m, ref: res.value };
-        } catch {
+        } catch (error) {
+          if (type === "agent.send" || type === "agent.create") throw error;
           return m;
         }
       });
@@ -3573,6 +3612,56 @@ export function createHostDirectoryStore(
         return Array.isArray(rec.mentions) ? { ...rec, mentions: unscopeMentions(rec.mentions) } : node;
       });
     }
+    return { mapped, entryHostId, isCrossHostDelegation, topTargetHostId };
+  }
+
+  async function recoverScopedReceipt(command: Command, signal?: AbortSignal, original?: CacheScope) {
+    const entry = owner(command);
+    assertConnected(entry);
+    const reference = sourceId(entry.store.getState(), entry.binding);
+    const strict = command.type === "agent.send" || command.type === "agent.create";
+    const scope = entry.store.scopeForResource?.();
+    const resource =
+      command.type === "agent.send"
+        ? command.agentId
+        : command.type === "agent.create"
+          ? command.workspaceId
+          : undefined;
+    if (strict && !original && !resource?.startsWith(`${reference}~`))
+      throw new HostRequestError(404, "host_resource_missing", "Original submission scope is required");
+    if ((strict && !reference) || (original && (!scope || cacheScopeKey(scope) !== cacheScopeKey(original))))
+      throw new HostRequestError(404, "host_resource_missing", "Original Host or device authorization was not found");
+    if (!reference) return null;
+    const receipt = await recoverFromEntry(entry, command, signal);
+    if (
+      signal?.aborted ||
+      entries.get(entry.key) !== entry ||
+      !entry.enabled ||
+      sourceId(entry.store.getState(), entry.binding) !== reference ||
+      entry.store.getState().connection === "unauthorized"
+    ) {
+      if (strict)
+        throw new HostRequestError(404, "host_resource_missing", "Original Host or device authorization was not found");
+      return null;
+    }
+    if (receipt) await recoverAssetCreation(client, receipt, entry.binding?.hostId ?? entry.store.getState().host?.id);
+    return receipt ? scopeReceipt(receipt, reference) : null;
+  }
+
+  async function recoverFromEntry(entry: Entry, command: Command, signal?: AbortSignal) {
+    if (command.type !== "agent.send" && command.type !== "agent.create")
+      return entry.store.client.getReceipt?.(command.commandId, signal);
+    const { type, commandId, ...input } = command;
+    const { mapped } = prepareCommand(entry, type, input);
+    const local = { ...mapped, type, commandId } as CommandOf<"agent.send" | "agent.create">;
+    if (!entry.store.recoverReceipt)
+      throw new HostRequestError(409, "outcome_unknown", "Unable to verify the original submission");
+    return entry.store.recoverReceipt(local, signal, entry.store.scopeForResource?.() ?? undefined);
+  }
+
+  async function send<T extends CommandType>(entry: Entry, type: T, input: CommandInput<T>, commandId?: string) {
+    assertConnected(entry);
+    const { mapped, entryHostId, isCrossHostDelegation, topTargetHostId } = prepareCommand(entry, type, input);
     const source = sourceId(entry.store.getState(), entry.binding);
     const findDelegationInEntry = (target: Entry, delegationId: string): CompanionDelegation | undefined =>
       Object.values(target.store.getState().companionDelegations ?? {})
@@ -3582,7 +3671,10 @@ export function createHostDirectoryStore(
       type === "companion.delegate.reply"
         ? findDelegationInEntry(entry, (mapped as CommandInput<"companion.delegate.reply">).delegationId)
         : undefined;
-    const receipt = await entry.store.command(type, mapped as CommandInput<T>, commandId);
+    const requestId = commandId ?? newCommandId();
+    const asset = captureAssetCreation(client, type, entryHostId, mapped, requestId);
+    const receipt = await entry.store.command(type, mapped as CommandInput<T>, requestId);
+    if (asset) await asset(receipt);
     if (type === "companion.delegate.reply" && receipt.status === "accepted") {
       const replyInput = mapped as CommandInput<"companion.delegate.reply">;
       const postReplyDelegation = findDelegationInEntry(entry, replyInput.delegationId);
@@ -3784,6 +3876,19 @@ export function createHostDirectoryStore(
   }
 
   const directory: HostDirectory = {
+    setCloudAliases(aliases, edit) {
+      editCloudAlias = edit;
+      const pairs = aliases && Object.entries(aliases);
+      if (!pairs && !cloudAliases) return;
+      if (
+        pairs &&
+        cloudAliases?.size === pairs.length &&
+        pairs.every(([key, alias]) => cloudAliases?.get(key) === alias)
+      )
+        return;
+      cloudAliases = pairs && new Map(pairs);
+      publish();
+    },
     replaceBindings(rows) {
       return changeBindings(async () => {
         let mutated = false;
@@ -3971,13 +4076,19 @@ export function createHostDirectoryStore(
     setPriorityHostKey(key) {
       priorityHostKey = key;
     },
-    setAlias(key, alias) {
+    async setAlias(key, alias) {
+      const nextAlias = alias?.trim().slice(0, 120) || undefined;
+      if (cloudAliases) {
+        if (!entries.get(key)?.binding) return;
+        // Never persist a signed-in user's edit in the shared device registry.
+        if (!editCloudAlias) throw new HostRequestError(409, "cloud_session_changed", "Check the current Cloud login");
+        editCloudAlias(key, nextAlias ?? null);
+        return;
+      }
       return changeBindings(async () => {
+        if (cloudAliases) throw new HostRequestError(409, "cloud_session_changed", "Check the current Cloud login");
         const entry = entries.get(key);
-        if (!entry?.binding) return;
-        const trimmed = alias?.trim() ?? "";
-        const nextAlias = trimmed.length > 0 ? trimmed.slice(0, 120) : undefined;
-        if (entry.binding.alias === nextAlias) return;
+        if (!entry?.binding || entry.binding.alias === nextAlias) return;
         const { alias: _prevAlias, ...restBinding } = entry.binding;
         const binding: RemoteHostBinding = nextAlias !== undefined ? { ...restBinding, alias: nextAlias } : restBinding;
         await persist(key, { binding, enabled: entry.enabled, ...(entry.cached && { cached: entry.cached }) });
@@ -3985,10 +4096,16 @@ export function createHostDirectoryStore(
         publish();
       });
     },
-    async reconcileCloudHostRoutes(cloudHosts) {
+    async reconcileCloudHostRoutes(cloudHosts, current) {
       let updatedCount = 0;
       await changeBindings(async () => {
-        if (!cloudHosts.length) return;
+        if (!cloudHosts.length || current?.() === false) return;
+        // A final registry write can fail even when the routes are already
+        // healthy. Leave failed cleanup for the next authenticated refresh.
+        if (current && options.reconcileCloudClaims) {
+          await options.reconcileCloudClaims(cloudHosts, current).catch(() => {});
+          if (!current()) return;
+        }
         const byHostId = new Map(cloudHosts.map((h) => [h.hostId, h]));
         const toRecheck: string[] = [];
         for (const [key, entry] of entries) {
@@ -4043,6 +4160,7 @@ export function createHostDirectoryStore(
           const mode = entry.binding.mode;
           if (mode !== "auto" && !freshRoutes.some((r) => r.kind === mode)) continue;
           if (JSON.stringify(entry.binding.routes) === JSON.stringify(freshRoutes)) continue;
+          if (current?.() === false) break;
           const nextBinding: RemoteHostBinding = { ...entry.binding, routes: freshRoutes };
           await persist(key, {
             binding: nextBinding,
@@ -4157,20 +4275,33 @@ export function createHostDirectoryStore(
       }
       return send(entry, type, input, commandId);
     },
-    async recoverOn(key, reference, commandId) {
+    async recoverOn(key, reference, commandId, submission) {
       const entry = entries.get(key);
       if (!entry || sourceId(entry.store.getState(), entry.binding) !== reference) {
         throw new HostRequestError(404, "host_resource_missing", "Original Host or device authorization was not found");
       }
       assertConnected(entry);
-      const receipt = await entry.store.client.getReceipt?.(commandId);
+      if (submission && submission.commandId !== commandId)
+        throw new HostRequestError(409, "command_conflict", "The original submission does not match");
+      const receipt = submission
+        ? await recoverFromEntry(entry, submission)
+        : await entry.store.client.getReceipt?.(commandId);
       if (
         entries.get(key) !== entry ||
         !entry.enabled ||
         sourceId(entry.store.getState(), entry.binding) !== reference ||
         entry.store.getState().connection === "unauthorized"
-      )
+      ) {
+        if (submission)
+          throw new HostRequestError(
+            404,
+            "host_resource_missing",
+            "Original Host or device authorization was not found",
+          );
         return null;
+      }
+      if (receipt)
+        await recoverAssetCreation(client, receipt, entry.binding?.hostId ?? entry.store.getState().host?.id);
       return receipt ? scopeReceipt(receipt, reference) : null;
     },
     executors: (key) => {
@@ -4179,6 +4310,39 @@ export function createHostDirectoryStore(
     },
     clientForHost: (key) => entries.get(key)?.store.client,
     hostState: (key) => entries.get(key)?.store.getState(),
+    async ensureHostAccounts(key) {
+      const entry = entries.get(key);
+      if (!entry) throw new HostRequestError(404, "host_resource_missing", "Owning Host was not found");
+      const current = () => {
+        if (disposed || entries.get(key) !== entry)
+          throw new HostRequestError(
+            404,
+            "host_resource_missing",
+            "Original Host or device authorization was not found",
+          );
+        assertConnected(entry);
+        const state = entry.store.getState();
+        const grant = entry.binding?.grant;
+        // A read-only device receives redacted empty lists from the deferred endpoint.
+        if (
+          state.connection === "unauthorized" ||
+          (grant &&
+            (grant.revokedAt !== null || grant.expiresAt <= Date.now() || !grant.capabilities.includes("admin")))
+        )
+          throw new HostRequestError(403, "forbidden", "Account access is unavailable for this authorization");
+        if (state.connection !== "live" || !state.host)
+          throw new HostRequestError(503, "host_disconnected", "The selected Host is disconnected");
+        return state;
+      };
+      const before = current();
+      if (before.accountsHydrated) return;
+      await entry.store.ensureDeferredSnapshot?.(undefined, ["accounts"]);
+      const after = current();
+      if (before.host?.id !== after.host?.id || before.host?.dataEpoch !== after.host?.dataEpoch)
+        throw new HostRequestError(404, "host_resource_missing", "The original Host data is no longer available");
+      if (!after.accountsHydrated)
+        throw new HostRequestError(503, "snapshot_unavailable", "The account group could not be loaded");
+    },
     async refreshExecutors(key) {
       const chosen = key ? [entries.get(key)] : [...entries.values()];
       await Promise.all(
@@ -5417,7 +5581,7 @@ export function createHostDirectoryStore(
         entry.store.getState().host?.id ?? entry.binding?.hostId ?? entry.key;
 
       const entryHostName = (entry: Entry): string =>
-        entry.binding?.alias ?? entry.store.getState().host?.name ?? entry.binding?.name ?? entry.key;
+        displayAlias(entry) ?? entry.store.getState().host?.name ?? entry.binding?.name ?? entry.key;
 
       const isEntryLive = (entry: Entry): boolean => {
         if (!entry.enabled) return false;
@@ -6226,7 +6390,7 @@ export function createHostDirectoryStore(
             const st = entry.store.getState();
             const hostId = entryRealHostId(entry);
             if (!hostId) continue;
-            const hostName = entry.binding?.alias ?? st.host?.name ?? entry.binding?.name ?? entry.key;
+            const hostName = displayAlias(entry) ?? st.host?.name ?? entry.binding?.name ?? entry.key;
             const dataEpoch = entryRealDataEpoch(entry) ?? "";
             const isLocalToOrigin = hostId === originRealHostId;
             const relayEligible = isEntryRelayAuthorized(entry) && originAllowsRelay;
@@ -6684,7 +6848,7 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getCloudAccountProviders(signal);
     },
-    async bindCloudAccount(input: CloudBindRequest, signal): Promise<CloudBindingStatus> {
+    async bindCloudAccount(input, signal): Promise<CloudBindingStatus> {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.bindCloudAccount) {
@@ -6696,7 +6860,7 @@ export function createHostDirectoryStore(
       }
       return target.store.client.bindCloudAccount(input, signal);
     },
-    async unbindCloudAccount(input?: CloudUnbindRequest, signal?: AbortSignal): Promise<CloudBindingStatus> {
+    async unbindCloudAccount(input, signal): Promise<CloudBindingStatus> {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.unbindCloudAccount) {
@@ -6720,7 +6884,7 @@ export function createHostDirectoryStore(
       }
       return target.store.client.refreshCloudAccount(signal);
     },
-    async listCloudAccountHosts(signal): Promise<CloudHostDirectoryEntry[]> {
+    async listCloudAccountHosts(signal, expected): Promise<CloudHostDirectoryEntry[]> {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.listCloudAccountHosts) {
@@ -6730,7 +6894,7 @@ export function createHostDirectoryStore(
           "Ramulus Cloud Account is unavailable on this Host",
         );
       }
-      return target.store.client.listCloudAccountHosts(signal);
+      return target.store.client.listCloudAccountHosts(signal, expected);
     },
     async startCloudDeviceAuth(signal): Promise<CloudDeviceFlowStart> {
       const target = activePrimaryEntry();
@@ -7121,26 +7285,30 @@ export function createHostDirectoryStore(
     async libraryNativeImport(executor, kind, name, signal, options) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
-      if (!target.store.client.libraryNativeImport) {
+      const execute = target.store.client.libraryNativeImport;
+      if (!execute) {
         throw new HostRequestError(
           404,
           "native_inventory_unavailable",
           "Host native inventory import is unavailable on this Host",
         );
       }
-      return target.store.client.libraryNativeImport(executor, kind, name, signal, options);
+      return trackLibraryImport(client, target.store.getState().host?.id, () =>
+        execute(executor, kind, name, signal, options),
+      );
     },
     async libraryNativeImportBatch(items, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
-      if (!target.store.client.libraryNativeImportBatch) {
+      const execute = target.store.client.libraryNativeImportBatch;
+      if (!execute) {
         throw new HostRequestError(
           404,
           "native_inventory_unavailable",
           "Host native batch import is unavailable on this Host",
         );
       }
-      return target.store.client.libraryNativeImportBatch(items, signal);
+      return trackLibraryImport(client, target.store.getState().host?.id, () => execute(items, signal));
     },
     async libraryNativeHandOver(items, signal) {
       const target = activePrimaryEntry();
@@ -7405,13 +7573,13 @@ export function createHostDirectoryStore(
     async librarySkillsInstall(input, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
-      if (!target.store.client.librarySkillsInstall) {
+      const execute = target.store.client.librarySkillsInstall;
+      if (!execute) {
         throw new HostRequestError(404, "skills_install_unavailable", "Skill installation is unavailable on this Host");
       }
 
-      if (!input.targets?.length) return target.store.client.librarySkillsInstall(input, signal);
-      const targets = localTargets(target, input.targets);
-      return target.store.client.librarySkillsInstall({ ...input, targets }, signal);
+      const request = input.targets?.length ? { ...input, targets: localTargets(target, input.targets) } : input;
+      return trackLibraryImport(client, target.store.getState().host?.id, () => execute(request, signal));
     },
     async librarySkillsUpdates(signal) {
       const target = activePrimaryEntry();
@@ -7711,11 +7879,13 @@ export function createHostDirectoryStore(
       if (!target?.store.client.listHostExtensions) return [];
       return target.store.client.listHostExtensions(signal);
     },
+    recoverSubmission: recoverScopedReceipt,
     async getReceipt(commandId, signal) {
       const target = activePrimaryEntry();
       if (!target) return null;
       const receipt = await target.store.client.getReceipt?.(commandId, signal);
       if (!receipt) return null;
+      await recoverAssetCreation(client, receipt, target.binding?.hostId ?? target.store.getState().host?.id);
       return scopeReceipt(receipt, sourceId(target.store.getState(), target.binding));
     },
     async listDirectories(path, opts) {
@@ -8559,6 +8729,14 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getUsageQuotas(signal, refresh);
     },
+    async recheckUsageQuota(request, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.recheckUsageQuota) {
+        throw new HostRequestError(404, "usage_unavailable", "Quota rechecks are unavailable on this Host");
+      }
+      return target.store.client.recheckUsageQuota(request, signal);
+    },
     async updateUsageBudget(config, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -9124,6 +9302,9 @@ export function createHostDirectoryStore(
     cache,
     resources,
     ...(local.store.mediaScheduler ? { mediaScheduler: local.store.mediaScheduler } : {}),
+    rememberAccountReadings(key, audience, quotas) {
+      entries.get(key)?.store.rememberAccountReadings?.(key, audience, quotas);
+    },
     scopeForResource(id) {
       try {
         const entry = id ? resolve(id).entry : primaryEntry();
@@ -9603,22 +9784,7 @@ export function createHostDirectoryStore(
       }
       return send(owner(input), type, input, id);
     },
-    async recoverReceipt(command, signal) {
-      const entry = owner(command);
-      assertConnected(entry);
-      const reference = sourceId(entry.store.getState(), entry.binding);
-      if (!reference) return null;
-      const receipt = await entry.store.client.getReceipt?.(command.commandId, signal);
-      if (
-        signal?.aborted ||
-        entries.get(entry.key) !== entry ||
-        !entry.enabled ||
-        sourceId(entry.store.getState(), entry.binding) !== reference ||
-        entry.store.getState().connection === "unauthorized"
-      )
-        return null;
-      return receipt ? scopeReceipt(receipt, reference) : null;
-    },
+    recoverReceipt: recoverScopedReceipt,
     connectionForWorkspace: (id) => {
       if (!id) {
         const target = activePrimaryEntry();

@@ -17,6 +17,13 @@ describe("shared model selection", () => {
     expect(matchModelOption("id", [{ id: "ID" }, { id: "Id" }])).toBeNull();
     expect(matchModelOption("ID", [{ id: "ID" }, { id: "Id" }])?.id).toBe("ID");
   });
+  it("keeps automatic gateway groups separate from direct models in both directions", () => {
+    expect(matchModelOption("auto/b", models)).toBeNull();
+    expect(matchModelOption("magpie/auto/b", models)).toBeNull();
+    expect(matchModelOption("b", [{ id: "auto/b" }])).toBeNull();
+    expect(matchModelOption("b", [{ id: "auto/b" }, { id: "vendor/b" }])?.id).toBe("vendor/b");
+    expect(matchModelOption("auto/b", [...models, { id: "auto/b" }])?.id).toBe("auto/b");
+  });
   it("previews the middle stop when no default is advertised and clamps unsupported levels", () => {
     expect(resolveCatalogEffort(models[0], null)).toBe("medium");
     expect(resolveCatalogEffort(models[0], "ultra")).toBe("high");
