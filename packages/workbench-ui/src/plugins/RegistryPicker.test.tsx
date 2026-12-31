@@ -367,6 +367,7 @@ it("waits for a staged declaration check before replacing a draft and cancels wi
   expect(compareSource).not.toHaveBeenCalled();
   compare();
   const save = await view.findByRole("button", { name: "Save and preview" });
+  await waitFor(() => expect(compareSource).toHaveBeenCalledOnce());
   expect(save.hasAttribute("disabled")).toBe(true);
   expect(compareSource).toHaveBeenCalledExactlyOnceWith(
     "w",
@@ -410,6 +411,8 @@ it("keeps a review usable when a source check stalls and ignores a late response
   try {
     compare();
     const save = await view.findByRole("button", { name: "Save and preview" });
+    // The disabled button renders before the effect arms its timeout and starts the request.
+    await waitFor(() => expect(compareSource).toHaveBeenCalledOnce());
     expect(save.hasAttribute("disabled")).toBe(true);
     const timeout = timers.mock.calls.find(([, delay]) => delay === 16000)?.[0];
     if (typeof timeout !== "function") throw Error("missing comparison timeout");
