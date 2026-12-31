@@ -134,6 +134,14 @@ function Harness({
   );
 }
 
+async function openServiceActions() {
+  await screen.findAllByText("Running");
+  const button = screen.getByRole("button", { name: "More actions" });
+  expect(button.getAttribute("aria-haspopup")).toBe("menu");
+  fireEvent.click(button);
+  await screen.findAllByRole("menuitem");
+}
+
 describe("Desktop Host updates", () => {
   const id = "83091e02-88ca-4aa5-abfc-a11052afb56e";
   const target = { id, version: "1.2.0", mode: "idle", action: "update" } as const;
@@ -150,8 +158,12 @@ describe("Desktop Host updates", () => {
     previousVersion: null,
     operation: null,
   };
-  function mount(request: MaintenanceConnection["request"], current = makeStatus(), live = true) {
-    delete current.diagnostics;
+  function mount(
+    request: MaintenanceConnection["request"],
+    current = makeStatus(),
+    { live = true, withDiagnostics = false } = {},
+  ) {
+    if (!withDiagnostics) delete current.diagnostics;
     const manager = {
       status: vi.fn(async () => current),
       diagnose: vi.fn(async () => current),
@@ -214,14 +226,15 @@ describe("Desktop Host updates", () => {
     const manager = mount(request, current);
     const check = await screen.findByRole("button", { name: "Check for updates" });
     expect(request.mock.calls.map(([input]) => input)).toEqual([{ type: "status" }]);
-    expect(screen.getAllByRole("button", { name: "Restart" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
     fireEvent.click(check);
     fireEvent.click(await screen.findByRole("button", { name: "Update" }));
     expect(await screen.findByText(/Only the Host will change/)).toBeTruthy();
     expect(await screen.findByText("1 background job")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Confirm this change" }));
     const cancel = await screen.findByRole("button", { name: "Cancel wait" });
-    expect((screen.getByRole("button", { name: "Stop" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "More actions" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
     fireEvent.click(cancel);
     expect(await screen.findByText(/Update Host to v1\.2\.0 · Cancelled/)).toBeTruthy();
     expect(request.mock.calls.map(([command]) => command)).toEqual([
@@ -234,6 +247,151 @@ describe("Desktop Host updates", () => {
     expect(manager.review).not.toHaveBeenCalled();
     expect(manager.cancelDeferredRestart).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("ramulus.maintenance.desktop-test")).toBeNull();
+  });
+
+  it("shows one restart prompt for a same-version build and keeps the previous success in history", async () => {
+    const current = makeStatus();
+    const version = current.instance?.version ?? baseline.version;
+    const request = vi.fn(
+      async (cmd: HostMaintenanceCommand): Promise<HostMaintenanceStatus> => ({
+        ...baseline,
+        version,
+        issue: "build_outdated",
+        checkedAt: Date.now(),
+        update: { kind: "installed", version },
+        operation: { ...target, version: "0.0.0", phase: "complete", updatedAt: Date.now() - 86_400_000 },
+        ...(cmd.type === "review" ? { review: { ...target, version, impact, expiresAt: Date.now() + 90_000 } } : {}),
+      }),
+    );
+    const manager = mount(request, current, { withDiagnostics: true });
+    const restart = await screen.findByRole("button", { name: "Restart to update" });
+    expect(screen.getByText("Update ready")).toBeTruthy();
+    expect(screen.queryByText(/Update available/)).toBeNull();
+    expect(screen.queryByText("Diagnostics")).toBeNull();
+
+    expect(screen.queryByRole("button", { name: "Check for updates" })).toBeNull();
+    const history = screen.getByText("Service details");
+    const receipt = screen.getByText("Update Host to v0.0.0 · Complete");
+    expect(receipt.closest("details")?.open).toBe(false);
+    fireEvent.click(history);
+    expect(receipt.closest("details")?.open).toBe(true);
+
+    expect(screen.getByText("Last operation").closest("details")).toBe(history.closest("details"));
+    await openServiceActions();
+    expect(screen.getByRole("menuitem", { name: "Check for updates" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Stop" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Troubleshoot" }));
+    expect(screen.queryByRole("button", { name: "Restart now" })).toBeNull();
+    expect(await screen.findByText("Diagnostics")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close diagnostics" }));
+    expect(screen.queryByText("Diagnostics")).toBeNull();
+    fireEvent.click(restart);
+    await screen.findByText("1 background job");
+    expect(request.mock.calls.map(([cmd]) => cmd)).toEqual([
+      { type: "status" },
+      { type: "review", action: "update", version, mode: "idle" },
+    ]);
+    expect(manager.apply).not.toHaveBeenCalled();
+  });
+
+  it("allows a manual re-check from the menu without applying the offered build", async () => {
+    const request = vi.fn(
+      async (cmd: HostMaintenanceCommand): Promise<HostMaintenanceStatus> => ({
+        ...baseline,
+        checkedAt: Date.now(),
+        update: cmd.type === "check" ? null : { kind: "download", version: target.version },
+      }),
+    );
+    const manager = mount(request);
+    await screen.findByRole("button", { name: "Update" });
+    await openServiceActions();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Check for updates" }));
+    await screen.findByRole("button", { name: "Check for updates" });
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+    expect(request.mock.calls.map(([cmd]) => cmd)).toEqual([{ type: "status" }, { type: "check" }]);
+    expect(manager.review).not.toHaveBeenCalled();
+    expect(manager.apply).not.toHaveBeenCalled();
+  });
+
+  it("keeps the target version visible when checking finds a different installed version", async () => {
+    mount(
+      async (cmd) => ({
+        ...baseline,
+        issue: "build_outdated",
+        ...(cmd.type === "check"
+          ? { checkedAt: Date.now(), update: { kind: "installed", version: target.version } }
+          : {}),
+      }),
+      makeStatus(),
+      { withDiagnostics: true },
+    );
+    await screen.findByText(/The installed build changed/);
+    expect(screen.queryByText("Diagnostics")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    expect(await screen.findByText("Update available (v1.2.0)")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Restart to update" })).toBeTruthy();
+    expect(screen.queryByText("Diagnostics")).toBeNull();
+  });
+
+  it("shows a failed automatic upgrade with one reviewed retry when the build is ready", async () => {
+    const current = makeStatus({
+      autoUpgrade: {
+        attemptedRevision: "sha256:new",
+        failedRevision: "sha256:new",
+        failedMessage: "Startup failed",
+        dismissedRevision: null,
+        updatedAt: Date.now(),
+      },
+    });
+    mount(
+      async () => ({
+        ...baseline,
+        issue: "build_outdated",
+        checkedAt: Date.now(),
+        update: { kind: "installed", version: baseline.version },
+      }),
+      current,
+      { withDiagnostics: true },
+    );
+    await screen.findByRole("button", { name: "Restart to update" });
+    expect(screen.getByText(/Automatic upgrade did not complete/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Restart now" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Restart when idle" })).toBeNull();
+  });
+
+  it("keeps an existing success in service details but shows an update completed in this session", async () => {
+    const before = { ...target, id: crypto.randomUUID(), phase: "complete", updatedAt: Date.now() } as const;
+    mount(async (cmd) => ({
+      ...baseline,
+      version: target.version,
+      checkedAt: Date.now(),
+      operation: cmd.type === "apply" ? { ...before, id } : before,
+      ...(cmd.type === "check" ? { update: { kind: "installed", version: target.version } as const } : {}),
+      ...(cmd.type === "review" ? { review: { ...target, impact, expiresAt: Date.now() + 90_000 } } : {}),
+    }));
+    const result = /Update Host to v1\.2\.0 · Complete/;
+    expect((await screen.findByText(result)).closest("details")?.open).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Restart to update" }));
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Confirm this change" }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Confirm this change" }));
+    await waitFor(() => expect(screen.getByText(result).closest("details")).toBeNull());
+  });
+
+  it("keeps local recovery visible when maintenance cannot check the build", async () => {
+    mount(
+      async () => {
+        throw new Error("offline");
+      },
+      makeStatus(),
+      { withDiagnostics: true },
+    );
+    await screen.findByText(/Reconnect to check the service/);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(await screen.findByText("Diagnostics")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Restart when idle" })).toBeTruthy();
   });
 
   it("shows the Desktop installer fallback without offering a Host download", async () => {
@@ -268,15 +426,15 @@ describe("Desktop Host updates", () => {
           steps: [],
         },
       });
-    mount(request, stopping("restart"), false);
-    expect(await screen.findByText("Host updates")).toBeTruthy();
+    mount(request, stopping("restart"), { live: false });
+    expect(await screen.findByRole("region", { name: "Host updates" })).toBeTruthy();
     expect(screen.getByText("Reconnecting…")).toBeTruthy();
     expect(screen.queryByText(/Reconnect to check the service/)).toBeNull();
     expect(request).not.toHaveBeenCalled();
     cleanup();
-    mount(request, stopping("stop"), false);
+    mount(request, stopping("stop"), { live: false });
     await screen.findAllByText("Stopping");
-    expect(screen.queryByText("Host updates")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Host updates" })).toBeNull();
     expect(request).not.toHaveBeenCalled();
   });
 
@@ -325,7 +483,9 @@ describe("Desktop Host updates", () => {
       }),
     );
     mount(request);
-    fireEvent.click(await screen.findByRole("button", { name: "Return to v0.9.0" }));
+    await screen.findByRole("button", { name: "Check for updates" });
+    await openServiceActions();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Return to v0.9.0" }));
     await screen.findByText("1 background job");
     expect(request.mock.calls[1]?.[0]).toEqual({ type: "review", action: "rollback", version: "0.9.0", mode: "idle" });
     cleanup();
@@ -390,9 +550,8 @@ describe("LocalHostCard deferred idle restart", () => {
 
     render(<Harness manager={manager} />);
 
-    // Top action bar "Restart" triggers visual choice dialog when an Agent is active.
-    const restartBtn = await screen.findByRole("button", { name: "Restart" });
-    fireEvent.click(restartBtn);
+    await openServiceActions();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Restart" }));
 
     expect(await screen.findByText("Agents are still running — how should Host restart?")).toBeTruthy();
     expect(screen.getByText("Ramulus Codex Issue Troubleshooting")).toBeTruthy();
@@ -458,7 +617,8 @@ describe("LocalHostCard deferred idle restart", () => {
     };
 
     const view = render(<Harness manager={manager} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    await openServiceActions();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Restart" }));
     expect(await screen.findByText("Agents are still running — how should Host restart?")).toBeTruthy();
 
     // Force a parent re-render (e.g. viewport resize or theme update) while the dialog stays open.
@@ -550,7 +710,7 @@ describe("LocalHostCard deferred idle restart", () => {
     fireEvent.click(patches);
     await waitFor(() => expect(patches.getAttribute("aria-checked")).toBe("true"));
     expect(setPreferences).toHaveBeenCalledWith({ silentHostPatches: true });
-    const toggle = await screen.findByRole("switch", { name: /Auto-upgrade local Host when idle/i });
+    const toggle = await screen.findByRole("switch", { name: /Auto-update when idle/i });
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(toggle);
 
@@ -599,7 +759,7 @@ describe("LocalHostCard deferred idle restart", () => {
     expect(screen.queryByText("Backing up data")).toBeNull();
   });
 
-  it("renders completed operations as a compact summary row that expands on demand and dismisses cleanly", async () => {
+  it("keeps fresh results visible, then moves them to service details when dismissed or reopened", async () => {
     const completedOp = {
       id: "5e133cca-9820-4a8e-9b21-1f8e7a6d5c4b",
       action: "start" as const,
@@ -616,7 +776,7 @@ describe("LocalHostCard deferred idle restart", () => {
         },
       ],
     };
-    const current = makeStatus({
+    let current = makeStatus({
       diagnostics: {
         issue: "none",
         checkedAt: Date.now(),
@@ -631,7 +791,7 @@ describe("LocalHostCard deferred idle restart", () => {
         recoveryOptions: [],
         summary: null,
       },
-      operation: completedOp,
+      operation: { ...completedOp, settled: false, outcome: "pending" },
     });
     const operationLookup = vi.fn(async (id: string) => (id === completedOp.id ? completedOp : null));
     const manager: NonNullable<WorkbenchPlatform["localHost"]> = {
@@ -646,8 +806,11 @@ describe("LocalHostCard deferred idle restart", () => {
 
     render(<Harness manager={manager} />);
 
-    // Compact summary appears without raw full UUIDs or expanded timeline steps.
-    expect(await screen.findByText(/Last operation · Start/i)).toBeTruthy();
+    await screen.findByRole("button", { name: "View progress" });
+    current = { ...current, operation: completedOp };
+
+    // Allow the shared 1.2 s service poll to observe completion.
+    expect(await screen.findByText(/Last operation · Start/i, {}, { timeout: 4000 })).toBeTruthy();
     expect(screen.queryByText("186a8d33-247d-4ebd-bd50-dbc5b783ff59")).toBeNull();
     expect(screen.queryByRole("button", { name: "Check original result" })).toBeNull();
 
@@ -659,8 +822,15 @@ describe("LocalHostCard deferred idle restart", () => {
 
     // Dismissing hides the completed footer cleanly while preserving receipt access inside Service details.
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(screen.queryByText(/Last operation · Start/i)).toBeNull();
-    expect(screen.getByRole("button", { name: "Check original result" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
+    expect(screen.getByText(/Last operation · Start/i).closest("details")?.open).toBe(false);
+    cleanup();
+    render(<Harness manager={manager} />);
+    const historical = await screen.findByText(/Last operation · Start/i);
+    expect(historical.closest("details")?.open).toBe(false);
+    fireEvent.click(screen.getByText("Service details"));
+    fireEvent.click(screen.getByRole("button", { name: "Check original result" }));
+    await waitFor(() => expect(operationLookup).toHaveBeenCalledWith(completedOp.id));
   });
 
   it("allows closing the healthy diagnostics panel after troubleshooting", async () => {
@@ -691,8 +861,8 @@ describe("LocalHostCard deferred idle restart", () => {
     };
 
     render(<Harness manager={manager} />);
-    const diagBtn = await screen.findByRole("button", { name: "Troubleshoot" });
-    fireEvent.click(diagBtn);
+    await openServiceActions();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Troubleshoot" }));
 
     expect(await screen.findByText("Local Host is healthy with no port or lock conflicts.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close diagnostics" }));

@@ -4410,12 +4410,12 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.deferredCancelled": "予約されていた待機後再起動をキャンセルしました",
   "host.deferredSkipped":
     "再起動は予約されませんでした — ローカル Host はすでに最新か、このビルドでは一時停止されています。",
-  "host.autoUpgrade": "待機時にローカル Host を自動アップグレード",
+  "host.autoUpgrade": "待機時に自動更新",
   "host.autoUpgradeDesc": "Agent とバックグラウンドタスクが終了したら、インストール済みの新しい Host に切り替えます。",
   "host.silentPatches": "Host パッチを自動ダウンロード",
   "host.silentPatchesDesc":
     "待機中に検証済みの修正を適用します。手動モードや更新の一時停止中は自動ダウンロードしません。",
-  "host.autoUpgradeFailed": "自動アップグレードを完了できませんでした：{reason}。下から手動で再試行できます。",
+  "host.autoUpgradeFailed": "自動アップグレードを完了できませんでした：{reason}。",
   "host.autoUpgradeDismissed":
     "待機をキャンセルしたため、このビルドの自動アップグレードは一時停止されています。準備ができたらいつでも手動で再起動してください。",
   "host.impactCoverage": "影響範囲 · 部分的",
@@ -4432,7 +4432,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.home": "ホーム",
   "host.chipBlocked": "復旧が必要",
   "host.chipPortBusy": "ポート {port} 使用中",
-  "host.diag.title": "クイックトラブルシューティングと復旧",
+  "host.refreshStatus": "状態を更新",
+  "host.diag.title": "診断",
   "host.diag.troubleshoot": "トラブルシューティング",
   "host.diag.recheck": "再チェック",
   "host.diag.checking": "確認中…",
@@ -4772,8 +4773,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "set.providers.lead": "モデルアカウントと API キーを管理します。",
   "set.providers.later": "外部 Agent は独自のサインイン情報または共有の Host 認証情報を使用します。",
   "set.providers.openAgents": "外部 Agent を表示",
-  "set.host.lead":
-    "ローカル Host サービス、リモート接続、ネットワークアクセスを管理します。接続が切れても作業は実行され続けます。",
+  "set.host.lead": "接続を切っても、タスクは Host 上で実行され続けます。",
   "set.host.manageAgents": "Agent 設定で管理",
   "set.host.service": "Host",
   "set.host.serviceSub": "{kind} · バージョン {version}",

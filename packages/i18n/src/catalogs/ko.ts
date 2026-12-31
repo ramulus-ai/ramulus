@@ -4365,13 +4365,12 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "host.deferredCancelled": "예약된 대기 시 재시작을 취소했습니다",
   "host.deferredSkipped":
     "재시작이 예약되지 않았습니다. 로컬 Host가 이미 최신 상태이거나 이 빌드의 자동 업그레이드가 일시 중지되었습니다.",
-  "host.autoUpgrade": "대기 상태일 때 로컬 Host 자동 업그레이드",
+  "host.autoUpgrade": "대기 중 자동 업데이트",
   "host.autoUpgradeDesc": "Agent와 백그라운드 작업이 끝나면 설치된 새 Host 버전으로 전환합니다.",
   "host.silentPatches": "Host 패치 자동 다운로드",
   "host.silentPatchesDesc":
     "유휴 상태에서 검증된 수정 사항을 설치합니다. 수동 모드이거나 업데이트가 일시 중지되면 자동으로 다운로드하지 않습니다.",
-  "host.autoUpgradeFailed":
-    "자동 업그레이드를 완료하지 못했습니다: {reason}. 아래에서 수동으로 다시 시도할 수 있습니다.",
+  "host.autoUpgradeFailed": "자동 업그레이드를 완료하지 못했습니다: {reason}.",
   "host.autoUpgradeDismissed":
     "대기 취소로 인해 이 빌드의 자동 업그레이드가 일시 중지되었습니다. 준비되면 수동으로 재시작하세요.",
   "host.impactCoverage": "영향 범위 · 일부만 확인됨",
@@ -4387,7 +4386,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "host.home": "홈 디렉터리",
   "host.chipBlocked": "복구 필요",
   "host.chipPortBusy": "포트 {port} 사용 중",
-  "host.diag.title": "빠른 문제 해결 및 복구",
+  "host.refreshStatus": "상태 새로고침",
+  "host.diag.title": "진단",
   "host.diag.troubleshoot": "문제 해결",
   "host.diag.recheck": "다시 확인",
   "host.diag.checking": "확인 중…",
@@ -4722,7 +4722,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "set.providers.lead": "모델 계정 및 API 키.",
   "set.providers.later": "외부 Agent는 자체 로그인이나 공유된 Host 자격 증명을 사용합니다.",
   "set.providers.openAgents": "외부 Agent 보기",
-  "set.host.lead": "로컬 Host 서비스, 원격 연결 및 네트워크 접근을 관리하세요. 연결이 끊겨도 작업은 계속 실행됩니다.",
+  "set.host.lead": "연결을 끊어도 Host에서 작업이 계속 실행됩니다.",
   "set.host.manageAgents": "Agent에서 관리",
   "set.host.service": "Host",
   "set.host.serviceSub": "{kind} · 버전 {version}",
