@@ -1,3 +1,4 @@
+import { configuredTailscaleOrigin } from "@ramulus/core";
 import "./host-connections.css";
 import {
   claimHostInvitationByShortCode,
@@ -104,6 +105,7 @@ import {
   primeRemoteAccessStatus,
   useLocalHostLive,
 } from "./remote-access-resource.ts";
+import { canStartServe, serveNotice } from "./tailscale-status.ts";
 
 type PeerHostsWithInspect = NonNullable<ShellApi["host"]["client"]["peerHosts"]> & {
   inspect?: (invitation: string, signal?: AbortSignal) => Promise<InvitePreview>;
@@ -3568,7 +3570,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
       else lanList.push(clean);
     };
     classifyAndPush(remoteStatus.config.lanOrigin, "lan");
-    classifyAndPush(remoteStatus.config.tailscaleOrigin, "tailscale");
+    classifyAndPush(configuredTailscaleOrigin(remoteStatus), "tailscale");
     if (remoteStatus.config.lanEnabled && lanActive) {
       for (const u of remoteStatus.lan.suggestedHttpUrls) classifyAndPush(u);
     }
@@ -3586,6 +3588,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
   const relayLocked = Boolean(remoteStatus?.envLocked.relay);
   const canAutoProvisionRelay = Boolean(api.host.client.provisionRelay);
   const tsDiscovery = remoteStatus?.tailscale ?? null;
+  const tsNotice = serveNotice(remoteStatus, t);
   const tsIp = remoteStatus?.lan.lanIps.find(isTailscaleIpv4Hostname);
   const canEnableTailscale = Boolean(
     tailscaleOrigins.length === 0 &&
@@ -3595,15 +3598,13 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
       api.host.client.updateRemoteAccess,
   );
   const canEnableTailscaleServe = Boolean(
-    tailscaleOrigins.length === 0 &&
-      tsDiscovery?.running &&
-      tsDiscovery.dnsName &&
-      !tsDiscovery.httpsServeActive &&
+    (tailscaleOrigins.length === 0 || tsDiscovery?.serveIssue === "repairable") &&
+      canStartServe(tsDiscovery) &&
       !remoteStatus?.envLocked.tailscaleOrigin &&
       api.host.client.enableTailscaleServe,
   );
   const tailscaleNeedsServe = Boolean(
-    tailscaleOrigins.length === 0 && tsDiscovery?.running && tsDiscovery.dnsName && !tsDiscovery.httpsServeActive,
+    (tailscaleOrigins.length === 0 || tsDiscovery?.serveIssue === "repairable") && canStartServe(tsDiscovery),
   );
 
   const offerDefaultRelay = !relaySetupOpen && target === "phone" && canOfferDefaultRelay(api.host, remoteStatus);
@@ -3737,6 +3738,10 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
         const next = await enableServe();
         primeRemoteAccessStatus(api.host, next);
         setRemoteStatus(next);
+        if (!next.tailscale.httpsServeActive) {
+          setError(serveNotice(next, t) ?? t("remoteAccess.serveUnknown"));
+          return;
+        }
         triggerHaptic(api.platform, api.ui, "success");
         api.overlays.toast(t("remoteAccess.tailscaleServeEnabledToast"), { kind: "ok" });
       } catch (err) {
@@ -4483,7 +4488,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                             </span>
                           ))}
                         </div>
-                      ) : canEnableTailscale && tsDiscovery?.dnsName ? (
+                      ) : tsNotice ? null : canEnableTailscale && tsDiscovery?.dnsName ? (
                         <span className="host-ladder-sub">
                           {t("host.invite.routeTsSubDetected", { dnsName: tsDiscovery.dnsName })}
                         </span>
@@ -4496,6 +4501,11 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                       ) : (
                         <span className="host-ladder-sub">{t("host.invite.routeTsSubNone")}</span>
                       )}
+                      {tsNotice ? (
+                        <span className="host-ladder-sub" role="status">
+                          {tsNotice}
+                        </span>
+                      ) : null}
                     </div>
                     {canEnableTailscale || canEnableTailscaleServe ? (
                       <div className="host-ladder-ctl">
@@ -4516,7 +4526,11 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                               ? t("host.invite.routeTsEnabling")
                               : canEnableTailscale
                                 ? t("host.invite.routeTsEnableOneClick")
-                                : t("host.invite.routeTsEnableServe")}
+                                : t(
+                                    tsDiscovery?.serveIssue === "repairable"
+                                      ? "remoteAccess.serveRepair"
+                                      : "host.invite.routeTsEnableServe",
+                                  )}
                           </span>
                         </button>
                       </div>

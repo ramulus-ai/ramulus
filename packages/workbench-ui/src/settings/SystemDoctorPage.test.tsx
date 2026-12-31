@@ -993,7 +993,7 @@ describe("SystemDoctorPage & Settings › System", () => {
       fireEvent.click(button);
       await dlg.findByText(/结果未知/);
       expect(button.hasAttribute("disabled")).toBe(true);
-      fireEvent.click(dlg.getByRole("button", { name: "刷新检测" }));
+      fireEvent.click(await dlg.findByRole("button", { name: "刷新检测" }));
       await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
       expect(perform).toHaveBeenCalledTimes(1);
     } finally {

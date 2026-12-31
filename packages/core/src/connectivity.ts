@@ -63,6 +63,10 @@ export const TailscaleDiscovery = z.object({
   dnsName: z.string().nullable(),
   suggestedOrigin: z.string().nullable(),
   httpsServeActive: z.boolean(),
+  /** Verification of the configured Serve mapping, separate from general Tailscale connectivity. */
+  serveIssue: z.enum(["unknown", "exhausted", "mismatch", "repairable", "missing"]).optional(),
+  /** Previous local target of a verified, Host-managed Serve rule. */
+  previousHostPort: z.number().int().min(1).max(65535).optional(),
   /** Unused Tailscale Serve HTTPS port candidate when Tailscale is running without an active Serve route for this Host. */
   recommendedServePort: z.number().int().min(1).max(65535).nullable().optional(),
   /** Ready-to-run `tailscale serve` command when Tailscale is running without an active Serve route for this Host. */
@@ -139,6 +143,24 @@ export const RemoteAccessStatus = z.object({
   lanSetupPending: z.boolean().optional(),
 });
 export type RemoteAccessStatus = z.infer<typeof RemoteAccessStatus>;
+
+/** Keep the saved value editable, even while the Host has withdrawn it from invitations. */
+export function configuredTailscaleOrigin(status: RemoteAccessStatus): string | null {
+  const origin = status.config.tailscaleOrigin;
+  const { serveIssue, dnsName } = status.tailscale;
+  if (!origin || !serveIssue || status.envLocked.tailscaleOrigin) return origin;
+  if (serveIssue === "unknown" || serveIssue === "exhausted") {
+    let name: string;
+    try {
+      name = new URL(origin).hostname;
+    } catch {
+      return null;
+    }
+    // A custom reverse proxy does not depend on this machine's Serve inventory.
+    if (name && name !== dnsName?.toLowerCase() && !name.endsWith(".ts.net")) return origin;
+  }
+  return null;
+}
 
 // ── Redacted Push Notifications (APNs / FCM via stateless Push Gateway) ──
 

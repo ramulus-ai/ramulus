@@ -1,3 +1,4 @@
+import { configuredTailscaleOrigin } from "@ramulus/core";
 // Reusable 1-click Ramulus Account sign-in surface, direct OAuth trigger helper,
 // guided Sign-In modal (`.dlg.wiz`), and post-bind Remote Reachability prompt (Local-First informed consent).
 // Strictly optional: zero forced sign-in walls anywhere in the Workbench.
@@ -493,15 +494,10 @@ export function CloudSignInMethods({
  * and opens a calm 1-step Local-First informed-consent guide to enable Official Encrypted Relay or LAN so the user's
  * phone / `ramulus.app` can actually 1-click connect without hitting `503 no_routes`.
  */
-function hasReachableRemoteChannel(status: {
-  config: { relayMode: string; lanEnabled: boolean; tailscaleOrigin?: string | null | undefined };
-  relay?: { connected: boolean } | undefined;
-  lan: { lanActive?: boolean | undefined };
-  tailscale: { httpsServeActive: boolean };
-}): boolean {
+function hasReachableRemoteChannel(status: RemoteAccessStatus): boolean {
   const hasRelay = status.config.relayMode !== "off" && Boolean(status.relay?.connected);
   const hasLan = status.config.lanEnabled || Boolean(status.lan.lanActive);
-  const hasTailscale = Boolean(status.config.tailscaleOrigin || status.tailscale.httpsServeActive);
+  const hasTailscale = Boolean(configuredTailscaleOrigin(status) || status.tailscale.httpsServeActive);
   return hasRelay || hasLan || hasTailscale;
 }
 

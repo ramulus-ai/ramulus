@@ -394,6 +394,48 @@ it("supersedes an in-flight check on manual reindex and permits retry after a fa
   indexer.dispose();
 });
 
+it("yields between small interactive batches, traces synchronous work and indexes every row", async () => {
+  const { db, repo } = fixture();
+  seedAgent(db);
+  db.exec("INSERT INTO turns(id, agent_id, idx, status, data) VALUES ('t','a',1,'completed','{}')");
+  const put = db.prepare("INSERT INTO items(id,agent_id,turn_id,kind,data) VALUES (?,'a','t','agent_message',?)");
+  for (let n = 0; n < 129; n++) {
+    const id = `m${n}`;
+    put.run(id, JSON.stringify(message(id, "interactivefixture")));
+  }
+  const labels = new Set<string>();
+  const sizes: number[] = [];
+  const indexer = new ConversationSearchIndexer({
+    db,
+    repo,
+    hasInteractiveWork: () => true,
+    withBlockingCall(label, fn) {
+      labels.add(label);
+      const result = fn();
+      if (label === "history.reindex.read" && Array.isArray(result)) sizes.push(result.length);
+      return result;
+    },
+  });
+  try {
+    let yielded = false;
+    setImmediate(() => {
+      yielded = indexer.isReindexing();
+    });
+    await indexer.reindexAll();
+    expect(yielded).toBe(true);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(32);
+    expect(labels).toEqual(
+      new Set(["history.reindex.reset", "history.reindex.read", "history.reindex.write", "history.reindex.finish"]),
+    );
+    expect(db.prepare("SELECT count(*) FROM conv_fts WHERE conv_fts MATCH 'interactivefixture'").pluck().get()).toBe(
+      129,
+    );
+    expect(db.prepare("SELECT value FROM host_kv WHERE key = 'history_reindex_needed'").get()).toBeUndefined();
+  } finally {
+    indexer.dispose();
+  }
+});
+
 it("resumes a partially committed rebuild on reopen even when the index counts match", async () => {
   const { file, db, repo } = fixture();
   seedAgent(db);

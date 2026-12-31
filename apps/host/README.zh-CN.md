@@ -448,9 +448,13 @@ pnpm host
 
 将 `RAMULUS_LAN_ORIGIN` 和/或 `RAMULUS_TAILSCALE_ORIGIN` 设为客户端可达的受信任 HTTPS 源地址。通过反向代理或 Tailscale Serve 终结 TLS，并将 Host API 与流式响应转发至 Host 的 HTTP 监听端口。请使用客户端信任的证书、为同源 Web/H5 会话保留原始请求源、将明文 HTTP 监听器限定在回环或显式受信任接口上，并关闭流式响应缓冲。Tailscale 源地址直接沿用现有 tailnet 及其访问控制策略。
 
-配置私有 Tailscale HTTPS 地址时，可运行 `tailscale serve status` 并挑选空闲 HTTPS 端口。例如使用空闲的 `8443` 端口转发监听于 `4317` 的 Host，可执行 `tailscale serve --bg --https=8443 http://127.0.0.1:4317`——或由本机操作者在「设置 › Host」中一键开启（`POST /api/host/remote-access/tailscale/serve`，自动从 `8443` 起选取首个空闲 HTTPS 端口），并使用 Serve 输出的 HTTPS URL。Ramulus 会检测根路径转发到当前 Host 端口的 HTTPS 路由，在 Serve 尚未启用时给出空闲端口与命令建议，并将探测到的源地址保存供后续邀请使用。浏览器在每个源地址上独立配对。
+在「设置 › 本机与连接 › 远程访问 › 高级网络设置」开启私有 HTTPS。仅操作者可调用的 `POST /api/host/remote-access/tailscale/serve` 会读取 Serve 配置，从 8443 到 8599 选择首个空闲端口。无法读取配置或端口已用尽时，不提供命令建议。手动配置时先运行 `tailscale serve status`。若 8443 空闲且 Host 监听 4317，可执行 `tailscale serve --bg --https=8443 http://127.0.0.1:4317`。浏览器在每个源地址上独立配对。
 
-桌面端与 Host 共用同一次登录时，由 Host 统一续期，新刷新令牌仅保存在凭据库中。已绑定的 Host 会在启动两秒后发送心跳。临时故障会在 30 秒、60 秒后重试，之后每 120 秒重试，直至恢复。登录失效时需在 Host 上重新登录。心跳状态变化日志不包含令牌或上游错误原文。
+写入后，Host 会回查私有 HTTPS 根路径的转发目标，再保存地址。若 Tailscale 提供本机的组网 IPv4 地址和 `.ts.net` 域名，Host 还会校验 TLS 证书和响应进程的身份签名。旧版 CLI 未提供此 IP 地址时，只核对配置。
+
+在启动、系统唤醒或监听端口变化时，Host 可以更新它在同一台设备上创建且未经改动的私有规则，并保留外部端口。Host 身份、设备、地址和旧目标必须全部吻合。手动或旧版本保存的地址、环境变量指定的地址、共享路径、前台规则、Funnel 和已删除或修改的规则都不会被自动改写。检查规则后刷新设置，可恢复已暂停分发的地址。
+
+桌面端与 Host 共用同一次登录时，由 Host 统一续期，新刷新令牌仅保存在凭据库中。已绑定的 Host 会在启动两秒后发送心跳。临时故障会在 30 秒、60 秒后重试，之后每 120 秒重试，直至恢复。若目录服务拒绝缓存的访问令牌，Host 可续期一次并重试在线心跳。续期被拒绝时需在 Host 上重新登录。心跳状态变化日志不包含令牌或上游错误原文。
 
 配置 Tailscale HTTPS 后，通过账号连接的设备会在下次已认证的路径检查时同步地址。若旧邀请未包含 Tailscale，可打开「设备配对 › 已授权设备 › 编辑权限」，开启「使用 Tailscale HTTPS」并保存。此操作更新现有授权，保留凭据、到期时间和工作区范围，不会启动 Serve。两端都需要支持地址更新。
 
