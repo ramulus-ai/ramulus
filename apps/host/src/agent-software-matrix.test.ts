@@ -28,7 +28,7 @@ it.each(AGENT_MANIFESTS)(
     const { id, installer, command } = manifest;
     if (!installer || !command) throw new Error("Missing software recipe");
     const scriptUrl = windows ? installer.windowsPsUrl : installer.unixScriptUrl;
-    const home = await mkdtemp(join(tmpdir(), "Agent CLI "));
+    const home = await mkdtemp(join(tmpdir(), "Agent CLI 中文 (test) "));
     const tools = join(home, "tools");
     const bin = scriptUrl
       ? join(home, ".local", "bin")
@@ -188,20 +188,22 @@ it("stops fallback when a successful installer leaves a broken command", async (
   );
   try {
     await software.request("codex", { action: "install" });
+    // A failed --version probe gets two retries within the installer's 20 s budget.
+    // Wait for the final outcome even on a slow Windows runner.
     await vi.waitFor(
       async () =>
         expect(await software.status("codex")).toMatchObject({
           phase: "failed",
           error: expect.stringContaining("--version"),
         }),
-      { timeout: 5000 },
+      { timeout: 25_000 },
     );
     expect(nativeInstall).toHaveBeenCalledTimes(1);
   } finally {
     await software.close();
     await rm(home, { recursive: true, force: true, maxRetries: 3 });
   }
-});
+}, 30_000);
 
 it("upgrades a real offline npm installation through the platform launcher", async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "Agent CLI 工具 ")));

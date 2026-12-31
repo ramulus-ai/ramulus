@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { PtyHolderClient } from "./pty-holder-client.ts";
 import { parseOsc7Cwd } from "./terminal-osc.ts";
 import {
   TerminalScrollback,
@@ -255,4 +256,51 @@ describe("Terminals idempotent resize and ref-counted backpressure", () => {
       }
     },
   );
+});
+
+describe("Windows terminal creation recovery", () => {
+  it("shares one named PTY across simultaneous opens and correlates a lost response", async () => {
+    const terminals = new Terminals();
+    const options = { cols: 80, rows: 24, reuse: true, name: "Shell", createRequestId: "c-1" };
+    try {
+      const [first, second] = await Promise.all([
+        terminals.create("w", process.cwd(), options),
+        terminals.create("w", process.cwd(), { ...options, name: " shell ", createRequestId: "c-2" }),
+      ]);
+      expect(second.id).toBe(first.id);
+      expect(first.createRequestId).toBe("c-1");
+      expect((await terminals.create("w", process.cwd(), { ...options, reuse: false })).id).toBe(first.id);
+      expect(terminals.list("w")).toHaveLength(1);
+    } finally {
+      await terminals.closeAll();
+    }
+  });
+
+  it.each([true, false])("never reruns a command when the holder loses the spawn reply (found=%s)", async (found) => {
+    const terminals = new Terminals({
+      holder: { serviceDir: process.cwd(), hostId: "h", instanceId: "i", dataEpoch: "e" },
+    });
+    vi.spyOn(PtyHolderClient.prototype, "ensureConnected").mockResolvedValue();
+    const spawn = vi.spyOn(PtyHolderClient.prototype, "spawn").mockRejectedValue(new Error("lost reply"));
+    vi.spyOn(PtyHolderClient.prototype, "list").mockImplementation(async () => {
+      const info = spawn.mock.calls[0]![0].info;
+      return [{ info: { ...info, id: found ? info.id : "another" }, pid: 12, startOffset: 0, cursor: 0 }];
+    });
+    vi.spyOn(PtyHolderClient.prototype, "closeTerminal").mockReturnValue(true);
+    try {
+      const result = terminals.create("w", process.cwd(), { cols: 80, rows: 24, command: "echo once" });
+      if (found) {
+        const term = await result;
+        expect(term.id).toBe(spawn.mock.calls[0]![0].info.id);
+        expect(terminals.get(term.id)?.pty).toBeNull();
+      } else {
+        await expect(result).rejects.toThrow("lost reply");
+        expect(terminals.list("w")).toEqual([]);
+      }
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await terminals.closeAll();
+      vi.restoreAllMocks();
+    }
+  });
 });

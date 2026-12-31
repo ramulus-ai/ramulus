@@ -11,9 +11,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { isolateHermesDiscovery } from "./acp-discovery.ts";
-import { type ProbeSpec, probeCli } from "./probe.ts";
+import { RpcError, RpcTimeoutError } from "./jsonrpc.ts";
+import { type ProbeSpec, probeCli, probeLoginTimeoutMs } from "./probe.ts";
+import { nativeStartupTimeoutMs, withDiscoveryPriority } from "./process.ts";
 
 const native: ProbeSpec = {
   executor: "pi",
@@ -26,6 +28,28 @@ const native: ProbeSpec = {
 const spec = { ...native, staticVersion: "1.0.0" };
 
 describe("bounded native discovery", () => {
+  it("extends only the Windows recovery handshake across async calls, leaving siblings and profiles alone", async () => {
+    try {
+      for (const platform of ["win32", "linux"] as const) {
+        vi.stubGlobal("process", Object.create(process, { platform: { value: platform } }));
+        const read = async () => {
+          await Promise.resolve();
+          return [nativeStartupTimeoutMs(8_000), nativeStartupTimeoutMs(12_000)];
+        };
+        const normal = platform === "win32" ? [22_000, 22_000] : [8_000, 12_000];
+        const recovery = platform === "win32" ? [36_000, 36_000] : normal;
+        await withDiscoveryPriority(async () => {
+          const both = await Promise.all([withDiscoveryPriority(read, "timeout-retry"), read()]);
+          expect(both).toEqual([recovery, normal]);
+          expect(await read()).toEqual(normal);
+        });
+        expect(await read()).toEqual(normal);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("uses the handshake version without starting a second CLI, falling back when omitted", async () => {
     const probe = { ...native, preferHandshakeVersion: true };
     expect(await probeCli({ ...probe, login: async () => ({ state: "ready", version: "1.2.3" }) })).toMatchObject({
@@ -52,6 +76,35 @@ describe("bounded native discovery", () => {
         status: "ready",
         version: "2.8.1",
       });
+      const deferred = { ...probe, preferHandshakeVersion: true };
+      expect(await probeCli({ ...deferred, login: async () => "needs-login" })).toMatchObject({
+        status: "needs-login",
+        version: null,
+      });
+      expect(await probeCli({ ...deferred, login: async () => "ready" })).toMatchObject({
+        status: "error",
+        probeFailure: "version-timeout",
+      });
+      expect(
+        await probeCli({
+          ...deferred,
+          login: async () => ({
+            state: "ready",
+            auth: {
+              state: "authenticated",
+              topology: "single-account",
+              activeAccountId: null,
+              accounts: [],
+              methods: [],
+              manualCommand: null,
+              canLogout: false,
+              canSwitchAccount: false,
+              supportsIsolatedProfiles: false,
+              lastCheckedAt: 1,
+            },
+          }),
+        }),
+      ).toMatchObject({ status: "ready", version: null, auth: { state: "authenticated" } });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -86,10 +139,37 @@ describe("bounded native discovery", () => {
 
   it("distinguishes a timed out handshake from a valid empty catalog", async () => {
     const timeout = await probeCli({ ...spec, loginTimeoutMs: 10, login: () => new Promise(() => {}) });
-    expect(timeout).toMatchObject({ status: "error", probeFailure: "handshake", models: [] });
+    expect(timeout).toMatchObject({ status: "error", probeFailure: "timeout", models: [] });
+    const rpcTimeout = await probeCli({
+      ...spec,
+      login: async () => {
+        throw new RpcTimeoutError(null, "initialize timed out");
+      },
+    });
+    expect(rpcTimeout).toMatchObject({ status: "error", probeFailure: "timeout", models: [] });
+    const broken = await probeCli({
+      ...spec,
+      login: async () => {
+        throw new RpcError(-32603, "initialize timed out");
+      },
+    });
+    expect(broken).toMatchObject({ status: "error", probeFailure: "handshake", models: [] });
     const empty = await probeCli({ ...spec, login: async () => ({ state: "ready", models: [] }) });
     expect(empty.status).toBe("ready");
     expect(empty.probeFailure).toBeUndefined();
+  });
+
+  it("lets a Windows timeout retry use its extended outer login budget", async () => {
+    const originalProcess = process;
+    vi.stubGlobal("process", Object.create(originalProcess, { platform: { value: "win32" } }));
+    try {
+      expect(probeLoginTimeoutMs(12_000)).toBe(22_000);
+      await withDiscoveryPriority(async () => {
+        expect(probeLoginTimeoutMs(12_000)).toBe(36_000);
+      }, "timeout-retry");
+    } finally {
+      vi.stubGlobal("process", originalProcess);
+    }
   });
 
   it("distinguishes catalog failure after a successful login", async () => {

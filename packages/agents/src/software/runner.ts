@@ -8,7 +8,7 @@ import { join, resolve, sep } from "node:path";
 import type { ExecutorId, InstallProvenance, InstallStrategy } from "@ramulus/core";
 import { npmRegistry } from "../distribution/npm.ts";
 import { redact } from "../internal/json.ts";
-import { findAgentBinary, prepareAgentSpawn, resolveSafeTempDir } from "../internal/process.ts";
+import { findAgentBinary, prepareAgentSpawn, resolveSafeTempDir, signalAgentGroup } from "../internal/process.ts";
 import { type AgentManifestEntry, getAgentManifest } from "../registry.ts";
 import {
   createNpmCacheByteMonitor,
@@ -155,6 +155,7 @@ function runStreamingCommand(
     let settled = false;
     let interrupted: DOMException | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
     const speedTracker = new SpeedTracker();
     let lastProgressAt = 0;
     const tailLines: string[] = [];
@@ -169,25 +170,14 @@ function runStreamingCommand(
       settled = true;
       clearTimeout(timer);
       clearTimeout(killTimer);
+      clearTimeout(drainTimer);
       options.signal.removeEventListener("abort", onAbort);
       if (interrupted) return reject(interrupted);
       if (result.signal) return reject(new DOMException(`Installer interrupted by ${result.signal}`, "AbortError"));
       done({ ...result, outputTail: buildTail() });
     };
 
-    const killTree = (sig: NodeJS.Signals) => {
-      if (child.pid === undefined) return;
-      try {
-        if (process.platform === "win32") child.kill(sig);
-        else process.kill(-child.pid, sig);
-      } catch {
-        try {
-          child.kill(sig);
-        } catch {
-          // already gone
-        }
-      }
-    };
+    const killTree = (sig: NodeJS.Signals) => signalAgentGroup(child, sig);
 
     // Wait for close before cleaning the cache, restoring an executable or
     // accepting another operation. Bound the wait for a stuck wrapper.
@@ -281,6 +271,18 @@ function runStreamingCommand(
     child.once("error", (err) => {
       finish({ ok: false, code: null, signal: null, error: redact(err.message) });
     });
+    if (process.platform === "win32") {
+      child.once("exit", () => {
+        // Some vendor installers leave a background helper attached to the
+        // output pipes. Wait for trailing output, then let close settle.
+        if (settled) return;
+        drainTimer = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, 1000);
+        drainTimer.unref();
+      });
+    }
     child.once("close", (code, sig) => {
       finish({
         ok: code === 0,

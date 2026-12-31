@@ -42,7 +42,7 @@ import {
   type RuntimeStatusEntry,
 } from "@ramulus/core";
 import runtimePins from "../../../../scripts/runtime-pins.json" with { type: "json" };
-import { batchPath } from "../util/paths.ts";
+import { batchTarget } from "../util/cli-shim.ts";
 import { androidSdkRoot } from "./android-sdk.ts";
 
 export const RUNTIME_SHIM_MARKER = "ramulus-managed-runtime-shim";
@@ -359,6 +359,8 @@ function readSmallTextPrefix(filePath: string, maxBytes = 2048): string | null {
 
 function extractForwardedTargetPath(scriptText: string, platform: NodeJS.Platform): string | null {
   if (platform === "win32") {
+    const assigned = /^set "_ramulus_target=([^"]+)"$/imu.exec(scriptText);
+    if (assigned?.[1]) return assigned[1].replaceAll("%%", "%");
     const m = /^\s*"([^"]+)"(?:\s|$)/mu.exec(scriptText.replace(/^@echo off\r?\n(?:REM [^\r\n]*\r?\n)?/iu, ""));
     return m?.[1]?.replaceAll("%%", "%") ?? null;
   }
@@ -429,7 +431,7 @@ export function renderRuntimeShim(options: {
     const argPart = leading.length > 0 ? ` ${leading.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}` : "";
     return {
       filename: `${options.name}.cmd`,
-      content: `@echo off\r\nREM ${RUNTIME_SHIM_MARKER}\r\nsetlocal DisableDelayedExpansion\r\n"${batchPath(options.targetPath)}"${argPart} %*\r\n`,
+      content: `@echo off\r\nREM ${RUNTIME_SHIM_MARKER}\r\nsetlocal DisableDelayedExpansion\r\n${batchTarget(options.targetPath)}${argPart} %*\r\n`,
     };
   }
   const argPart = leading.length > 0 ? ` ${leading.map((a) => shellQuote(a)).join(" ")}` : "";

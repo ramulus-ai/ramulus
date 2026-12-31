@@ -13,9 +13,9 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
-import { redact } from "@ramulus/agents";
+import { AGENT_MANIFESTS, redact } from "@ramulus/agents";
 import { createHostClient } from "@ramulus/client";
 import {
   AccountVaultRoutes,
@@ -1886,7 +1886,104 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     expect((await submit(path, { secrets: { apiKey: "rotated-gateway-key" } }, "PUT")).status).toBe(200);
   });
 
-  it("builds exact allowlisted PTY args with correct subcommand profile flag placement for all 14 external CLIs", () => {
+  const terminalLogin: Record<string, string[]> = {
+    codex: ["login"],
+    claude: ["auth", "login"],
+    pi: ["auth", "login", "anthropic"],
+    agy: ["acp", "--login"],
+    opencode: ["auth", "login"],
+    gemini: [],
+    grok: ["login", "--oauth"],
+    copilot: ["login"],
+    kiro: ["login"],
+    kimi: ["login"],
+    codebuddy: [],
+    hermes: ["setup"],
+    cline: ["auth"],
+    omp: ["login"],
+    goose: ["configure"],
+    devin: ["auth", "login"],
+    qoder: ["login"],
+    "deepseek-harness": [],
+    kilo: ["auth", "login"],
+    "factory-droid": [],
+    "minimax-code": ["login", "--region", "global"],
+  };
+
+  // An unsuccessful vendor command must not bind a cached account. Run the real
+  // Host, PTY, argument handling and exit handler with an offline vendor stub.
+  it.each(AGENT_MANIFESTS)(
+    "runs real node-pty login for $id and reports a nonzero exit",
+    async ({ id, command }) => {
+      if (!command) throw new Error("Missing manifest command");
+      const dir = mkdtempSync(join(tmpdir(), "CLI 登录 (test) "));
+      cleanup.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+      const output = join(dir, "observed.json");
+      const binary = join(dir, command);
+      const windows = process.platform === "win32";
+      const script = windows ? join(dir, "login.cjs") : binary;
+      writeFileSync(
+        script,
+        [
+          "#!/usr/bin/env node",
+          "if (!process.stdout.isTTY || process.env.RAMULUS_HOST_TOKEN) process.exit(61);",
+          'require("node:fs").writeFileSync(process.env.LOGIN_LOG,JSON.stringify(process.argv.slice(2)));',
+          "process.exitCode=23;",
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      if (windows) {
+        writeFileSync(binary, "#!/bin/sh\nexit 73\n");
+        writeFileSync(
+          `${binary}.cmd`,
+          '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%NODE_FIXTURE%" "%~dp0login.cjs" %*\r\n',
+        );
+      }
+      const h = await startFixture({
+        adapter: createControlledAdapter(id),
+        env: {
+          PATH: [dir, dirname(process.execPath)].join(delimiter),
+          SystemRoot: process.env.SystemRoot,
+          NODE_FIXTURE: process.execPath,
+          LOGIN_LOG: output,
+          RAMULUS_HOST_TOKEN: "fake-host-only",
+          USERPROFILE: dir,
+          HOME: dir,
+          TMP: dir,
+          TEMP: dir,
+        },
+      });
+      const response = await fetch(h.origin + AuthSessionRoutes.create, {
+        method: "POST",
+        headers: h.operator,
+        body: JSON.stringify({ executor: id, methodId: "auth_pty" }),
+      });
+      expect(response.status).toBe(201);
+      const created = (await response.json()) as { id: string };
+      const events = await fetch(h.origin + AuthSessionRoutes.events(created.id), {
+        headers: h.operator,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const stream = await events.text();
+      expect(stream).toContain("exit code 23");
+      expect(stream).not.toContain('"state":"succeeded"');
+      expect(JSON.parse(readFileSync(output, "utf8"))).toEqual(terminalLogin[id]);
+    },
+    25_000,
+  );
+
+  it("builds exact allowlisted PTY args with correct subcommand profile flag placement for every external CLI", () => {
+    for (const { id } of AGENT_MANIFESTS) {
+      expect(buildAllowlistedPtyArgs(id, "auth_pty", {})).toEqual(terminalLogin[id]);
+    }
+    expect(buildAllowlistedPtyArgs("kiro", "kiro_device_code", {})).toEqual(["login", "--use-device-flow"]);
+    expect(buildAllowlistedPtyArgs("kimi", "auth_pty", { region: "mainland-cn" })).toEqual([
+      "login",
+      "--region",
+      "mainland-cn",
+    ]);
+    expect(buildAllowlistedPtyArgs("minimax-code", "minimax-code-login", {})).toEqual(["login", "--region", "cn"]);
+    expect(buildAllowlistedPtyArgs("hermes", "hermes_portal", {})).toEqual(["setup", "--portal"]);
     expect(
       buildAllowlistedPtyArgs("agy", "auth_pty", {}, ["--gemini-dir", "/tmp/p", "--app-data-dir", "antigravity-cli"]),
     ).toEqual(["acp", "--login", "--gemini-dir", "/tmp/p", "--app-data-dir", "antigravity-cli"]);
@@ -2653,9 +2750,10 @@ if (process.platform === "win32" && process.env.PTY_SETUP !== "ok") process.exit
 if (args[0] === "login" && args.includes("--device-code")) {
   // Emit a wrapped URL and a real one-time device code plus a date that must NOT be misparsed as a code.
   process.stdout.write("Build date 2026-1206\\n");
-  process.stdout.write("Please visit https://github.com/login/\\ndevice\\n");
-  process.stdout.write("First copy your one-time code: GHCP-7788\\n");
-  setTimeout(() => process.exit(0), 120);
+  process.stdout.write("Please visit https://github.com/login/\\ndevi\\x1b[");
+  setTimeout(() => process.stdout.write("32mce\\x1b[0m\\nGHCP-\\x1b["), 35);
+  setTimeout(() => process.stdout.write("1m7788\\x1b[0m\\n"), 70);
+  setTimeout(() => process.exit(0), 250);
 } else {
   process.exit(0);
 }

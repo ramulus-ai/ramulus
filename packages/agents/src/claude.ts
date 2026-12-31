@@ -63,6 +63,7 @@ import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
 import {
   AgentProcess,
   captureInstallationDirs,
+  nativeStartupTimeoutMs,
   resolveAgentLaunch,
   resolveSafeTempDir,
   runCommand,
@@ -78,6 +79,7 @@ import type { AdapterOptions } from "./types.ts";
 
 const ID = "claude";
 const NAME = "Claude Code";
+const AUTH_STATUS_TIMEOUT_MS = 8_000;
 
 const claudeCapabilities: AgentCapabilities = {
   permissionRequests: true,
@@ -678,7 +680,7 @@ async function probeClaudeLogin(
   const [result, settingsGateway] = await Promise.all([
     runCommand(binary, ["auth", "status", "--json"], {
       env,
-      timeoutMs: 8_000,
+      timeoutMs: nativeStartupTimeoutMs(AUTH_STATUS_TIMEOUT_MS),
       ...(signal ? { signal } : {}),
     }),
     readClaudeSettingsEnv(env),
@@ -715,8 +717,10 @@ async function probeClaudeLogin(
   );
 
   try {
-    const status = obj(JSON.parse(result.stdout));
-    if (status.loggedIn === true) {
+    // A killed command may have flushed a complete-looking JSON fragment.
+    // A normal exit with code 1 can still be an explicit signed-out result.
+    const status = result.failure ? {} : obj(JSON.parse(result.stdout));
+    if (result.ok && status.loggedIn === true) {
       const apiProvider = str(status.apiProvider) || settingsGateway.cloudProvider || null;
       const authMethod = str(status.authMethod) || "";
       const isCloud = apiProvider === "bedrock" || apiProvider === "vertex" || apiProvider === "foundry" || hasCloudEnv;
@@ -770,7 +774,7 @@ async function probeClaudeLogin(
       };
       return { state: "ready", auth: baseAuth("authenticated", [account]) };
     }
-    if (status.loggedIn === false) {
+    if ((result.ok || result.code === 1) && status.loggedIn === false) {
       // Respect user environment or native `~/.claude/settings.json` gateway/API key/cloud auth even when OAuth is logged out.
       if (hasSettingsOrEnvCred || hasCloudEnv) {
         const isCloud = hasCloudEnv;
@@ -819,7 +823,15 @@ async function probeClaudeLogin(
     };
     return { state: "ready", auth: baseAuth("authenticated", [account]) };
   }
-  return { state: "unknown", auth: baseAuth("unknown", []) };
+  // Claude can list models while signed out. An unreadable status must not
+  // turn into a ready account just because catalog discovery succeeds.
+  const timeout = result.failure === "timed out";
+  return {
+    state: "error",
+    probeFailure: timeout ? "timeout" : "handshake",
+    message: timeout ? "Claude Code login status timed out." : "Claude Code did not report its login status.",
+    auth: baseAuth("unknown", []),
+  };
 }
 
 export function claudeToolKind(name: string): ToolKind {
@@ -3061,6 +3073,8 @@ export function createClaudeAdapter(base: AdapterOptions): AgentAdapter {
         name: NAME,
         command: "claude",
         loginCommand: "claude auth login",
+        preferHandshakeVersion: process.platform === "win32",
+        loginTimeoutMs: nativeStartupTimeoutMs(AUTH_STATUS_TIMEOUT_MS) + 4_000,
         ...(signal ? { signal } : {}),
         ...(probeOptions?.binaryOverride !== undefined ? { explicitBinary: probeOptions.binaryOverride } : {}),
         login: (binary, env, sig) => probeClaudeLogin(binary, env, sig),

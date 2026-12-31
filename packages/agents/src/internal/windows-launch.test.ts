@@ -10,11 +10,21 @@ import { AGENT_MANIFESTS } from "../registry.ts";
 import { detectToolchains } from "../software/recipes.ts";
 import { runNativeInstall } from "../software/runner.ts";
 import { fixtureEnv, startOptions } from "../testing/harness.ts";
-import { binaryOverrideVar, findAgentBinary, findExecutableOnPath, prepareAgentSpawn, runCommand } from "./process.ts";
 import {
+  binaryOverrideVar,
+  collectExtraUserBinDirs,
+  findAgentBinary,
+  findExecutableOnPath,
+  prepareAgentSpawn,
+  resolveAgentLaunch,
+  runCommand,
+} from "./process.ts";
+import {
+  forwardingTarget,
   isWindowsLauncher,
   normalizeWindowsEnv,
   resolveLaunchCommand,
+  windowsBatchPaths,
   windowsCandidates,
   windowsDirectories,
 } from "./windows-launch.ts";
@@ -87,6 +97,44 @@ describe("Windows CLI launch selection", () => {
         GEMINI_API_KEY: "",
       }),
     ).toEqual({ PATH: "b", HOME: "isolated", GEMINI_API_KEY: "" });
+  });
+
+  it.each(["stable", "nightly"])("passes the correct Windows %s CLI path to agent sessions", async (distribution) => {
+    windows();
+    writeFileSync(join(dir, "fake.exe"), "fixture");
+    const result = await resolveAgentLaunch("fake", "fake", {
+      env: { Path: dir, RAMULUS_DISTRIBUTION: distribution },
+      cliShimDir: dir,
+    });
+    expect(result?.env.RAMULUS_CLI_BIN).toBe(
+      join(dir, distribution === "nightly" ? "ramulus-nightly.cmd" : "ramulus.cmd"),
+    );
+  });
+
+  it("prefers USERPROFILE but keeps a separate Git Bash HOME in the Windows search path", () => {
+    windows();
+    const profile = join(dir, "profile");
+    const home = join(dir, "home");
+    const dirs = collectExtraUserBinDirs({ USERPROFILE: profile, HOME: home });
+    const first = dirs.indexOf(join(profile, ".local", "bin"));
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(dirs.indexOf(join(home, ".local", "bin"))).toBeGreaterThan(first);
+  });
+
+  it("unwraps only a complete managed Windows runtime shim with a Unicode target", () => {
+    const target = join(dir, "100% !tool! %demo%.exe");
+    const shim = [
+      "@echo off",
+      "REM ramulus-managed-runtime-shim",
+      "setlocal DisableDelayedExpansion",
+      ...windowsBatchPaths({ _ramulus_target: target }),
+      '"%_ramulus_target%" tool run %*',
+    ].join("\r\n");
+    expect(forwardingTarget("uvx.cmd", shim)).toMatchObject({ path: target, leading: ["tool", "run"] });
+    expect(forwardingTarget("uvx.cmd", shim.replace("65001", "936"))).toBeNull();
+    expect(forwardingTarget("uvx.cmd", shim.replace("setlocal", "set Y=1\r\nsetlocal"))).toBeNull();
+    expect(() => windowsBatchPaths({ APP: "bad\r\npath" })).toThrow();
+    expect(windowsBatchPaths({ APP: "a%file%" })).toEqual(['set "APP=a%%file%%"']);
   });
 
   it("resolves every manifest command and npx/uvx without preferring a POSIX shim", async () => {

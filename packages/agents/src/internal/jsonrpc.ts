@@ -13,6 +13,9 @@ export class RpcError extends Error {
   }
 }
 
+/** A local deadline, distinct from errors returned by the peer. */
+export class RpcTimeoutError extends RpcError {}
+
 export type RpcId = string | number;
 
 export interface RpcHandlers {
@@ -69,7 +72,7 @@ export class JsonRpcConnection {
     const id = this.#next++;
     return new Promise<JsonObject>((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.#pending.delete(id)) reject(new RpcError(null, `${method} timed out after ${timeoutMs} ms`));
+        if (this.#pending.delete(id)) reject(new RpcTimeoutError(null, `${method} timed out after ${timeoutMs} ms`));
       }, timeoutMs);
       this.#pending.set(id, {
         resolve: (value) => {

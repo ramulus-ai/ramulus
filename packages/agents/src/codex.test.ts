@@ -349,6 +349,30 @@ describe("codex adapter", () => {
     expect(readiness.auth?.state).toBe("authenticated");
   });
 
+  it("diagnoses an invalid explicit CODEX_HOME only after an early exit, without exposing or creating it", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_CODEX_INIT_EXIT: "1" });
+    tempDirs.push(fx.dir);
+    const home = join(fx.dir, "private profile");
+    const adapter = createCodexAdapter({ env: { ...fx.env, CODEX_HOME: home } });
+    const missing = await adapter.probe();
+    expect(missing).toMatchObject({
+      status: "error",
+      probeFailure: "handshake",
+      message: expect.stringContaining("CODEX_HOME"),
+    });
+    expect(missing.message).not.toContain(home);
+    expect(existsSync(home)).toBe(false);
+    expect(fx.inbound().filter((frame) => frame.method === "initialize")).toHaveLength(1);
+
+    writeFileSync(home, "");
+    expect((await adapter.probe()).message).toContain("CODEX_HOME");
+    rmSync(home);
+    mkdirSync(home);
+    const otherFailure = await adapter.probe();
+    expect(otherFailure.status).toBe("error");
+    expect(otherFailure.message).not.toContain("CODEX_HOME");
+  });
+
   it("recovers the model catalog via fallback probe when the combined login handshake fails", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ramulus-codex-fallback-"));
     tempDirs.push(dir);

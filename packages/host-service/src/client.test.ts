@@ -8,6 +8,7 @@ import {
   resolveExecutable,
   resolveSupervisorEntryPath,
   resolveSupervisorRuntime,
+  waitForSupervisor,
 } from "./client.ts";
 import { parseSupervisorHomeFromArgs } from "./diagnostics.ts";
 import { localConfig, stripEphemeralDesktopEnv } from "./private-state.ts";
@@ -209,5 +210,37 @@ describe("ephemeral Desktop env helpers", () => {
       SECURITYSESSIONID: "18c43",
       RAMULUS_COMPUTER_SOCKET: "/tmp/home/desktop/computer.sock",
     });
+  });
+});
+
+describe("supervisor discovery", () => {
+  it("rechecks the control file if publication races the last poll", async () => {
+    const controller = new AbortController();
+    let published = false;
+    const pending = waitForSupervisor(
+      () => (published ? "lease" : null),
+      () => undefined,
+      controller.signal,
+    );
+    published = true;
+    controller.abort();
+    expect(await pending).toBe("lease");
+  });
+
+  it("surfaces child failure immediately and bounds missing control files", async () => {
+    const error = new Error("failed to spawn");
+    await expect(
+      waitForSupervisor(
+        () => null,
+        () => error,
+      ),
+    ).rejects.toBe(error);
+    await expect(
+      waitForSupervisor(
+        () => null,
+        () => undefined,
+        AbortSignal.abort(),
+      ),
+    ).rejects.toThrow("did not start");
   });
 });

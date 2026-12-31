@@ -37,8 +37,13 @@ import {
 } from "@ramulus/host-service/paths";
 import { loadHelpTopics, type ProfileCatalog } from "@ramulus/profile";
 import { defaultBinaryCandidates } from "../extensions/computer.ts";
-import { detectHardcodedNodeShim, isElectronAsNode, renderHostCliShim, resolveCliEntry } from "../util/cli-shim.ts";
-import { batchPath } from "../util/paths.ts";
+import {
+  batchTarget,
+  detectHardcodedNodeShim,
+  isElectronAsNode,
+  renderHostCliShim,
+  resolveCliEntry,
+} from "../util/cli-shim.ts";
 
 export const CLI_SHIM_MARKER = "ramulus-managed-cli-shim";
 const COMPUTER_SHIM_MARKER = "ramulus-managed-computer-shim";
@@ -213,7 +218,7 @@ function renderManagedComputerWrapper(
   if (platform === "win32") {
     return {
       filename,
-      content: `@echo off\r\nREM ${CLI_SHIM_MARKER}\r\nREM ${channelMarker}\r\nsetlocal DisableDelayedExpansion\r\n"${batchPath(sourcePath)}" %*\r\n`,
+      content: `@echo off\r\nREM ${CLI_SHIM_MARKER}\r\nREM ${channelMarker}\r\nsetlocal DisableDelayedExpansion\r\n${batchTarget(sourcePath)} %*\r\n`,
     };
   }
   return {
@@ -256,6 +261,8 @@ function isHealthyPackagedRamulusShim(content: string): boolean {
 function extractComputerWrapperTarget(content: string): string | null {
   const posix = /^exec\s+'([^']+)'\s+"\$@"$/mu.exec(content);
   if (posix?.[1]) return posix[1].replaceAll("'\\''", "'");
+  const assigned = /^set "_ramulus_target=([^"]+)"$/imu.exec(content);
+  if (assigned?.[1]) return assigned[1].replaceAll("%%", "%");
   const win = /^"([^"]+)"\s+%\*$/imu.exec(content);
   if (win?.[1]) return win[1].replaceAll("%%", "%");
   return null;

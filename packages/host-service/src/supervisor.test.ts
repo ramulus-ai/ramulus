@@ -676,6 +676,39 @@ it("automatically watches and upgrades when autoUpgradeWatch is enabled on packa
   }
 });
 
+it("allows identity confirmation after a cold Host reports ready near the start deadline", {
+  timeout: 22_000,
+}, async () => {
+  const home = mkdtempSync(join(tmpdir(), "ramulus-cold-ready-"));
+  const entry = fileURLToPath(new URL("./testing/host.ts", import.meta.url));
+  // Neither stage exceeds the deadline. Together they exceed it, and the
+  // endpoint cannot prove identity immediately after sending ready.
+  writeJson(join(home, "cold-start.json"), { bootMs: 3000, confirmMs: 3200 });
+  const control = createLocalHostControl(entry, {
+    ...process.env,
+    RAMULUS_HOME: home,
+    RAMULUS_HOST_ENTRY: entry,
+    RAMULUS_HOST_URL: `http://127.0.0.1:${await allocFreePort()}`,
+    RAMULUS_HOST_START_TIMEOUT_MS: "5000",
+    npm_node_execpath: process.execPath,
+  });
+  const closing = join(home, "closing");
+  const releaseGate = setInterval(() => {
+    if (existsSync(closing)) writeFileSync(closing, "allow exit");
+  }, 25);
+  try {
+    const start = await control.review("start");
+    await control.apply(start);
+    await expect.poll(async () => (await control.operation(start.id))?.outcome, { timeout: 12_000 }).toBe("complete");
+    const id = readFileSync(join(home, "launches"), "utf8").trim();
+    expect((await control.status()).instance?.id).toBe(id);
+  } finally {
+    await stopTestSupervisor(home);
+    clearInterval(releaseGate);
+    removeTestDir(home);
+  }
+});
+
 it("extends readiness timeout and reports progress when Host emits migrating IPC heartbeats", {
   timeout: 30_000,
 }, async () => {

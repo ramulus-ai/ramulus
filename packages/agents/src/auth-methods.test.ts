@@ -79,6 +79,47 @@ describe("Built-in Agent Auth Method Descriptors & Native Mock Flows", () => {
     ).toBe(true);
   });
 
+  function probeStatus(id: "claude" | "codex", flags: NodeJS.ProcessEnv) {
+    const fx = fixtureEnv(id, `fake-${id}.mjs`);
+    temps.push(fx.dir);
+    const key = binaryOverrideVar(id);
+    const env = {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      HOME: fx.dir,
+      USERPROFILE: fx.dir,
+      CODEX_HOME: fx.dir,
+      CLAUDE_CONFIG_DIR: fx.dir,
+      [key]: fx.env[key],
+      FAKE_LOG: fx.env.FAKE_LOG,
+      FAKE_LOGIN_STATUS_ONLY: "1",
+      ...flags,
+    };
+    const adapter = id === "claude" ? createClaudeAdapter({ env }) : createCodexAdapter({ env });
+    return adapter.probe();
+  }
+
+  it.each(["claude", "codex"] as const)(
+    "treats Windows logged-out exit 1 as a sign-in request for %s",
+    async (id) => {
+      const status = await probeStatus(id, { FAKE_LOGGED_OUT: "1" });
+      expect(status.status).toBe("needs-login");
+      expect(status.auth).toMatchObject({ state: "unauthenticated", accounts: [] });
+    },
+    20_000,
+  );
+
+  it.each(["claude", "codex"] as const)(
+    "ignores Windows login output from a failed %s status command",
+    async (id) => {
+      const status = await probeStatus(id, { FAKE_STATUS_EXIT: "23" });
+      expect(status).toMatchObject({ status: "error", probeFailure: "handshake", models: [] });
+      expect(status.auth?.state).not.toBe("authenticated");
+      expect(status.auth?.accounts ?? []).toHaveLength(0);
+    },
+    20_000,
+  );
+
   it("supports Codex protocol OAuth, device code, API key login, account switch, and logout against fake-codex", async () => {
     const dir = makeTempDir("ramulus-codex-auth-");
     const stateFile = join(dir, "codex-auth.json");

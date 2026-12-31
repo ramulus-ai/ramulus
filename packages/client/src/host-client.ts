@@ -7528,12 +7528,34 @@ export function createHostClient(options: HostClientOptions): HostClient {
       clearConditionalCaches();
     },
     createPairCode: () => json(PairCode, Routes.pairCodes, { method: "POST", body: "{}" }),
-    createTerminal: (ws, opts, signal) =>
-      json(TerminalInfo, Routes.terminals(ws), {
-        method: "POST",
-        body: JSON.stringify(opts),
-        signal: signal ?? null,
-      }),
+    async createTerminal(ws, opts, signal) {
+      const createRequestId = newCommandId();
+      try {
+        return await json(TerminalInfo, Routes.terminals(ws), {
+          method: "POST",
+          body: JSON.stringify({ ...opts, createRequestId }),
+          signal: signal ?? null,
+          timeoutMs: options.requestTimeoutMs ?? 60_000,
+        });
+      } catch (error) {
+        if (
+          signal?.aborted ||
+          (!(error instanceof Error && error.name === "TimeoutError") && !isTransientGetError(error))
+        ) {
+          throw error;
+        }
+        // A lost response can follow a successful spawn. An old Host ignores
+        // the optional field, so never infer ownership by name or replay POST.
+        const inventory = await json(z.array(TerminalInfo), Routes.terminals(ws), {
+          signal: signal ?? null,
+          timeoutMs: 10_000,
+          retry: false,
+        }).catch(() => []);
+        const found = inventory.filter((item) => item.workspaceId === ws && item.createRequestId === createRequestId);
+        if (!signal?.aborted && found.length === 1 && found[0]) return found[0];
+        throw error;
+      }
+    },
     async closeTerminal(id) {
       const res = await request(Routes.terminal(id), { method: "DELETE" });
       void res.body?.cancel().catch(() => {});

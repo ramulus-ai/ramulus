@@ -1,0 +1,37 @@
+name: Installed Windows Nightly
+
+on:
+  schedule:
+    - cron: "37 7 * * *"
+  workflow_dispatch:
+
+# Never run the downloaded installer with release credentials or from a PR.
+permissions:
+  contents: read
+
+jobs:
+  installed:
+    if: github.repository == 'ramulus-ai/ramulus' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install public Nightly and exercise Desktop, CLI and ConPTY
+        timeout-minutes: 22
+        run: node scripts/ci/smoke-windows-desktop.mjs
+      - name: Upload isolated acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-installed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/windows-installed/report.json
+            ${{ runner.temp }}/windows-installed/workbench.png
+          if-no-files-found: error
+          retention-days: 7

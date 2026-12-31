@@ -55,6 +55,7 @@ describe("Agent version precedence", () => {
 describe.runIf(/^(darwin|linux|win32)-(x64|arm64)$/.test(platformPackage))("Agent release resolution", () => {
   it.each([
     ["kilo", "@kilocode/cli", "@kilocode/cli-windows-x64-baseline", "win32", "x64"],
+    ["factory-droid", "droid", "@factory/cli-win32-x64", "win32", "x64"],
     ["factory-droid", "droid", "@factory/cli-win32-arm64", "win32", "arm64"],
     ["kilo", "@kilocode/cli", "@kilocode/cli-darwin-arm64", "darwin", "arm64"],
     ["factory-droid", "droid", "@factory/cli-darwin-x64-baseline", "darwin", "x64"],

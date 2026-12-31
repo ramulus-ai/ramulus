@@ -22,6 +22,7 @@ export function relativePathInside(root: string, target: string, paths = path): 
 
 /** Escape a literal path embedded in a batch file with delayed expansion disabled. */
 export function batchPath(value: string): string {
+  if (/[\r\n"]/.test(value)) throw new Error("Invalid Windows launcher path");
   return value.replaceAll("%", "%%");
 }
 

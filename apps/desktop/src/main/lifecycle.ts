@@ -1,6 +1,21 @@
 // Electron renderer lifecycle: load retries, crash recovery, preload errors, and dev console forwarding.
 import type { BrowserWindow, Event, RenderProcessGoneDetails, WebContentsConsoleMessageEventParams } from "electron";
 
+/** Let the window paint before loading OS integrations, even on slow packaged Windows starts. */
+export function afterInitialPaint(win: BrowserWindow, packagedWindows: boolean, start: () => void): void {
+  let started = false;
+  const run = () => {
+    if (started) return;
+    started = true;
+    clearTimeout(timer);
+    start();
+  };
+  // A hidden launch may never emit ready-to-show.
+  const timer = setTimeout(run, packagedWindows ? 15_000 : 1_500);
+  timer.unref?.();
+  win.once?.("ready-to-show", () => setImmediate(run));
+}
+
 interface LifecycleLogger {
   warn(...args: unknown[]): void;
   error(...args: unknown[]): void;
@@ -17,6 +32,9 @@ export interface RendererLifecycleOptions {
   crashWindowMs?: number;
   crashReloadDelayMs?: number;
   revealFallbackMs?: number;
+  /** Watch only the initial packaged file navigation, before an app page exists. */
+  startupTimeoutMs?: number;
+  offerStartupRetry?: () => Promise<boolean>;
 }
 
 export interface RendererLifecycleHandle {
@@ -62,6 +80,9 @@ export function attachRendererLifecycle(
     revealFallbackMs = DEFAULT_REVEAL_FALLBACK_MS,
   } = options;
 
+  let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  let startupPending = !devUrl && (options.startupTimeoutMs ?? 0) > 0;
+  let startupRetried = false;
   let disposed = false;
   let shown = false;
   let loadRetries = 0;
@@ -75,7 +96,13 @@ export function attachRendererLifecycle(
     return !disposed && !isQuitting() && !win.isDestroyed();
   }
 
+  function stopStartupTimer(): void {
+    clearTimeout(startupTimer);
+    startupTimer = undefined;
+  }
+
   function clearTimers(): void {
+    stopStartupTimer();
     if (retryTimer !== undefined) {
       clearTimeout(retryTimer);
       retryTimer = undefined;
@@ -101,19 +128,57 @@ export function attachRendererLifecycle(
     else if (typeof win.show === "function") win.show();
   }
 
+  function blankPage(): boolean {
+    const url = win.webContents.getURL();
+    return !url || url === "about:blank" || url.startsWith("chrome-error://");
+  }
+
+  function recoverStartup(attempt: { failed: boolean }, reason: string): void {
+    if (!active() || !startupPending || loadAttempt !== attempt || attempt.failed || !blankPage()) return;
+    attempt.failed = true;
+    stopStartupTimer();
+    if (!startupRetried) {
+      startupRetried = true;
+      log.warn(`[desktop:renderer] Retrying initial file navigation (${reason}).`);
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        if (active() && startupPending && loadAttempt === attempt && blankPage()) load();
+      }, 500);
+      retryTimer.unref?.();
+      return;
+    }
+    log.error(`[desktop:renderer] Initial file navigation failed after retry (${reason}).`);
+    showWindow();
+    void options
+      .offerStartupRetry?.()
+      .then((retry) => {
+        if (retry && active() && startupPending && loadAttempt === attempt && blankPage()) load();
+      })
+      .catch((error: unknown) => log.error("[desktop:renderer] Cannot offer retry", error));
+  }
+
   function load(): void {
     if (!active()) return;
     const attempt = { failed: false };
     loadAttempt = attempt;
+    if (startupPending) {
+      stopStartupTimer();
+      startupTimer = setTimeout(() => recoverStartup(attempt, "navigation timeout"), options.startupTimeoutMs);
+      startupTimer.unref?.();
+    }
     const pending = devUrl ? win.loadURL(devUrl.href) : win.loadFile(rendererFile);
     void Promise.resolve(pending)
       .catch((error: unknown) => {
         // Electron can report the same navigation through did-fail-load and this promise.
-        if (!active() || attempt.failed || isAbortedLoadError(error)) return;
+        if (!active() || loadAttempt !== attempt || attempt.failed || isAbortedLoadError(error)) return;
+        if (startupPending && blankPage()) {
+          recoverStartup(attempt, "load rejected");
+          return;
+        }
         log.error("[desktop:renderer] Load promise rejected:", error);
       })
       .finally(() => {
-        if (loadAttempt === attempt) loadAttempt = undefined;
+        if (loadAttempt === attempt && !startupPending) loadAttempt = undefined;
       });
   }
 
@@ -134,6 +199,12 @@ export function attachRendererLifecycle(
   }
 
   win.webContents.on("did-navigate", (_event: Event, _url: string, httpResponseCode: number) => {
+    if (startupPending && _url.startsWith("file:")) {
+      startupPending = false;
+      stopStartupTimer();
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
     // Chromium can finish loading its own error page after a failed dev navigation.
     if (httpResponseCode <= 0) return;
     loadRetries = 0;
@@ -147,6 +218,10 @@ export function attachRendererLifecycle(
     "did-fail-load",
     (_event: Event, errorCode: number, errorDescription: string, validatedURL: string, isMainFrame: boolean) => {
       if (!active() || !isMainFrame || errorCode === ERR_ABORTED) return;
+      if (startupPending && loadAttempt && blankPage()) {
+        recoverStartup(loadAttempt, String(errorCode));
+        return;
+      }
       if (loadAttempt) loadAttempt.failed = true;
       const location = validatedURL || (devUrl ? devUrl.href : rendererFile);
       const reason = `${errorCode}: ${errorDescription}`;
@@ -175,6 +250,12 @@ export function attachRendererLifecycle(
 
   win.webContents.on("render-process-gone", (_event: Event, details: RenderProcessGoneDetails) => {
     if (!active() || details.reason === "clean-exit") return;
+    if (startupPending) {
+      stopStartupTimer();
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      loadAttempt = undefined;
+    }
     log.error(
       `[desktop:renderer] Process exited unexpectedly (reason=${details.reason}, exitCode=${details.exitCode})`,
     );
