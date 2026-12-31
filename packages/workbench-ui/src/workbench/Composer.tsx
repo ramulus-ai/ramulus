@@ -112,6 +112,7 @@ import {
   composerControlVisible,
   openComposerAttachMenu,
 } from "./ComposerAttachMenu.tsx";
+import { QueueButton, SendButton, StopButton } from "./ComposerButtons.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
@@ -3573,10 +3574,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               />
             );
             const stopButton = p.running ? (
-              <button
-                type="button"
-                className="stopb"
-                data-stopping={stopping ? "true" : undefined}
+              <StopButton
+                stopping={stopping}
                 disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
                 data-tip={
                   stopping
@@ -3601,25 +3600,20 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                     },
                   );
                 }}
-              >
-                {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
-              </button>
+              />
             ) : null;
             const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
             const runningPrimarySend = (
-              <button
-                type="button"
-                className="send queue-send"
-                data-how={how}
+              <QueueButton
+                mode={how}
+                sending={!!sending}
+                label={how === "steer" ? t("composer.steer") : t("composer.queue")}
                 disabled={!canSend}
                 aria-label={how === "steer" ? t("composer.steerAria") : t("composer.queueAria")}
                 data-tip={how === "steer" ? t("composer.steerTip") : t("composer.queueTip")}
                 data-kbd={isVirtualKb ? undefined : primaryKbd}
                 onClick={() => void send()}
-              >
-                {sending ? <span className="spin" /> : <Icon name={how === "steer" ? "bolt" : "up"} />}
-                <span>{how === "steer" ? t("composer.steer") : t("composer.queue")}</span>
-              </button>
+              />
             );
             return (
               <>
@@ -3713,34 +3707,17 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         {stopButton}
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        className="send morph"
+                      <SendButton
+                        sending={!!sending && !preparation}
+                        progress={preparation && showPreparation ? <Icon name={preparation.icon} /> : null}
+                        startLabel={p.newDraft ? (p.startLabel ?? t("composer.start")) : undefined}
                         disabled={!canSend}
                         aria-busy={preparation ? true : undefined}
                         aria-label={preparation?.label ?? sendLabel}
                         data-tip={preparation ? undefined : sendLabel}
                         data-kbd={isVirtualKb ? undefined : primaryKbd}
                         onClick={() => void send()}
-                      >
-                        {preparation && showPreparation ? (
-                          <span className="send-progress" aria-hidden="true">
-                            <Icon name={preparation.icon} />
-                          </span>
-                        ) : sending && !preparation ? (
-                          <span className="spin" />
-                        ) : (
-                          <span className="sg">
-                            <Icon name="up" />
-                            <Icon name="play" />
-                          </span>
-                        )}
-                        {p.newDraft ? (
-                          <span className="send-l">
-                            <span>{p.startLabel ?? t("composer.start")}</span>
-                          </span>
-                        ) : null}
-                      </button>
+                      />
                     )}
                   </div>
                 </div>

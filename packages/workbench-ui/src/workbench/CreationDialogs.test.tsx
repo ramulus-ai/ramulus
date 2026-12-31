@@ -136,6 +136,28 @@ describe("Guided CreationDialogs", () => {
     }
   });
 
+  it("can return to the requesting setup flow without opening the newly registered workspace", async () => {
+    const h = await makeHarness();
+    try {
+      h.renderWith((api) =>
+        openAddWorkspaceDialog(api, null, {
+          initialPath: "/Users/demo/team-work",
+          returnLabel: "Return to settings",
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fireEvent.click(screen.getByRole("button", { name: "Add Workspace" }));
+      const back = await screen.findByRole("button", { name: "Return to settings" });
+      expect(screen.queryByRole("button", { name: "New Agent" })).toBeNull();
+      fireEvent.click(back);
+      await waitFor(() => expect(screen.queryByText("Workspace ready")).toBeNull());
+      expect(h.go).not.toHaveBeenCalled();
+      expect(h.setWs).not.toHaveBeenCalled();
+    } finally {
+      h.dispose();
+    }
+  });
+
   it("presents visual project radio-cards in MoveWorkspaceDialog and excludes personal projects", async () => {
     const h = await makeHarness();
     try {

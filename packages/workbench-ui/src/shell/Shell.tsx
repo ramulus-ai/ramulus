@@ -109,6 +109,7 @@ import {
   useDeviceEnvironment,
   useInputModality,
 } from "./environment.ts";
+import { InspectorTitle, rtabOf } from "./InspectorTabs.tsx";
 import { keyboardLayoutHeight, revealRotatedDraft, useKeyboardStyles, useKeyboardValue } from "./keyboard.ts";
 import {
   LazyMobileBottomNav,
@@ -295,7 +296,10 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const t = useT();
   const ui = useUiStore();
   const destId = useUi((s) => s.dest);
-  const dest = api.dests[destId];
+  const key = useActiveKey();
+  const definition = api.dests[destId];
+  const inspector = definition.rightForTab?.(key);
+  const dest = useMemo(() => (inspector ? { ...definition, right: inspector } : definition), [definition, inspector]);
   const sheet = useUi((s) => s.sheet);
   const rightSheet = useUi((s) => s.rightSheet);
   const browsing = useUi((s) => s.browsing);
@@ -335,7 +339,6 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const fitKeyboardViewport = api.platform.kind === "web" && env.keyboardAware;
   const keyboardAware = env.keyboardAware || initialKeyboardAware;
   useSyncShellFormTier(api, seats.tier);
-  const key = useActiveKey();
   const isMobileSplit = useUi((s) => seats.compact && !api.dests[s.dest].Single && api.group(s).root.kind === "split");
   const companionTalk =
     seats.compact && isMobileCompanionTalk({ dest: destId, mobileTab, mobileView }, key, isMobileSplit);
@@ -2045,7 +2048,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 : undefined
             }
           >
-            {seats.compact && !mobileCoversStage && !(mobileView === "detail" && key?.startsWith("agent:")) ? (
+            {seats.compact &&
+            !mobileCoversStage &&
+            !(mobileView === "detail" && (key?.startsWith("agent:") || key?.startsWith("team:"))) ? (
               <ConnectionTag compact />
             ) : null}
             {!seats.compact ? <LocalHostRecoveryBanner /> : null}
@@ -2100,7 +2105,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 </div>
                 {rightDestsToRender.length > 0 ? (
                   rightDestsToRender.map((dId) => {
-                    const d = api.dests[dId];
+                    const d = dId === destId ? dest : api.dests[dId];
                     if (!d.right) return null;
                     const isActive = dId === destId;
                     const isVisible = isActive && rightInteractive;
@@ -2364,11 +2369,6 @@ function SettingsOverlaySlot({ open, children }: { open: boolean; children: Reac
   return (
     <SettingsClosingContext.Provider value={presence.state === "closing"}>{children}</SettingsClosingContext.Provider>
   );
-}
-
-function rtabOf(dest: DestDef, stored: string | undefined): string {
-  const tabs = dest.right?.tabs ?? [];
-  return tabs.find((x) => x.id === stored)?.id ?? tabs[0]?.id ?? "";
 }
 
 function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boolean }) {
@@ -2808,15 +2808,9 @@ const RightHead = memo(function RightHead({
   );
 
   if (right.tabs.length <= 1) {
-    const only = right.tabs[0];
     return (
       <>
-        {only ? (
-          <span className="rhead-single">
-            <Icon name={only.icon} cls="sm" />
-            <span className="rhead-single-t">{t(only.title)}</span>
-          </span>
-        ) : null}
+        <InspectorTitle tab={right.tabs[0]} />
         {panelAction}
       </>
     );

@@ -76,6 +76,7 @@ export * from "./studio-framing.ts";
 export * from "./studio-style.ts";
 export * from "./studio-suggestions.ts";
 export * from "./studio-transcript.ts";
+export * from "./teams.ts";
 export * from "./terminal-stream.ts";
 export * from "./text-bounds.ts";
 export * from "./usage.ts";

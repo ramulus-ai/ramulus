@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Team preview](../../docs/en/architecture/team-protocol.md) · The optional `requestHost` change stages an identity. `TeamRoute` carries only reviewed direct addresses. Single-origin registrations keep their original signature format. `src/teams.ts` defines the `team.v1` schemas, signing payload, policy lifetime and narrow shared commands.
+
 `ComputerCapabilities.viewerAnnotations` advertises viewer-only guides separately from the native `liveAnnotations` flag. The optional Live start hint allows the model to prepare for a viewer before video arrives. Only `overlay.viewer` on the authenticated stream enables delivery for its current `geometryEpoch`. Existing `overlay.annotations.upsert` and `overlay.annotations.clear` controls carry updates. Older clients can omit the hint and subscription.
 
 For HTTP streaming, `overlay.viewer.viewerId` identifies the specific `stream-http` response owned by the same actor and session. Other transports use the connection itself. An omitted or zero `ttlMs` expires after five seconds.

@@ -1,0 +1,416 @@
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getRequestListener } from "@hono/node-server";
+import { createHostClient, createTeamConnection, createTeamServiceClient, generateTeamDevice } from "@ramulus/client";
+import { type AgentEvent, type TeamChange, type TeamDirectory, TeamRegistration } from "@ramulus/core";
+import Database from "better-sqlite3";
+import { afterEach, expect, it, vi } from "vitest";
+import { executeCommand } from "../application/commands.ts";
+import { createHost } from "../host.ts";
+import { createApp } from "../server.ts";
+import { teamService } from "../team-service/service.ts";
+import type { TeamRunner } from "./runner.ts";
+
+const clean: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const dispose of clean.splice(0).reverse()) await dispose();
+});
+async function listen(server: Server, port = 0) {
+  server.listen(port, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw Error("Missing port");
+  const close = async () => {
+    if (!server.listening) return;
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  };
+  clean.push(close);
+  return { origin: `http://127.0.0.1:${address.port}`, port: address.port, close };
+}
+async function directory() {
+  const server = createServer();
+  const { origin } = await listen(server);
+  const db = new Database(":memory:");
+  const service = teamService(db, origin, generateKeyPairSync("ed25519").privateKey);
+  server.on("request", getRequestListener(service.app.fetch, { overrideGlobalObjects: false }));
+  clean.push(() => {
+    service.close();
+    db.close();
+  });
+  const account = (id: string) => createTeamServiceClient(origin, service.provision(id, id));
+  const admin = account("Alex"),
+    guest = account("Robin");
+  const { teamId } = await admin.create("Project");
+  const team = () => admin.get(teamId);
+  const change = async (action: TeamChange) => {
+    await admin.update(await team(), action);
+    return team();
+  };
+  const invite = await change({ type: "invite", account: "Robin" });
+  const code = `${teamId}.${invite.invites[0]?.id}`;
+  await expect(account("Casey").accept(code)).rejects.toMatchObject({ status: 403 });
+  await guest.accept(code);
+  await expect(guest.accept(code)).rejects.toMatchObject({ status: 403 });
+  const register = async (serviceClient: typeof admin) => {
+    const key = await generateTeamDevice();
+    await serviceClient.update(
+      await serviceClient.get(teamId),
+      { type: "device", name: "Laptop", publicKey: key.publicKey },
+      key,
+    );
+    const info = await serviceClient.get(teamId);
+    const device = info.devices.find((d) => d.publicKey.x === key.publicKey.x);
+    if (!device) throw Error("Missing device");
+    return {
+      ...device,
+      key,
+      connect: (data: TeamDirectory, index = 0) => createTeamConnection(data.hosts[index]!, device.deviceId, key),
+    };
+  };
+  return { admin, guest, teamId, team, change, owner: await register(admin), member: await register(guest) };
+}
+function home() {
+  const dir = mkdtempSync(join(tmpdir(), "teams-"));
+  clean.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+async function start(dir: string, runner?: TeamRunner, port = 0) {
+  const host = createHost(
+    {
+      home: dir,
+      dataDir: join(dir, "state"),
+      personalDir: join(dir, "personal"),
+      host: "127.0.0.1",
+      port,
+      webDist: null,
+      hostName: "Studio",
+    },
+    { adapters: [], ...(runner ? { teamRunner: runner } : {}) },
+  );
+  let closed = false;
+  const shutdown = async () => {
+    if (!closed) {
+      closed = true;
+      await host.close();
+    }
+  };
+  clean.push(shutdown);
+  const http = await listen(
+    createServer(getRequestListener(createApp(host).fetch, { overrideGlobalObjects: false })),
+    port,
+  );
+  const api = createHostClient({ baseUrl: http.origin, token: host.token }).teamSharing!;
+  return {
+    ...http,
+    host,
+    api,
+    stop: async () => {
+      await http.close();
+      await shutdown();
+    },
+  };
+}
+async function setup(service: Awaited<ReturnType<typeof directory>>, runner?: TeamRunner) {
+  const dir = home();
+  const h = await start(dir, runner);
+  for (const name of ["Shared", "Private"]) {
+    const path = join(dir, name);
+    mkdirSync(path);
+    const r = await executeCommand(h.host, {
+      type: "workspace.add",
+      commandId: randomUUID(),
+      path,
+      name,
+      projectId: null,
+    });
+    expect(r.error).toBeFalsy();
+  }
+  const status = await h.api.status();
+  const workspaceId = status.workspaceOptions.find((w) => w.name === "Shared")!.id;
+  const team = await service.change({ type: "enroll", host: { ...status.host, origin: h.origin } });
+  const registration = TeamRegistration.parse(team.hosts.find((e) => e.hostId === status.host.hostId));
+  const input = {
+    revision: status.revision,
+    registration,
+    enabled: true,
+    workspaceIds: [workspaceId],
+    ceiling: "collaborate",
+  } as const;
+  if (!runner)
+    await expect(h.api.update({ ...input, workspaceIds: [workspaceId] })).rejects.toMatchObject({ status: 409 });
+  await h.api.update({ ...input, workspaceIds: [workspaceId], ceiling: runner ? "collaborate" : "read" });
+  const grant = async (memberId: string, level: "read" | "collaborate" | "none") => {
+    const team = await service.change({ type: "grant", memberId, enrollmentId: registration.enrollmentId, level });
+    const revision = team.hosts.find((h) => h.enrollmentId === registration.enrollmentId)!.revision;
+    await vi.waitFor(() => expect(h.host.team.policy.status().applied).toBe(revision), { timeout: 3000 });
+    return team;
+  };
+  return { ...h, dir, grant, workspaceId };
+}
+
+it("reserves an account Host without access and publishes only operator-confirmed routes", async () => {
+  const s = await directory();
+  const dir = home(),
+    h = await start(dir);
+  const path = join(dir, "Shared");
+  mkdirSync(path);
+  await executeCommand(h.host, {
+    type: "workspace.add",
+    commandId: randomUUID(),
+    path,
+    name: "Shared",
+    projectId: null,
+  });
+  const { host, revision, workspaceOptions } = await h.api.status();
+  const id = workspaceOptions.find((w) => w.name === "Shared")!.id;
+  const reserve = { type: "requestHost", host } as const;
+  await expect(s.guest.update(await s.guest.get(s.teamId), reserve)).rejects.toMatchObject({ status: 403 });
+  const first = await s.change(reserve);
+  expect(first.hosts).toEqual([]);
+  expect((await s.guest.get(s.teamId)).requests).toBeUndefined();
+  const request = first.requests![0]!;
+  expect(request).not.toHaveProperty("origin");
+  await expect(s.change(reserve)).rejects.toMatchObject({ status: 409 });
+  const grant = { type: "grant", memberId: s.member.memberId, level: "read" } as const;
+  await expect(s.change({ ...grant, enrollmentId: request.enrollmentId })).rejects.toMatchObject({ status: 404 });
+  await s.change({ type: "removeHost", enrollmentId: request.enrollmentId });
+  const routes = [
+    { kind: "tailscale" as const, origin: "https://studio.example" },
+    { kind: "lan" as const, origin: h.origin },
+  ];
+  const confirm = (item: typeof request) =>
+    h.api.update({
+      registration: TeamRegistration.parse({ ...item, origin: routes[0]!.origin, routes }),
+      revision,
+      workspaceIds: [id],
+      enabled: true,
+      ceiling: "read",
+    });
+  await expect(confirm(request)).rejects.toMatchObject({ status: 503 });
+  const next = (await s.change(reserve)).requests![0]!;
+  await expect(confirm({ ...next, dataEpoch: "wrong" })).rejects.toMatchObject({ status: 403 });
+  await confirm(next);
+  const ready = await s.team();
+  expect(ready.requests).toBeUndefined();
+  expect(ready.hosts[0]).toMatchObject({ routes, confirmed: true, level: "none" });
+  expect((await s.guest.get(s.teamId)).hosts).toEqual([]);
+  await s.change({ ...grant, enrollmentId: next.enrollmentId });
+  await vi.waitFor(() => expect(h.host.team.policy.status().applied).toBe(2));
+  const entry = (await s.guest.get(s.teamId)).hosts[0]!;
+  // Switch which approved address is reachable while the session is open.
+  let down = "https://studio.example";
+  const attempts: string[] = [];
+  const send: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    attempts.push(url.origin + url.pathname);
+    if (url.origin === down) throw new TypeError("offline");
+    return fetch(h.origin + url.pathname, init);
+  };
+  const connection = createTeamConnection(entry, s.member.deviceId, s.member.key, send);
+  expect((await connection.snapshot()).workspaces.map((w) => w.id)).toEqual([id]);
+  expect(attempts.filter((p) => p.endsWith("/session"))).toEqual([`${h.origin}/api/team/session`]);
+  expect(connection.activeOrigin).toBe(h.origin);
+  down = h.origin;
+  expect((await connection.snapshot()).memberId).toBe(s.member.memberId);
+  expect(attempts.at(-1)).toBe("https://studio.example/api/team/request");
+  expect(connection.activeOrigin).toBe("https://studio.example");
+  connection.close();
+  const spoof = createTeamConnection({ ...entry, dataEpoch: "changed" }, s.member.deviceId, s.member.key, send);
+  const count = attempts.length;
+  await expect(spoof.snapshot()).rejects.toMatchObject({ code: "host_identity_changed" });
+  expect(attempts.slice(count).every((p) => p.endsWith("/challenge"))).toBe(true);
+  spoof.close();
+});
+
+it("keeps both Hosts, team devices and local operator authority separate", async () => {
+  const s = await directory();
+  const a = await setup(s),
+    b = await setup(s);
+  const member = s.member.memberId;
+  const initial = await s.guest.get(s.teamId);
+  expect(initial.hosts).toEqual([]);
+  await expect(s.guest.update(initial, { type: "role", memberId: member, role: "admin" })).rejects.toMatchObject({
+    status: 403,
+  });
+  await expect(s.change({ type: "remove", memberId: s.owner.memberId })).rejects.toMatchObject({
+    code: "team_last_admin",
+  });
+  const team = await a.grant(member, "collaborate");
+  expect((await s.guest.get(s.teamId)).hosts).toHaveLength(1);
+  await expect(s.owner.connect(team).connect()).rejects.toMatchObject({ status: 403 });
+  await expect(s.member.connect(team, 1).connect()).rejects.toMatchObject({ status: 403 });
+  await expect(createTeamConnection(team.hosts[0]!, s.member.deviceId, s.owner.key).connect()).rejects.toMatchObject({
+    status: 401,
+  });
+  const c = s.member.connect(team);
+  const snapshot = await c.snapshot();
+  expect(snapshot.level).toBe("read");
+  expect(snapshot.workspaces.map((w) => w.name)).toEqual(["Shared"]);
+  await expect(c.command({ type: "agent.create", workspaceId: a.workspaceId, text: "test" })).rejects.toMatchObject({
+    status: 403,
+  });
+  const path = join(a.dir, "Shared");
+  writeFileSync(join(path, "readme"), "visible");
+  writeFileSync(join(path, ".env"), "hidden");
+  symlinkSync(join(path, ".env"), join(path, "alias"));
+  linkSync(join(path, ".env"), join(path, "copy"));
+  expect((await c.files(a.workspaceId, "readme")).text).toBe("visible");
+  for (const p of [".env", "alias", "copy", "../Private"])
+    await expect(c.files(a.workspaceId, p)).rejects.toMatchObject({ status: 404 });
+  await expect(c.files(b.workspaceId, "")).rejects.toMatchObject({ status: 404 });
+  const { token } = await c.connect();
+  for (const path of ["/api/snapshot", "/api/team/sharing"])
+    expect((await fetch(a.origin + path, { headers: { authorization: `DPoP ${token}` } })).status).toBe(401);
+  const pending = c.snapshot(snapshot.version);
+  const rejected = expect(pending).rejects.toMatchObject({ status: expect.any(Number) });
+  await a.grant(member, "none");
+  await rejected;
+  await expect(c.files(a.workspaceId, "readme")).rejects.toMatchObject({ status: 403 });
+  const newly = await b.grant(member, "read");
+  const connected = s.member.connect(newly, 1);
+  expect((await connected.snapshot()).workspaces[0]?.id).toBe(b.workspaceId);
+  const oldDir = join(b.dir, "Shared");
+  renameSync(oldDir, join(b.dir, "Renamed"));
+  mkdirSync(oldDir);
+  writeFileSync(join(oldDir, "replacement"), "private");
+  await expect(connected.files(b.workspaceId, "replacement")).rejects.toMatchObject({ status: 404 });
+  const current = await b.api.status();
+  const paused = await b.api.update({
+    revision: current.revision,
+    enabled: false,
+    ceiling: "read",
+    registration: current.registration,
+    workspaceIds: [b.workspaceId],
+  });
+  expect(paused.enabled).toBe(false);
+  await expect(connected.snapshot()).rejects.toMatchObject({ status: 404 });
+  const resume = {
+    revision: paused.revision,
+    enabled: true,
+    ceiling: "read" as const,
+    registration: paused.registration,
+    workspaceIds: [b.workspaceId],
+  };
+  await expect(b.api.update(resume)).rejects.toMatchObject({ status: 409 });
+  const replacement = paused.workspaceOptions.find((w) => w.id === b.workspaceId)?.replacement;
+  expect(replacement).toBeTruthy();
+  await b.api.update({ ...resume, confirmRoots: { [b.workspaceId]: replacement! } });
+  expect((await connected.files(b.workspaceId, "replacement")).text).toBe("private");
+}, 20000);
+
+it("attributes queued work, limits approvals and stops, and recovers receipts without replay", async () => {
+  const s = await directory();
+  const events: ((event: AgentEvent | null) => void)[] = [];
+  const stop = vi.fn(),
+    answer = vi.fn();
+  const runner: TeamRunner = {
+    ready: () => true,
+    start(_turn, event) {
+      events.push(event);
+      return { stop, answer };
+    },
+  };
+  const a = await setup(s, runner);
+  await a.grant(s.member.memberId, "collaborate");
+  const team = await a.grant(s.owner.memberId, "collaborate");
+  const requests: string[] = [];
+  const one = createTeamConnection(team.hosts[0]!, s.member.deviceId, s.member.key, async (url, init) => {
+    const response = await fetch(url, init);
+    if (String(url).endsWith("/request")) {
+      const { type } = JSON.parse(String(init?.body));
+      requests.push(type);
+      if (requests.length === 1 && type === "command" && response.ok) {
+        // The write committed, but the tab never received the response.
+        await response.text();
+        throw new TypeError("connection lost");
+      }
+    }
+    return response;
+  });
+  const two = s.owner.connect(team);
+  const command = { type: "agent.create", workspaceId: a.workspaceId, text: "first" } as const;
+  const first = await one.command(command, "first");
+  expect(requests).toEqual(["command", "receipt"]);
+  expect(await one.command(command, "first")).toEqual(first);
+  await expect(two.receipt("first")).rejects.toMatchObject({ status: 404 });
+  const { threadId } = first;
+  const second = await two.command({ type: "agent.send", threadId, text: "next" });
+  await two.command({ type: "agent.followUp.edit", threadId, expectedTurnId: second.turnId, text: "second" });
+  expect(events).toHaveLength(1);
+  events[0]!({
+    type: "permission.requested",
+    toolCallId: null,
+    requestId: "approve",
+    title: "Review",
+    detail: null,
+    options: [
+      { id: "allow", label: "Allow", kind: "allow_once" },
+      { id: "always", label: "Always", kind: "allow_always" },
+      { id: "login", label: "Sign in", kind: "allow_once", requiresUserInput: true },
+    ],
+  });
+  const view = (await two.snapshot()).threads[0]!;
+  expect(view.createdByMemberId).toBe(s.member.memberId);
+  expect(view.turns[0]?.requests).toEqual([]);
+  expect(view.turns[1]).toMatchObject({ text: "second", status: "queued", authorMemberId: s.owner.memberId });
+  const approval = {
+    type: "agent.answer",
+    threadId,
+    expectedTurnId: first.turnId,
+    requestId: "approve",
+    answer: { kind: "permission", optionId: "allow" },
+  } as const;
+  await expect(two.command(approval)).rejects.toMatchObject({ status: 403 });
+  for (const optionId of ["always", "login"])
+    await expect(one.command({ ...approval, answer: { kind: "permission", optionId } })).rejects.toMatchObject({
+      status: 403,
+    });
+  await one.command(approval);
+  expect(answer).toHaveBeenCalledOnce();
+  events[0]!({
+    type: "question.requested",
+    requestId: "ask",
+    questions: [
+      {
+        id: "choice",
+        header: null,
+        prompt: "Which?",
+        options: [{ label: "A", description: null }],
+        multiSelect: false,
+        allowOther: false,
+      },
+    ],
+  });
+  const reply = (choice: string) =>
+    one.command({ ...approval, requestId: "ask", answer: { kind: "question", answers: { choice: [choice] } } });
+  await expect(reply("B")).rejects.toMatchObject({ status: 400 });
+  await reply("A");
+  expect(answer).toHaveBeenCalledTimes(2);
+  events[0]!({ type: "turn.done", status: "completed", message: null });
+  await vi.waitFor(() => expect(events).toHaveLength(2));
+  await expect(one.command({ type: "agent.stop", threadId, expectedTurnId: first.turnId })).rejects.toMatchObject({
+    status: 409,
+  });
+  expect(stop).not.toHaveBeenCalled();
+  const queued = await two.command({ type: "agent.send", threadId, text: "third" });
+  await a.grant(s.owner.memberId, "none");
+  const revoked = (await one.snapshot()).threads[0]?.turns.find((turn) => turn.turnId === queued.turnId);
+  expect(revoked?.status).toBe("interrupted");
+  expect(stop).toHaveBeenCalledOnce();
+  events[1]!(null);
+  expect((await one.snapshot()).threads[0]?.turns[1]?.status).toBe("unknown");
+  await a.stop();
+  const reopened = await start(a.dir, runner, a.port);
+  await vi.waitFor(() => expect(reopened.host.team.policy.status().applied).toBeGreaterThan(0));
+  const back = s.member.connect(team);
+  expect(await back.receipt("first")).toEqual(first);
+  expect((await back.snapshot()).threads[0]?.turns).toHaveLength(3);
+  expect(events).toHaveLength(2);
+}, 20000);

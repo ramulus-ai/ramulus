@@ -1307,7 +1307,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
   useEffect(() => {
     const ed = editorRef.current;
     if (!ed) return;
-    if (ed.isEditable !== !disabled) ed.setEditable(!disabled);
+    // An editability toggle must not emit the old document over a just-cleared draft.
+    if (ed.isEditable !== !disabled) ed.setEditable(!disabled, false);
     syncDomAttrs(ed, placeholder, ariaLabel, disabled, expanded, enterKeyHint);
   }, [ariaLabel, disabled, enterKeyHint, expanded, placeholder]);
 

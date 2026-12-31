@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Team preview](../../docs/en/architecture/team-protocol.md) · Cloud pairing and team connections share automatic route selection. `activeOrigin` reports the selected address. Team sessions use only operator-approved routes and the member’s device key. `createTeamServiceClient` accepts a static service key or an async credential provider. The client resolves the credential once per request for both authorization and device proof. Callers must bind the provider to its trusted issuer. `generateTeamDevice` and `createTeamConnection` provide direct Host sessions, scoped reads and receipt recovery.
+
 `ComputerStatus.startupBlocker` is optional. A Linux Host can report `no-display` or `disabled` while Computer is unavailable. Older Hosts omit the field and keep the existing reconnect behavior. The optional `ComputerStatus.starting` flag lets clients recheck a pending launch without requesting another start.
 
 The Live viewer subscribes to guides with `overlay.viewer` after presenting a frame. On HTTP streams the SDK uses the Host's `x-ramulus-viewer-id` response header to bind each subscription to that stream. Visibility changes are sent in order. Closing the stream retires its subscription. Earlier Hosts that omit the header receive no subscription requests.

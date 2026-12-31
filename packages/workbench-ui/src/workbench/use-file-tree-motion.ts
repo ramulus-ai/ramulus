@@ -23,6 +23,18 @@ function disclosureIndex(before: readonly TreeItem[], after: readonly TreeItem[]
   return -1;
 }
 
+export function captureClosingFolder(row: HTMLElement, scroll: HTMLElement | null) {
+  // Retain only the mounted descendants until the next layout commit.
+  const rows: Element[] = [];
+  let next = row.parentElement?.nextElementSibling;
+  const level = Number(row.getAttribute("aria-level"));
+  while (next && Number(next.firstElementChild?.getAttribute("aria-level")) > level) {
+    rows.push(next);
+    next = next.nextElementSibling;
+  }
+  return { top: scroll?.scrollTop ?? 0, rows };
+}
+
 export function useFileTreeMotion(
   tree: RefObject<HTMLElement | null>,
   scroll: RefObject<HTMLElement | null>,

@@ -218,6 +218,7 @@
 
 .rhead-single {
   display: inline-flex;
+  flex: 1;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -241,11 +242,6 @@
 
 .rclose {
   flex: none;
-}
-
-.hd-right-in > .rhead-single + .rclose,
-.rb-tabs > .rhead-single + .rclose {
-  margin-left: auto;
 }
 
 @container rbhead (max-width: 245px) {

@@ -2907,7 +2907,102 @@ const MarkdownBlock = memo(
     prev.enter === next.enter,
 );
 
+// Turn destinations into inert labels before parsing the HTML, including local file links.
+const sharedMarkdown = createRamulusMarked({
+  gfm: true,
+  async: false,
+  renderer: {
+    html: ({ raw }) => escapeHtmlAttr(raw),
+    image: ({ text }) => escapeHtmlAttr(text),
+    link({ tokens }) {
+      return this.parser.parseInline(tokens);
+    },
+    checkbox: ({ checked }) => (checked ? "[x] " : "[ ] "),
+  },
+});
+
+function sanitizeInertHtml(value: string) {
+  return DOMPurify.sanitize(value, {
+    ALLOWED_TAGS: [
+      "p",
+      "pre",
+      "code",
+      "b",
+      "strong",
+      "em",
+      "i",
+      "del",
+      "ul",
+      "ol",
+      "li",
+      "blockquote",
+      "table",
+      "thead",
+      "tbody",
+      "tr",
+      "td",
+      "th",
+      "hr",
+      "br",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+    ],
+    ALLOWED_ATTR: [],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
+}
+function inertTableCell(value: string) {
+  return sanitizeInertHtml(sharedMarkdown.parseInline(value, { async: false }));
+}
+
+// Shared conversations get the same block layout, streaming, tables and code cards,
+// with no private workspace resolution, network media or executable previews.
+function InertMarkdownBody({ text, cls = "", streaming, onCopy }: MarkdownProps) {
+  const tokens = sharedMarkdown.lexer(streaming ? stabilizeStreamingMarkdown(text) : text);
+  let offset = 0;
+  return (
+    <div className={`md ${cls}`} dir="auto">
+      {tokens.map((token, i) => {
+        const key = offset;
+        offset += token.raw.length;
+        if (token.type === "space" || token.type === "def") return null;
+        const tail = !!streaming && i === tokens.length - 1;
+        if (token.type === "code") {
+          const code = token as Tokens.Code;
+          return (
+            <StableMdBlock key={key} enter={false}>
+              <CodeBlock code={code.text} lang={code.lang ?? ""} streaming={tail} onCopy={onCopy} />
+            </StableMdBlock>
+          );
+        }
+        if (token.type === "table")
+          return (
+            <StableMdBlock key={key} enter={false}>
+              <RichTable token={token as Tokens.Table} renderCellHtml={inertTableCell} onCopy={onCopy} />
+            </StableMdBlock>
+          );
+        const html = sanitizeInertHtml(sharedMarkdown.parser(Object.assign([token], { links: tokens.links })));
+        return (
+          <div
+            key={key}
+            className={tail ? "md-block md-tail" : "md-block"}
+            // biome-ignore lint/security/noDangerouslySetInnerHtml: restricted to inert formatting by DOMPurify
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 interface MarkdownProps {
+  /** Render formatting only. Never resolve files, links, embeds or interactive directives. */
+  inert?: boolean;
   /** Message-local media for static replies. Keep unmatched items in a final gallery. */
   media?: MarkdownMedia | undefined;
   text: string;
@@ -2948,7 +3043,7 @@ export const Markdown = memo(function Markdown(props: MarkdownProps) {
   const everStreamedRef = useRef(Boolean(props.streaming));
   if (props.streaming) everStreamedRef.current = true;
   if (everStreamedRef.current) return <StreamingMarkdownShell {...props} />;
-  return <MarkdownBody {...props} />;
+  return props.inert ? <InertMarkdownBody {...props} /> : <MarkdownBody {...props} />;
 });
 
 function StreamingMarkdownShell(props: MarkdownProps) {
@@ -2957,6 +3052,7 @@ function StreamingMarkdownShell(props: MarkdownProps) {
   // Treat the short post-stream smooth-reveal drain as still streaming so fences/Mermaid/HTML/Math/Images
   // never flash broken half-typed markup or churn iframes/fetches while draining.
   const effectiveStreaming = streaming || smoothed !== props.text;
+  if (props.inert) return <InertMarkdownBody {...props} text={smoothed} streaming={effectiveStreaming} />;
   return <MarkdownBody {...props} text={smoothed} streaming={effectiveStreaming} instant={instant} />;
 }
 

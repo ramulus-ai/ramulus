@@ -153,6 +153,14 @@ export function HostPage({
           onDetailKeyConsumed={onConsumeTarget}
         />
       ) : null}
+      <div className="set-group">
+        <Row title={t("team.hosts")} sub={t("team.lead")} leading={<Icon name="user" />}>
+          <button type="button" className="btn sm" onClick={() => api.openSettings("teams")}>
+            {t("team.title")}
+            <Icon name="arrowR" cls="xs" />
+          </button>
+        </Row>
+      </div>
       {!hasNoRemoteHosts ? <RemoteAccessCard /> : null}
     </>
   );

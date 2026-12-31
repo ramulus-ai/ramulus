@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Team preview](../../docs/en/architecture/team-protocol.md) · A team administrator can request a machine by identity. The operator on that Host must confirm the Workspaces, access ceiling and direct routes before the service allows grants. Run the separate authority with `pnpm --filter @ramulus/host teams`. The Host enforces a signed policy and the local Workspace selection. Collaboration requires an operator-isolated runner.
+
 The operator-only routes under `/api/system/cli/native/` separate inventory, private screen and log reads, and explicit actions. The Host checks the current target and uses fixed argument arrays. Frames and logs stay out of stored events. A bounded in-memory receipt cache handles response loss during the current Host instance. After a restart check the device or installation again. Never replay an unconfirmed gesture.
 
 On macOS, a client requesting `?apple=1` also receives physical iPhones and iPads from [CoreDevice](src/runtime/apple-devices.ts). Discovery reads connection metadata only. The Host rechecks the exact CoreDevice ID, pairing and availability before each screenshot or developer app request. Launch and uninstall require a fresh match in the developer app list. The Host removes private `devicectl` reports and screenshots after reading them. Pairing and trust stay with Xcode and the device.

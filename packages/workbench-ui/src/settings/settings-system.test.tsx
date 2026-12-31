@@ -125,7 +125,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         pages: ["account", "general", "notifications", "appearance", "typography", "editor", "keys"],
       },
       { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
-      { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
+      { g: "set.group.device", pages: ["host", "teams", "peers", "systemPermissions"] },
       { g: "set.group.system", pages: ["data", "nativeCli", "system", "about"] },
     ]);
 

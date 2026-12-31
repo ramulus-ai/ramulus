@@ -23,7 +23,7 @@ import { useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { nativeCliLinks } from "../native-cli-links.ts";
 import { openExternalUrl } from "../platform-io.ts";
-import type { ShellApi } from "../shell/api.ts";
+import type { AddWorkspaceOptions, ShellApi } from "../shell/api.ts";
 import { useUi } from "../state/ui-store.ts";
 import { CloneProgressCard } from "../ui/CloneProgressCard.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -368,16 +368,7 @@ function CreateProjectDialog({ api, close }: { api: ShellApi; close: () => void 
   );
 }
 
-export function openAddWorkspaceDialog(
-  api: ShellApi,
-  projectId?: string | null,
-  opts?: {
-    initialPath?: string | null;
-    initialMode?: ImportMode;
-    initialCloneUrl?: string | null;
-    initialCloneBranch?: string | null;
-  },
-) {
+export function openAddWorkspaceDialog(api: ShellApi, projectId?: string | null, opts?: AddWorkspaceOptions) {
   const t = api.t;
   api.overlays.dialog(
     (close) => (
@@ -386,6 +377,7 @@ export function openAddWorkspaceDialog(
         projectId={projectId ?? null}
         initialPath={opts?.initialPath ?? null}
         initialMode={opts?.initialMode ?? "local"}
+        returnLabel={opts?.returnLabel}
         initialCloneUrl={opts?.initialCloneUrl ?? null}
         initialCloneBranch={opts?.initialCloneBranch ?? null}
         close={close}
@@ -415,6 +407,7 @@ function AddWorkspaceDialog({
   projectId,
   initialPath,
   initialMode,
+  returnLabel,
   initialCloneUrl,
   initialCloneBranch,
   close,
@@ -423,6 +416,7 @@ function AddWorkspaceDialog({
   projectId: string | null;
   initialPath: string | null;
   initialMode: ImportMode;
+  returnLabel: string | undefined;
   initialCloneUrl: string | null;
   initialCloneBranch: string | null;
   close: () => void;
@@ -1511,34 +1505,40 @@ function AddWorkspaceDialog({
             />
           }
           actions={
-            <>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => {
-                  if (done.workspaceId) openWorkspace(done.workspaceId);
-                  close();
-                }}
-              >
-                {t("wizard.done")}
+            returnLabel ? (
+              <button type="button" className="btn primary" onClick={close}>
+                {returnLabel}
               </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => {
-                  close();
-                  if (done.workspaceId) {
-                    api.setWs(done.workspaceId);
-                    api.actions.newAgent(done.workspaceId);
-                  } else {
-                    api.go("workbench");
-                  }
-                }}
-              >
-                <Icon name="sparkles" cls="sm" />
-                {t("create.ws.startAgent")}
-              </button>
-            </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => {
+                    if (done.workspaceId) openWorkspace(done.workspaceId);
+                    close();
+                  }}
+                >
+                  {t("wizard.done")}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => {
+                    close();
+                    if (done.workspaceId) {
+                      api.setWs(done.workspaceId);
+                      api.actions.newAgent(done.workspaceId);
+                    } else {
+                      api.go("workbench");
+                    }
+                  }}
+                >
+                  <Icon name="sparkles" cls="sm" />
+                  {t("create.ws.startAgent")}
+                </button>
+              </>
+            )
           }
         />
       </div>

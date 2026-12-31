@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · `team.*` 在 `device-messages.ts` 和 `zh-CN.ts` 中提供团队目录、Host 共享控制与对话署名文案。
+
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 受信管理使用 `management.*` 消息键。简体中文维护独立文案，其他语言可逐项覆盖 `device-messages.ts` 中的英文默认文案。
 
 [视频工作室](../../docs/site/zh-CN/guides/video-studio.md) 使用 `studio.*` 消息键描述输入授权、人像恢复、时间线编辑、字幕、混音和导出。简体中文的控件和警告须与英文含义一致，尤其要区分录屏已保存时长和人像已确认时长。数量使用 ICU 复数规则，增益、时长、帧率和文件大小按当前语言格式化。其他语言的目录可覆盖共享的英文文案。

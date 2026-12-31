@@ -122,6 +122,15 @@ export interface ShellApi {
   actions: WorkbenchActions;
 }
 
+export interface AddWorkspaceOptions {
+  initialPath?: string | null;
+  initialMode?: "local" | "scan" | "clone" | "empty";
+  initialCloneUrl?: string | null;
+  initialCloneBranch?: string | null;
+  /** For setup flows that should resume in place after registering a workspace. */
+  returnLabel?: string;
+}
+
 export interface WorkbenchActions {
   newAgent(ws?: string | null, opts?: { paneId?: string; executor?: NativeExecutor }): void;
   newTerminal(ws?: string | null, opts?: { paneId?: string }): void;
@@ -137,15 +146,7 @@ export interface WorkbenchActions {
     },
   ): void;
   createProject(): void;
-  addWorkspace(
-    projectId?: string | null,
-    opts?: {
-      initialPath?: string | null;
-      initialMode?: "local" | "scan" | "clone" | "empty";
-      initialCloneUrl?: string | null;
-      initialCloneBranch?: string | null;
-    },
-  ): void;
+  addWorkspace(projectId?: string | null, opts?: AddWorkspaceOptions): void;
 }
 
 /**

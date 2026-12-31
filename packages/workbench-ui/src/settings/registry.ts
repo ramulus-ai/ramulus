@@ -24,6 +24,7 @@ export type SettingPageId =
   | "voice"
   | "computer"
   | "host"
+  | "teams"
   | "peers"
   | "systemPermissions"
   | "data"
@@ -74,7 +75,7 @@ export const SETTING_GROUPS: readonly { g: MessageKey; pages: readonly SettingPa
     pages: ["account", "general", "notifications", "appearance", "typography", "editor", "keys"],
   },
   { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
-  { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
+  { g: "set.group.device", pages: ["host", "teams", "peers", "systemPermissions"] },
   { g: "set.group.system", pages: ["data", "nativeCli", "system", "about"] },
 ];
 
@@ -513,6 +514,15 @@ const SETTING_PAGES: readonly SettingPageDef[] = [
       "远程",
       "连接",
     ],
+  },
+  {
+    id: "teams",
+    group: "set.group.device",
+    label: "team.title",
+    rootSub: "team.lead",
+    icon: "user",
+    scope: "device",
+    keywords: ["team", "members", "collaboration", "团队", "协作", "成员"],
   },
   {
     id: "peers",

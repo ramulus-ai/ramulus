@@ -532,6 +532,8 @@ export function routeUnavailable(error: unknown): boolean {
   while (cur && typeof cur === "object" && !seen.has(cur) && seen.size < 8) {
     seen.add(cur);
     if (cur instanceof Error && cur.name === "RelayIdentityError") return false;
+    // Every route to this Host shares the same authorization policy.
+    if (cur instanceof HostRequestError && cur.code === "team_policy_expired") return false;
     if ("code" in cur && typeof cur.code === "string" && /CERT|TLS|SSL/.test(cur.code)) return false;
     if (
       cur instanceof TypeError ||
@@ -829,7 +831,7 @@ async function prove(
       payload = await response.json().catch(() => null);
     }
     requestSignal.throwIfAborted();
-    const proof = await verifyProof(payload, nonce, binding);
+    const proof = await verifyHostIdentityProof(payload, nonce, binding);
     requestSignal.throwIfAborted();
     if (inline !== null && initial) {
       if (proof.sessionOk !== true)
@@ -846,7 +848,7 @@ async function prove(
   }
 }
 
-async function verifyProof(payload: unknown, nonce: string, binding: BoundIdentity) {
+export async function verifyHostIdentityProof(payload: unknown, nonce: string, binding: BoundIdentity) {
   const parsed = HostProof.safeParse(payload);
   if (!parsed.success) throw new HostRequestError(409, "host_identity_changed", "Invalid Host identity proof");
   const proof = parsed.data;
@@ -1193,6 +1195,16 @@ async function selectRoute<T>(
   });
 }
 
+/** Race only identity probes. Each caller supplies its own authorized routes and proof protocol. */
+export function selectAutomaticHostRoute<T>(
+  routes: readonly HostRoute[],
+  probe: (route: HostRoute, signal: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+) {
+  const cellular = detectBrowserCellular();
+  return selectRoute(ordered(routes, "auto", cellular), probe, signal, cellular);
+}
+
 export interface InspectedInvitation {
   invitation: HostInvitation;
   preview: InvitePreview;
@@ -1510,12 +1522,10 @@ export async function claimCloudHost(
     dataEpoch: entry.dataEpoch,
     publicKey: entry.hostPublicKey,
   };
-  const onCellular = detectBrowserCellular();
-  const { route } = await selectRoute(
-    ordered(routes, "auto", onCellular),
+  const { route } = await selectAutomaticHostRoute(
+    routes,
     (candidate, probeSignal) => prove(candidate, boundIdentity, fetchRoute, probeSignal),
     signal,
-    onCellular,
   );
 
   const cleanName = deviceName.trim() || "Ramulus Web";

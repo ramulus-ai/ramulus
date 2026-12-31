@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Team preview](../../docs/en/architecture/team-protocol.md) · `host team status` and `host team configure` control local sharing. Use `host team register` to enroll and `host team refresh` to update the device’s Host list. A registered device can use `host team snapshot`, `files`, `command` and `receipt` with explicit team and Host IDs.
+
 ## Manage settings, Library resources and conversations
 
 Run `ramulus settings list --search wallpaper` for discovery, `ramulus settings targets --json` for connected windows and `ramulus settings describe appearance.backdrop --target <id>` for available choices. A window ID expires on disconnect. A Workbench Agent uses `current` for its originating turn. A CLI-created turn has no implicit window. Use a matching Host and Workbench with the `settings-v1` feature.

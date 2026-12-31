@@ -383,6 +383,18 @@ describe("ComposerEditor — live Markdown decorations, trigger guards, smart pa
     expect(container.querySelector(".cm-heading")).not.toBeNull();
   });
 
+  it("clears a confirmed draft without reporting a stale edit when the editor unlocks", () => {
+    const onChange = vi.fn();
+    const input = (value: string, disabled: boolean) => (
+      <ComposerEditor value={value} disabled={disabled} placeholder="Type..." ariaLabel="Editor" onChange={onChange} />
+    );
+    const { container, rerender } = render(input("Queue this", false));
+    rerender(input("Queue this", true));
+    rerender(input("", false));
+    expect(container.querySelector(".ProseMirror")?.textContent).toBe("");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("suppresses @ / # triggers inside fenced code blocks, inline backticks, and ## headings", () => {
     const onTrigger = vi.fn();
     const ref = createRef<ComposerEditorHandle>();

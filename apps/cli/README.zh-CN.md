@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · `host team status` 与 `host team configure` 管理本机共享。使用 `host team register` 登记设备，使用 `host team refresh` 更新设备可访问的 Host 列表。已登记设备可以显式选择团队与 Host，使用 `host team snapshot`、`files`、`command` 和 `receipt`。
+
 ## 管理设置、资源库和会话
 
 用 `ramulus settings list --search 壁纸` 查找设置，用 `ramulus settings targets --json` 列出在线窗口，再以 `ramulus settings describe appearance.backdrop --target <id>` 查询可选背景。窗口断线后原 ID 失效。工作台 Agent 的 `current` 指发起本轮对话的窗口。直接由 CLI 创建的对话没有隐式窗口。请使用均支持 `settings-v1` 的 Host 和工作台。

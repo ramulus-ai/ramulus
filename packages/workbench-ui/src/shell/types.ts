@@ -12,6 +12,8 @@ export interface TabInfo {
   title: string;
   /** Optional compact context badge (e.g. branch/worktree label for cross-worktree tabs). */
   badge?: string | undefined;
+  /** Explicit location for resources outside the selected personal Workspace. */
+  location?: string;
   /** Optional rich hover tooltip (defaults to title). */
   tip?: string;
   icon?: IconName;
@@ -93,6 +95,8 @@ export interface DestDef {
   Single?: ComponentType;
   tabs?: TabsDef;
   right?: RightDef;
+  /** A restricted resource can supply a narrower inspector while it has focus. */
+  rightForTab?: (key: string | null) => RightDef | undefined;
   Crumb: ComponentType<{ tabKey: string | null }>;
   TopActions?: ComponentType<{ tabKey: string | null }>;
   /** Destination-scoped control at the far edge of the title-bar row (search / new). */

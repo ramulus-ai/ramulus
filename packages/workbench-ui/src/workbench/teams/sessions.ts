@@ -1,0 +1,240 @@
+import { createTeamConnection, HostRequestError, type TeamConnection } from "@ramulus/client";
+import type { TeamHostEntry, TeamSnapshot, TeamThread } from "@ramulus/core";
+import { useEffect } from "react";
+import { useStore } from "zustand";
+import { createStore, type StoreApi } from "zustand/vanilla";
+import type { ShellApi } from "../../shell/api.ts";
+import { useShell } from "../../shell/context.ts";
+import type { LocalTeam } from "./device.ts";
+
+export function teamTab(id: string, workspace = "", item = "") {
+  return `team:${id}:${workspace}:${item}`;
+}
+export function teamTarget(key: string | null) {
+  const [, id = "", workspace = "", item = ""] = key?.startsWith("team:") ? key.split(":") : [];
+  return { id, workspace, item, file: item.startsWith("~") };
+}
+
+export function recentThreads(view: TeamSnapshot, workspace: string) {
+  const updated = (th: TeamThread) => th.turns.at(-1)?.at ?? th.createdAt;
+  return view.threads.filter((th) => th.workspaceId === workspace).sort((a, b) => updated(b) - updated(a));
+}
+
+export function defaultTab(source: TeamSource, workspace = source.session?.view.workspaces[0]?.id) {
+  const thread = workspace && source.session ? recentThreads(source.session.view, workspace)[0] : undefined;
+  return teamTab(source.id, workspace, thread?.threadId);
+}
+
+export type Draft = {
+  text: string;
+  busy?: boolean;
+  error?: unknown;
+  unknown?: { id: string; sent: string | undefined };
+};
+export type TeamSession = {
+  connection: TeamConnection;
+  view: TeamSnapshot;
+  // Neither file paths nor unsent text belong in personal layout or draft persistence.
+  paths: Map<string, string>;
+  drafts: StoreApi<Record<string, Draft>>;
+};
+export type TeamSource = {
+  id: string;
+  host: TeamHostEntry;
+  scope: string;
+  team: string;
+  session?: TeamSession;
+  connecting?: boolean;
+  offline?: boolean;
+  error?: unknown;
+};
+type Binding = { local: LocalTeam; host: TeamHostEntry };
+
+async function bindingId({ local, host }: Binding) {
+  // An opaque layout reference, scoped even when two issuers choose the same identifiers.
+  const value = JSON.stringify([
+    local.id,
+    local.deviceId,
+    local.key.publicKey.x,
+    host.signer.x,
+    host.enrollmentId,
+    host.hostId,
+    host.dataEpoch,
+    host.origin,
+    host.publicKey,
+    host.routes,
+  ]);
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// One authenticated stream per explicitly opened Host in this window. Team IDs are
+// never registered as personal Host, Workspace or Agent identifiers.
+export function createTeamDirectory(connect = createTeamConnection) {
+  const store = createStore<TeamSource[]>(() => []);
+  let bindings = new Map<string, Binding>();
+  const streams = new Map<string, () => void>();
+  let revision = 0;
+  function update(id: string, change: (previous: TeamSource) => TeamSource) {
+    store.setState((rows) => rows.map((row) => (row.id === id ? change(row) : row)), true);
+  }
+  function disconnect(id: string, error?: unknown) {
+    streams.get(id)?.();
+    streams.delete(id);
+    update(id, ({ host, team, scope }) => ({ id, host, team, scope, error }));
+  }
+  function open(id: string) {
+    const binding = bindings.get(id);
+    if (!binding || streams.has(id)) return;
+    const { local, host } = binding;
+    const connection = connect(host, local.deviceId, local.key);
+    let timer: ReturnType<typeof setTimeout>, expiry: ReturnType<typeof setTimeout>;
+    const stop = () => {
+      clearTimeout(timer);
+      clearTimeout(expiry);
+      connection.close();
+    };
+    streams.set(id, stop);
+    update(id, (row) => ({ ...row, connecting: true, error: undefined }));
+    const poll = async (after?: string) => {
+      try {
+        const view = await connection.snapshot(after);
+        if (streams.get(id) !== stop) return;
+        if (view.memberId !== local.memberId || view.level === "none")
+          throw new HostRequestError(403, "team_denied", "team_denied");
+        const remaining = view.expiresAt - Date.now();
+        const expire = () => disconnect(id, new HostRequestError(403, "team_policy_expired", "team_policy_expired"));
+        if (remaining <= 0) return expire();
+        clearTimeout(expiry);
+        expiry = setTimeout(expire, remaining);
+        update(id, (row) => {
+          const prev = row.session;
+          const retain =
+            prev &&
+            prev.view.authorityId === view.authorityId &&
+            prev.view.sharingRevision === view.sharingRevision &&
+            prev.view.level === view.level;
+          const session = retain
+            ? { ...prev, view }
+            : {
+                connection,
+                view,
+                paths: new Map<string, string>(),
+                drafts: createStore<Record<string, Draft>>(() => ({})),
+              };
+          return { ...row, connecting: false, offline: false, session };
+        });
+        timer = setTimeout(() => void poll(view.version), 100);
+      } catch (error) {
+        if (streams.get(id) !== stop) return;
+        if (error instanceof HostRequestError || !after) return disconnect(id, error);
+        update(id, (row) => ({ ...row, offline: true }));
+        timer = setTimeout(() => void poll(after), 3000);
+      }
+    };
+    void poll();
+  }
+  async function sync(saved: LocalTeam[]) {
+    const seq = ++revision;
+    const entries = await Promise.all(
+      saved.flatMap((local) =>
+        local.hosts.map(async (host) => {
+          const binding = { local, host };
+          return [await bindingId(binding), binding] as const;
+        }),
+      ),
+    );
+    if (seq !== revision) return;
+    const next = new Map(entries);
+    for (const id of streams.keys()) {
+      if (!next.has(id) || next.get(id)?.host.level !== bindings.get(id)?.host.level) disconnect(id);
+    }
+    bindings = next;
+    const previous = new Map(store.getState().map((row) => [row.id, row]));
+    store.setState(
+      entries.map(([id, { local, host }]) => ({
+        ...previous.get(id),
+        id,
+        host,
+        team: local.name,
+        scope: local.id,
+      })),
+      true,
+    );
+  }
+  function dispose() {
+    revision++;
+    for (const stop of streams.values()) stop();
+    streams.clear();
+    bindings.clear();
+    store.setState([], true);
+  }
+  return { store, sync, open, disconnect, dispose };
+}
+
+const directories = new WeakMap<ShellApi["ui"], ReturnType<typeof createTeamDirectory>>();
+export function teamDirectoryFor(api: Pick<ShellApi, "ui">) {
+  let directory = directories.get(api.ui);
+  if (!directory) {
+    directory = createTeamDirectory();
+    directories.set(api.ui, directory);
+  }
+  return directory;
+}
+// The shell and its sibling overlay layer (including the phone tab switcher)
+// resolve the same directory through the window's UI store.
+export const useTeamDirectory = () => teamDirectoryFor(useShell());
+export const useTeamSources = () => useStore(useTeamDirectory().store, (rows) => rows);
+export function useTeamSource(key: string | null) {
+  const { id } = teamTarget(key);
+  return useStore(useTeamDirectory().store, (rows) => (id ? rows.find((row) => row.id === id) : undefined));
+}
+export function useTeamDevices(api: ShellApi) {
+  const directory = teamDirectoryFor(api);
+  useEffect(() => {
+    if (api.synthetic || typeof indexedDB === "undefined") return;
+    let current = 0;
+    async function load() {
+      const seq = ++current;
+      try {
+        if (indexedDB.databases && !(await indexedDB.databases()).some((db) => db.name === "ramulus.teams.v1")) return;
+        const { savedTeams } = await import("./device.ts");
+        const saved = await savedTeams();
+        if (current === seq) await directory.sync(saved);
+      } catch {
+        /* Settings reports unavailable device storage. */
+      }
+    }
+    void load();
+    const changed = (event: StorageEvent) => {
+      if (event.key === "ramulus.teams.changed") void load();
+    };
+    window.addEventListener("storage", changed);
+    return () => {
+      current++;
+      window.removeEventListener("storage", changed);
+      directory.dispose();
+    };
+  }, [directory, api.synthetic]);
+}
+export function openTeamHost(api: ShellApi, source: TeamSource) {
+  teamDirectoryFor(api).open(source.id);
+  api.openTab(defaultTab(source), { dest: "workbench" });
+}
+export function canStartThread(source: TeamSource | undefined, key: string | null) {
+  const view = source?.session?.view;
+  const { workspace } = teamTarget(key);
+  return view?.level === "collaborate" && view.workspaces.some((w) => w.id === workspace);
+}
+export function newTeamTab(api: ShellApi, key: string | null, paneId?: string) {
+  if (!key?.startsWith("team:")) return false;
+  const { id, workspace } = teamTarget(key);
+  const row = teamDirectoryFor(api)
+    .store.getState()
+    .find((r) => r.id === id);
+  const view = row?.session?.view;
+  if (canStartThread(row, key)) {
+    api.openTab(teamTab(id, workspace), { dest: "workbench", ...(paneId ? { paneId } : {}) });
+  } else api.overlays.toast(api.t(view?.level === "read" ? "team.readHint" : "team.denied"), { kind: "info" });
+  return true;
+}
