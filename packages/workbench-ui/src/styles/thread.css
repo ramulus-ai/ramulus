@@ -175,7 +175,7 @@
     opacity: 1;
   }
 }
-/* Stagger the content on cold-load reveal without moving the measured row. */
+/* Stagger cold-load content with opacity only so the measured reading position stays visually still. */
 .col[data-reveal="fade"] .thread-vrow[data-tail-reveal] > * {
   animation: thread-tail-settle 220ms var(--ease-expo) both;
 }
@@ -193,10 +193,10 @@
 }
 @keyframes thread-tail-settle {
   from {
-    transform: translate3d(0, 6px, 0);
+    opacity: 0.01;
   }
   to {
-    transform: none;
+    opacity: 1;
   }
 }
 /* Pure-opacity unveil for prepended history rows (zero translateY so reading anchor never appears to shift). */
