@@ -512,7 +512,33 @@ it("applies a failed cold probe only to the latest checkpoint and keeps its sour
   expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
 });
 
-it("keeps a failed private launch closed until restart and discards late qualification", async () => {
+it("retries a failed private probe on demand after cooldown and shares the retry", async () => {
+  let now = Date.now();
+  const loadPrivatePlugins = vi
+    .fn<NonNullable<HostOptions["loadPrivatePlugins"]>>()
+    .mockRejectedValueOnce(new Error("probe failed"))
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValue({ pluginScripts: reviewRuntime() });
+  const { api, host } = await fixture({ loadPrivatePlugins, runtime: { now: () => now } });
+  expect((await api.capabilities()).entries).toEqual(["builtin"]);
+  now += 29_999;
+  expect((await api.capabilities()).entries).toEqual(["builtin"]);
+  expect(loadPrivatePlugins).toHaveBeenCalledOnce();
+  now++;
+  expect((await api.capabilities()).entries).toEqual(["builtin"]);
+  expect((await api.capabilities()).entries).toEqual(["builtin"]);
+  expect(loadPrivatePlugins).toHaveBeenCalledTimes(2);
+  now += 30_000;
+  const shared = host.pluginService.prepareRuntime();
+  expect(shared).toBeDefined();
+  expect(host.pluginService.prepareRuntime()).toBe(shared);
+  await shared;
+  now += 30_000;
+  expect((await api.capabilities()).entries).toContain("script");
+  expect(loadPrivatePlugins).toHaveBeenCalledTimes(3);
+});
+
+it("allows a fresh Host to probe immediately and discards late qualification", async () => {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;

@@ -252,7 +252,8 @@ export class PluginContext {
   readonly #listeners = new Set<(workspace: string) => void>();
   readonly #firstActivity = new Set<() => void>();
   readonly #lifetime = new AbortController();
-  #qualification?: Promise<void>;
+  #qualification: Promise<void> | undefined;
+  #retryQualificationAt = 0;
   constructor(options: PluginOptions) {
     this.options = options;
     this.repo = options.repo;
@@ -511,11 +512,16 @@ export class PluginContext {
     return this.#listeners.size;
   }
   // A tab or a superseded draft may stop waiting. Only Host shutdown
-  // cancels the shared probe. Failure stays closed for this Host lifetime.
+  // cancels the shared probe. A failed check stays closed until a new
+  // request after the cooldown passes every check.
   prepareRuntime() {
     const prepare = this.options.prepareRuntime;
     if (!prepare || this.options.scripts || this.#lifetime.signal.aborted) return;
-    this.#qualification ??= prepare(this.#lifetime.signal);
+    if (this.now() < this.#retryQualificationAt) return;
+    this.#qualification ??= prepare(this.#lifetime.signal).finally(() => {
+      this.#qualification = undefined;
+      if (!this.options.scripts) this.#retryQualificationAt = this.now() + 30_000;
+    });
     return this.#qualification;
   }
   close() {

@@ -85,7 +85,7 @@ export async function prepareSourcePlugins(
   };
   const runtime = await import("./quickjs-runner.ts")
     .then(({ qualifyDarwinScriptRuntime }) =>
-      qualifyDarwinScriptRuntime(AbortSignal.any([signal, AbortSignal.timeout(12000)]), (probe) => {
+      qualifyDarwinScriptRuntime(AbortSignal.any([signal, AbortSignal.timeout(30_000)]), (probe) => {
         report.failedAt = probe;
       }),
     )

@@ -63,7 +63,7 @@ export async function checkDarwinSandbox(signal: AbortSignal) {
     cwd,
     env,
     signal,
-    timeout: 3500,
+    timeout: 6000,
     killSignal: "SIGKILL",
     maxBuffer: 2048,
   });
