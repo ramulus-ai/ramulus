@@ -3236,6 +3236,14 @@ img.wm {
     border-color var(--motion-surface) var(--ease-standard),
     box-shadow var(--motion-surface) var(--ease-standard);
 }
+.grp[data-focus-only] .pane {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.grp[data-focus-only] .pane > .tabs {
+  display: none;
+}
 .grp[data-multi="true"] .pane {
   border: 1px solid var(--stage-border);
   border-radius: var(--radius-menu);

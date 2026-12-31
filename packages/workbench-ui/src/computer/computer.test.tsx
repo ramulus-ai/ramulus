@@ -55,12 +55,14 @@ import { workbenchDest } from "../workbench/index.tsx";
 import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { invalidateCachedVoiceStatus } from "../workbench/voice-stt-router.ts";
 import { ComputerCanvas, type ComputerCanvasHandle } from "./ComputerCanvas.tsx";
+import { ComputerKeyboardSheet } from "./ComputerKeyboardSheet.tsx";
 import { ComputerLiveCard } from "./ComputerLiveCard.tsx";
 import { ComputerSettingsSection } from "./ComputerSettingsSection.tsx";
 import { ComputerTabView } from "./ComputerTabView.tsx";
 import { ComputerTelemetryDrawer, summarizeLoopTelemetry } from "./ComputerTelemetryDrawer.tsx";
 import { ComputerWizard } from "./ComputerWizard.tsx";
 import * as computerAudio from "./computer-audio.ts";
+import { ComputerViewerSession } from "./computer-viewer-context.ts";
 import { DEFAULT_STICKY_MODIFIERS, FloatingGestureDock } from "./FloatingGestureDock.tsx";
 import { GestureCursorEngine, type GestureCursorHandle } from "./GestureCursorEngine.tsx";
 import { getSessionThumbnail, recordSessionThumbnail } from "./host-helpers.ts";
@@ -1102,6 +1104,68 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     act(() => ref.current?.stepZoom(0));
     expect(zoom).toHaveBeenLastCalledWith(1, 0, 0, true);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["darwin", "Command", "z", ["meta", "shift"], ["Meta", "Shift", "z"]],
+    ["win32", "Windows", "y", ["ctrl"], ["Control", "y"]],
+    ["linux", "Super", "z", ["ctrl", "shift"], ["Control", "Shift", "z"]],
+  ] as const)("remote keys use %s shortcuts and dismiss locally on Escape", (os, label, key, mods, hotkey) => {
+    const close = vi.fn();
+    const send = vi.fn();
+    const toggle = vi.fn();
+    render(
+      <I18nProvider i18n={testI18n}>
+        <ComputerKeyboardSheet
+          open
+          remoteOs={os}
+          stickyModifiers={["meta"]}
+          onClose={close}
+          onSendKey={send}
+          onToggleModifier={toggle}
+        />
+      </I18nProvider>,
+    );
+    const modifier = screen.getByRole("button", { name: label });
+    expect(modifier.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(modifier);
+    expect(toggle).toHaveBeenCalledWith("meta");
+    fireEvent.click(screen.getByRole("button", { name: "Shortcuts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Redo" }));
+    expect(send).toHaveBeenCalledExactlyOnceWith(key, mods, hotkey);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(close).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("FloatingGestureDock offers control before accepting input when observing", () => {
+    const send = vi.fn();
+    const take = vi.fn();
+    render(
+      <I18nProvider i18n={testI18n}>
+        <FloatingGestureDock
+          expanded
+          side="right"
+          sessionState="observing"
+          touchMode="direct"
+          inputEnabled={false}
+          stickyModifiers={DEFAULT_STICKY_MODIFIERS}
+          onTakeOver={take}
+          onToggleExpand={vi.fn()}
+          onOpenActions={vi.fn()}
+          onToggleKeyboard={send}
+          onResetZoom={vi.fn()}
+          onEmergencyStop={vi.fn()}
+          onStickyModifiersChange={send}
+          onSendKey={send}
+        />
+      </I18nProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+    for (const name of ["IME / Text input", "Copy", /Command/]) fireEvent.click(screen.getByRole("button", { name }));
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
+    expect(take).toHaveBeenCalledOnce();
   });
 
   it("FloatingGestureDock supports Sticky Modifiers (1-tap latch, 2-tap lock) and key dispatch", () => {
@@ -2350,9 +2414,12 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
 
     await screen.findByRole("button", { name: "Take Over & Resolve" });
     expect(container.querySelector(".comp-stage-frame .comp-l1-bar")).toBeNull();
-    expect(container.querySelector(".comp-viewer-head")?.hasAttribute("data-overlay")).toBe(false);
+    const frame = container.querySelector(".comp-stage-frame");
+    const head = container.querySelector(".comp-viewer-head");
+    expect(head?.nextElementSibling?.contains(frame)).toBe(true);
+    expect(head?.contains(container.querySelector(".comp-l1-bar"))).toBe(true);
     const toolbar = within(container.querySelector<HTMLElement>(".comp-l1-bar")!);
-    expect(toolbar.queryByRole("button", { name: /^(Take Over|Observe)$/ })).toBeNull();
+    expect(toolbar.queryByRole("button", { name: /^(Take Over|Release control)$/ })).toBeNull();
     expect(toolbar.queryByRole("button", { name: "Keyboard & shortcuts" })).toBeNull();
     const openControls = toolbar.getByRole("button", { name: "Controls" });
     fireEvent.click(openControls);
@@ -2380,7 +2447,10 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     fireEvent.click(controls.getByRole("button", { name: "Fit" }));
     expect(actual.getAttribute("aria-pressed")).toBe("false");
     expect(container.querySelector(".comp-canvas-stage")?.getAttribute("data-scale-mode")).toBe("fit");
-    fireEvent.click(controls.getByRole("button", { name: "Close" }));
+    fireEvent.click(controls.getByRole("button", { name: "Immersive fullscreen" }));
+    expect(screen.queryByRole("dialog", { name: "Controls" })).toBeNull();
+    expect(container.querySelector(".comp-tab")?.getAttribute("data-immersive")).toBe("true");
+    fireEvent.click(toolbar.getByRole("button", { name: "Exit immersive" }));
     fireEvent.click(toolbar.getByRole("button", { name: "More actions" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Display scaling" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "1:1 Pixels" }));
@@ -2390,7 +2460,9 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     const collapseBtn = screen.getByRole("button", { name: /Collapse toolbar/i });
     fireEvent.click(collapseBtn);
     expect(container.querySelector<HTMLElement>(".comp-hud-top")?.dataset.collapsed).toBe("true");
-    expect(container.querySelector(".comp-viewer-head")?.hasAttribute("data-overlay")).toBe(true);
+    expect(container.querySelector(".comp-viewer-head")).toBe(head);
+    expect(container.querySelector(".comp-stage-frame")).toBe(frame);
+    expect(head?.querySelector(".comp-hud-notch")?.textContent).toBe("");
     const expandBtn = screen.getByRole("button", { name: /Expand toolbar/i });
     fireEvent.click(expandBtn);
     expect(container.querySelector<HTMLElement>(".comp-hud-top")?.dataset.collapsed).toBe("false");
@@ -2473,15 +2545,21 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       });
       expect(takeover.hasAttribute("disabled")).toBe(false);
       fireEvent.click(takeover);
-      const handoff = await screen.findByRole("toolbar", { name: "You have control" }, { timeout: 5_000 });
+      const handoff = await screen.findByRole("toolbar", { name: "Human control" }, { timeout: 5_000 });
       expect(within(handoff).getByRole("button", { name: "Hand Back to Agent" })).toBeTruthy();
       expect(container.querySelector(".comp-stage-banners")).toBeNull();
+      const keys = within(handoff).getByRole("button", { name: "Keyboard & shortcuts" });
+      fireEvent.click(keys);
+      const sheet = await screen.findByRole("dialog", { name: "Keyboard" });
+      fireEvent.keyDown(sheet, { key: "Escape" });
+      expect(document.activeElement).toBe(keys);
+      expect(screen.queryByRole("dialog", { name: "Keyboard" })).toBeNull();
 
       fireEvent.click(within(handoff).getByRole("button", { name: "Collapse toolbar" }));
       expect(screen.queryByRole("button", { name: "Hand Back to Agent" })).toBeNull();
       expect(container.querySelector('.comp-stage-frame[data-state="human_control"]')).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "Expand toolbar" }));
-      expect(screen.getByRole("toolbar", { name: "You have control" })).toBeTruthy();
+      expect(screen.getByRole("toolbar", { name: "Human control" })).toBeTruthy();
 
       fireEvent.click(screen.getByRole("button", { name: "Expand toolbar" }));
       const expandedBar = screen.getByRole("button", { name: "Hand Back to Agent" }).closest<HTMLElement>(expanded)!;
@@ -2495,9 +2573,47 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       fireEvent.click(screen.getByRole("button", { name: "Hand Back to Agent" }));
       await waitFor(() => expect(container.querySelector('.comp-stage-frame[data-state="agent_acting"]')).toBeTruthy());
       expect(screen.queryByRole("button", { name: "Hand Back to Agent" })).toBeNull();
+      expect(container.querySelector(".comp-tutorial-layer")).toBeNull();
       expect(screen.getByRole("button", { name: "Collapse toolbar" })).toBeTruthy();
     },
   );
+
+  const cardActions = {
+    agent: {
+      id: "a-scroll",
+      workspaceId: "w-renderer",
+      title: "Scroll Check",
+      executor: "codex",
+    },
+    openFile: () => {},
+    openDiff: () => {},
+    answerPermission: () => {},
+    focusQuestion: () => {},
+    stop: () => {},
+    canStop: false,
+    inspectTurn: () => {},
+    checkTurn: () => {},
+    restoreInput: () => {},
+    copy: () => {},
+    onLink: () => {},
+  } satisfies React.ComponentProps<typeof ComputerLiveCard>["actions"];
+  const cardItem: ItemOf<"computer_activity"> = {
+    id: "ca-control",
+    agentId: "a-scroll",
+    turnId: "t-1",
+    order: 0,
+    createdAt: Date.now(),
+    kind: "computer_activity",
+    sessionId: "cs-fx-1",
+    targetLabel: "Ramulus Preview",
+    appName: "Safari",
+    actionCount: 0,
+    lastAction: "Opened a window",
+    status: "observing",
+    handoff: null,
+    previewAttachmentId: null,
+    recordingAttachmentId: null,
+  };
 
   it("keeps a real handoff actionable and returns to shared Live without taking control once resolved", async () => {
     let capturedApi: ShellApi | null = null;
@@ -2534,30 +2650,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
           capturedApi = api;
         }}
       >
-        <ComputerLiveCard
-          item={item}
-          fresh={false}
-          fromLive
-          actions={{
-            agent: {
-              id: "a-scroll",
-              workspaceId: "w-renderer",
-              title: "Scroll Check",
-              executor: "codex",
-            },
-            openFile: () => {},
-            openDiff: () => {},
-            answerPermission: () => {},
-            focusQuestion: () => {},
-            stop: () => {},
-            canStop: false,
-            inspectTurn: () => {},
-            checkTurn: () => {},
-            restoreInput: () => {},
-            copy: () => {},
-            onLink: () => {},
-          }}
-        />
+        <ComputerLiveCard item={item} fresh={false} fromLive actions={cardActions} />
       </TestHarness>,
     );
 
@@ -2565,9 +2658,6 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     expect(screen.queryByText(/Verify 2FA login prompt/i)).toBeNull();
     expect(screen.getByRole("button", { name: "Take Over & Resolve" })).toBeTruthy();
     expect(document.querySelector('[data-tip="PiP"]')).toBeNull();
-    const splitBtn = screen.getByRole("button", { name: /Split Watch/i });
-    fireEvent.click(splitBtn);
-    await waitFor(() => expect(capturedApi?.activeKey()).toBe("computer:cs-fx-1"));
     const api = capturedApi! as ShellApi;
     const computer = api.host.client.computer;
     await act(async () => {
@@ -2793,7 +2883,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
 
     await waitFor(() => expect(connectCount).toBe(1));
 
-    // Control probes supply latency. The footer only shows FPS after the viewer renders frames.
+    // The connection menu reports measured latency and only shows FPS for rendered frames.
     await act(async () => {
       capturedCallbacks?.onRttChange?.(92);
       capturedCallbacks?.onStats?.({
@@ -2808,11 +2898,18 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       });
     });
 
-    const telemetry = container.querySelector(".comp-stage-telemetry");
-    expect(telemetry?.textContent).toContain("92ms");
-    expect(telemetry?.textContent).not.toContain("30 fps");
-    expect(telemetry?.textContent).not.toContain("relay_abr");
-    expect(telemetry?.textContent).not.toContain("epoch:");
+    expect(container.querySelector(".comp-stage-telemetry")).toBeNull();
+    const networkMenu = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Connection & quality" }));
+      return screen.findByRole("menu");
+    };
+    const telemetry = await networkMenu();
+    expect(telemetry.textContent).toContain("92ms");
+    expect(telemetry.textContent).not.toContain("30 fps");
+    expect(telemetry.textContent).not.toContain("relay_abr");
+    expect(telemetry.textContent).not.toContain("epoch:");
+    fireEvent.keyDown(telemetry, { key: "Escape" });
 
     // A stream error shows a recovery notice with a working Retry button.
     await act(async () => {
@@ -2826,7 +2923,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     const retryBtn = within(veil as HTMLElement).getByRole("button", { name: /Retry/i });
     fireEvent.click(retryBtn);
     await waitFor(() => expect(connectCount).toBe(2));
-    expect(container.querySelector(".comp-stage-telemetry")?.textContent).not.toContain("92ms");
+    expect((await networkMenu()).textContent).not.toContain("92ms");
 
     store.stop();
     client.dispose();
@@ -3207,7 +3304,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     act(() => stream.onTrack?.({ kind: "video" } as MediaStreamTrack, remote));
     paint();
     fireEvent.click(takeover);
-    await screen.findByRole("toolbar", { name: "You have control" });
+    await screen.findByRole("toolbar", { name: "Human control" });
     const surface = container.querySelector<HTMLElement>(".comp-gesture-surface")!;
     vi.spyOn(surface, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1440, 900));
     const updated = await device.getSession("cs-fx-1");
@@ -3234,6 +3331,14 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       },
     );
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const openKeyboard = () => {
+      const toolbar = screen.getByRole("toolbar", { name: "Human control" });
+      fireEvent.click(within(toolbar).getByRole("button", { name: "Keyboard & shortcuts" }));
+      return within(screen.getByRole("dialog", { name: "Keyboard" }));
+    };
+    const modifier = openKeyboard().getByRole("button", { name: "Shift" });
+    fireEvent.click(modifier);
+    expect(modifier.getAttribute("aria-pressed")).toBe("true");
     fireEvent.keyDown(surface, { key: "Shift", code: "ShiftLeft", shiftKey: true });
     act(() => vi.advanceTimersByTime(350));
     expect(requestIdr).toHaveBeenCalledWith("loss");
@@ -3245,6 +3350,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     });
     expect(video.srcObject).toBeNull();
     expect(surface.classList.contains("is-interactive")).toBe(false);
+    expect(screen.queryByRole("dialog", { name: "Keyboard" })).toBeNull();
     await act(async () => vi.advanceTimersByTimeAsync(2000));
     expect(inspect).toHaveBeenCalledOnce();
     expect(requestIdr).toHaveBeenCalledWith("reconnect");
@@ -3257,6 +3363,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     ]);
     paint();
     expect(surface.classList.contains("is-interactive")).toBe(true);
+    expect(openKeyboard().getByRole("button", { name: "Shift" }).getAttribute("aria-pressed")).toBe("false");
     fireEvent.keyUp(surface, { key: "Shift", code: "ShiftLeft" });
     expect(sendControl.mock.calls.filter(([m]) => m.type === "input")).toHaveLength(3);
   });
@@ -3349,72 +3456,102 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     expect(drawImage).toHaveBeenCalledTimes(4);
   });
 
-  it("ComputerLiveCard opens computer tab without split pane on mobile tier", async () => {
-    const origWidth = window.innerWidth;
-    const origHeight = window.innerHeight;
-    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
-    Object.defineProperty(window, "innerHeight", { value: 844, configurable: true });
-    window.dispatchEvent(new Event("resize"));
-
-    try {
-      const openSpy = vi.fn();
-      const item: ItemOf<"computer_activity"> = {
-        id: "ca-mobile",
-        agentId: "a-scroll",
-        turnId: "t-1",
-        order: 0,
-        createdAt: Date.now(),
-        kind: "computer_activity",
-        sessionId: "cs-fx-1",
-        targetLabel: "Ramulus Preview",
-        appName: "Safari",
-        actionCount: 3,
-        lastAction: "Clicking button",
-        status: "handoff_waiting",
-        handoff: null,
-        previewAttachmentId: null,
-        recordingAttachmentId: null,
-      };
-
-      render(
-        <TestHarness
-          onReady={(api) => {
-            api.openTab = openSpy;
-          }}
-        >
+  it("ComputerLiveCard avoids a second open action in the conversation beside the same viewer", () => {
+    const item = { ...cardItem, sessionId: "cs-already-visible" };
+    const { container } = render(
+      <TestHarness>
+        <ComputerViewerSession value={item.sessionId}>
+          <ComputerLiveCard item={item} actions={cardActions} fresh={false} />
           <ComputerLiveCard
-            item={item}
+            item={{ ...item, sessionId: "cs-other", targetLabel: "Other display" }}
+            actions={cardActions}
             fresh={false}
-            actions={{
-              agent: {
-                id: "a-scroll",
-                workspaceId: "w-renderer",
-                title: "Scroll Check",
-                executor: "codex",
-              },
-              openFile: () => {},
-              openDiff: () => {},
-              answerPermission: () => {},
-              focusQuestion: () => {},
-              stop: () => {},
-              canStop: false,
-              inspectTurn: () => {},
-              checkTurn: () => {},
-              restoreInput: () => {},
-              copy: () => {},
-              onLink: () => {},
-            }}
           />
-        </TestHarness>,
-      );
+        </ComputerViewerSession>
+      </TestHarness>,
+    );
+    expect(container.querySelector(".comp-live-history")?.textContent).toContain(item.targetLabel);
+    expect(screen.getAllByRole("button", { name: "Split Watch" })).toHaveLength(1);
+    expect(container.querySelector(".comp-live-card")?.getAttribute("aria-label")).toBe("Other display");
+  });
 
-      fireEvent.click(screen.getByRole("button", { name: /Split Watch/i }));
-      expect(openSpy).toHaveBeenCalledWith("computer:cs-fx-1", { dest: "workbench" });
-    } finally {
-      Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
-      Object.defineProperty(window, "innerHeight", { value: origHeight, configurable: true });
-      window.dispatchEvent(new Event("resize"));
-    }
+  it("ComputerLiveCard keeps the thread on a failed takeover and permits retry and handback", async () => {
+    const open = vi.fn();
+    render(
+      <TestHarness
+        onReady={(api) => {
+          api.openTab = open;
+        }}
+        customizeClient={(client) => {
+          vi.spyOn(client.computer, "takeControl").mockRejectedValueOnce(new Error("Control is unavailable"));
+        }}
+      >
+        <ComputerLiveCard item={cardItem} actions={cardActions} fresh={false} />
+      </TestHarness>,
+    );
+
+    const take = await screen.findByRole("button", { name: "Take Over & Resolve" });
+    await waitFor(() => expect(take.hasAttribute("disabled")).toBe(false));
+    expect(screen.queryByText(/0 actions|Opened a window/)).toBeNull();
+    fireEvent.click(take);
+    expect((await screen.findByRole("alert")).textContent).toBe("Control is unavailable");
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.click(take);
+    const handBack = await screen.findByRole("button", { name: "Hand Back to Agent" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(open).toHaveBeenCalledExactlyOnceWith("computer:cs-fx-1", { dest: "workbench", split: "right" });
+    expect(screen.queryByRole("button", { name: /Take Over/ })).toBeNull();
+    fireEvent.click(handBack);
+    expect(await screen.findByText("Agent acting")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Hand Back to Agent" })).toBeNull();
+  });
+
+  it("ComputerLiveCard opens a right split and reuses it on takeover", async () => {
+    let api!: ShellApi;
+    render(
+      <TestHarness
+        onReady={(shell) => {
+          api = shell;
+        }}
+      >
+        <ComputerLiveCard item={cardItem} actions={cardActions} fresh={false} />
+      </TestHarness>,
+    );
+    const open = vi.spyOn(api, "openTab");
+    act(() => api.openTab("agent:a-scroll", { dest: "workbench" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Split Watch" }));
+    expect(open).toHaveBeenLastCalledWith("computer:cs-fx-1", { dest: "workbench", split: "right" });
+    const paneId = api.group().focus;
+    expect(api.activeKey()).toBe("computer:cs-fx-1");
+    expect(screen.queryByRole("button", { name: /Split Watch|Open Session/ })).toBeNull();
+    const take = await screen.findByRole("button", { name: "Take Over & Resolve" });
+    await waitFor(() => expect(take.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(take);
+    await waitFor(() => expect(open).toHaveBeenLastCalledWith("computer:cs-fx-1", { dest: "workbench", paneId }));
+    expect(api.group().focus).toBe(paneId);
+  });
+
+  it("ComputerLiveCard opens computer tab without split pane on mobile tier", async () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("innerHeight", 844);
+    syncViewportNow();
+    const open = vi.fn();
+    render(
+      <TestHarness
+        onReady={(api) => {
+          api.openTab = open;
+        }}
+      >
+        <ComputerLiveCard item={cardItem} actions={cardActions} fresh={false} />
+      </TestHarness>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Watch" }));
+    expect(open).toHaveBeenCalledWith("computer:cs-fx-1", { dest: "workbench" });
+    open.mockClear();
+    const take = await screen.findByRole("button", { name: "Take Over & Resolve" });
+    await waitFor(() => expect(take.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(take);
+    await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith("computer:cs-fx-1", { dest: "workbench" }));
   });
 
   it("keeps remote cursor prediction out of the native fine-pointer path", () => {
@@ -3638,11 +3775,11 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
   it("clears automatic phone camera zoom on desktop and preserves manual magnification", () => {
     const ref = createRef<import("./GestureCursorEngine.tsx").GestureCursorHandle>();
     const zoom = vi.fn();
-    const engine = (touch: boolean, scale = 1) => (
+    const engine = (touch: boolean, scale = 1, interactive = false) => (
       <I18nProvider i18n={testI18n}>
         <GestureCursorEngine
           ref={ref}
-          interactive={false}
+          interactive={interactive}
           geometryEpoch={1}
           touchMode="touchpad"
           touchInput={touch}
@@ -3685,6 +3822,13 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       pose();
     });
     expect(zoom).toHaveBeenLastCalledWith(1.85, expect.any(Number), expect.any(Number));
+    view.rerender(engine(true, 1.85, true));
+    expect(zoom).toHaveBeenLastCalledWith(1, 0, 0);
+    view.rerender(engine(true));
+    act(() => {
+      pose();
+    });
+    expect(zoom).toHaveBeenLastCalledWith(1.85, expect.any(Number), expect.any(Number));
     view.rerender(engine(false, 1.85));
     expect(zoom).toHaveBeenLastCalledWith(1, 0, 0);
     zoom.mockClear();
@@ -3692,6 +3836,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     act(() => {
       pose();
     });
+    view.rerender(engine(true, 2, true));
     view.rerender(engine(false, 2));
     expect(zoom).not.toHaveBeenCalled();
   });
@@ -5454,10 +5599,14 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       vi.spyOn(surface, "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ width: 1440, height: 900 }));
       fireEvent.pointerDown(surface, { pointerType: "mouse", pointerId: 1, button: 0, clientX: 180, clientY: 250 });
       fireEvent.pointerUp(surface, { pointerType: "mouse", pointerId: 1, button: 0, clientX: 180, clientY: 250 });
+      const expand = await screen.findByRole("button", { name: "Expand toolbar" });
+      expect(screen.queryByRole("button", { name: "Release control" })).toBeNull();
+      expect(await screen.findByRole("button", { name: "Emergency Stop" })).toBeTruthy();
+      fireEvent.click(expand);
     } else {
       fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
     }
-    await screen.findByRole("button", { name: "Observe" });
+    await screen.findByRole("button", { name: "Release control" });
     const prior = (await computer.getSession(id)).controller.leaseId;
     expect(prior).toBeTruthy();
     fireEvent.click(promote);
@@ -6174,7 +6323,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       subscriptions.at(-1)?.onFrame(liveFixtureFrame(1));
     });
     fireEvent.click(takeover);
-    await screen.findByRole("toolbar", { name: "You have control" });
+    await screen.findByRole("toolbar", { name: "Human control" });
     await act(async () => {
       await computer.updateSettings({
         ...DEFAULT_COMPUTER_SETTINGS,

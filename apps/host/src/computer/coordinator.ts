@@ -3986,6 +3986,7 @@ export class ComputerCoordinator {
         const isolationMode = this.resolveIsolationMode(this.getSettings(), actor, session.isolationMode);
         const parallelWindow =
           session.target.kind === "window" && session.target.backgroundCapable && isAutonomousComputerActor(actor);
+        // Explicit background delivery already forbids escalation. Only run_steps accepts foreground_fallback.
         const deliveryMode =
           !parallelWindow && (session.mode === "live" || isolationMode === "allow_foreground")
             ? "foreground"
@@ -4011,14 +4012,12 @@ export class ComputerCoordinator {
             window_id: session.target.windowId,
             path: pathSegments,
             delivery_mode: deliveryMode,
-            ...(parallelWindow ? { foreground_fallback: false } : {}),
           };
         } else {
           args = {
             ...(session.target.pid !== null ? { pid: session.target.pid } : {}),
             element_token: input.token,
             delivery_mode: deliveryMode,
-            ...(parallelWindow ? { foreground_fallback: false } : {}),
           };
         }
         // The AX tools accept only their own arguments. Recheck the Host

@@ -39,24 +39,10 @@
   top: calc(10px + var(--sat-eff));
 }
 
-/* Reserve the top edge for the expanded controls so remote title bars and
-   menus remain clickable. Tucking the HUD or entering immersion returns it. */
+/* A sibling overlay keeps input coordinates stable through toolbar, banner
+   and drawer transitions. Only the actual controls receive pointer events. */
 .comp-viewer-head {
-  flex: none;
-  min-width: 0;
-}
-.comp-viewer-head:not([data-overlay]) .comp-stage-top-stack {
-  position: relative;
-  inset: auto;
-  padding: 6px 8px 0;
-}
-.comp-viewer-head:not([data-overlay]) :is(.comp-l1-bar, .comp-mob-pill) {
-  border-radius: var(--radius-pill);
-  box-shadow: var(--glass-pill-shadow);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
-.comp-viewer-head[data-overlay] {
+  container: comp-viewer / inline-size;
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -81,39 +67,12 @@
   right: 50%;
   transform: translateX(50%);
 }
-.comp-stage-frame > .comp-viewer-zoom ~ .comp-stage-telemetry > span:not(.comp-status-dot) {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .comp-stage-frame:has(.viewer-pan-surface) .comp-observe-hint {
   display: none;
 }
 .comp-stage-frame:has(.comp-viewer-zoom) .comp-observe-hint {
   bottom: calc(68px + var(--sab-eff));
 }
-.comp-tab[data-touch-input="true"] .comp-stage-frame:has(.comp-viewer-zoom) .comp-stage-telemetry {
-  max-width: calc(50% - 111px);
-  overflow: hidden;
-}
-@container comp-viewer (max-width: 620px) {
-  .comp-stage-frame:has(.comp-viewer-zoom) .comp-tel-meta:not(:last-child),
-  .comp-tab[data-touch-layout="false"]
-    .comp-stage-frame:has(.comp-viewer-zoom)
-    .comp-stage-telemetry[data-quiet="true"]
-    .comp-tel-meta {
-    display: none;
-  }
-}
-@container comp-viewer (max-width: 368px) {
-  .comp-stage-frame > .comp-viewer-zoom ~ .comp-stage-telemetry > span:not(.comp-status-dot) {
-    display: none;
-  }
-  .comp-tab[data-touch-input="true"] .comp-viewer-zoom {
-    bottom: calc(52px + var(--comp-viewer-bottom));
-  }
-}
-
 /* ── Desktop & Tablet Collapsible Floating Top HUD ──────────────────────── */
 .comp-hud-top {
   --comp-hud-target: 32px;
@@ -172,6 +131,7 @@
   top: 0;
   pointer-events: none;
   visibility: hidden;
+  touch-action: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -195,7 +155,7 @@
   position: relative;
   pointer-events: auto;
   visibility: visible;
-  opacity: 0.84;
+  opacity: 0.92;
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
   transform: translate3d(0, 0, 0) scale(1);
@@ -211,7 +171,6 @@
   }
 }
 
-.comp-hud-notch-status,
 .comp-hud-notch-expand {
   display: inline-flex;
   align-items: center;
@@ -228,28 +187,13 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .comp-hud-notch-status:hover,
   .comp-hud-notch-expand:hover {
     background: var(--hover);
   }
 }
 
-.comp-hud-notch-status:active,
 .comp-hud-notch-expand:active {
   transform: scale(0.96);
-}
-
-.comp-hud-notch :is(.comp-hud-notch-expand, .comp-hud-notch-status) {
-  min-width: 0;
-}
-.comp-hud-notch-status > span:not(.comp-status-dot, .comp-rec-pulse) {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.comp-hud-notch-expand {
-  color: var(--secondary);
-  max-width: 190px;
 }
 
 .comp-chevron-up {
@@ -411,6 +355,16 @@ button.comp-hud-stop {
   color: var(--status-error);
 }
 
+/* The tab already identifies the session. Its switcher and stop button
+   stay one click away without repeating the labels over the picture. */
+.comp-hud-top[data-session-toolbar] .comp-l1-bar :is(.comp-l1-device, .comp-l1-stop) {
+  width: var(--comp-hud-target);
+  padding: 0;
+}
+.comp-hud-top[data-session-toolbar]
+  :is(.comp-l1-device > :not(:first-child), .comp-l1-stop > span, .comp-l1-pointer:not(.is-on)) {
+  display: none;
+}
 .comp-hud-collapse-btn {
   color: var(--secondary);
 }
@@ -437,7 +391,7 @@ button.comp-hud-stop {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  --comp-mobile-button: 38px;
+  --comp-mobile-button: 44px;
   gap: 2px;
   max-width: 100%;
   min-height: 46px;
@@ -517,6 +471,16 @@ button.comp-hud-stop {
   gap: 5px;
 }
 
+.comp-handoff-strip .comp-handoff-handback {
+  width: auto;
+  min-width: 0;
+  flex-shrink: 1;
+  padding-inline: 12px 6px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  border-radius: var(--radius-pill);
+  color: var(--text);
+}
 .comp-handoff-peek {
   width: 44px;
   border-radius: var(--radius-pill);
@@ -593,6 +557,14 @@ button.comp-hud-stop {
   min-width: 0;
 }
 
+.comp-viewer-head .comp-mob-pill-target {
+  width: var(--comp-mobile-button);
+  padding: 0;
+  justify-content: center;
+}
+.comp-viewer-head .comp-mob-pill-target > :not(:first-child) {
+  display: none;
+}
 .comp-mob-pill-target:active {
   background: var(--hover);
 }
@@ -1587,6 +1559,17 @@ button.comp-hud-stop {
     box-shadow var(--motion-feedback) var(--ease-standard);
 }
 
+/* A single 44px touch target is enough while the user is controlling the
+   screen. Keep its size constant through a drag and preserve recording feedback. */
+.comp-fdock-anchor[data-quiet="true"] .comp-fdock-pill {
+  width: 44px;
+  justify-content: center;
+  padding: 0;
+  gap: 2px;
+}
+.comp-fdock-anchor[data-quiet="true"] :is(.comp-status-dot, .comp-fdock-chev) {
+  display: none;
+}
 .comp-fdock-anchor[data-hidden="true"] .comp-fdock-pill {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -1738,7 +1721,7 @@ button.comp-hud-stop {
 .comp-fdock-keys {
   display: grid;
   gap: 6px;
-  max-block-size: min(210px, 44dvh);
+  max-block-size: min(264px, 56dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -1781,12 +1764,18 @@ button.comp-hud-stop {
   transform: scale(0.94);
 }
 
-.comp-fdock-mods {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  flex: none;
+.comp-fdock-keys .btn {
+  min-height: 44px;
+}
+.comp-fdock-keys button:disabled,
+.comp-fdock-icon:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.comp-fdock-keys [role="status"] {
+  color: var(--secondary);
+  text-align: center;
+  font-size: var(--text-caption);
 }
 
 .comp-mod-key {
@@ -1833,17 +1822,18 @@ button.comp-hud-stop {
   background: currentColor;
 }
 
-.comp-fdock-keystrip {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
+.comp-fdock-keystrip,
+.comp-fdock-mods {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 5px;
 }
 
 .comp-key-chip {
   min-width: 44px;
   height: 44px;
-  padding: 0 10px;
+  text-align: center;
+  padding: 0 2px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--raised);
@@ -1861,6 +1851,9 @@ button.comp-hud-stop {
 }
 
 @media (max-height: 500px) {
+  .comp-fdock-keystrip {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
   .comp-fdock-panel {
     gap: 5px;
     padding: 4px 10px 8px;
@@ -1868,57 +1861,10 @@ button.comp-hud-stop {
   }
 }
 
-/* ── Quiet Floating Corner Telemetry Pill & Status Dots ─────────────────── */
-.comp-stage-telemetry {
-  position: absolute;
-  bottom: 12px;
-  left: 12px;
-  z-index: 12;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 38px;
-  padding: 0 12px;
-  border-radius: var(--radius-pill);
-  background: var(--glass-sheen-pop), var(--glass-pop);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-pill-shadow);
-  font-size: var(--text-caption);
-  color: var(--secondary);
-  pointer-events: auto;
-  cursor: pointer;
-  opacity: 0.88;
-  transition:
-    opacity var(--motion-overlay) var(--ease-standard),
-    border-color var(--motion-overlay) var(--ease-standard),
-    color var(--motion-overlay) var(--ease-standard);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .comp-stage-telemetry:hover {
-    opacity: 1;
-    color: var(--text);
-    border-color: var(--border-strong);
-  }
-}
-
-.comp-stage-telemetry[data-open="true"] {
-  opacity: 1;
-  color: var(--text);
-  border-color: var(--brand-accent);
-}
-
-.comp-stage-telemetry[data-quiet="true"] {
-  pointer-events: none;
-  opacity: 0.48;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  background: color-mix(in srgb, var(--raised) 82%, transparent);
-}
-
+/* Stream diagnostics open on request from the connection menu. */
 .comp-stage-diag-pop {
   position: absolute;
-  bottom: 56px;
+  bottom: 12px;
   left: 12px;
   z-index: 14;
   width: min(356px, calc(100% - 24px));
@@ -1968,12 +1914,6 @@ button.comp-hud-stop {
   text-overflow: ellipsis;
 }
 
-.comp-tab:is([data-touch-layout="true"], [data-touch-input="true"]) .comp-stage-telemetry {
-  bottom: var(--comp-viewer-bottom);
-  height: 44px;
-  left: calc(var(--sal) + max(12px, var(--corner-bl-x)));
-}
-
 .comp-tab:is([data-touch-layout="true"], [data-touch-input="true"]) .comp-stage-diag-pop {
   bottom: calc(64px + var(--sab-eff));
   max-height: min(370px, calc(100% - 124px - var(--sab-eff)));
@@ -1981,18 +1921,9 @@ button.comp-hud-stop {
   width: min(356px, calc(100% - 24px - var(--sal) - var(--sar)));
 }
 
-.comp-tab:is([data-touch-layout="true"], [data-touch-input="true"])[data-dock-side="left"] .comp-stage-telemetry {
-  left: auto;
-  right: calc(var(--sar) + max(12px, var(--corner-br-x)));
-}
-
 .comp-tab:is([data-touch-layout="true"], [data-touch-input="true"])[data-dock-side="left"] .comp-stage-diag-pop {
   left: auto;
   right: calc(var(--sar) + max(12px, var(--corner-br-x)));
-}
-
-.comp-tel-meta {
-  opacity: 0.85;
 }
 
 .comp-rec-pulse {
@@ -2214,7 +2145,45 @@ button.comp-hud-stop {
 }
 
 .comp-live-card {
+  container-type: inline-size;
   border-radius: var(--radius-card);
+}
+
+.comp-activity {
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.comp-activity .orch-head {
+  flex: 1 1 208px;
+  align-items: center;
+  padding: 2px;
+}
+.comp-activity .orch-head-copy {
+  gap: 2px;
+}
+.comp-activity .orch-title-row strong {
+  font-size: var(--text-body);
+}
+.comp-activity-meta {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.comp-activity-meta > span + span::before {
+  content: "·";
+  padding-inline: 6px;
+}
+.comp-activity-meta > span:not(.ell) {
+  flex: none;
+}
+.comp-activity .comp-live-thumb {
+  margin: 0;
 }
 
 .comp-live-card.is-handoff {
@@ -2240,23 +2209,61 @@ button.comp-hud-stop {
 }
 
 .comp-live-handoff {
-  margin-top: 8px;
-  padding: 8px 10px;
+  margin: 0;
+  padding: 9px 12px;
   border-radius: var(--radius-nav);
   background: color-mix(in oklab, var(--status-attention) 10%, transparent);
-  color: var(--status-attention);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-caption);
+  font-size: var(--text-nav);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.comp-live-error {
+  margin: 0;
+  font-size: var(--text-nav);
+  color: var(--status-error);
+  overflow-wrap: anywhere;
 }
 
 .comp-live-acts {
-  margin-top: 10px;
+  margin-inline-start: auto;
+  max-width: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: flex-end;
+  gap: 6px;
   flex-wrap: wrap;
+}
+
+.comp-live-acts .btn {
+  max-width: 100%;
+  min-height: 32px;
+  height: auto;
+  padding: 5px 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.comp-activity:not(:has(.comp-live-thumb, .comp-live-handoff)) {
+  display: flex;
+  flex-wrap: wrap;
+}
+@container (max-width: 400px) {
+  .comp-live-acts {
+    width: 100%;
+  }
+  .comp-live-acts .btn {
+    flex: 1 1 auto;
+  }
+}
+@media (pointer: coarse) {
+  .comp-live-card .comp-live-acts .btn.sm {
+    min-height: 44px;
+  }
+  .comp-live-card .comp-live-acts .btn.sm::after {
+    inset: 0;
+  }
 }
 
 /* ── Wizard Permission Cards ────────────────────────────────────────────── */
@@ -2873,7 +2880,6 @@ button.comp-hud-stop {
   .comp-fdock-pill,
   .comp-fdock-sheet-wrap,
   .comp-fdock-panel,
-  .comp-stage-telemetry,
   .comp-pred-cursor,
   .comp-stage-banners {
     transition: none;
@@ -2957,16 +2963,11 @@ button.comp-hud-stop {
   }
 }
 
-.comp-notch-metric {
-  font-size: var(--text-micro);
-  color: var(--muted);
-}
-
 .comp-hud-notch-exit {
   display: inline-grid;
   place-items: center;
-  width: min(36px, var(--comp-hud-target));
-  height: min(36px, var(--comp-hud-target));
+  width: var(--comp-hud-target);
+  height: var(--comp-hud-target);
   flex: none;
   border-radius: var(--radius-round);
   color: var(--secondary);
@@ -2982,29 +2983,50 @@ button.comp-hud-stop {
   }
 }
 
-/* ── Tier-3 Frosted Co-Pilot Agent Side Drawer (Desktop & Tablet) ───────── */
-.comp-copilot-drawer {
-  flex: none;
-  width: 0;
-  opacity: 0;
-  overflow: hidden;
-  border-left: 0 solid var(--glass-border);
+/* Keep the video rectangle stable while the side conversation opens or closes. */
+.comp-workspace-row > .comp-copilot-drawer {
+  position: absolute;
+  inset: 8px 8px 8px auto;
+  z-index: 26;
+  width: min(390px, calc(100% - 28px));
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-card);
   background: var(--glass-sheen-sheet), var(--glass-sheet);
   contain: layout style;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate3d(calc(100% + 8px), 0, 0);
   transition:
-    width var(--motion-overlay) var(--ease-expo),
-    opacity var(--motion-surface) var(--ease-standard);
+    transform var(--motion-overlay) var(--ease-expo),
+    opacity var(--motion-surface) var(--ease-standard),
+    visibility 0s linear var(--motion-overlay);
 }
 
-.comp-copilot-drawer[data-open="true"] {
-  width: min(390px, calc(var(--vp-w) * 0.42));
+.comp-workspace-row > .comp-copilot-drawer[data-open="true"] {
   opacity: 1;
-  border-left-width: 1px;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0);
+  transition-delay: 0s;
   -webkit-backdrop-filter: var(--glass-blur-sheet);
   backdrop-filter: var(--glass-blur-sheet);
-  box-shadow: var(--glass-highlight);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
 }
 
+/* Only the overlays adapt when the conversation opens. Keep both sets of
+   controls reachable without resizing the video or its input surface. */
+@container comp-pane (width >= 870px) {
+  .comp-viewer-head[data-side] {
+    right: 398px;
+  }
+}
+@container comp-pane (width < 870px) {
+  .comp-viewer-head[data-side] + .comp-workspace-row > .comp-copilot-drawer {
+    top: calc(72px + var(--sat-eff));
+  }
+}
 .comp-copilot-inner {
   display: flex;
   flex-direction: column;
@@ -3013,25 +3035,9 @@ button.comp-hud-stop {
   width: 100%;
 }
 
-.comp-copilot-drawer .comp-copilot-inner {
-  width: min(390px, calc(var(--vp-w) * 0.42));
-}
-
-/* On narrow/medium tablet panes, overlay Co-Pilot as a floating glass sheet instead of crushing canvas to <300px. */
 @container comp-pane (max-width: 820px) {
-  .comp-copilot-drawer {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 26;
-  }
-  .comp-copilot-drawer[data-open="true"] {
+  .comp-workspace-row > .comp-copilot-drawer {
     width: min(360px, calc(100% - 28px));
-    box-shadow: var(--elevation-overlay), var(--glass-highlight);
-  }
-  .comp-copilot-drawer .comp-copilot-inner {
-    width: 100%;
   }
 }
 
@@ -3075,40 +3081,6 @@ button.comp-hud-stop {
   align-items: center;
   gap: 4px;
   flex: none;
-}
-
-.comp-copilot-ctx-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  border-bottom: 1px solid var(--hairline);
-  background: var(--inset);
-  color: var(--secondary);
-  font-size: var(--text-caption);
-  min-width: 0;
-  flex: none;
-}
-
-.comp-copilot-ctx-bar > .ic {
-  flex-shrink: 0;
-}
-
-.comp-copilot-ctx-bar > .ell {
-  flex: 1;
-  min-width: 0;
-  color: var(--text);
-  font-weight: 500;
-}
-
-.comp-copilot-ctx-id {
-  flex-shrink: 0;
-  padding: 2px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--raised);
-  border: 1px solid var(--hairline);
-  color: var(--secondary);
-  font-size: var(--text-micro);
 }
 
 .comp-copilot-body {
@@ -3155,6 +3127,10 @@ button.comp-hud-stop {
   }
 }
 @container comp-viewer (max-width: 560px) {
+  /* Immersion and pointer lock are also available in Controls. */
+  .comp-l1-bar .comp-l1-immersive:not(.is-on),
+  .comp-l1-bar .comp-l1-pointer:not(.is-on),
+  .comp-l1-bar .comp-hud-tools-sep,
   .comp-l1-stop > span {
     display: none;
   }
@@ -3170,10 +3146,12 @@ button.comp-hud-stop {
     padding: 0;
   }
   .comp-l1-device > :not(:first-child),
-  .comp-l1-bar .comp-l1-pointer:not(.is-on) {
+  .comp-l1-control > .i {
     display: none;
   }
   .comp-l1-bar .comp-l1-control {
+    max-width: none;
+    flex-shrink: 1;
     padding-inline: 8px;
   }
 }
@@ -3182,16 +3160,18 @@ button.comp-hud-stop {
     padding-inline: 3px;
     gap: 0;
   }
-  .comp-l1-bar > .ibtn,
-  .comp-l1-bar .comp-l1-stop,
-  .comp-l1-bar .comp-l1-device {
-    --comp-hud-target: clamp(30px, 10.5cqi, 36px);
-    width: var(--comp-hud-target);
-    height: var(--comp-hud-target);
+  .comp-l1-bar :is(.comp-l1-device, .comp-l1-settings) {
+    display: none;
   }
   .comp-l1-bar .comp-l1-control {
-    flex-shrink: 1;
-    padding-inline: 6px;
+    padding-inline: 5px;
+  }
+}
+@container comp-viewer (max-width: 340px) {
+  .comp-l1-control .ell {
+    white-space: normal;
+    text-align: center;
+    line-height: 1.15;
   }
 }
 /* Tablet & Phone dock touch-mode button accent */
@@ -3276,34 +3256,22 @@ button.comp-hud-stop {
   .comp-mob-pill .comp-mob-stop-pill > span {
     display: none;
   }
-}
-@container comp-viewer (max-width: 430px) {
-  .comp-mob-pill {
-    width: 100%;
-  }
-  .comp-mob-pill-target {
-    container: mobile-target / inline-size;
-    flex: 1 1 140px;
-    overflow: hidden;
-  }
-  .comp-mob-pill .comp-hud-tools-sep {
-    margin-inline: 3px;
-  }
-}
-@container mobile-target (width < 78px) {
-  .comp-mob-pill-target > :not(:first-child) {
+  /* The control center already has a target picker. Preserve the full touch
+     targets for the keyboard, stop button and collapse button in a split. */
+  .comp-mob-pill :is(.comp-mob-pill-target, .comp-hud-tools-sep) {
     display: none;
+  }
+  .comp-mob-pill {
+    gap: 0;
+    padding-inline: 3px;
+  }
+  .comp-mob-pill-mode {
+    flex-shrink: 1;
+    padding-inline: 6px;
   }
 }
 @container comp-viewer (max-width: 360px) {
-  .comp-mob-pill {
-    --comp-mobile-button: 34px;
-    gap: 0;
-  }
-  .comp-mob-pill-mode {
-    padding-inline: 8px;
-  }
-  .comp-hud-tools-sep {
+  .comp-mob-pill-mode .comp-status-dot {
     display: none;
   }
 }
@@ -3469,13 +3437,11 @@ button.comp-hud-stop {
     position: absolute;
     inset: -3px 0;
   }
-  .comp-hud-notch-status,
   .comp-hud-notch-expand {
     position: relative;
     min-height: 34px;
     height: auto;
   }
-  .comp-hud-notch-status::after,
   .comp-hud-notch-expand::after {
     content: "";
     position: absolute;
@@ -3513,13 +3479,11 @@ button.comp-hud-stop {
     position: absolute;
     inset: -3px 0;
   }
-  .comp-hud-notch-status,
   .comp-hud-notch-expand {
     position: relative;
     min-height: 34px;
     height: auto;
   }
-  .comp-hud-notch-status::after,
   .comp-hud-notch-expand::after {
     content: "";
     position: absolute;
@@ -3591,7 +3555,7 @@ button.comp-hud-stop {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comp-copilot-drawer,
+  .comp-workspace-row > .comp-copilot-drawer,
   .comp-observe-hint,
   .comp-dual-card,
   .comp-live-engine-card {
@@ -5009,10 +4973,11 @@ button.comp-hud-stop {
 }
 
 .comp-keyboard-sheet {
-  width: min(900px, calc(100% - 24px));
-  max-height: min(86%, 620px);
-  overflow: auto;
-  padding: 11px 14px 15px;
+  width: min(680px, calc(100% - 16px));
+  max-height: min(90%, 620px);
+  display: flex;
+  flex-direction: column;
+  padding: 12px 12px max(12px, var(--sab-eff));
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-dialog) var(--radius-dialog) 0 0;
   background: var(--glass-sheen-pop), var(--glass-pop);
@@ -5023,26 +4988,21 @@ button.comp-hud-stop {
   backdrop-filter: var(--glass-blur);
 }
 
-.comp-keyboard-tabs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+.comp-keyboard-head {
+  flex: none;
 }
-
-.comp-keyboard-tabs button {
-  min-height: 32px;
-  padding: 0 12px;
-  border-radius: var(--radius-pill);
-  color: var(--secondary);
-  font-size: var(--text-caption);
+.comp-keyboard-head .seg {
+  min-width: 0;
 }
-
-.comp-keyboard-tabs button.is-selected {
-  color: var(--brand-accent);
-  background: color-mix(in oklab, var(--brand-accent) 13%, var(--raised));
+.comp-keyboard-head .seg button {
+  flex: 1 0 auto;
+  min-width: 0;
+  padding-inline: 14px;
 }
-
 .comp-keyboard-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -5063,25 +5023,90 @@ button.comp-hud-stop {
   border: 0;
 }
 
-.comp-keyboard-mods button,
-.comp-keyboard-row button {
-  min-height: 42px;
+.comp-keyboard-shortcuts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.comp-keyboard-body button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+  text-align: center;
   border-radius: var(--radius-control);
   border: 1px solid var(--hairline);
   background: color-mix(in oklab, var(--raised) 86%, transparent);
   color: var(--text);
-  font-size: var(--text-caption);
+  font-size: var(--text-nav);
+  font-weight: var(--weight-medium);
   box-shadow: inset 0 1px 0 var(--glass-pill-rim);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
 }
-
-.comp-keyboard-mods button.is-selected {
+.comp-keyboard-shortcuts .is-combo {
+  grid-column: span 2;
+  padding-inline: 12px;
+  justify-content: space-between;
+}
+.comp-keyboard-shortcuts kbd {
+  color: var(--secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+}
+.comp-keyboard-mods button {
+  background: var(--inset);
+  font-size: var(--text-body);
+}
+.comp-mod-name {
+  font-size: var(--text-caption);
+}
+@container comp-pane (max-width: 480px) {
+  .comp-keyboard-sheet {
+    width: 100%;
+    padding-inline: 8px;
+  }
+  .comp-keyboard-row {
+    gap: 3px;
+  }
+  .comp-keyboard-row button {
+    border-radius: var(--radius-nav);
+  }
+  .comp-mod-name {
+    display: none;
+  }
+  .comp-keyboard-shortcuts .is-combo {
+    padding-inline: 7px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .comp-keyboard-body button:not([aria-pressed="true"]):hover {
+    background: var(--hover);
+  }
+}
+@media (pointer: coarse) {
+  .comp-keyboard-head .ibtn.sm {
+    width: 44px;
+    height: 44px;
+  }
+  .comp-keyboard-sheet .comp-keyboard-head .seg button {
+    min-height: 44px;
+  }
+}
+.comp-keyboard-mods button[aria-pressed="true"] {
   background: var(--button);
   color: var(--button-text);
   border-color: transparent;
 }
 
-.comp-keyboard-row button:active {
-  transform: scale(0.97);
+.comp-keyboard-body button:active {
+  transform: scale(var(--press-scale-icon));
   background: var(--selection);
 }
 
@@ -5251,6 +5276,23 @@ button.comp-hud-stop {
     width: 100%;
     max-height: 78%;
     border-radius: var(--radius-dialog) var(--radius-dialog) 0 0;
+  }
+}
+
+@media (max-height: 500px) {
+  .comp-keyboard-sheet {
+    max-height: 100%;
+    padding-block: 5px max(5px, var(--sab-eff));
+  }
+  .comp-keyboard-body {
+    margin-top: 4px;
+  }
+  .comp-keyboard-body,
+  .comp-keyboard-shortcuts {
+    gap: 4px;
+  }
+  .comp-keyboard-body button {
+    min-height: 40px;
   }
 }
 

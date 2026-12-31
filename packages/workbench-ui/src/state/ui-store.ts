@@ -884,7 +884,7 @@ export interface ComputerLocalPrefs {
   clipboardSync: boolean;
   /** Canvas display scaling: fit whole screen, fill viewport, or 1:1 native pixels. */
   scaleMode: ComputerScaleModePref;
-  /** Automatically tuck the top HUD into a quiet Whisper Pill during active input in immersive mode. */
+  /** Tuck the floating controls on remote input without changing the saved toolbar preference. */
   autoHideHud: boolean;
   /** Horizontal dock anchor for the top HUD pill so users can keep remote macOS menus clear. */
   hudAnchor: ComputerHudAnchor;

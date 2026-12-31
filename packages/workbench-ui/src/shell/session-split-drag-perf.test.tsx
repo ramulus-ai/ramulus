@@ -264,13 +264,13 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       actions: createWorkbenchActions,
     });
 
-    const stage = (hidden: boolean) => (
+    const stage = (hidden: boolean, focusOnly = false) => (
       <I18nProvider i18n={i18n}>
         <HostProvider store={host}>
           <UiContext.Provider value={ui}>
             <ShellContext.Provider value={api}>
               <Profiler id="stage" onRender={onRender}>
-                <Stage dest={wbDest} hidden={hidden} />
+                <Stage dest={wbDest} hidden={hidden} focusOnly={focusOnly} />
               </Profiler>
             </ShellContext.Provider>
           </UiContext.Provider>
@@ -279,6 +279,31 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
     );
     return { api, host, client, stage, mounts, unmounts, seenPaneByKey, prefetch };
   }
+
+  it("keeps both panes mounted while Computer immersion shows only the focused pane", () => {
+    const { api, host, client, stage, mounts, unmounts } = createTrackedStage(["agent:a"]);
+    try {
+      const { container, rerender } = render(stage(false));
+      act(() => api.updateGroup((g) => splitWith(g, "computer:cs-1", "right", "p1", (prefix) => `${prefix}2`)));
+      const group = api.group();
+      const session = container.querySelector('[data-tracked-key="computer:cs-1"]');
+      expect(session).toBeTruthy();
+      expect(container.querySelector("[data-split-layout]")).toBeTruthy();
+      rerender(stage(false, true));
+      expect(container.querySelector("[data-split-layout]")).toBeNull();
+      expect(container.querySelector('[data-pane="p1"]')?.hasAttribute("inert")).toBe(true);
+      expect(container.querySelector("[data-focus-only]")?.contains(session)).toBe(true);
+      rerender(stage(false));
+      expect(container.querySelector("[data-split-layout]")).toBeTruthy();
+      expect(container.querySelector('[data-tracked-key="computer:cs-1"]')).toBe(session);
+      expect(api.group()).toBe(group);
+      expect(mounts.get("agent:a")).toBe(1);
+      expect(unmounts.get("agent:a")).toBeUndefined();
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
 
   it("only lets a visible split own the shell tint and sidebar inset", () => {
     const { api, host, client, stage } = createTrackedStage(["agent:a", "agent:b"]);
