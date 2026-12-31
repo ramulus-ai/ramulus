@@ -929,22 +929,29 @@ describe("Step 6 rich rendering primitives", () => {
     Object.defineProperty(body, "offsetHeight", {
       get: () => height || (body.textContent === code ? 100 : 60),
     });
-    const animate = vi.fn(() => ({ cancel: vi.fn(), onfinish: null as (() => void) | null }));
+    const animate = vi.fn(() => ({
+      cancel: vi.fn(() => {
+        height = 0;
+      }),
+      onfinish: null as (() => void) | null,
+    }));
     Object.defineProperty(body, "animate", { value: animate });
     fireEvent.click(toggle);
     expect(body.textContent).toBe(code);
     expect(animate).toHaveBeenCalledTimes(1);
-    height = 78;
+    expect(body.hasAttribute("data-folding")).toBe(true);
+    height = 70;
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(body.textContent).toBe(code);
     expect(animate.mock.results[0]?.value.cancel).toHaveBeenCalled();
     expect(animate).toHaveBeenLastCalledWith(
-      [expect.objectContaining({ height: "78px" }), expect.objectContaining({ height: "60px" })],
-      expect.anything(),
+      [expect.objectContaining({ height: "70px" }), expect.objectContaining({ height: "60px" })],
+      expect.objectContaining({ duration: 170 }),
     );
     act(() => animate.mock.results[1]?.value.onfinish?.());
     expect(body.textContent).toBe("one\ntwo");
+    expect(body.hasAttribute("data-folding")).toBe(false);
   });
 
   it("releases hidden incremental parsers and resumes with the latest text", async () => {

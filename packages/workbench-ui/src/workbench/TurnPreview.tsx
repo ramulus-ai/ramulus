@@ -14,6 +14,7 @@ interface TurnPreviewProps {
   index: number;
   live: boolean;
   open: boolean;
+  hovering: boolean;
   bookmark: string | undefined;
   onBookmark: (id: string) => void;
   onJump: () => void;
@@ -26,6 +27,7 @@ export function TurnPreviewCard({
   index,
   live,
   open,
+  hovering,
   bookmark,
   onBookmark,
   onJump,
@@ -55,6 +57,10 @@ export function TurnPreviewCard({
   const preview = local ?? remote.data;
   const stream = useStreamingItem(local?.stream, Boolean(local?.stream));
   const unavailable = !preview && (!live || !!remote.error);
+  // Show the tick immediately, but give a cold read time to finish before
+  // showing a skeleton. Changing ticks resets both delays via the turn key.
+  const slowRead = useDelayedPending(hovering && remote.loading);
+  if (hovering && !preview && !unavailable && !slowRead) return null;
   const saved = preview ? bookmark === preview.id : !!bookmark;
   const title = preview?.automatic
     ? t("autoResume.capsule.title")
