@@ -58,7 +58,7 @@ import {
   type TailscaleProbe,
 } from "./tailscale-serve.ts";
 
-export { type DetectTailscaleOptions, detectTailscaleStatus } from "./tailscale-serve.ts";
+export { detectTailscaleStatus } from "./tailscale-serve.ts";
 
 const execFileAsync = promisify(execFileCb);
 const TAILSCALE_CACHE_TTL_MS = 15_000;
