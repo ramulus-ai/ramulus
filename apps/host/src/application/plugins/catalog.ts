@@ -175,6 +175,7 @@ export function canAutomate(pkg: PluginPackage, action: PluginAction) {
 /** Only clients opting in to availability hints can receive a partial catalog.
  * Node kinds narrow presentation alone, never authorization. */
 export type ActionAvailability = {
+  actionDocs?: boolean;
   extensions?: boolean;
   textActions?: boolean;
   nodes?: ReadonlySet<string>;
@@ -267,6 +268,8 @@ export class PluginCatalogService {
               "web-graphics",
               "web-program",
               "workbench-extensions",
+              "action-docs",
+              "action-guide",
             ]
           : []),
         ...(this.#ctx.options.scripts && this.#ctx.options.pulls ? ["github-draft"] : []),

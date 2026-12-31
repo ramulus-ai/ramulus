@@ -595,6 +595,8 @@ export interface RuntimeOptions {
   goalStartTimeoutMs?: number;
   /** How long to wait for active turns to confirm protocol cancellation during graceful Host shutdown. */
   shutdownCancelTimeoutMs?: number;
+  /** Host-owned, bounded discovery hint for ordinary user turns. */
+  pluginActionHints?: (agent: Agent, promptText: string) => string;
 }
 
 export interface AgentRuntimeHooks {
@@ -679,6 +681,8 @@ export class AgentRuntime {
   private readonly stopTimeoutMs: number;
   private readonly goalStartTimeoutMs: number;
   private readonly shutdownCancelTimeoutMs: number;
+  /** Optional, live plugin discovery used to add bounded hints to ordinary user turns. */
+  private pluginActionHints: ((agent: Agent, promptText: string) => string) | undefined;
   private readonly shutdownWaiters = new Map<string, (() => void)[]>();
   private readonly turnSettledWaiters = new Map<string, (() => void)[]>();
   private draining = false;
@@ -712,6 +716,7 @@ export class AgentRuntime {
     this.stopTimeoutMs = options.stopTimeoutMs ?? 15_000;
     this.goalStartTimeoutMs = options.goalStartTimeoutMs ?? 30_000;
     this.shutdownCancelTimeoutMs = Math.max(0, options.shutdownCancelTimeoutMs ?? 2_000);
+    this.pluginActionHints = options.pluginActionHints;
   }
 
   attachScheduling(scheduling: TurnScheduling): void {
@@ -720,6 +725,11 @@ export class AgentRuntime {
 
   attachAgentHooks(hooks: AgentRuntimeHooks): void {
     this.agentHooks = hooks;
+  }
+
+  /** Attach the Host-owned plugin discovery after the composition root creates PluginService. */
+  attachPluginActionHints(hints: (agent: Agent, promptText: string) => string): void {
+    this.pluginActionHints = hints;
   }
 
   private notifySessionClosed(agentId: string): void {
@@ -4001,12 +4011,34 @@ export class AgentRuntime {
         : speculativeBundle
           ? formatCarriedContextEnvelope(speculativeBundle, userPromptWithPrior)
           : userPromptWithPrior;
+      let pluginHint = "";
+      // Plugin discovery is deliberately limited to ordinary user turns. It is
+      // recomputed immediately before dispatch so revoked grants, disabled
+      // installations and generation changes cannot leave stale guidance in a
+      // later turn. The helper is responsible for keeping plugin text out of
+      // the prompt and failures are non-blocking.
+      if (
+        this.pluginActionHints &&
+        (!active.turn.origin || active.turn.origin === "user") &&
+        !active.protectedInput &&
+        !isNativeSubagent(latestAgentBeforeSend) &&
+        !latestAgentBeforeSend.scopeFence
+      ) {
+        try {
+          pluginHint = this.pluginActionHints(latestAgentBeforeSend, input.text).trim();
+        } catch {
+          pluginHint = "";
+        }
+      }
+      const baseTurnWithPluginHint = pluginHint
+        ? `${baseTurnText}${baseTurnText ? "\n\n" : ""}<ramulus-plugin-action-hints>\n${pluginHint}\n</ramulus-plugin-action-hints>`
+        : baseTurnText;
       const turnInput: TurnInput = {
         text: inlineAdoptionContext
-          ? baseTurnText
-            ? `${baseTurnText}\n\n${inlineAdoptionContext}`
+          ? baseTurnWithPluginHint
+            ? `${baseTurnWithPluginHint}\n\n${inlineAdoptionContext}`
             : inlineAdoptionContext
-          : baseTurnText,
+          : baseTurnWithPluginHint,
         mentions: input.mentions,
         ...(combinedAttachments.length ? { attachments: combinedAttachments } : {}),
       };

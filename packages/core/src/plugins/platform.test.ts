@@ -7,6 +7,7 @@ import {
   LibraryPluginEntry,
   PluginAction,
   type PluginAdmission,
+  PluginAgentTool,
   PluginAutomationRequest,
   PluginContract,
   PluginDiagnostic,
@@ -193,6 +194,46 @@ const host = PluginSupport.parse({
   entries: ["builtin", "script"],
   capabilities: ["workspace.changes.read"],
 });
+it("bounds static tool documentation and checks examples against the action input", () => {
+  const tool = {
+    id: "plugin-files",
+    title: "Files",
+    description: "Find a path.",
+    workspaceId: "w",
+    installationId: "files",
+    actionId: "find",
+    generation: 1,
+    digest: "1".repeat(64),
+    entry: "script",
+    input: { kind: "string" },
+    output: { kind: "boolean" },
+    effects: ["read"],
+    uses: [],
+    optionalUses: [],
+    command: { type: "plugin.invoke", installationId: "files", actionId: "find", generation: 1 },
+  };
+  expect(PluginAgentTool.parse(tool)).toEqual(tool);
+  const documented = {
+    ...tool,
+    pluginDescription: "Workspace files.",
+    examples: [{ input: "README.md", description: "Find the readme." }],
+    guide: true,
+  };
+  expect(PluginAgentTool.parse(documented)).toEqual(documented);
+  for (const values of [
+    { pluginDescription: "  " },
+    { pluginDescription: "a".repeat(513) },
+    { pluginDescription: "a\u202eb" },
+    { guide: "instructions" },
+    { examples: Array(5).fill({ input: "ok" }) },
+    { examples: [{ input: "ok", description: "line\nbreak" }] },
+    { examples: [{ input: "ok", output: true }] },
+    { examples: [{ input: "测".repeat(342) }] },
+    { examples: [{ input: false }] },
+  ])
+    expect(PluginAgentTool.safeParse({ ...documented, ...values }).success).toBe(false);
+});
+
 const empty = { kind: "object", properties: {} };
 const action = {
   id: "open",

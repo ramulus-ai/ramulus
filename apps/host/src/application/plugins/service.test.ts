@@ -3126,11 +3126,21 @@ async function installedScriptFixture(conversation: boolean | "delegated" = fals
   const source =
     'import {defineAction,schema} from "ramulus"; export const meta={title:"Saved review",uses:[]}; export const count=defineAction({id:"count",uses:[],input:schema.object({}),output:schema.integer(),run(){return 1}});';
   const { blobId } = await author.plugins!.upload(workspaceId, draftId, source);
+  const guideBlob = (
+    await author.plugins!.upload(
+      workspaceId,
+      draftId,
+      "# Saved review\nUse count with an empty object after checking the generation.",
+    )
+  ).blobId;
   await author.command("plugin.draft.checkpoint", {
     workspaceId,
     draftId,
     baseRevision: 0,
-    files: [{ path: "plugin.ts", blobId }],
+    files: [
+      { path: "plugin.ts", blobId },
+      { path: "SKILL.md", blobId: guideBlob },
+    ],
     deletes: [],
   });
   await vi.waitFor(async () => expect((await api.draft(workspaceId, draftId)).status).toBe("ready"), {
@@ -3157,6 +3167,21 @@ async function installedScriptFixture(conversation: boolean | "delegated" = fals
   expect((await approve(0)).status).toBe("accepted");
   return Object.assign(f, { installationId: draftId, approve });
 }
+
+it("reads an installed action guide without exposing plugin source", async () => {
+  const { api, workspaceId, installationId: draftId } = await installedScriptFixture();
+  const guide = await api.guide(workspaceId, draftId, "count", 1);
+  expect(guide).toMatchObject({
+    workspaceId,
+    installationId: draftId,
+    actionId: "count",
+    generation: 1,
+    trust: "untrusted",
+    markdown: expect.stringContaining("Saved review"),
+  });
+  expect(JSON.stringify(guide)).not.toContain("plugin.ts");
+  await expect(api.guide(workspaceId, draftId, "count", 2)).rejects.toThrow();
+});
 
 it("resumes draft compilation on the same Host after leaving safe mode", async () => {
   const { client, api, workspaceId, installationId: draftId } = await installedScriptFixture();
@@ -8266,9 +8291,10 @@ it.runIf(supportsDarwinRuntime())(
     const author = await agent("ask");
     const draftId = (await author.command("plugin.draft.create", { workspaceId, title: "Dedupe" })).result!.draftId!;
     const source = `import {defineAction,schema} from "ramulus";
- export const meta={title:"Dedupe",uses:[]};
+ export const meta={title:"Dedupe",description:"Clean up a list of lines.",uses:[]};
  function transform(text:string){return [...new Set(text.split("\\n"))].join("\\n")}
- export const dedupe=defineAction({id:"dedupe",uses:[],input:schema.string(),output:schema.string(),run(_ctx,text){return transform(text)}});`;
+ export const dedupe=defineAction({id:"dedupe",description:"Remove duplicate lines.",examples:[{input:"A\\nA"}],
+   uses:[],input:schema.string(),output:schema.string(),run(_ctx,text){return transform(text)}});`;
     const save = async (baseRevision: number, code: string) => {
       const { blobId } = await author.plugins!.upload(workspaceId, draftId, code);
       expect(
@@ -8395,7 +8421,13 @@ it.runIf(supportsDarwinRuntime())(
     const tool = (await peer.plugins!.tools(workspaceId)).find(
       (item) => item.installationId === draftId && item.actionId === "dedupe",
     )!;
+    const docs = {
+      description: "Remove duplicate lines.",
+      pluginDescription: "Clean up a list of lines.",
+      examples: [{ input: "A\nA" }],
+    };
     expect(tool).toMatchObject({
+      ...docs,
       id: pluginAgentToolId(draftId, "dedupe", 1, current.digest),
       installationId: draftId,
       actionId: "dedupe",
@@ -8403,7 +8435,10 @@ it.runIf(supportsDarwinRuntime())(
       digest: current.digest,
       command: { type: "plugin.invoke", installationId: draftId, actionId: "dedupe", generation: 1 },
     });
-    expect((await peer.plugins!.describe(workspaceId, draftId, "dedupe")).toolAccess).toBeUndefined();
+    const detail = await peer.plugins!.describe(workspaceId, draftId, "dedupe");
+    expect(detail).toMatchObject(docs);
+    expect(detail.toolAccess).toBeUndefined();
+    expect(detail.action.examples).toEqual([]);
     await expect(peer.plugins!.revision(workspaceId, draftId, 3)).rejects.toThrow();
     const { type, ...target } = tool.command;
     const call = { workspaceId, ...target, input: installed.input, resourceRefs: [] };

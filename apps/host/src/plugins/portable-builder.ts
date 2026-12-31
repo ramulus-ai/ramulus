@@ -5,18 +5,22 @@ import {
   examplePluginValue,
   isPluginMeasurement,
   PluginAction,
+  PluginActionDocs,
   type PluginDependencySummary,
   PluginDiagnostic,
   PluginDigest,
   PluginEffects,
   PluginExtensions,
+  PluginGuideText,
   PluginLocalId,
   PluginPath,
   PluginPrivateState,
   PluginStateKeys,
   PluginValueSchema,
+  pluginGuidePath,
   pluginSourceEntry,
   pluginSourceLimits,
+  validPluginActionExamples,
   validPluginModelHook,
 } from "@ramulus/core";
 import { optionalSteps, sdkDeclarations } from "@ramulus/core/plugin-author";
@@ -64,6 +68,7 @@ const uses = declared.refine(
 );
 const action = z
   .strictObject({
+    ...PluginActionDocs.shape,
     id: PluginLocalId,
     export: z.string().regex(/^[A-Za-z_$][\w$]*$/),
     uses,
@@ -71,6 +76,7 @@ const action = z
     input: PluginValueSchema,
     output: PluginValueSchema,
   })
+  .refine(validPluginActionExamples)
   .refine((a) => !a.uses.includes("git.stage") && !a.uses.includes("git.push"))
   .refine((a) => !a.optionalUses || uses.safeParse([...a.uses, ...a.optionalUses]).success);
 const compiled = z.strictObject({
@@ -92,18 +98,21 @@ const compiled = z.strictObject({
     .strictObject({
       tools: z
         .array(
-          z.strictObject({
-            id: PluginLocalId,
-            input: PluginValueSchema,
-            output: PluginValueSchema,
-            stream: z.enum(["text", "items"]).optional(),
-            service: z.literal(true).optional(),
-            onRequest: z.literal(true).optional(),
-            onEvent: z.literal(true).optional(),
-            onResponse: z.literal(true).optional(),
-            onUsage: z.literal(true).optional(),
-            sample: z.unknown().refine((value) => boundedJson(value, 8, 8192, 32768)),
-          }),
+          z
+            .strictObject({
+              ...PluginActionDocs.shape,
+              id: PluginLocalId,
+              input: PluginValueSchema,
+              output: PluginValueSchema,
+              stream: z.enum(["text", "items"]).optional(),
+              service: z.literal(true).optional(),
+              onRequest: z.literal(true).optional(),
+              onEvent: z.literal(true).optional(),
+              onResponse: z.literal(true).optional(),
+              onUsage: z.literal(true).optional(),
+              sample: z.unknown().refine((value) => boundedJson(value, 8, 8192, 32768)),
+            })
+            .refine(validPluginActionExamples),
         )
         .min(1)
         .max(64),
@@ -113,6 +122,7 @@ const compiled = z.strictObject({
     .optional(),
   meta: z.strictObject({
     ...PluginExtensions.shape,
+    description: PluginActionDocs.shape.description,
     title: z.string().trim().min(1).max(128),
     uses: z
       .array(
@@ -172,7 +182,7 @@ export function readScriptArtifact(program: string) {
 }
 
 type Compilation =
-  | { ok: true; script: ScriptArtifact; lockDigest: string; dependencies: PluginDependencySummary[] }
+  | { ok: true; script: ScriptArtifact; lockDigest: string; dependencies: PluginDependencySummary[]; guide?: string }
   | Extract<BuildResult, { ok: false }>;
 const fail = (code: PluginDiagnostic["code"], file?: string): Compilation => ({
   ok: false,
@@ -193,7 +203,7 @@ async function compile(
   try {
     const request = JSON.stringify({
       entry,
-      files: files.filter(([path]) => path !== lockPath),
+      files: files.filter(([path]) => path !== lockPath && path !== pluginGuidePath),
       dependencies,
       sdk: sdkDeclarations,
     });
@@ -213,6 +223,9 @@ export async function compilePlugin(
   const files = [...input].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const entry = pluginSourceEntry(files.map(([path]) => path));
   if (!entry) return fail("dependency_unsupported");
+  const guide = input.get(pluginGuidePath);
+  if (guide !== undefined && !PluginGuideText.safeParse(guide).success)
+    return fail("incompatible_contract", pluginGuidePath);
   let bytes = 0;
   for (const [file, value] of files) {
     const length = Buffer.byteLength(value);
@@ -315,7 +328,7 @@ export async function compilePlugin(
     );
     if (!ids.length) return fail("incompatible_contract", entry);
     const script = { ...output, entry, lockDigest, digest: digestOf(JSON.stringify([lockDigest, output])) };
-    return { ok: true, script, lockDigest, dependencies: lock.packages };
+    return { ok: true, script, lockDigest, dependencies: lock.packages, ...(guide ? { guide } : {}) };
   } catch (error) {
     if (signal.aborted) throw signal.reason;
     return fail(
@@ -359,12 +372,20 @@ function selectBuild(result: Compilation, runtime: ScriptPlan["runtime"] | undef
       : []),
     ...actions,
   ];
+  const actionDocs = Object.fromEntries(
+    [...actions, ...(artifact.host?.tools ?? [])]
+      .filter(({ description, examples }) => description || examples)
+      .map(({ id, description, examples }) => [id, { description, examples }]),
+  );
   const script: ScriptPlan = {
     runtime: "quickjs-wasm-v1",
     programDigest: digestOf(program),
+    ...(meta.description ? { description: meta.description } : {}),
+    ...(Object.keys(actionDocs).length ? { actionDocs } : {}),
     ...(tab || theme || provider ? { extensions: { tab, theme, provider } } : {}),
     ...(artifact.summaryOnly ? { summaryOnly: true } : {}),
     dependencies: result.dependencies,
+    ...(result.guide ? { guide: result.guide } : {}),
     flagKeys: artifact.flagKeys ?? [],
     ...(meta.state ? { state: meta.state } : {}),
     ...(meta.stateKeys ? { stateKeys: meta.stateKeys } : {}),

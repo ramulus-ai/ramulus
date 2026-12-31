@@ -677,29 +677,64 @@ export type PluginSystemAccess = z.infer<typeof PluginSystemAccess>;
 export const PluginToolAccess = PluginSystemAccess.pick({ binding: true, agents: true, eligible: true });
 export type PluginToolAccess = z.infer<typeof PluginToolAccess>;
 
+/** Static author data. These inputs are for discovery only, independent of
+ * the input/output samples used to preview a registered or native operation. */
+const summary = z
+  .string()
+  .max(512)
+  .regex(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u)
+  .trim()
+  .min(1);
+export const PluginActionDocs = z.strictObject({
+  description: summary.optional(),
+  examples: z
+    .array(
+      z.strictObject({
+        input: z.unknown().refine((v) => boundedJson(v, 8, 512, 1024)),
+        description: summary.optional(),
+      }),
+    )
+    .min(1)
+    .max(4)
+    .optional(),
+});
+export type PluginActionDocs = z.infer<typeof PluginActionDocs>;
+export function validPluginActionExamples({ input, examples }: PluginActionDocs & { input: PluginValueSchema }) {
+  return !examples || examples.every((example) => acceptsPluginValue(input, example.input));
+}
+
+const discovery = {
+  pluginDescription: summary.optional(),
+  examples: PluginActionDocs.shape.examples,
+  guide: z.literal(true).optional(),
+};
+
 /** Host-issued, generation-bound description of an Agent-callable action. */
-export const PluginAgentTool = z.strictObject({
-  id: PluginRef,
-  title: z.string().min(1).max(256),
-  description: z.string().min(1).max(512),
-  workspaceId: PluginRef,
-  installationId: PluginRef,
-  actionId: PluginLocalId,
-  generation: z.int().positive(),
-  digest: PluginDigest,
-  entry: z.enum(["builtin", "script", "host", "web", "toolRef"]),
-  input: PluginValueSchema,
-  output: PluginValueSchema,
-  effects: z.array(z.enum(["read", "localState", "workspaceWrite", "external", "background", "native"])).max(6),
-  uses: z.array(PluginCapability).max(32),
-  optionalUses: z.array(PluginCapability).max(32),
-  command: z.strictObject({
-    type: z.literal("plugin.invoke"),
+export const PluginAgentTool = z
+  .strictObject({
+    ...discovery,
+    id: PluginRef,
+    title: z.string().min(1).max(256),
+    description: z.string().min(1).max(512),
+    workspaceId: PluginRef,
     installationId: PluginRef,
     actionId: PluginLocalId,
     generation: z.int().positive(),
-  }),
-});
+    digest: PluginDigest,
+    entry: z.enum(["builtin", "script", "host", "web", "toolRef"]),
+    input: PluginValueSchema,
+    output: PluginValueSchema,
+    effects: z.array(z.enum(["read", "localState", "workspaceWrite", "external", "background", "native"])).max(6),
+    uses: z.array(PluginCapability).max(32),
+    optionalUses: z.array(PluginCapability).max(32),
+    command: z.strictObject({
+      type: z.literal("plugin.invoke"),
+      installationId: PluginRef,
+      actionId: PluginLocalId,
+      generation: z.int().positive(),
+    }),
+  })
+  .refine(validPluginActionExamples);
 export type PluginAgentTool = z.infer<typeof PluginAgentTool>;
 export const PluginAgentTools = z.array(PluginAgentTool).max(256);
 export type PluginAgentTools = z.infer<typeof PluginAgentTools>;
@@ -782,6 +817,8 @@ export const PluginOperationReview = z.strictObject({
 export type PluginOperationReview = z.infer<typeof PluginOperationReview>;
 export const PluginDescription = z
   .strictObject({
+    ...discovery,
+    description: PluginActionDocs.shape.description,
     installation: PluginInstallation,
     action: PluginAction,
     systemAccess: PluginSystemAccess.optional(),
@@ -789,6 +826,7 @@ export const PluginDescription = z
     toolAccess: PluginToolAccess.optional(),
     availableOptional: z.array(PluginCapability).max(32).optional(),
   })
+  .refine(({ action, examples }) => validPluginActionExamples({ input: action.input, examples }))
   .refine(
     ({ action, operation }) =>
       !operation ||

@@ -41,6 +41,53 @@ it("builds a literal-only theme or provider into a read-only sample without runn
   }
 }, 45000);
 
+it("extracts static documentation for script and Host actions without calling authors or changing previews", async () => {
+  const builder = createPortableBuilder("quickjs-wasm-v1");
+  const entry = `import {defineAction,defineHost,schema,type Meta} from "ramulus";
+    export const meta={title:"Numbers",description:"Check numbers.",uses:["host.full"]} satisfies Meta;
+    const examples=[{input:3, description:"A small positive number."}] as const;
+    export const check=defineAction({id:"check",description:"Check a positive integer.",examples,uses:[],
+      input:schema.integer({min:1}),output:schema.boolean(),run(){throw Error("must never run")}});
+    export const host=defineHost({tools:{lookup:{input:schema.string(),output:schema.string(),sample:"preview",
+      description:"Look up a local key.",examples:[{input:"example"}]}}},()=>import("./host"));`;
+  const compile = (source: string) =>
+    builder(
+      new Map([
+        ["plugin.ts", source],
+        ["host.ts", "export default async function make(){return {tools:{async lookup(){return Bun.version}}}}"],
+      ]),
+      new AbortController().signal,
+      { workspace: "w", owner: "o", draft: "docs" },
+    );
+  try {
+    const result = await compile(entry);
+    if (!result.ok) throw Error(JSON.stringify(result.diagnostic));
+    expect(result.script).toMatchObject({
+      description: "Check numbers.",
+      actionDocs: {
+        check: {
+          description: "Check a positive integer.",
+          examples: [{ input: 3, description: "A small positive number." }],
+        },
+        lookup: { description: "Look up a local key.", examples: [{ input: "example" }] },
+      },
+    });
+    expect(result.script.actions.find((action) => action.id === "lookup")?.examples).toEqual([
+      { input: "", output: "preview" },
+    ]);
+    expect(readScriptArtifact(result.program).meta.description).toBe("Check numbers.");
+    for (const bad of [
+      entry.replace("input:3", "input:0"),
+      entry.replace('input:"example"', "input:9"),
+      entry.replace('"Check numbers."', 'String("dynamic")'),
+      entry.replace('description:"Look up a local key."', 'description:" "'),
+    ])
+      expect((await compile(bad)).ok).toBe(false);
+  } finally {
+    builder.close?.();
+  }
+}, 30000);
+
 it("compiles numeric site and window samples without allowing live navigation or arbitrary queries", async () => {
   const build = createPortableBuilder("quickjs-wasm-v1");
   const source = `import {defineOperation} from "ramulus";

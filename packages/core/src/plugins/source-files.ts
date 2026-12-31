@@ -2,6 +2,8 @@ import { PluginPath } from "./values.ts";
 
 export const pluginSourceLimits = { files: 32, bytes: 2 * 1024 * 1024, fileBytes: 256 * 1024 } as const;
 
+export const pluginGuidePath = "SKILL.md";
+
 const reserved = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 const sensitive =
   /(?:^|[. _-])(?:env|secrets?|credentials?|passwords?|tokens?|id_rsa|id_ed25519|kubeconfig|keychain|private[-_]?key|service[-_]?account|auth|netrc|npmrc)(?:[. _-]|$)/i;
@@ -33,7 +35,7 @@ export function pluginFileTitle(path: string) {
 
 export const PluginSourcePath = PluginPath.refine(
   (path) =>
-    /\.(?:tsx?|js|json)$/.test(path) &&
+    (path === pluginGuidePath || /\.(?:tsx?|js|json)$/.test(path)) &&
     !/[\p{Cc}\p{Cf}\p{Cs}<>"|?*]/u.test(path) &&
     path
       .split("/")

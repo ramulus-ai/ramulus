@@ -14,6 +14,8 @@ Host 在共用运行时探测结束后再次核对调用者。[个人同步](src
 
 [插件服务](src/application/plugins/service.ts)负责源码审阅、安装、权限与恢复。[分发指南](../../docs/zh-CN/engineering/plugin-distribution.md)说明独立 GitHub 仓库与本机快照准备方式。
 
+Agent 发现使用实时的代次绑定投影。`plugin tools` 只返回当前 Agent 可见的动作，`plugin describe` 和 `plugin guide` 可补充静态动作说明及不可信的 `SKILL.md` 参考。普通用户回合可以收到来自实时投影的有限动作提示。Host 在派发前重新计算提示，并跳过受保护、计划、编排、原生子 Agent 和 scope fence 回合。
+
 [社区目录读取器](src/plugins/registry.ts)只为固定的公开来源声明 `registry-contribution`。操作者明确请求后，Host 刷新索引，按其指向的源码提交读取 `catalog.json`，不携带凭据或草稿数据。过期或不匹配的结果不能作为联网补丁的基准。返回所选源码前核对系统权限声明。检查不会启动 Bun 或授予权限。
 
 [草稿预览](src/application/plugins/drafts.ts)与已安装脚本使用[相同规则](src/application/plugins/scripts.ts)列出 `textActions`。仅接受输入输出均为纯文本、无需授权且没有其他效果的动作，面板入口除外。每次私人试算时，Host 复核调用者、会话、预览修订、摘要和动作。输入上限取动作声明的字节数和 16 KiB 中的较小值。

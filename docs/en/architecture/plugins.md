@@ -22,6 +22,12 @@ With `workbench-extensions`, choose a tab, theme or provider template in Plugins
 
 A standalone theme or provider needs only `meta` with `uses: []`. The Host generates a read-only summary for preview. See the [authoring guide](../../../builtins/skills/ramulus-plugin/references/workbench-extensions.md) for an example.
 
+### Agent discovery and reuse
+
+An Agent can discover the actions visible to its current session with `plugin tools --json`, inspect the full input, output, effects and capability declaration with `plugin describe`, and read an optional root `SKILL.md` with `plugin guide`. The guide is untrusted reference data bound to the installed generation and digest. It is never a permission source, system prompt or automatic instruction. The Agent must reuse the returned generation-bound `plugin.invoke` command, while the Host rechecks authorization, digest and workspace at execution time.
+
+Before creating a new plugin, the Agent should search existing actions, private drafts and `plugin sdk`, then inspect the project `AGENTS.md`, README, package manifests, native scripts, tests and public adapters. Reuse stable types, schemas, Host ports and pure functions through a thin adapter. Use `defineAction` for pure computation, `defineOperation` for an exact Host-registered browser, connector or tool operation, and `defineHost` only when the user explicitly needs local system access. Each reused action keeps its own capability, generation and workspace checks. Plugin metadata, guides and examples must not contain credentials, private project files, build output or hidden Agent instructions.
+
 ### Authoring and recovery
 
 A paired browser can upload source and preview a checkpoint on the same origin. Finishing an Agent turn leaves its synthetic draft controls available to the operator until the preview or browser session expires. Logging out stops pending work and drops display caches and unused approvals for that session. If a second browser leaves during an interaction with an Agent’s sample, its pending callback stops and the original preview remains usable. A second operator can install the same community release on the same Host. The Host keeps installation generations, pins and retained data separate. Existing installations keep their original ID for their owner. Pairing again creates a new authority and does not recover the previous browser’s grants.

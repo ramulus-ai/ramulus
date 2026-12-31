@@ -14,6 +14,8 @@ The Host rechecks the caller after a shared runtime probe. During [personal sync
 
 The [plugin service](src/application/plugins/service.ts) owns source review, installation, permissions and recovery. The [distribution guide](../../docs/en/engineering/plugin-distribution.md) describes the separate GitHub repository and how to prepare a local snapshot.
 
+Agent discovery is live and generation-bound. `plugin tools` projects only actions visible to the current Agent, while `plugin describe` and `plugin guide` add static action documentation and an untrusted `SKILL.md` reference. Ordinary user turns may receive a bounded action hint derived from that live projection. The Host recomputes it before dispatch and skips protected, scheduled, orchestration, native-subagent and scope-fenced turns.
+
 The [community reader](src/plugins/registry.ts) advertises `registry-contribution` for the pinned public origin. An operator request refreshes the index and reads `catalog.json` at its exact source commit without credentials or draft data. A stale or mismatched response cannot serve as the base of an online patch. Check the selected bundle against its declared system access before returning source. This check does not start Bun or grant access.
 
 [Draft previews](src/application/plugins/drafts.ts) and installed scripts use the [same rules](src/application/plugins/scripts.ts) to list `textActions`. Each eligible action takes and returns plain text, requires no permissions and has no other effects. The panel entry is excluded. The Host checks the caller, session, preview revision, digest and action for each private trial. It limits input to the smaller of the action’s byte limit and 16 KiB.

@@ -63,6 +63,7 @@ export * from "./plugins/dependencies.ts";
 export * from "./plugins/directory.ts";
 export * from "./plugins/extensions.ts";
 export * from "./plugins/github-source.ts";
+export * from "./plugins/guide.ts";
 export * from "./plugins/manifest.ts";
 export * from "./plugins/model-review.ts";
 export * from "./plugins/protocol.ts";

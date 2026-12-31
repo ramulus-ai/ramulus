@@ -4,6 +4,32 @@
 
 以下名称用于实现和契约测试。`ramulus` 是工程内置虚拟模块，由编辑器、类型服务和打包器映射到同一 SDK 版本，不要求用户安装同名 npm 包。已发布的 ACP SDK、脚手架与 `ramulus library plugin` 命令保持原意。开发中的格式按[首次发布的边界](proposal.md#首次发布的边界)统一替换。
 
+## Agent 发现、说明与项目复用
+
+插件作者可以为人和 Agent 提供同一份静态契约。给 `meta` 增加简短的 `description`，给每个 `defineAction` 增加 `description` 和最多四个静态 `examples`。示例必须符合输入模式，只能包含有界 JSON，编译器只读取字面量，不执行作者代码。
+
+```ts
+export const meta = {
+  title: "去掉重复行",
+  description: "保留首次出现顺序，删除重复的文本行。",
+  uses: [],
+};
+
+export const dedupe = defineAction({
+  id: "dedupe",
+  description: "接收文本并返回每行只保留一份的结果。",
+  examples: [{ input: "A\nB\nA", description: "保留 A、B 的首次出现。" }],
+  input: schema.string(),
+  output: schema.string(),
+  uses: [],
+  run(_ctx, text) { return text; },
+});
+```
+
+安装后，Agent 先运行 `plugin tools --json`，再按返回的完整 `command` 调用。需要更多用途信息时运行 `plugin describe`，需要作者参考时运行 `plugin guide`。根目录可选的 `SKILL.md` 只是绑定到安装摘要的非可信参考资料，不会成为系统提示、权限来源或执行指令。它不能替代 `plugin.ts` 或 `plugin.tsx`，也不能单独构成插件。
+
+Agent 创建新插件前应先搜索现有动作、私人草稿和 `plugin sdk`，再读取项目的 `AGENTS.md`、README、包清单、原生脚本、测试和公开适配器。优先复用稳定的类型、Schema、Host 端口和纯函数。纯计算使用 `defineAction`，已登记的浏览器、连接器或工具能力使用 `defineOperation`，只有明确需要本机系统访问时才使用 `defineHost`。复用已有动作必须逐步传递类型化结果，并为每个动作重新核对权限、代次、摘要和工作区。不得静默串联、扩大范围或把项目私有文件、凭据、构建产物和隐藏 Agent 指令写进插件、指南或分享包。
+
 ## 单文件起步
 
 先写一个函数。以“去掉重复行”为例，作者只改 `transform`，Agent 或编辑器在第一次创建时填好其余部分。下面是完整的 `dedupe.ts`，可直接交给现有编译器。

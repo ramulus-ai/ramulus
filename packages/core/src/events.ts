@@ -845,6 +845,7 @@ export const Routes = {
   libraryProjectImportOwn: (workspaceId: string) =>
     `/api/library/projects/${encodeURIComponent(workspaceId)}/import-own`,
   pluginCapabilities: "/api/plugins/capabilities",
+  pluginGuide: restrictedPluginBuild ? "" : "/api/plugins/guide",
   pluginTools: restrictedPluginBuild ? "" : "/api/plugins/tools",
   pluginActivity: restrictedPluginBuild ? "" : "/api/plugins/activity",
   pluginTextTrial: restrictedPluginBuild ? "" : "/api/plugins/text-trial",

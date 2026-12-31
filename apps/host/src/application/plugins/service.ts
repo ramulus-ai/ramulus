@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import {
   PLUGIN_HOME,
+  type PluginActionDocs,
   type PluginActivity,
   type PluginAgentTool,
   type PluginAgentTools,
   type PluginCommand,
   type PluginDraft,
   type PluginEditReference,
+  PluginGuide,
   PluginPageProgram,
   type PluginPushRequest,
   type PluginSelectionRequest,
@@ -53,6 +55,38 @@ export function pluginAgentToolId(
   const version =
     generation !== undefined && digest && /^[0-9a-f]{64}$/.test(digest) ? `-${generation}-${digest.slice(0, 12)}` : "";
   return `plugin-${hash}${version}`;
+}
+
+/** Only project static data after the catalog has authorized this exact action. */
+type PluginActionDocumentation = {
+  pluginDescription?: string;
+  description?: string;
+  examples?: PluginActionDocs["examples"];
+  guide?: true;
+};
+
+function actionDocs(pkg: PluginPackage, id: string): PluginActionDocumentation {
+  if (pkg.builtin === "changes-ranking") {
+    return id === "count"
+      ? {
+          description: "Count changed files in this workspace. Set staged to true to count only staged changes.",
+          examples: [{ input: { staged: true } }],
+        }
+      : {
+          description: "Rank changed files by line count, with staged and unstaged changes shown separately.",
+          examples: [{ input: { includeTests: true }, description: "Include test files in the ranking." }],
+        };
+  }
+  if (!pkg.script) return {};
+  const { description, actionDocs, guide } = pkg.script;
+  const docs = actionDocs && Object.hasOwn(actionDocs, id) ? actionDocs[id] : undefined;
+  const actionDescription = docs?.description ?? description;
+  return {
+    ...(description ? { pluginDescription: description } : {}),
+    ...(actionDescription ? { description: actionDescription } : {}),
+    ...(docs?.examples ? { examples: docs.examples } : {}),
+    ...(guide ? { guide: true as const } : {}),
+  };
 }
 
 export class PluginService {
@@ -218,7 +252,7 @@ export class PluginService {
    * This is discovery only. Every invocation still goes through the normal
    * command route, which rechecks identity, generation, digest and grants.
    */
-  agentTools(actorId: string, workspace: string): PluginAgentTools {
+  agentTools(actorId: string, workspace: string, includeDocs = true): PluginAgentTools {
     const actor = this.#ctx.actor(actorId, workspace, "builtin");
     // Paired devices can browse the safe builtin catalog, but must not learn
     // private installation metadata through an Agent-oriented projection.
@@ -241,13 +275,15 @@ export class PluginService {
           const entry = action.entries[0];
           if (!entry || ("service" in entry && entry.service) || !action.slots.includes("agent.action")) continue;
           const installation = pkg.installation;
+          const docs = includeDocs ? actionDocs(pkg, action.id) : undefined;
           tools.push({
             // Installation and action IDs may both contain '-', so concatenating
             // the two fields is ambiguous. A short hash keeps the tool ID
             // bounded while the actual immutable references remain explicit below.
             id: pluginAgentToolId(installation.installationId, action.id, installation.generation, installation.digest),
             title: `${installation.title} · ${action.id}`,
-            description: `Run the ${action.id} action from ${installation.title}.`,
+            ...docs,
+            description: docs?.description ?? `Run the ${action.id} action from ${installation.title}.`,
             workspaceId: workspace,
             installationId: installation.installationId,
             actionId: action.id,
@@ -566,15 +602,48 @@ export class PluginService {
     const pkg = this.#catalog.lookup(actor, workspace, request.installationId);
     return this.#runs.reviewSelection(actor, pkg, request, signal);
   }
+  guide(actorId: string, workspace: string, id: string, action: string, generation: number): PluginGuide {
+    const actor = this.#ctx.actor(actorId, workspace);
+    const pkg = this.#catalog.lookupAction(actor, workspace, id, action);
+    this.#catalog.guard(actor, pkg);
+    const installation = this.#catalog.discover(actor, pkg, {});
+    if (
+      !installation ||
+      installation.status !== "active" ||
+      installation.generation !== generation ||
+      !installation.actions.includes(action) ||
+      this.#catalog.unavailableActions(pkg, actor).includes(action)
+    )
+      reject(installation?.generation !== generation ? "generation_conflict" : "not_found");
+    const declared = pluginAction(pkg, action);
+    const entry = declared.entries[0];
+    if (!entry || ("service" in entry && entry.service) || !declared.slots.includes("agent.action"))
+      reject("not_found");
+    return PluginGuide.parse({
+      workspaceId: workspace,
+      installationId: id,
+      actionId: action,
+      generation: installation.generation,
+      digest: pkg.installation.digest,
+      trust: "untrusted",
+      markdown: pkg.script?.guide ?? null,
+    });
+  }
+
   describe(actorId: string, workspace: string, id: string, action: string, availability?: ActionAvailability) {
     const actor = this.#ctx.actor(actorId, workspace);
     const pkg = this.#catalog.lookupAction(actor, workspace, id, action);
     const installation = this.#catalog.discover(actor, pkg, availability);
     if (!installation || !installation.actions.includes(action)) reject("not_found");
     const declared = pluginAction(pkg, action);
+    const details = {
+      installation,
+      action: declared,
+      ...(availability?.actionDocs === false ? {} : actionDocs(pkg, action)),
+    };
     if (declared.entries[0]?.kind === "toolRef") {
       const operation = this.#runs.operations.review(actor, pkg, declared);
-      return { installation, action: declared, ...(operation ? { operation } : {}) };
+      return { ...details, ...(operation ? { operation } : {}) };
     }
     if (
       declared.entries[0]?.kind === "host" &&
@@ -584,8 +653,7 @@ export class PluginService {
       installation.status === "active"
     )
       return {
-        installation,
-        action: declared,
+        ...details,
         systemAccess: {
           ...systemAccess(this.#ctx, actor, pkg, action),
           ...(declared.entries[0].service ? this.#runs.serviceInfo(actor, pkg, action) : {}),
@@ -593,9 +661,9 @@ export class PluginService {
       };
     if (!declared.optionalUses.length) {
       const grant = toolAccess(this.#ctx, actor, pkg, declared);
-      return { installation, action: declared, ...(grant ? { toolAccess: grant } : {}) };
+      return { ...details, ...(grant ? { toolAccess: grant } : {}) };
     }
-    return { installation, action: declared, availableOptional: this.#catalog.availableOptional(actor, declared) };
+    return { ...details, availableOptional: this.#catalog.availableOptional(actor, declared) };
   }
   details(actorId: string, workspace: string, id: string, includeRecent = false, availability?: ActionAvailability) {
     return this.#catalog.details(

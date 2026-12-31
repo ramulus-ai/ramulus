@@ -13,6 +13,7 @@ import {
 import {
   overwrittenPluginEdits,
   pluginFileTitle,
+  pluginGuidePath,
   pluginSourceChanges,
   pluginSourceEntry,
   pluginSourceLimits,
@@ -20,6 +21,14 @@ import {
 } from "./source-files.ts";
 
 const hash = async (value: string) => createHash("sha256").update(value).digest("hex");
+
+it("accepts one optional package guide only alongside a plugin entry", () => {
+  expect(validPluginPaths(["plugin.ts", pluginGuidePath])).toBe(true);
+  expect(pluginSourceEntry([pluginGuidePath])).toBeUndefined();
+  expect(pluginSourceEntry(["plugin.ts", pluginGuidePath])).toBe("plugin.ts");
+  expect(validPluginPaths(["plugin.ts", "skill.md"])).toBe(false);
+  expect(validPluginPaths(["plugin.ts", "SKILL.md", "skill.md"])).toBe(false);
+});
 
 it("identifies only local edits a whole-tree update would discard", () => {
   const refs = (items: Record<string, string>) => Object.entries(items).map(([path, blobId]) => ({ path, blobId }));

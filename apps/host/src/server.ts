@@ -5262,11 +5262,22 @@ export function createApp(
   });
   app.get(Routes.pluginTools, async (c) => {
     const { id, workspace } = await runtimeReader(c, "catalog");
-    return c.json(host.pluginService.agentTools(id, workspace));
+    return c.json(host.pluginService.agentTools(id, workspace, c.req.query("actionDocs") === "1"));
+  });
+  app.get(Routes.pluginGuide, async (c) => {
+    const { id, workspace } = await runtimeReader(c, "catalog");
+    const installationId = c.req.query("installationId") ?? "";
+    const actionId = c.req.query("actionId") ?? "";
+    const generation = Number(c.req.query("generation"));
+    if (!installationId || !actionId || !Number.isSafeInteger(generation) || generation < 1)
+      return fail(c, 400, "invalid", "Invalid plugin guide reference");
+    c.header("Cache-Control", "private, no-store");
+    return c.json(host.pluginService.guide(id, workspace, installationId, actionId, generation));
   });
   const actionAvailability = (c: Context<HostEnv>) => {
     const nodes = c.req.query("viewNodes");
     return {
+      actionDocs: c.req.query("actionDocs") === "1",
       extensions: c.req.query("extensions") === "1",
       textActions: true,
       restoreStatus: true,

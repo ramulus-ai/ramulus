@@ -41,6 +41,7 @@ const BARE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const INJECTED_ENVELOPE_TAGS: readonly string[] = [
   "ramulus-library-context",
   "ramulus-env-reminder",
+  "ramulus-plugin-action-hints",
   "carried_context",
   "interrupted_prior_turns",
   "environment_context",
@@ -84,7 +85,7 @@ const INJECTED_PROMPT_LINE_PATTERNS: readonly RegExp[] = [
   /^note:\s*the following earlier user message\(s\) in this conversation were interrupted\b.*$/iu,
   /^\[turn\s+\d+\s+[—-]\s+interrupted before\b.*$/iu,
   /^\[instruction:\s*(?:you are resuming your previous native session|the\s+(?:<carried_context>\s+)?block above)\b.*$/iu,
-  /^<\/?(?:ramulus-library-context|ramulus-env-reminder|carried_context|interrupted_prior_turns|environment_context|permissions instructions|instructions|user_instructions|collaboration_mode|local-command-caveat|system-reminder|turn_aborted|turn-context|task-notification|teammate-message|command-name|command-message|command-args|local-command-stdout)\b[^>]*>?$/iu,
+  /^<\/?(?:ramulus-library-context|ramulus-env-reminder|ramulus-plugin-action-hints|carried_context|interrupted_prior_turns|environment_context|permissions instructions|instructions|user_instructions|collaboration_mode|local-command-caveat|system-reminder|turn_aborted|turn-context|task-notification|teammate-message|command-name|command-message|command-args|local-command-stdout)\b[^>]*>?$/iu,
 ];
 
 const INJECTED_TITLE_EXACT = new Set([

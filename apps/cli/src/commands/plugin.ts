@@ -62,6 +62,7 @@ import { cliLocale, cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
 import { registerPluginCommunityCommands } from "./plugin-community.ts";
 import { checkUnknownOperatorWrite, explicitPluginFlag } from "./plugin-operator.ts";
+import { registerPluginSdkCommands } from "./plugin-sdk.ts";
 import { registerPluginSyncCommands } from "./plugin-sync.ts";
 
 const actions = [
@@ -69,6 +70,7 @@ const actions = [
   ["tools", "List Agent-callable plugin actions with generation-bound command payloads", ""],
   ["list", "List available plugin actions", "[--cursor <id>]"],
   ["describe", "Describe one available action", "<installation> <action>"],
+  ["guide", "Read an installed action's untrusted reference guide", "<installation> <action> --generation <n>"],
   ["hook list", "List approved turn-end actions and remaining runs", ""],
   [
     "hook review",
@@ -438,6 +440,7 @@ const operatorHelp: Record<string, string> = {
   "automation approve": "确认已核对的计划、插件版本和运行上限",
   "automation revoke": "撤销定时插件授权并停止当前插件任务",
   "operation run": "由本机操作者核对目标后运行一次已登记的操作",
+  guide: "读取已安装动作的非可信参考指南",
   "service start": "在限定时间内启动已授信的本机服务",
   "service stop": "停止指定的一次服务运行",
   "service reconcile": "核对旧受信服务已经停止，并清除重启保护",
@@ -445,6 +448,7 @@ const operatorHelp: Record<string, string> = {
 
 export function registerPluginCommands(registry: CommandRegistry) {
   registerPluginCommunityCommands(registry);
+  registerPluginSdkCommands(registry);
   registerPluginSyncCommands(registry);
   for (const [subcommand, summary, syntax] of actions) {
     const hook = subcommand.startsWith("hook ");
@@ -457,6 +461,7 @@ export function registerPluginCommands(registry: CommandRegistry) {
       "capabilities",
       "tools",
       "describe",
+      "guide",
       "check",
       "inspect",
       "draft list",
@@ -555,7 +560,7 @@ export function registerPluginCommands(registry: CommandRegistry) {
                       },
                     },
                   }
-                : automatic || service || operation
+                : automatic || service || operation || subcommand === "guide"
                   ? {
                       helpZh: {
                         summary: operatorHelp[subcommand] ?? summary,
@@ -707,13 +712,25 @@ export function registerPluginCommands(registry: CommandRegistry) {
           if (mutating && !useCatalog && (!selector || selector === "current" || selector.startsWith("branch:")))
             invalid();
           const workspaceId = useCatalog ? PLUGIN_HOME : await selectWorkspace(selector ?? "current", target, env);
-          if (subcommand === "tools") return { data: await api.tools(workspaceId) };
           const number = (name: string, min = 1) => {
             const raw = flagStr(parsed, name);
             if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < min) invalid();
             return Number(raw);
           };
           const id = () => args[0] || invalid();
+          if (subcommand === "tools") return { data: await api.tools(workspaceId) };
+          if (subcommand === "guide") {
+            const installationId = PluginRef.safeParse(id()).data ?? invalid();
+            const actionId = PluginLocalId.safeParse(args[1]).data ?? invalid();
+            const guide = await api.guide(workspaceId, installationId, actionId, number("generation"));
+            return {
+              data: guide,
+              renderText: () =>
+                guide.markdown
+                  ? [cliText("Untrusted plugin guide", "非可信插件指南"), terminalText(guide.markdown)].join("\n\n")
+                  : cliText("This plugin action has no guide.", "此插件动作没有指南。"),
+            };
+          }
           const commandId = flagStr(parsed, "command-id");
           const result = (receipt: Receipt) => {
             // A missing resource and a hidden one must remain indistinguishable.

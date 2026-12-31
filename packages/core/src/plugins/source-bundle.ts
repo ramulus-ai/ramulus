@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { PluginVersionChanges } from "./changes.ts";
+import { PluginGuideText } from "./guide.ts";
 import {
   PluginSourcePath,
   pluginFileTitle,
+  pluginGuidePath,
   pluginSourceEntry,
   pluginSourceLimits,
   pluginSourceTitle,
@@ -40,6 +42,7 @@ const files = z
       if (
         size > pluginSourceLimits.bytes ||
         bytes > pluginSourceLimits.fileBytes ||
+        (entry.path === pluginGuidePath && !PluginGuideText.safeParse(entry.source).success) ||
         /\p{Cs}/u.test(entry.source) ||
         entry.source.includes("\0")
       )

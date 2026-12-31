@@ -63,6 +63,8 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 
 普通会话和编排会话根据角色类型及当前工作区状态，优先提示与任务相关的内置 Skill。例如，研究员可以用 `ramulus-history` 追溯决策，审查员可以用 `ramulus-worktree` 比较工作树。提示只引用会话实际采用的内置 Skill，不改变技能集合、角色包内容或权限。预算不足时，优先保留操作目标、只读要求和审批流程。
 
+Host 可以在普通 Agent 回合前追加一条有界且仅存于当前回合的插件动作提示。提示来自该 Agent 和工作区的实时 `plugin tools` 投影，最多保留四个经过校验的动作 ID，并且只使用固定的能力标签进行任务匹配。插件标题、描述、schema、安装标识和插件提供的文本不会进入提示。Agent 应先读取 `ramulus-plugin`，再重新查询 `plugin tools --json` 并检查动作后调用。撤销或过期的动作会在下一回合消失，发现失败时原始回合保持不变。
+
 `BuiltinSkillsPolicy` 决定全局及会话启用范围，专用入口保留必需的领域 Skill，Live 还需 `ComputerSettings.live.enabled`。Companion 仅挂载当前角色的私有指南。仅当 `ramulus-genui` 生效时，才为图表、流程、多方案比较和界面证据提示使用一次可视化。简单回复保持简短。 在可写的 Git 工作区中，`worktree create` 隔离并行修改，`worktree transfer` 迁移会话。只读会话仅提示查看和比较。
 
 用户指定的浏览器、配置文件、窗口或标签页优先。“用 Chrome”指用户实际的 Chrome 窗口。需要已有登录态或未保存表单时保持原上下文。未指定时先用内置浏览器（新会话显式指定 `--backend desktop_bridge`），再尝试用户已有的浏览器配置，最后才在允许独立会话时使用 `--backend headless_cdp`。`auto` 可能直接转到无头浏览器，`--profile` 选择的是 Ramulus 配置。目标不可用时说明原因，禁止悄悄换用其他目标。登录和验证码在原会话中交给用户。

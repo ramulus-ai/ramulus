@@ -4,6 +4,7 @@ import {
   examplePluginValue,
   isPluginTextAction,
   type PluginAction,
+  type PluginActionDocs,
   type PluginCapability,
   type PluginDependencySummary,
   type PluginExtensions,
@@ -28,6 +29,10 @@ export interface ScriptPlan {
   /** Verified lock metadata, in the plan digest but never sent to the guest. */
   dependencies?: PluginDependencySummary[];
   extensions?: PluginExtensions;
+  description?: string;
+  actionDocs?: Record<string, PluginActionDocs>;
+  /** Package-wide reference data. Never part of the guest program. */
+  guide?: string;
   /** The compiler supplied the sample because the author only declared presets. */
   summaryOnly?: true;
   actions: PluginAction[];

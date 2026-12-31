@@ -161,6 +161,8 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 
 用 `ramulus plugin tools --workspace <id>` 查找当前 Agent 可以调用、且绑定了代次的动作，也可以用 `ramulus plugin list --workspace <id>` 查看该 Host 上当前会话有权访问的安装。调用前先用 `ramulus plugin describe <installation> <action> --workspace <id>` 查看参数，再传入 `--generation` 和 `--input`。例如全新安装后，`ramulus plugin invoke builtin-changes-ranking count --generation 1 --input '{"staged":true}' --workspace <id>` 会统计已暂存的路径数。用 `ramulus plugin inspect <run> --workspace <id>` 查看返回的运行 ID 对应的结果。停用或恢复版本后重新读取代次。`not_found` 也可能表示当前会话没有访问权限，请核对工作区和可用动作。结果不确定时保留原命令 ID 核对回执。
 
+Agent 可以通过同一个 Host 查询作者 SDK，使用 `ramulus plugin sdk` 查看总览。使用 `ramulus plugin sdk search tab` 查找工作台标签页或工作区方法，使用 `ramulus plugin sdk describe workspace.changes` 查看精确签名和所需能力，使用 `ramulus plugin sdk examples project` 查看复用 Host 已注册操作的安全封装示例。每个结果都会包含当前入口、特性和能力的实时可用性。查询用于说明可以编写什么，不会授予执行权限。Agent 需要稳定的机器结果时加上 `--json`。
+
 运行 `ramulus library plugin update <name> --dry-run --json` 并核对 `data.changes`。确认时将同一命令的 `--dry-run` 换成 `--if-version <version>`，版本取自返回的 `data.version`。移除时将子命令换成 `rm`。只有同意丢弃本次复核列出的本地修改时才添加 `--replace-local`。版本冲突后重新预览。包内容有变时，即使命令未变也需要重新授权 Hook。若结果为 `applied` 且含有 `data.delivery`，技能文件仍未全部同步。请在下次重启 Host 前检查本地改动和写入权限。移除的插件不再显示在列表中，请保留这份结果。
 
 `ramulus library plugin list` 会列出已回退版本、暂停待修复的包和未完成的投递。使用 `library plugin update <name>` 从同一来源修复暂停的包。同步前先核对本地修改，再手动启用修复后的包。

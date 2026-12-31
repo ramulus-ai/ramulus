@@ -21,6 +21,7 @@ import {
   PluginFrame,
   PluginGithubLink,
   PluginGithubReview,
+  PluginGuide,
   PluginImportTicket,
   PluginMeasurementRequest,
   PluginMeasurementReviews,
@@ -535,7 +536,36 @@ export function createPluginClient(
     tools: restrictedPluginBuild
       ? unavailable
       : (workspaceId: string, signal?: AbortSignal) =>
-          read(PluginAgentTools, query(Routes.pluginTools, workspaceId), { signal: signalOf(signal) }),
+          read(PluginAgentTools, query(Routes.pluginTools, workspaceId, { actionDocs: "1" }), {
+            signal: signalOf(signal),
+          }),
+    guide: restrictedPluginBuild
+      ? unavailable
+      : async (
+          workspaceId: string,
+          installationId: string,
+          actionId: string,
+          generation: number,
+          signal?: AbortSignal,
+        ) => {
+          const result = await read(
+            PluginGuide,
+            query(Routes.pluginGuide, workspaceId, {
+              installationId,
+              actionId,
+              generation: String(generation),
+            }),
+            { signal: signalOf(signal) },
+          );
+          if (
+            result.workspaceId !== workspaceId ||
+            result.installationId !== installationId ||
+            result.actionId !== actionId ||
+            result.generation !== generation
+          )
+            throw new Error("scope_changed");
+          return result;
+        },
     list(workspaceId: string, cursor?: string, signal?: AbortSignal) {
       const path = query(Routes.pluginInstallations, workspaceId, {
         ...(cursor ? { cursor } : {}),
@@ -560,9 +590,13 @@ export function createPluginClient(
     describe: restrictedPluginBuild
       ? unavailable
       : (workspaceId: string, id: string, action: string, signal?: AbortSignal) =>
-          read(PluginDescription, query(Routes.pluginAction(id, action), workspaceId, availability), {
-            signal: signalOf(signal),
-          }),
+          read(
+            PluginDescription,
+            query(Routes.pluginAction(id, action), workspaceId, { ...availability, actionDocs: "1" }),
+            {
+              signal: signalOf(signal),
+            },
+          ),
     pageProgram: restrictedPluginBuild
       ? unavailable
       : (workspaceId: string, frame: Pick<PluginFrame, "instance" | "generation" | "revision">, signal?: AbortSignal) =>

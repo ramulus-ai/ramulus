@@ -62,7 +62,7 @@ import {
   type PtyHolderStatus,
   parsePtyHolderMode,
 } from "@ramulus/host-service/pty-holder";
-import { ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
+import { formatPluginActionHints, ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
 import { AccountPoolService } from "./agents/account-pools.ts";
 import { AgentHolderClient } from "./agents/agent-holder-client.ts";
 import { CommandOutputHub } from "./agents/command-output-hub.ts";
@@ -1973,6 +1973,24 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   }
   const pluginService = new PluginService(pluginOptions);
   if (pluginPreview) pluginService.recover();
+  if (pluginPreview) {
+    runtime.attachPluginActionHints((agent, promptText) => {
+      try {
+        return formatPluginActionHints(
+          promptText,
+          pluginService.agentTools(`agent:${agent.id}`, agent.workspaceId).map((tool) => ({
+            id: tool.id,
+            actionId: tool.actionId,
+            uses: tool.uses,
+          })),
+        );
+      } catch {
+        // Discovery is advisory. A transient catalog or authorization failure
+        // must never prevent the native Agent turn from being dispatched.
+        return "";
+      }
+    });
+  }
   const scheduler = new Scheduler(
     schedulingRepo,
     {

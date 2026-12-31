@@ -188,10 +188,30 @@ it("reads generation-bound Agent plugin tools through the typed client", async (
     command: { type: "plugin.invoke" as const, installationId: "pd-one", actionId: "dedupe", generation: 3 },
   };
   const client = createPluginClient(async (schema, path) => {
-    expect(path).toBe(`${Routes.pluginTools}?workspaceId=w-one`);
+    expect(path).toBe(`${Routes.pluginTools}?workspaceId=w-one&actionDocs=1`);
     return schema.parse([tool]);
   }, vi.fn());
   expect(await client.tools("w-one")).toEqual([tool]);
+});
+
+it("reads an installed action's generation-bound untrusted guide", async () => {
+  const guide = {
+    workspaceId: "w-one",
+    installationId: "pd-one",
+    actionId: "dedupe",
+    generation: 3,
+    digest: "a".repeat(64),
+    trust: "untrusted" as const,
+    markdown: "# Dedupe\nUse this after reviewing the changed files.",
+  };
+  let wire: unknown = guide;
+  const client = createPluginClient(async (schema, path) => {
+    expect(path).toBe(`${Routes.pluginGuide}?workspaceId=w-one&installationId=pd-one&actionId=dedupe&generation=3`);
+    return schema.parse(wire);
+  }, vi.fn());
+  await expect(client.guide("w-one", "pd-one", "dedupe", 3)).resolves.toEqual(guide);
+  wire = { ...guide, generation: 4 };
+  await expect(client.guide("w-one", "pd-one", "dedupe", 3)).rejects.toThrow("scope_changed");
 });
 
 it("exposes a validated plugin command transport without replaying or rewriting receipts", async () => {

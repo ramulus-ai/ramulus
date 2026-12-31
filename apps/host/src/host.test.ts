@@ -1141,6 +1141,59 @@ describe("work model", () => {
 });
 
 describe("agent runtime", () => {
+  it("refreshes bounded plugin hints for ordinary turns and skips fenced origins", async () => {
+    const h = setup();
+    const { workspaceId } = await ready(h);
+    const hints = vi.fn((_agent, prompt: string) => `hint-${prompt}`);
+    h.host.runtime.attachPluginActionHints(hints);
+    const created = await h.cmd("agent.create", {
+      workspaceId,
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "full",
+      parentId: null,
+      text: "first",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await h.adapter.waitForSend(1);
+    expect(session.sent[0]?.text).toContain("<ramulus-plugin-action-hints>");
+    expect(session.sent[0]?.text).toContain("hint-first");
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    expect((await h.cmd("agent.send", { agentId, text: "second", mode: "queue", mentions: [] })).status).toBe(
+      "accepted",
+    );
+    await h.adapter.waitForSend(1, 2);
+    expect(session.sent[1]?.text).toContain("hint-second");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    h.host.runtime.startTurn(agentId, { text: "scheduled", mentions: [] }, { origin: "schedule" });
+    await h.adapter.waitForSend(1, 3);
+    expect(session.sent[2]?.text).toBe("scheduled");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    h.host.repo.write(() => {
+      const current = h.host.repo.agent(agentId)!;
+      h.host.repo.saveAgent({
+        ...current,
+        scopeFence: { kind: "spec", specId: null, allowCodeWrite: false },
+      });
+    });
+    h.host.runtime.startTurn(agentId, { text: "fenced", mentions: [] });
+    await h.adapter.waitForSend(1, 4);
+    expect(session.sent[3]?.text).toBe("fenced");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+  });
+
   it("streams a turn into persisted items", async () => {
     const h = setup();
     const { workspaceId } = await ready(h);
@@ -1705,9 +1758,9 @@ describe("http", () => {
     const token = h.host.agentAccess.issueSessionToken(agentId);
     expect(token).toBeTruthy();
     const app = createApp(h.host);
-    const request = (authorization?: string) =>
+    const request = (authorization?: string, flags = "") =>
       app.fetch(
-        new Request(`http://127.0.0.1${Routes.pluginTools}?workspaceId=${encodeURIComponent(workspaceId)}`, {
+        new Request(`http://127.0.0.1${Routes.pluginTools}?workspaceId=${encodeURIComponent(workspaceId)}${flags}`, {
           headers: authorization ? { authorization } : {},
         }),
         { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
@@ -1725,6 +1778,12 @@ describe("http", () => {
         command: expect.objectContaining({ type: "plugin.invoke", actionId: "open" }),
       }),
     );
+    expect(tools.every((tool) => !("examples" in tool))).toBe(true);
+    const documented = PluginAgentTools.parse(await (await request(auth, "&actionDocs=1")).json());
+    expect(documented.find((tool) => tool.actionId === "count")).toMatchObject({
+      description: expect.stringContaining("staged"),
+      examples: [{ input: { staged: true } }],
+    });
     h.host.agentAccess.revokeSession(agentId);
     expect((await request(auth)).status).toBe(401);
   });

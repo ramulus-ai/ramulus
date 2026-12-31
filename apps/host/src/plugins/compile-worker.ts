@@ -164,6 +164,11 @@ function shape(node,depth=0){
   if(["integer","number","boolean","string"].includes(kind)&&node.arguments.length<=1)return {...(first?literal(first):{}),kind};
   problem(entry,node);
 }
+function actionDocs(props){
+  const docs={};
+  for(const key of ["description","examples"])if(props.has(key))docs[key]=literal(props.get(key));
+  return docs;
+}
 let hostRange;
 function metadata(sf){
   const exported=n=>n.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword);
@@ -208,6 +213,7 @@ function metadata(sf){
           const tools=[];
           for(const [id,decl] of fields(description.get("tools"))){
             const props=fields(decl);
+            const docs=actionDocs(props);
             const stream=props.has("stream")?literal(props.get("stream")):undefined;
             const service=props.has("service")?literal(props.get("service")):undefined;
             const hooks={};
@@ -216,8 +222,8 @@ function metadata(sf){
               if(literal(props.get(stage))!==true)problem(entry,decl);
               hooks[stage]=true;
             }
-            if((service!==undefined&&service!==true)||props.size!==3+Number(stream!==undefined)+Number(service!==undefined)+Object.keys(hooks).length||!props.has("sample")||!props.has("input")||!props.has("output")||!["text","items",undefined].includes(stream))problem(entry,decl);
-            tools.push({id,stream,service,...hooks,input:shape(props.get("input")),output:shape(props.get("output")),sample:literal(props.get("sample"))});
+            if((service!==undefined&&service!==true)||props.size!==3+Number(stream!==undefined)+Number(service!==undefined)+Object.keys(hooks).length+Object.keys(docs).length||!props.has("sample")||!props.has("input")||!props.has("output")||!["text","items",undefined].includes(stream))problem(entry,decl);
+            tools.push({id,stream,service,...hooks,...docs,input:shape(props.get("input")),output:shape(props.get("output")),sample:literal(props.get("sample"))});
           }
           const factory=init.arguments[1];
           if(!ts.isArrowFunction(factory)&&!ts.isFunctionExpression(factory))problem(entry,factory);
@@ -244,9 +250,10 @@ function metadata(sf){
         }
         else if(call==="defineAction"&&init.arguments.length===1){
           const props=fields(init.arguments[0]);
+          const docs=actionDocs(props);
           const optional = props.has("optionalUses");
-          if(!props.has("run")||props.size!==(optional?6:5))problem(entry,d);
-          actions.push({export:name.text,id:literal(props.get("id")),input:shape(props.get("input")),output:shape(props.get("output")),uses:literal(props.get("uses")),...(optional?{optionalUses:literal(props.get("optionalUses"))}:{})});
+          if(!props.has("run")||props.size!==(optional?6:5)+Object.keys(docs).length)problem(entry,d);
+          actions.push({...docs,export:name.text,id:literal(props.get("id")),input:shape(props.get("input")),output:shape(props.get("output")),uses:literal(props.get("uses")),...(optional?{optionalUses:literal(props.get("optionalUses"))}:{})});
           script=true;
         }else problem(entry,d);
       }

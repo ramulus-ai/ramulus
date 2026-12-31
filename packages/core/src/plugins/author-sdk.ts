@@ -103,6 +103,8 @@ export type PluginTheme = {light:ThemeVariant;dark:ThemeVariant};
 export type PluginProvider = {protocol:"openai"|"anthropic"|"gemini";baseUrl:string;models?:readonly string[]};
 export type Meta = {
   title:string;
+  /** Single-line summary shown during tool discovery. */
+  description?:string;
   uses:readonly (Capability|"host.full"|"tool.invoke"|"connector.call"|"network.request"|"browser.session"|"computer.window")[];
   viewUses?:readonly ViewCapability[];
   state?:Readonly<Record<string,boolean|number>>;
@@ -119,13 +121,15 @@ type Value<T> = T extends Schema<infer S>?S:never;
 export const schema:{
 ${methods("schema", 2)}
 };
-export type Action<I,O> = {id:string;input:Schema<I>;output:Schema<O>;uses:readonly Exclude<Capability,"git.stage"|"git.push">[];optionalUses?:readonly [${optionalSteps.map((x) => JSON.stringify(x)).join("|")}];run(ctx:Context,input:I):O|Promise<O>};
+/** Static usage notes. Examples must match the input schema and are never executed. */
+export type ActionDocs<I> = {description?:string;examples?:readonly {input:NoInfer<I>;description?:string}[]};
+export type Action<I,O> = ActionDocs<I> & {id:string;input:Schema<I>;output:Schema<O>;uses:readonly Exclude<Capability,"git.stage"|"git.push">[];optionalUses?:readonly [${optionalSteps.map((x) => JSON.stringify(x)).join("|")}];run(ctx:Context,input:I):O|Promise<O>};
 export function defineAction<I,O>(action:Action<I,O>):Action<I,O>;
 /** The operator binds the implementation. A preview only ever reads the example. */
 export function defineOperation(description:{id:string;opRef:"width"|"height";capability:"browser.session"|"computer.window";sample:number}):unknown;
 export function defineOperation(description:{id:string;opRef:string}&({capability:"tool.invoke";sample:boolean}|{capability:"connector.call"|"network.request";sample:boolean|number|string})):unknown;
 /** Host tools are statically described. A preview can use only sample data. */
-export interface HostToolSpec<I,O> { input: Schema<I>; output: Schema<O>; sample: O; stream?:"text"|"items"; service?:true; onRequest?:true; onEvent?:true; onResponse?:true; onUsage?:true }
+export interface HostToolSpec<I,O> extends ActionDocs<I> { input: Schema<I>; output: Schema<O>; sample: O; stream?:"text"|"items"; service?:true; onRequest?:true; onEvent?:true; onResponse?:true; onUsage?:true }
 export type HostSignal=AbortSignal;
 export interface HostContext { readonly directory:string; readonly dataDirectory:string;readonly signal:HostSignal }
 export type HostTools=Record<string,HostToolSpec<unknown,unknown>>;
