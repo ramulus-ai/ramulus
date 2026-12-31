@@ -178,6 +178,25 @@ it("keeps offline snapshots local and requires a complete identity for online pu
     expect(() => parseRegistryBuildArgs(args)).toThrow();
 });
 
+it("lists browser and window measurements and rejects unsupported operations before publishing", async () => {
+  const input = root();
+  mkdirSync(join(input, "plugins"));
+  writeFileSync(join(input, "catalog.json"), JSON.stringify({ layout: credit }));
+  const file = join(input, "plugins/layout.ts");
+  const layout = `import {defineOperation} from "ramulus";
+export const meta = {title:"Layout",uses:["browser.session","computer.window"] as const};
+export const site=defineOperation({id:"site",opRef:"width",capability:"browser.session",sample:390});
+export const app=defineOperation({id:"app",opRef:"height",capability:"computer.window",sample:740});`;
+  writeFileSync(file, layout);
+  const snapshot = await buildRegistry(input, source);
+  expect(decodeRegistry(snapshot.index).entries).toMatchObject([
+    { id: "layout", actions: ["app", "site"], risks: ["browser.session", "computer.window"] },
+  ]);
+
+  writeFileSync(file, layout.replace('"width"', '"navigate"'));
+  await expect(buildRegistry(input, source)).rejects.toThrow("type_error");
+}, 30000);
+
 it("builds a registry command atomically and derives an offline snapshot pin", async () => {
   const directory = root();
   const input = join(directory, "community");

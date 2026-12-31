@@ -78,12 +78,12 @@ async function freePort() {
   return [4317, 24784].includes(port) ? freePort() : port;
 }
 
-function run(bin, args, directory = cwd) {
+function run(bin, args, directory = cwd, timeout = 60_000) {
   const res = spawnSync(bin, args, {
     ...options,
     cwd: directory,
     encoding: "utf8",
-    timeout: 60_000,
+    timeout,
     shell: windows && bin === "npm",
   });
   if (res.status !== 0) throw new Error(`Host smoke failed at ${args[0]} (${res.error?.code ?? res.status})`);
@@ -258,8 +258,10 @@ try {
     writeFileSync(join(cwd, "package.json"), '{"private":true}');
     const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
     const args = ["install", "--offline", "--ignore-scripts", "--no-fund", "--no-audit", "./host.tgz"];
-    if (windows && existsSync(npm)) run(process.execPath, [npm, ...args]);
-    else run("npm", args);
+    // Extracting the full Host archive on hosted Windows runners can exceed a minute.
+    const installTimeout = windows ? 180_000 : 60_000;
+    if (windows && existsSync(npm)) run(process.execPath, [npm, ...args], cwd, installTimeout);
+    else run("npm", args, cwd, installTimeout);
     const manifest = JSON.parse(readFileSync(join(pkg, "host/build-manifest.json"), "utf8"));
     desktopProtocol = manifest.desktopHostProtocol;
     if (desktopProtocol !== undefined) {

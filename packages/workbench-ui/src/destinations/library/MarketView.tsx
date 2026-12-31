@@ -2998,7 +2998,7 @@ function MarketContent({
               className={`lib-seg-btn${kind === "plugins" ? " is-active" : ""}`}
               onClick={() => setMarketKind("plugins")}
             >
-              {t("library.section.short.plugins")}
+              {t("library.plugins.title")}
             </button>
           </div>
         </div>
@@ -3530,7 +3530,7 @@ function MarketContent({
             ))}
           </div>
         ) : (
-          <div className="lib-mkt-tabs" role="tablist" aria-label={t("library.section.plugins")}>
+          <div className="lib-mkt-tabs" role="tablist" aria-label={t("library.plugins.title")}>
             {pluginFormats.length > 0
               ? pluginFormats.map((fmt) => (
                   <button

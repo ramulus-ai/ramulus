@@ -1,0 +1,8 @@
+# Guide a community submission
+
+Only when asked, help the author review an original local draft with a successful preview of its current revision. Respect redistribution rights and never strip provenance to enable export. Direct the operator to **Plugins → My drafts → Source and changes → File actions → Prepare a contribution**.
+
+- With `registry-contribution`, the operator can choose **Read catalog from GitHub** or use `plugin draft export <draft> --revision <n> --community <id> --published --file <id>.patch --confirm --json` with the flags below. This reads public data and saves a local patch. It uploads nothing.
+- For a new lowercase ID, add `--summary <text> --attribution <author> --license <license>`. For an existing ID use only `--update` in their place. Keep the ID stable when moving to a folder. If the published catalog is unavailable, replace `--published` with `--catalog <catalog.json>` from a clean fork containing the original source for updates.
+- Have the operator check the patch against the matching fork with `git apply --check <id>.patch` before applying it. Review `data.baseCommit`, `data.changes` and any `data.systemAccess` warning. If the draft or fork changes, review it again and regenerate the patch.
+- Help draft one pull request per plugin for `ramulus-ai/community-plugins` following its `CONTRIBUTING.md`. Give a deterministic example with synthetic input and expected output. Explain each requested capability, data recipients, effects and recovery. Highlight `host.full` and background services. Check licenses and attribution for bundled modules. Exclude secrets, private data, runtime downloads, install scripts and generated binaries. Leave publication to the maintainers.

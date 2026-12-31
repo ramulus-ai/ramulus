@@ -213,7 +213,7 @@
   outline-offset: -2px;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .plugin-file[aria-pressed="false"]:enabled:hover {
     background: var(--hover);
   }
@@ -568,8 +568,13 @@
   display: block;
   overflow-wrap: anywhere;
 }
-.plugin-reply-choice:is(:hover, :focus-visible) {
+.plugin-reply-choice:focus-visible {
   background: var(--hover);
+}
+@media (hover: hover) and (pointer: fine) {
+  .plugin-reply-choice:hover {
+    background: var(--hover);
+  }
 }
 .plugin-preview {
   padding: 12px;

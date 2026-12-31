@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CommandOutcomeUnknownError } from "@ramulus/client/errors";
 import { PLUGIN_HOME, pluginDirectorySource, pluginRepository, pluginSingleSource } from "@ramulus/core";
@@ -998,11 +998,13 @@ it("requires confirmation for bundle transfer and never overwrites an export or 
     expect(JSON.parse(updated.stdout).data.contribution).toEqual({ slug: "my-example", ...previous });
     expect((await update()).exitCode).not.toBe(0);
     // Never inherit a caller's repository, index or clean filters.
+    const config = join(root, "empty.gitconfig");
+    writeFileSync(config, "");
     const git = (...args: string[]) =>
       execFileSync("git", args, {
         cwd: root,
         stdio: "pipe",
-        env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1" },
+        env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" },
       });
     git("init", "-q");
     git("add", "plugins", "catalog.json");

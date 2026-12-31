@@ -528,7 +528,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   skillHistory?: {
-    capture: (entry: LibraryEntry) => SkillRevision | null;
+    capture: (entry: LibraryEntry, pluginDigest?: string | null) => SkillRevision | null;
     available: (revision: SkillRevision) => boolean;
   };
 
@@ -536,13 +536,18 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     // A target or label edit cannot adopt unrelated changes in the on-disk copy.
     // Reuse the last immutable snapshot only if both resource and provenance agree.
     const previous = entry.resource.kind === "skill" ? this.libraryEntry(entry.id) : null;
+    const pluginDigest =
+      entry.resource.kind === "skill" && entry.pluginBundle
+        ? this.plugins.skillRevision(entry.id, entry.revision)
+        : null;
     const prior =
       previous &&
+      (!pluginDigest || this.plugins.skillProjection(entry.id, previous.revision) === pluginDigest) &&
       isDeepStrictEqual(previous.resource, entry.resource) &&
       isDeepStrictEqual(previous.origin, entry.origin)
         ? this.skillRevision(entry.id, previous.revision)
         : null;
-    const history = entry.resource.kind === "skill" ? (prior ?? this.skillHistory?.capture(entry)) : null;
+    const history = entry.resource.kind === "skill" ? (prior ?? this.skillHistory?.capture(entry, pluginDigest)) : null;
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entries (id, created_at, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",

@@ -50,10 +50,6 @@
 .plugin-hub h2 {
   font-size: var(--text-title);
 }
-.plugin-hub-scope:hover {
-  color: var(--text);
-  background: var(--hover);
-}
 .plugin-hub-scope {
   max-width: 100%;
   padding: 5px 8px;
@@ -89,9 +85,12 @@
     background var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard);
 }
-.plugin-hub-nav button:hover {
-  color: var(--text);
-  background: var(--hover);
+@media (hover: hover) and (pointer: fine) {
+  .plugin-hub-scope:hover,
+  .plugin-hub-nav button:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
 }
 .plugin-hub-nav [aria-pressed="true"] {
   color: var(--text);
@@ -184,8 +183,10 @@
   color: var(--brand-mark-fg);
   background: var(--brand-mark-bg);
 }
-.plugin-hub-idea .ibtn:hover {
-  box-shadow: var(--elevation-raised);
+@media (hover: hover) and (pointer: fine) {
+  .plugin-hub-idea .ibtn:hover {
+    box-shadow: var(--elevation-raised);
+  }
 }
 .plugin-hub .plugin-hub-item,
 .plugin-hub .plugin-draft-row,
@@ -372,7 +373,7 @@
   color: var(--secondary);
   flex: none;
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .btn.plugin-source-option:hover:not(:disabled) {
     background: color-mix(in oklab, var(--brand-accent) 5%, var(--stage-card));
     border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--stage-border));

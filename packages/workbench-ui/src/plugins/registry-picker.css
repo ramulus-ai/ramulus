@@ -20,11 +20,17 @@
   background: var(--selection);
   border-color: var(--brand-accent);
 }
-.plugin-hub .plugin-registry-contribute:not(:hover) {
+.plugin-hub .plugin-registry-contribute {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
   color: var(--secondary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .plugin-hub .plugin-registry-contribute:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
 }
 .plugin-hub .plugin-registry-results {
   display: grid;

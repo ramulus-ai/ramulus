@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__KEY__'; style-src 'nonce-__KEY__'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; connect-src 'none'">
@@ -139,7 +139,7 @@ window.addEventListener("message", function join(event) {
       const svg = element(parent, "svg");
       svg.setAttribute("role", "img");
       svg.setAttribute("aria-label", item["aria-label"]);
-      svg.setAttribute("viewBox", "0 0 " + item.width + " " + item.height);
+      svg.setAttribute("viewBox", `0 0 ${item.width} ${item.height}`);
       element(svg, "title").textContent = item["aria-label"];
       for (const s of item.shapes) {
         if (s.kind === "line") {
@@ -163,9 +163,9 @@ window.addEventListener("message", function join(event) {
     const label = item => {
       if (item.kind === "svg") return item["aria-label"];
       if (item.kind === "meter") {
-        const area = item.area ? " · " + areaLabels[item.area] : "";
-        const max = item.max === undefined ? "" : " / " + format(item.max);
-        return item.label + area + " · " + format(item.value) + max;
+        const area = item.area ? ` · ${areaLabels[item.area]}` : "";
+        const max = item.max === undefined ? "" : ` / ${format(item.max)}`;
+        return `${item.label}${area} · ${format(item.value)}${max}`;
       }
       return item.kind === "badge" ? item.label : item.text;
     };
@@ -237,7 +237,7 @@ window.addEventListener("message", function join(event) {
               // Keep keyboard focus while waiting for the parent to commit the next frame.
               for (const control of controls.values()) control.setAttribute("aria-disabled", "true");
               action.setAttribute("aria-disabled", "true");
-              port.postMessage("press:" + revision + ":" + ordinal);
+              port.postMessage(`press:${revision}:${ordinal}`);
             };
           } else {
             renderItems(parent, [item]);
@@ -267,7 +267,7 @@ window.addEventListener("message", function join(event) {
     let order = -1, direction = 1;
     const head = select("#head");
     const count = (visible, total) => {
-      select("#count").textContent = number.format(visible) + " / " + number.format(total);
+      select("#count").textContent = `${number.format(visible)} / ${number.format(total)}`;
       empty.hidden = visible > 0;
     };
     const bindGrid = () => {
@@ -302,8 +302,8 @@ window.addEventListener("message", function join(event) {
         const tab = add(tabs, "button", title);
         const panel = add(main, "section");
         tab.type = "button";
-        tab.id = "tab-" + index;
-        panel.id = "section-" + index;
+        tab.id = `tab-${index}`;
+        panel.id = `section-${index}`;
         panel.tabIndex = 0;
         tab.setAttribute("role", "tab");
         tab.setAttribute("aria-controls", panel.id);
@@ -357,7 +357,7 @@ window.addEventListener("message", function join(event) {
       trigger.className = "expand";
       trigger.type = "button";
       const slot = add(body, "tr");
-      slot.id = "row-" + record.index;
+      slot.id = `row-${record.index}`;
       trigger.setAttribute("aria-controls", slot.id);
       const show = expanded => {
         trigger.setAttribute("aria-expanded", String(expanded));

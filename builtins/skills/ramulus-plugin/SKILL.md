@@ -71,7 +71,7 @@ After exit code 6, run `"$RAMULUS_CLI_BIN" receipt get <commandId> --json` befor
 
 Read [Private script capabilities](references/private-scripts.md) before advanced TypeScript or TSX. It covers `view-uses`, `tsx-children`, `web-data-view`, `web-program`, `web-graphics`, optional steps, stable state keys, staged files and tests, model or Pi review, GitHub drafts, streaming tools and services.
 
-Use `defineHost` only for an explicitly requested system tool. Declare `host.full` in `meta.uses` and explain that it gives every source file in that generation the Host account's system access. The preview must show a safe sample. Only the local operator can trust the exact installation and grant a local Agent.
+Read [Private operations and system tools](references/operations.md) for registered actions and system access. Use `defineHost` only for an explicitly requested system tool. Declare `host.full` in `meta.uses` and explain that it gives every source file in that generation the Host account's system access. The preview must show a safe sample. Only the local operator can trust the exact installation and grant a local Agent.
 
 ```ts
 export const meta = { title: "Local Git revision", uses: ["host.full"] } as const;
@@ -87,9 +87,4 @@ For a private transfer, guide the operator to **Plugins → Discover → Import 
 
 ## Guide a community submission
 
-Only when asked, help the author review an original local draft with a successful preview of its current revision. Respect redistribution rights and never strip provenance to enable export. Direct the operator to **Plugins → My drafts → Source and changes → File actions → Prepare a contribution**.
-
-- With `registry-contribution`, the operator can choose **Read catalog from GitHub** or use `plugin draft export <draft> --revision <n> --community <id> --published --file <id>.patch --confirm --json` with the flags below. This reads public data and saves a local patch. It uploads nothing.
-- For a new lowercase ID, add `--summary <text> --attribution <author> --license <license>`. For an existing ID use only `--update` in their place. Keep the ID stable when moving to a folder. If the published catalog is unavailable, replace `--published` with `--catalog <catalog.json>` from a clean fork containing the original source for updates.
-- Have the operator check the patch against the matching fork with `git apply --check <id>.patch` before applying it. Review `data.baseCommit`, `data.changes` and any `data.systemAccess` warning. If the draft or fork changes, review it again and regenerate the patch.
-- Help draft one pull request per plugin for `ramulus-ai/community-plugins` following its `CONTRIBUTING.md`. Give a deterministic example with synthetic input and expected output. Explain each requested capability, data recipients, effects and recovery. Highlight `host.full` and background services. Check licenses and attribution for bundled modules. Exclude secrets, private data, runtime downloads, install scripts and generated binaries. Leave publication to the maintainers.
+When asked, follow [Community contributions](references/community.md) to help the operator prepare one local patch per plugin. Check the current preview, source rights, attribution and capability warnings. Keep private data out of the patch. Leave uploads and publication to the operator and maintainers.
