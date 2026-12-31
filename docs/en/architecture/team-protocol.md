@@ -2,7 +2,7 @@
 
 [简体中文](../../zh-CN/architecture/team-protocol.md) · [Team collaboration](teams.md) · [Device access](remote-device-access.md) · [Documentation](../index.md)
 
-**Experimental.** Settings → Teams defaults to the current Ramulus sign-in. A managed deployment must serve `/v1/teams` and its subroutes on the official cloud account API origin and verify the account identity. Client support alone does not establish service availability.
+**Nightly preview.** Settings → Teams defaults to the current Ramulus sign-in. For local Web development, set `VITE_RAMULUS_DISTRIBUTION=nightly` when starting Vite. A managed deployment must serve `/v1/teams` and its subroutes on the official cloud account API origin and verify the account identity. Client support alone does not establish service availability.
 
 Each request checks the active account and session and reuses the account module’s refresh logic. A self-hosted address uses a separately entered key. A Host binding alone cannot sign a member in. If the cloud service is unavailable, retry or use previously registered teams while their policy is valid. Conversations and file reads go directly to the Host.
 

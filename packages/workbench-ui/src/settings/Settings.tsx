@@ -78,6 +78,7 @@ export function Settings() {
   const env = useDeviceEnvironment();
   const isRemoteOnly = isRemoteOnlyPlatform(api.platform);
   const hasSystemPermissions = Boolean(api.platform.systemPermissions);
+  const nightly = api.platform.distribution === "nightly";
   const rawPage = useUi((s) => s.settings);
   const settingsTarget = useUi((s) => s.settingsTarget);
   const dndUntil = useUi((s) => s.prefs.notifications.dndUntil);
@@ -88,7 +89,7 @@ export function Settings() {
   const cloudSyncLocked = cloudAcct.syncState === "locked" || cloudAcct.syncState === "error";
   const parsedPage: PageId = isSettingPageId(rawPage) ? rawPage : "general";
   const page: PageId =
-    isRemoteOnly && parsedPage === "peers"
+    (isRemoteOnly && parsedPage === "peers") || (!nightly && SETTING_PAGE_BY_ID[parsedPage].nightlyOnly)
       ? "host"
       : !hasSystemPermissions && parsedPage === "systemPermissions"
         ? "general"
@@ -186,26 +187,17 @@ export function Settings() {
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const isTouch = env.touchClient;
   const visiblePages = useMemo(
-    () => visibleSettingPages(hideKeys, { remoteOnly: isRemoteOnly, hasSystemPermissions }),
-    [hasSystemPermissions, hideKeys, isRemoteOnly],
+    () => visibleSettingPages(hideKeys, { remoteOnly: isRemoteOnly, hasSystemPermissions, nightly }),
+    [hasSystemPermissions, hideKeys, isRemoteOnly, nightly],
   );
   const pageOrder = useMemo(() => visiblePages.map((p) => p.id), [visiblePages]);
   const visibleNav = useMemo(
     () =>
       SETTING_GROUPS.map((g) => ({
         g: g.g,
-        items: g.pages
-          .filter((id) => {
-            const def = SETTING_PAGE_BY_ID[id];
-            return (
-              !(hideKeys && def.hideOnVirtualKb) &&
-              !(isRemoteOnly && def.hideOnRemoteOnly) &&
-              (!def.requiresSystemPermissions || hasSystemPermissions)
-            );
-          })
-          .map((id) => SETTING_PAGE_BY_ID[id]),
+        items: visiblePages.filter((p) => p.group === g.g),
       })).filter((g) => g.items.length > 0),
-    [hasSystemPermissions, hideKeys, isRemoteOnly],
+    [visiblePages],
   );
 
   const pageLabel = useCallback(
@@ -362,12 +354,25 @@ export function Settings() {
             isTouch,
             remoteOnly: isRemoteOnly,
             hasSystemPermissions,
+            nightly,
             platform: api.platform.kind,
             executors,
             shortcuts,
           })
         : [],
-    [api.platform.kind, executors, hasSystemPermissions, hideKeys, isRemoteOnly, needle, q, shortcuts, t, isTouch],
+    [
+      api.platform.kind,
+      executors,
+      hasSystemPermissions,
+      hideKeys,
+      isRemoteOnly,
+      nightly,
+      needle,
+      q,
+      shortcuts,
+      t,
+      isTouch,
+    ],
   );
 
   // Desktop dock pins "account" at the top as a profile card and "about" in a dedicated footer

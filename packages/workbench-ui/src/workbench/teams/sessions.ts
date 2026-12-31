@@ -192,7 +192,7 @@ export function useTeamSource(key: string | null) {
 export function useTeamDevices(api: ShellApi) {
   const directory = teamDirectoryFor(api);
   useEffect(() => {
-    if (api.synthetic || typeof indexedDB === "undefined") return;
+    if (api.platform.distribution !== "nightly" || api.synthetic || typeof indexedDB === "undefined") return;
     let current = 0;
     async function load() {
       const seq = ++current;
@@ -215,7 +215,7 @@ export function useTeamDevices(api: ShellApi) {
       window.removeEventListener("storage", changed);
       directory.dispose();
     };
-  }, [directory, api.synthetic]);
+  }, [directory, api.platform.distribution, api.synthetic]);
 }
 export function openTeamHost(api: ShellApi, source: TeamSource) {
   teamDirectoryFor(api).open(source.id);

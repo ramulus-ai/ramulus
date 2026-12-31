@@ -4,7 +4,7 @@
 
 **One team, multiple members and Hosts, one access table.** Administrators grant access per member and Host. Members connect with their own devices to view files and join conversations in shared Workspaces. Team and personal tabs share the Workbench. Personal pairings grant no team access.
 
-The Workbench defaults to the Ramulus Cloud account for team management. This requires deployed team endpoints. Small teams can also [run their own service](team-protocol.md#running-the-preview). Share only with members who trust the same execution environment. Sharing starts off.
+The Teams page is available in the Nightly Workbench. It defaults to the Ramulus Cloud account for team management. This requires deployed team endpoints. Small teams can also [run their own service](team-protocol.md#running-the-preview). Share only with members who trust the same execution environment. Sharing starts off.
 
 ## Who controls access
 

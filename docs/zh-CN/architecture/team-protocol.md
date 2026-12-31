@@ -2,7 +2,7 @@
 
 [English](../../en/architecture/team-protocol.md) · [主方案](teams.md) · [设备授权](remote-device-access.md) · [文档](../index.md)
 
-**实验版。** 工作台默认在「设置 → 团队」使用现有 Ramulus 登录态。托管部署需要在官方云账号 API 同源提供 `/v1/teams` 及子路由，并校验账号身份。客户端支持此协议不代表线上服务已部署。
+**Nightly 预览版。** 工作台默认在「设置 → 团队」使用现有 Ramulus 登录态。本地开发 Web 时，启动 Vite 前设置 `VITE_RAMULUS_DISTRIBUTION=nightly`。托管部署需要在官方云账号 API 同源提供 `/v1/teams` 及子路由，并校验账号身份。客户端支持此协议不代表线上服务已部署。
 
 每次请求前复核当前账号与会话，沿用账号模块的令牌刷新机制。自托管地址单独使用手动输入的密钥。仅绑定 Host 无法代替成员登录。云端不可用时可以重试，或在授权有效期内使用本机登记的团队。日常对话和文件仍由客户端直连 Host。
 
