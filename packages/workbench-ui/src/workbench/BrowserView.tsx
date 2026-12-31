@@ -2174,11 +2174,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
         </div>
       ) : null}
 
-      <div
-        ref={setBodyNode}
-        className="wbb-body"
-        data-copilot-open={canSendToAgent && copilotOpen && !isPhone ? "true" : undefined}
-      >
+      <div ref={setBodyNode} className="wbb-body">
         {!tab.url ? (
           <ConnectedBrowserStartPage
             profileId={tab.profileId}

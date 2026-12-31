@@ -24,6 +24,7 @@ const QUALITY_PRESETS: readonly ComputerQualityPreset[] = ["auto", "sharp", "smo
 export interface ComputerHudBarProps {
   api: ShellApi;
   surface: "destination" | "workbench";
+  onZoomIn?: (() => void) | undefined;
   session: ComputerSession | null;
   sessionState: ComputerSessionState;
   liveAction?: ReactNode;
@@ -63,6 +64,9 @@ export interface ComputerHudBarProps {
   onSwitchHost?(hostKey: string): void;
   onForceIdr(): void;
   onReprobeRoute(): void;
+  keysEnabled: boolean;
+  keyboardOpen: boolean;
+  onOpenKeyboard: MouseEventHandler<HTMLButtonElement>;
   onSendSpecialKey(keys: string[]): void;
   onToggleShortcutsToRemote(): void;
   onToggleModifierMap(): void;
@@ -76,7 +80,7 @@ export interface ComputerHudBarProps {
   onToggleCoPilot(): void;
   onToggleImmersive(): void;
   controlCenterOpen?: boolean;
-  onOpenControlCenter?: MouseEventHandler<HTMLButtonElement>;
+  onOpenControlCenter(trigger: HTMLButtonElement): void;
   onToggleAutoHideHud(): void;
   curtainActive?: boolean;
   onToggleCurtain?: (() => void) | undefined;
@@ -107,24 +111,25 @@ function formatBitrate(bps: number | undefined): string | null {
 export function ComputerHudBar(p: ComputerHudBarProps) {
   const t = useT();
   const hudRef = useRef<HTMLDivElement>(null);
+  const deviceRef = useRef<HTMLButtonElement>(null);
+  const dragged = useRef(false);
   const dragRef = useRef<{ pointerId: number; startX: number; moved: boolean } | null>(null);
 
   const isRemote = Boolean(p.hostSource && !p.hostSource.local);
   const hostName = p.hostSource?.name ?? (isRemote ? t("computer.dest.remoteDevice") : t("computer.dest.thisDevice"));
   const targetLabel = p.session?.target.label ?? t("computer.target");
   const deviceLabel = isRemote ? `${hostName} · ${targetLabel}` : targetLabel;
-  const showControl = p.sessionState !== "stopped" && p.session?.handoff?.status !== "waiting";
+  const showControl = !p.handoff && p.sessionState !== "stopped" && p.session?.handoff?.status !== "waiting";
   const controlLabel = p.sharedControl
     ? t(p.hasControl ? "computer.liveBar.resumeControl" : "computer.liveBar.onlyMe")
     : t(p.hasControl ? "computer.mode.observe" : "computer.mode.takeOver");
   const controlDisabled = p.busyControl || !p.canControl || (!p.hasControl && p.takeOverDisabled);
   const stopLabel = t("computer.mode.emergencyStop");
   const immersiveLabel = t(p.immersive ? "computer.hud.immersiveExit" : "computer.hud.immersiveEnter");
-  const rttLabel = p.collapsed ? formatRttMs(p.effectiveRttMs) : null;
-  const fpsRounded = p.collapsed ? Math.round(p.liveFps) : 0;
 
   const onDragStart = (e: RPointerEvent<HTMLElement>) => {
-    if (e.button !== 0) return;
+    dragged.current = false;
+    if (e.button !== 0 || !e.isPrimary || (e.target as Element).closest(".comp-hud-stop")) return;
     // Do NOT call setPointerCapture on pointerdown: capturing on a parent div retargets
     // pointerup away from child <button> elements in real Chromium and swallows clicks!
     // Pointer capture is engaged lazily inside onDragMove only once drag exceeds 8px.
@@ -137,6 +142,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
     const dx = e.clientX - d.startX;
     if (!d.moved && Math.abs(dx) > 8) {
       d.moved = true;
+      dragged.current = true;
       try {
         e.currentTarget.setPointerCapture?.(e.pointerId);
       } catch {
@@ -161,7 +167,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
       }
     }
     if (!cancelled && d.moved) {
-      const stage = e.currentTarget.closest(".comp-stage-col");
+      const stage = e.currentTarget.closest(".comp-stage-top-stack");
       const rect = stage?.getBoundingClientRect();
       if (rect && rect.width > 0) {
         const relX = (e.clientX - rect.left) / rect.width;
@@ -172,7 +178,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
     hudRef.current?.style.removeProperty("transform");
   };
 
-  const openDeviceDisplayMenu = (anchor: HTMLElement) => {
+  const deviceMenuItems = (): MenuItem[] => {
     const displays = p.hostTargets.filter((x) => x.kind === "display");
     const windows = p.hostTargets.filter((x) => x.kind === "window").slice(0, 8);
     const items: MenuItem[] = [];
@@ -265,7 +271,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
       items.push({ sep: true }, { label: t("computer.dest.backToDeck"), icon: "deck", run: p.onBackToDeck });
     }
 
-    p.api.overlays.menu(anchor, items, { align: "start" });
+    return items;
   };
 
   const scaleMenuItems = (): MenuItem[] => [
@@ -377,32 +383,32 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
       {
         label: t("computer.keys.spotlight"),
         sub: isWin || isLinux ? "Win / Super" : "⌘Space",
-        disabled: !p.canControl,
+        disabled: !p.keysEnabled,
         run: () => p.onSendSpecialKey(isWin || isLinux ? ["Meta"] : ["Meta", " "]),
       },
       {
         label: t("computer.keys.appSwitcher"),
         sub: isWin || isLinux ? "Alt+Tab" : "⌘Tab",
-        disabled: !p.canControl,
+        disabled: !p.keysEnabled,
         run: () => p.onSendSpecialKey(isWin || isLinux ? ["Alt", "Tab"] : ["Meta", "Tab"]),
       },
       {
         label: t("computer.keys.switchInput"),
         sub: isWin ? "Win+Space" : "⌃Space",
-        disabled: !p.canControl,
+        disabled: !p.keysEnabled,
         run: () => p.onSendSpecialKey(isWin ? ["Meta", " "] : ["Control", " "]),
       },
       {
         label: t("computer.keys.lockScreen"),
         sub: isWin ? "Win+L" : "⌃⌘Q",
-        disabled: !p.canControl,
+        disabled: !p.keysEnabled,
         run: () => p.onSendSpecialKey(isWin ? ["Meta", "l"] : ["Control", "Meta", "q"]),
       },
       ...(isWin
         ? [
             {
               label: t("computer.keys.ctrlAltDel"),
-              disabled: !p.canControl,
+              disabled: !p.keysEnabled,
               run: () => p.onSendSpecialKey(["Control", "Alt", "Delete"]),
             },
           ]
@@ -466,16 +472,33 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
     return items;
   };
 
-  const openControlsMenu = (anchor: HTMLElement) => {
-    const items: MenuItem[] = [
+  const openControlsMenu = (anchor: HTMLButtonElement) => {
+    const items: MenuItem[] = [];
+    // In a narrow split these two controls move into More. Read the container
+    // layout only when opening the menu so a resize needs no JS subscription.
+    if (deviceRef.current && getComputedStyle(deviceRef.current).display === "none") {
+      items.push(
+        { label: deviceLabel, icon: isRemote ? "server" : "monitor", submenu: deviceMenuItems },
+        { label: t("computer.hud.moreControls"), icon: "sliders", run: () => p.onOpenControlCenter(anchor) },
+      );
+    }
+    if (p.onZoomIn) items.push({ label: t("browser.zoomIn"), icon: "plus", run: p.onZoomIn });
+    items.push(
       { label: t("computer.scale.title"), icon: "monitor", submenu: scaleMenuItems },
       { label: t("computer.network.title"), icon: "sliders", submenu: networkMenuItems },
       { label: t("computer.keys.title"), icon: "keyboard", submenu: keyboardMenuItems },
       { label: t("computer.clip.title"), icon: "copy", submenu: clipboardMenuItems },
       { sep: true },
-      ...(p.session
-        ? [...entityCopyItems(p.api, { kind: "computer", sessionId: p.session.id }), { sep: true as const }]
-        : []),
+    );
+    const session = p.session;
+    if (session) {
+      items.push({
+        label: t("common.copy"),
+        icon: "copy",
+        submenu: () => entityCopyItems(p.api, { kind: "computer", sessionId: session.id }),
+      });
+    }
+    items.push(
       { label: t("computer.annotate"), icon: "pen", checked: p.annotating, run: p.onOpenAnnotate },
       {
         label: t(p.recording ? "computer.recordStop" : "computer.recordStart"),
@@ -483,8 +506,13 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
         disabled: p.busyRecord || !p.canControl,
         run: p.onToggleRecord,
       },
-      { label: t("computer.copilot.title"), icon: "sparkles", checked: p.coPilotOpen, run: p.onToggleCoPilot },
-    ];
+    );
+    items.push({
+      label: t("computer.copilot.title"),
+      icon: "sparkles",
+      checked: p.coPilotOpen,
+      run: p.onToggleCoPilot,
+    });
     if (p.hasControl) items.push({ label: t("computer.gesture.locateCursor"), icon: "target", run: p.onLocateCursor });
     if (p.onToggleAudio) {
       items.push({
@@ -514,6 +542,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
       className="comp-hud-top"
       data-collapsed={p.collapsed ? "true" : "false"}
       data-anchor={p.localPrefs.hudAnchor}
+      data-session-toolbar={p.session?.mode !== "live" || undefined}
       data-immersive={p.immersive ? "true" : "false"}
     >
       {/* Expanded L1 Control Capsule */}
@@ -524,7 +553,6 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
         aria-hidden={p.collapsed}
         inert={p.collapsed ? true : undefined}
       >
-        {/* Horizontal drag grip so users can slide HUD left/center/right away from remote macOS menus */}
         <span
           className="comp-hud-grip"
           data-tip={t("computer.hud.dragHoriz")}
@@ -541,11 +569,12 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
         {/* Unified Device & Display Switcher Pill */}
         <button
           type="button"
+          ref={deviceRef}
           className="pill comp-l1-pill comp-l1-device"
           aria-haspopup="menu"
           aria-label={deviceLabel}
           data-tip={deviceLabel}
-          onClick={(e) => openDeviceDisplayMenu(e.currentTarget)}
+          onClick={(e) => p.api.overlays.menu(e.currentTarget, deviceMenuItems(), { align: "start" })}
         >
           <Icon name={isRemote ? "server" : "monitor"} />
           <span className="ell comp-l1-target-label">{deviceLabel}</span>
@@ -558,11 +587,12 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
             type="button"
             className={`pill comp-l1-pill comp-l1-control${p.hasControl ? " is-observe" : ""}`}
             aria-label={controlLabel}
+            data-tip={controlLabel}
             disabled={controlDisabled}
             aria-busy={p.busyControl || undefined}
             onClick={p.onToggleControlQuick}
           >
-            {p.busyControl ? <span className="spin" /> : null}
+            {p.busyControl ? <span className="spin" /> : <Icon name={p.hasControl ? "reply" : "cursor"} cls="sm" />}
             <span className="ell">{controlLabel}</span>
           </button>
         ) : null}
@@ -571,7 +601,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
           type="button"
           className="pill comp-l1-pill comp-l1-stop"
           aria-label={stopLabel}
-          data-tip={t("computer.stopShortcut")}
+          data-tip={`${stopLabel} · ${t("computer.stopShortcut")}`}
           disabled={!p.canControl || p.sessionState === "stopped"}
           onClick={p.onEmergencyStop}
         >
@@ -593,6 +623,19 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
           </button>
         ) : null}
 
+        {p.keysEnabled ? (
+          <button
+            type="button"
+            className="ibtn sm comp-l1-keys"
+            aria-haspopup="dialog"
+            aria-expanded={p.keyboardOpen}
+            aria-label={t("computer.keys.title")}
+            data-tip={t("computer.keys.title")}
+            onClick={p.onOpenKeyboard}
+          >
+            <Icon name="keyboard" />
+          </button>
+        ) : null}
         {p.recording ? (
           <button
             type="button"
@@ -611,7 +654,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
         {p.surface === "workbench" || p.immersive ? (
           <button
             type="button"
-            className={`ibtn sm${p.immersive ? " is-on" : ""}`}
+            className={`ibtn sm comp-l1-immersive${p.immersive ? " is-on" : ""}`}
             aria-pressed={p.immersive}
             data-tip={immersiveLabel}
             aria-label={immersiveLabel}
@@ -621,25 +664,23 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
           </button>
         ) : null}
 
-        {p.onOpenControlCenter ? (
-          <button
-            type="button"
-            className="ibtn sm"
-            aria-haspopup="dialog"
-            aria-expanded={p.controlCenterOpen}
-            aria-label={t("computer.hud.moreControls")}
-            data-tip={t("computer.hud.moreControls")}
-            onClick={p.onOpenControlCenter}
-          >
-            <Icon name="sliders" />
-          </button>
-        ) : null}
+        <button
+          type="button"
+          className="ibtn sm comp-l1-settings"
+          aria-haspopup="dialog"
+          aria-expanded={p.controlCenterOpen}
+          aria-label={t("computer.hud.moreControls")}
+          data-tip={t("computer.hud.moreControls")}
+          onClick={(e) => p.onOpenControlCenter(e.currentTarget)}
+        >
+          <Icon name="sliders" />
+        </button>
         <button
           type="button"
           className="ibtn sm comp-l1-more"
           aria-haspopup="menu"
-          aria-label={t(p.onOpenControlCenter ? "common.more" : "computer.hud.moreControls")}
-          data-tip={t(p.onOpenControlCenter ? "common.more" : "computer.hud.moreControls")}
+          aria-label={t("common.more")}
+          data-tip={t("common.more")}
           onClick={(e) => openControlsMenu(e.currentTarget)}
         >
           <Icon name="more" />
@@ -677,40 +718,29 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
           className="comp-hud-notch"
           aria-hidden={!p.collapsed}
           inert={!p.collapsed ? true : undefined}
+          onClickCapture={(event) => {
+            // A drag ending on a button must never activate it (especially Stop).
+            if (dragged.current && event.detail > 0) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
           onPointerDown={onDragStart}
           onPointerMove={onDragMove}
           onPointerUp={(e) => onDragEnd(e, false)}
           onPointerCancel={(e) => onDragEnd(e, true)}
           onLostPointerCapture={(e) => onDragEnd(e, true)}
         >
-          {showControl ? (
-            <>
-              <button
-                type="button"
-                className="comp-hud-notch-status"
-                aria-label={controlLabel}
-                disabled={controlDisabled}
-                onClick={p.onToggleControlQuick}
-                data-tip={controlLabel}
-              >
-                <span className={`comp-status-dot is-${p.statusTone}`} aria-hidden="true" />
-                <span>{isRemote ? hostName : t(`computer.state.${p.sessionState}`)}</span>
-                {p.recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
-              </button>
-              <span className="comp-hud-notch-sep" aria-hidden="true" />
-            </>
-          ) : null}
           <button
             type="button"
             className="comp-hud-notch-expand"
             aria-label={t("computer.hud.expand")}
-            data-tip={t("computer.hud.expand")}
+            data-tip={`${deviceLabel} · ${t("computer.hud.expand")}`}
+            aria-description={`${deviceLabel} · ${t(`computer.state.${p.sessionState}`)}`}
             onClick={() => p.onCollapsedChange(false)}
           >
-            <span className="ell">{targetLabel}</span>
-            {!showControl && p.recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
-            {rttLabel ? <span className="comp-notch-metric num">{rttLabel}</span> : null}
-            {fpsRounded > 0 ? <span className="comp-notch-metric num">{fpsRounded}fps</span> : null}
+            <span className={`comp-status-dot is-${p.statusTone}`} aria-hidden="true" />
+            {p.recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
             <Icon name="down" cls="sm" />
           </button>
           {p.hasControl || p.sessionState === "agent_acting" ? (
@@ -718,22 +748,11 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
               type="button"
               className="comp-hud-notch-exit comp-hud-stop"
               aria-label={stopLabel}
-              data-tip={t("computer.stopShortcut")}
+              data-tip={`${stopLabel} · ${t("computer.stopShortcut")}`}
               disabled={!p.canControl || p.sessionState === "stopped"}
               onClick={p.onEmergencyStop}
             >
               <Icon name="stop" />
-            </button>
-          ) : null}
-          {p.hasControl ? (
-            <button
-              type="button"
-              className="comp-hud-notch-exit"
-              aria-label={t("computer.gesture.locateCursor")}
-              data-tip={t("computer.gesture.locateCursor")}
-              onClick={p.onLocateCursor}
-            >
-              <Icon name="target" cls="xs" />
             </button>
           ) : null}
           {p.immersive ? (

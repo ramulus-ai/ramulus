@@ -592,10 +592,12 @@ function zoneTextForDir(t: ReturnType<typeof useT>, dir: "center" | Side, moving
 export const Stage = memo(function Stage({
   dest,
   scope: pinnedScope,
+  focusOnly = false,
   hidden = false,
 }: {
   dest: DestDef;
   scope?: string;
+  focusOnly?: boolean;
   hidden?: boolean;
 }) {
   const api = useShell();
@@ -680,7 +682,7 @@ export const Stage = memo(function Stage({
     };
     remember(group.root);
   }, [group.focus, group.root]);
-  const fitted = fitStage(group, mobile ? 0 : bounds.w, bounds.h, recentFocus.current);
+  const fitted = fitStage(group, mobile ? 0 : bounds.w, bounds.h, recentFocus.current, focusOnly);
   const splitLayout = !dest.Single && !mobile && fitted.root.kind === "split";
   // Publish only the visible, fitted split. A shell-wide :has() watching
   // stage descendants invalidates unrelated navigation on every tab change.
@@ -692,7 +694,7 @@ export const Stage = memo(function Stage({
     return () => shell.removeAttribute("data-stage-split");
   }, [hidden, splitLayout]);
   const tucked = new Set([...fitted.folded.values()].flat().map((p) => p.id));
-  const mobilePairView = !dest.Single && mobile ? resolveMobileSplitPair(group) : null;
+  const mobilePairView = !focusOnly && !dest.Single && mobile ? resolveMobileSplitPair(group) : null;
   const mobilePair = Boolean(mobile && splitCap.mode === "mobile-pair" && mobilePairView?.kind === "pair");
   const mobileSplitDir: "row" | "col" =
     mobilePair && mobilePairView?.kind === "pair"
@@ -1258,7 +1260,7 @@ export const Stage = memo(function Stage({
       ? new Set([mobilePairView.first.id, mobilePairView.second.id])
       : new Set([focusedId]);
   const mobilePairSplitId = mobilePair && mobilePairView?.kind === "pair" ? mobilePairView.splitId : null;
-  const multi = (!mobile && allPanes.length > 1) || mobilePair;
+  const multi = !focusOnly && ((!mobile && allPanes.length > 1) || mobilePair);
   const tabsDef = dest.tabs;
   const Render = tabsDef?.Render;
 
@@ -1624,6 +1626,7 @@ export const Stage = memo(function Stage({
     <div
       ref={grpRef}
       className="grp"
+      data-focus-only={focusOnly || undefined}
       data-multi={String(multi)}
       data-split-layout={splitLayout ? "" : undefined}
       data-flat-panes={flatPanes ? "true" : undefined}

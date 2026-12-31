@@ -453,7 +453,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     seats.compact && env.formFactor === "phone" && seats.w > seats.h && seats.h <= 520 && viewingComputerStage;
   const isComputerImmersive =
     (!seats.compact || mobileView === "detail") &&
-    !rightOn &&
+    (!rightOn || seats.right === "dock") &&
     !settingsOpen &&
     viewingComputerStage &&
     (computerImmersive || isPhoneLandscapeComputer);
@@ -2051,6 +2051,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
             {!seats.compact ? <LocalHostRecoveryBanner /> : null}
             <MobileCompanionBack.Provider value={companionTalk ? api.goBackMobile : null}>
               <KeepAliveStage
+                focusOnly={isComputerImmersive}
                 animateModeSwitch={!seats.compact}
                 compact={seats.compact}
                 covered={seats.compact && mobileCoversStage && !swipingBack && !pageSlide}
@@ -2203,10 +2204,12 @@ function browserScopesSignature(groups: Record<string, Group>): string {
  * prioritizing scopes with open Browser tabs so switching workspaces or destinations never reloads them.
  */
 const KeepAliveStage = memo(function KeepAliveStage({
+  focusOnly,
   animateModeSwitch,
   compact,
   covered,
 }: {
+  focusOnly: boolean;
   animateModeSwitch: boolean;
   compact: boolean;
   covered: boolean;
@@ -2342,7 +2345,12 @@ const KeepAliveStage = memo(function KeepAliveStage({
             aria-hidden={isHidden ? true : undefined}
             inert={isHidden ? true : undefined}
           >
-            <Stage scope={entry.scope} dest={api.dests[entry.destId]} hidden={isHidden || covered} />
+            <Stage
+              scope={entry.scope}
+              dest={api.dests[entry.destId]}
+              hidden={isHidden || covered}
+              focusOnly={focusOnly && !isHidden}
+            />
           </div>
         );
       })}

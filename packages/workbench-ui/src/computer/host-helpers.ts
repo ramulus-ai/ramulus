@@ -61,6 +61,17 @@ export function computerSessionOwnerKey(host: HostStore, session: ComputerSessio
   return getHostSourceForSession(host, session)?.key ?? (host.directory ? null : "local");
 }
 
+/** Only the live, authorized owner may service commands for this session. */
+export function computerControlOwnerKey(host: HostStore, session: ComputerSession) {
+  if (session.state === "closed") return null;
+  const key = computerSessionOwnerKey(host, session);
+  if (!key) return null;
+  const state = host.getState();
+  const owner = state.hostSources?.find((source) => source.key === key);
+  if (!owner) return key === "local" && !host.directory && state.connection === "live" ? key : null;
+  return owner.enabled && owner.connection === "live" && hostCanControlComputer(owner) ? key : null;
+}
+
 /** Whether the paired DeviceGrant (or local operator) allows viewing active Computer streams on this Host. */
 export function hostCanViewComputer(source: HostSourceSummary | null | undefined): boolean {
   if (!source || source.local || !source.capabilities) return true;
