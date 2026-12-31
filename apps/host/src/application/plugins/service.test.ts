@@ -500,14 +500,18 @@ it("applies a failed cold probe only to the latest checkpoint and keeps its sour
   await vi.waitFor(() => expect(loadPrivatePlugins).toHaveBeenCalledTimes(1));
   const files = await save(1);
   release();
-  await vi.waitFor(async () => {
-    expect(await api.draft(workspaceId, draftId)).toMatchObject({
-      revision: 2,
-      files,
-      status: "failed",
-      diagnostic: { code: "isolation_unavailable", retry: "refresh" },
+  const expectUnavailable = (revision: number, saved: typeof files) =>
+    vi.waitFor(async () => {
+      expect(await api.draft(workspaceId, draftId)).toMatchObject({
+        revision,
+        files: saved,
+        status: "failed",
+        diagnostic: { code: "isolation_unavailable", retry: "refresh" },
+      });
     });
-  });
+  await expectUnavailable(2, files);
+  // A new checkpoint during cooldown still needs the probe to succeed before building.
+  await expectUnavailable(3, await save(2));
   expect((await api.capabilities()).entries).toEqual(["builtin"]);
   expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
 });

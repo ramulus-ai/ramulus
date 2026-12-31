@@ -517,7 +517,8 @@ export class PluginContext {
   prepareRuntime() {
     const prepare = this.options.prepareRuntime;
     if (!prepare || this.options.scripts || this.#lifetime.signal.aborted) return;
-    if (this.now() < this.#retryQualificationAt) return;
+    // Draft builds distinguish a failed probe from a Host with no probe.
+    if (this.now() < this.#retryQualificationAt) return Promise.resolve();
     this.#qualification ??= prepare(this.#lifetime.signal).finally(() => {
       this.#qualification = undefined;
       if (!this.options.scripts) this.#retryQualificationAt = this.now() + 30_000;
