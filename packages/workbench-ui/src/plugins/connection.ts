@@ -24,6 +24,7 @@ export type PluginTarget = {
   online: boolean;
   operator: boolean;
   activityHints?: boolean;
+  scriptLoader?: boolean;
   sourceHost?: { hostId: string; dataEpoch: string } | undefined;
 };
 
@@ -38,6 +39,7 @@ export function usePluginTarget(workspaceId: string | null) {
   const operator = !source?.capabilities;
   const online = connection === "live";
   const activityHints = !!info?.compatibility?.features.includes("plugin-activity-hints-v1");
+  const scriptLoader = !!info?.compatibility?.features.includes("plugin-script-loader-v1");
   const supported =
     pluginPreview && info?.compatibility?.features.includes("plugins-v1") && connection !== "unauthorized";
   const workspaceName = useVisibleHostTree((state) => state.workspaces.find((item) => item.id === workspaceId)?.name);
@@ -81,6 +83,7 @@ export function usePluginTarget(workspaceId: string | null) {
       online,
       operator,
       activityHints,
+      scriptLoader,
       sourceHost: info?.id && info.dataEpoch ? { hostId: info.id, dataEpoch: info.dataEpoch } : undefined,
     };
   }, [
@@ -94,6 +97,7 @@ export function usePluginTarget(workspaceId: string | null) {
     online,
     operator,
     activityHints,
+    scriptLoader,
     supported,
     hidden,
     host.directory,

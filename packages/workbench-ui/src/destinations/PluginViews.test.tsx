@@ -7,6 +7,7 @@ import { ConnectionTag } from "../host/ConnectionControls.tsx";
 import { HostContext } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import * as channel from "../plugins/channel.ts";
+import { usePluginLaunchers } from "../plugins/WorkspacePlugins.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
@@ -91,7 +92,7 @@ function directory(
       </UiContext.Provider>
     </I18nProvider>,
   );
-  return { view, api, local: local.plugins.list, paired: paired.plugins.list, setActiveHostKeys };
+  return { view, api, primary, remote, local: local.plugins.list, paired: paired.plugins.list, setActiveHostKeys };
 }
 
 function commandWorkspace({ ui, host }: ShellApi) {
@@ -103,6 +104,32 @@ function commandWorkspace({ ui, host }: ShellApi) {
     ),
   }).result;
 }
+
+it("offers reply plugins only to a live operator on a Host advertising a script loader", () => {
+  const { api, primary, remote, local } = directory([{ id: "a~same" }, { id: "b~same" }]);
+  const { result, rerender } = renderHook((id: string) => usePluginLaunchers(id), {
+    initialProps: "a~same",
+    wrapper: ({ children }) => (
+      <I18nProvider i18n={createI18n("en")}>
+        <HostContext.Provider value={api.host}>
+          <OverlayProvider>{children}</OverlayProvider>
+        </HostContext.Provider>
+      </I18nProvider>
+    ),
+  });
+  expect(result.current.replyTarget).toBeNull();
+  expect(result.current.openChangePlugins).toBeTypeOf("function");
+  primary.host.compatibility.features.push("plugin-script-loader-v1");
+  rerender("a~same");
+  expect(result.current.replyTarget?.address).toBe("a~same");
+  primary.connection = "offline";
+  rerender("a~same");
+  expect(result.current.replyTarget).toBeNull();
+  remote.host.compatibility.features.push("plugin-script-loader-v1");
+  rerender("b~same");
+  expect(result.current.replyTarget).toBeNull();
+  expect(local).not.toHaveBeenCalled();
+});
 
 it("makes no catalog requests from a regular client even with a plugin-capable Host", () => {
   const gate = vi.spyOn(channel, "pluginPreview", "get").mockReturnValue(false);

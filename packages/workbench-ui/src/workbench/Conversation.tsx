@@ -1608,13 +1608,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   );
 
   const wsId = agent?.workspaceId ?? "";
-  const { openChangePlugins, target: pluginTarget } = usePluginLaunchers(wsId || null);
+  const { openChangePlugins, replyTarget } = usePluginLaunchers(wsId || null);
   const textForReply = useMemo(
-    () =>
-      !storeBuild && pluginTarget?.online && pluginTarget.operator
-        ? replyAction(api, pluginTarget, agentId, t)
-        : undefined,
-    [api, pluginTarget, agentId, t],
+    () => (!storeBuild && replyTarget ? replyAction(api, replyTarget, agentId, t) : undefined),
+    [api, replyTarget, agentId, t],
   );
   const [fileLookupWorkspace, setFileLookupWorkspace] = useState<string | null>(null);
   const hiddenRef = useRef(hidden);

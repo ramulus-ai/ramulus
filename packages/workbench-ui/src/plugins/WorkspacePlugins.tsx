@@ -618,7 +618,10 @@ export function usePluginLaunchers(workspaceId: string | null) {
     },
     [overlays, t, target, workspaceId],
   );
-  return { target, openChangePlugins: target?.online ? launch : undefined };
+  return {
+    replyTarget: target?.online && target.operator && target.scriptLoader ? target : null,
+    openChangePlugins: target?.online ? launch : undefined,
+  };
 }
 
 function ChangePicker({
