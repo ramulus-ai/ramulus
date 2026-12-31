@@ -32,7 +32,7 @@ Under **Installed**, expanding [plugin details](src/plugins/InstallationDetails.
 
 Save or discard pending edits before comparing. If an update would overwrite local edits, **Save as a new draft** keeps the original intact. Saving opens the draft for testing. If you already saved the update, reopen the original draft. The installed version changes only after you review and approve the update. Rolling back the installation keeps the draft.
 
-Start in **Installed**. Where permitted, use **Discover** to try a source, **My drafts** to resume editing or **Use a template** to create a private draft. **Create a plugin with an Agent** opens an editable, unsent conversation on an available workspace of that Host. Mobile store builds and the direct APK expose only the built-in change ranking.
+Start in **Installed**. Where permitted, use **Discover** to try a source, **My drafts** to resume editing or **Use a template** to create a private draft. **Create a plugin with an Agent** opens an editable, unsent conversation on an available workspace of that Host. Among native mobile releases, only the Android Nightly APK shows **Plugins**. It offers the built-in change ranking even when the connected Host supports scripts.
 
 After the Host accepts the conversation, a [creation card](src/plugins/PluginActivityCard.tsx) waits for the first draft. A read-only Agent cannot create one. Change permissions or remove the request to keep the idea as ordinary text. If the first turn ends without a draft, you can ask again. Open **Drafts in this conversation** to continue or repair an older revision. These actions add a request to your reply, preserve unsent text and leave sending to you.
 

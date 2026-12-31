@@ -6,11 +6,11 @@
 
 所有原生移动包（含直装 APK）都排除 `web-program`。构建检查会拒绝其 QuickJS/Wasm Worker 及 `/api/plugins/sources/page` 路由。手机浏览器可通过[Web/H5](../web/README.zh-CN.md)在安全上下文中直连同源 Host，打开自定义样例页。
 
-手机从「更多」进入「插件」，底部五个入口保持原位。两种构建恢复会话时都保留尚未发送的普通文字，丢弃私人插件草稿引用。命令结构校验、发送前的序列化检查和安装包扫描分别覆盖这条边界。
+在手机上使用 Android Nightly 直装 APK 时，可从「更多 → 插件」打开内置改动排行，底部五个入口保持原位。商店版、TestFlight、稳定版和 Beta 直装 APK 隐藏插件入口。所有原生移动构建恢复会话时都保留尚未发送的普通文字，丢弃私人插件草稿引用。命令结构校验、发送前的序列化检查和安装包扫描分别覆盖这条边界。
 
 商店包使用 [store-updates.ts](src/store-updates.ts)。交接时再次校验商店网址。缺失或不合规的链接只能在商店流程内重试。用 [build-android.ts](scripts/build-android.ts) 的 `--direct` 构建直装 APK。直装版需要配套的 Vite 资源和 Gradle 源集。Play 包排除 APK 分发和前端补丁。[产物检查](scripts/verify-package.mjs) 扫描 Android 清单和 DEX 文件、iOS 主应用与分享扩展的可执行文件、各自同目录下的动态库以及包内的前端代码。
 
-当前全部移动构建仅接受内置改动排行，直装 APK 也遵循这一规则。直装更新器与插件授权相互独立。[渠道检查](scripts/plugin-distribution.ts)按 Host 协议生成排除的命令清单。Vite 和[产物验证](scripts/verify-package.mjs)扫描最终代码的 UTF-8 与 UTF-16LE 内容，排除受限路由、运行时与命令。客户端校验发出的命令，拒绝旧版 Host 返回的不兼容画面。
+原生移动端的插件协议只允许使用内置改动排行。直装更新器不会授予插件访问权限。[渠道检查](scripts/plugin-distribution.ts)按 Host 协议生成排除的命令清单。Vite 和[产物验证](scripts/verify-package.mjs)扫描最终代码的 UTF-8 与 UTF-16LE 内容，排除受限路由、运行时与命令。客户端校验发出的命令，拒绝旧版 Host 返回的不兼容画面。
 
 只有当前已核对的排行开关可以发送输入。[受限客户端](../../packages/client/src/store-plugin-views.ts)过滤私有事件，保留游标推进与撤权通知。安装包检查还会拒绝脚本运行时标识、自定义动作定义和旧版市场路由。
 
