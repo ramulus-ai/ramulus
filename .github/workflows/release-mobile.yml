@@ -497,6 +497,8 @@ jobs:
           else
             PROJECT_ARGS+=(-project "App.xcodeproj")
           fi
+          # Use the same Swift pins as the notices in the Web bundle for both builds.
+          PROJECT_ARGS+=(-onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates)
 
           if [ "${IOS_SIGNING_READY}" = "true" ]; then
             # Switch APNs entitlement from development to production for signed archives.

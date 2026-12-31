@@ -691,8 +691,9 @@ export function PairHostFlow({
     }
   }, [initialInvite, inspectRawInvitation, pending, remote]);
 
-  // Gentle opt-in clipboard detection on mount when a native device clipboard bridge exists.
+  // On iOS a clipboard probe can open a system paste menu before the user chooses Paste.
   useEffect(() => {
+    if (env.runtime === "capacitor-ios") return;
     const readNative = api.platform.device?.readClipboardText;
     if (!readNative || initialInvite?.trim() || invite.trim() || pending || inspected || pairedResult) return;
     let cancelled = false;
@@ -710,7 +711,7 @@ export function PairHostFlow({
     return () => {
       cancelled = true;
     };
-  }, [api.platform.device?.readClipboardText, initialInvite, inspected, invite, pairedResult, pending]);
+  }, [api.platform.device?.readClipboardText, env.runtime, initialInvite, inspected, invite, pairedResult, pending]);
 
   // If signed in to Ramulus Account, surface unconnected Hosts for 1-click zero-QR pairing right inside the wizard.
   useEffect(() => {
