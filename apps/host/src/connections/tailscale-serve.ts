@@ -10,7 +10,7 @@ export type ExecCommandFn = (
   options: { timeout: number; windowsHide: boolean; env?: NodeJS.ProcessEnv },
 ) => Promise<{ stdout: string; stderr: string }>;
 
-export interface DetectTailscaleOptions {
+interface DetectTailscaleOptions {
   exec?: ExecCommandFn;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
