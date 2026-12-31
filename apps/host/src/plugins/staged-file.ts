@@ -25,8 +25,6 @@ const exec = promisify(execFile);
 
 import { allowsStagedSource, safePluginText } from "./source-policy.ts";
 
-export { allowsStagedSource, safePluginText } from "./source-policy.ts";
-
 function git(root: string, signal: AbortSignal, index?: string, input?: string) {
   return async (...args: string[]) => {
     signal.throwIfAborted();

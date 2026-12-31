@@ -42,7 +42,6 @@ export type SdkItemView = CatalogueItem & {
   missingEntries: readonly string[];
 };
 
-export type SdkSupportView = PluginSupport;
 export type SdkCatalogue = ReturnType<typeof buildSdkCatalogue>;
 
 const opCaps = ["tool.invoke", "connector.call", "network.request", "browser.session", "computer.window"] as const;
@@ -424,8 +423,6 @@ export function buildSdkCatalogue(support: PluginSupport) {
   });
   return { sdk: SDK_VERSION, support, groups, items };
 }
-
-export const pluginSdkCatalogInternals = { catalogueItems };
 
 function validateTerm(args: readonly string[], syntax: string): string {
   const value = args.join(" ").trim();
