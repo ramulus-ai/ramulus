@@ -151,6 +151,9 @@ export function usePluginProjection<T extends Snapshot>(
     let retry: ReturnType<typeof setTimeout> | undefined;
     let value: T | undefined;
     let inFlight = false;
+    // A snapshot can refresh the display during a stream outage. Keep controls
+    // paused until a reset from the resumed stream and its new snapshot.
+    let streamInterrupted = false;
     // A Host read can itself emit an event (for example a stale test).
     // Only queue a second read for changes beyond the returned cursor.
     // Explicit refresh, reset and policy changes always require a fresh read.
@@ -170,11 +173,12 @@ export function usePluginProjection<T extends Snapshot>(
         if (pendingThrough <= snapshot.seq) pendingThrough = 0;
         value = snapshot;
         setData({ session: target.session, key, value });
-        setInterruption(null);
+        if (!streamInterrupted) setInterruption(null);
         clearTimeout(retry);
         if (!unsubscribe && listen)
           unsubscribe = observePlugins(target.api, target.workspaceId, snapshot.seq, (updates, ended) => {
             if (signal.aborted) return;
+            streamInterrupted = !updates && !ended;
             if (!updates) {
               if (ended) {
                 epoch++;
@@ -229,6 +233,7 @@ export function usePluginProjection<T extends Snapshot>(
           pendingThrough = 0;
           unsubscribe?.();
           unsubscribe = undefined;
+          streamInterrupted = false;
           value = undefined;
           setData(null);
           clearTimeout(retry);

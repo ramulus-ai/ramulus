@@ -172,7 +172,7 @@ function Repositories({
         </bdi>
         {dedicated ? (
           option(dedicated)
-        ) : (
+        ) : !more ? (
           <button
             type="button"
             className="btn sm"
@@ -181,7 +181,7 @@ function Repositories({
           >
             {t("plugins.sync.create")}
           </button>
-        )}
+        ) : null}
       </div>
       {repositories.length > 6 || more ? (
         <input
@@ -204,7 +204,9 @@ function Repositories({
           className="btn sm"
           disabled={disabled}
           onClick={() => {
-            if (options.length <= limit) next();
+            // Look for the dedicated repository without making the user
+            // expand every row of a 100-repository page first.
+            if (more && (!dedicated || options.length <= limit)) next();
             setLimit(limit + 6);
           }}
         >
@@ -293,9 +295,16 @@ export function PersonalSync({
     session.throwIfAborted();
     return value;
   };
-  const accounts = async (n: number) => {
+  const accounts = async (n: number): Promise<void> => {
     const value = await read({ type: "account", page: n });
     if (value.type !== "account") throw Error("invalid_source");
+    // GitHub CLI can switch accounts between two page requests. Never treat
+    // the tail of a different account's list as its complete set of choices.
+    if (n > 1 && account?.account.id !== value.account.id) {
+      setAccount(undefined);
+      await accounts(1);
+      return;
+    }
     setAccount((current) =>
       n > 1 && current?.account.id === value.account.id
         ? {

@@ -325,6 +325,63 @@ it("keeps a dedicated repository visible and lets the operator filter other choi
   expect(personalSync).toHaveBeenCalledTimes(2);
 });
 
+it.each([true, false])(
+  "waits for the next page before offering the dedicated repository (exists %s)",
+  async (exists) => {
+    const account = { login: "example", id: 1 };
+    const repository = { id: 101, name: "ramulus-plugins", branch: "main" };
+    const repositories = Array.from({ length: 100 }, (_, id) => ({ id: id + 1, name: `repo-${id}`, branch: "main" }));
+    const personalSync = vi
+      .fn()
+      .mockResolvedValueOnce({ type: "status", binding: null })
+      .mockResolvedValueOnce({ type: "account", account, repositories, more: true })
+      .mockResolvedValueOnce({ type: "account", account, repositories: exists ? [repository] : [], more: false })
+      .mockResolvedValue({
+        type: "status",
+        binding: { bindingId: "bound", account, repository },
+        drafts: [],
+        links: [],
+      });
+    const command = vi.fn(async (_type, _input, commandId) => ({ commandId, status: "accepted" }));
+    const view = renderPanel({ personalSync }, { command });
+    fireEvent.click(view.getByText("Sync with GitHub"));
+    const more = await view.findByText("Show more");
+    expect(view.queryByText("Create private ramulus-plugins")).toBeNull();
+    fireEvent.click(more);
+    const choice = await view.findByText(exists ? repository.name : "Create private ramulus-plugins");
+    expect(personalSync.mock.calls.at(-1)?.[1]).toEqual({ type: "account", page: 2 });
+    expect(command).not.toHaveBeenCalled();
+    if (exists) expect(view.queryByText("Create private ramulus-plugins")).toBeNull();
+    fireEvent.click(choice);
+    fireEvent.click(await view.findByText("Confirm"));
+    await waitFor(() =>
+      expect(command).toHaveBeenCalledExactlyOnceWith(
+        "plugin.sync",
+        { workspaceId: "w", decision: exists ? { type: "bind", account, repository } : { type: "create", account } },
+        expect.any(String),
+      ),
+    );
+  },
+);
+
+it("starts again at page one if the GitHub account changes while paging", async () => {
+  const account = { id: 2, login: "new-account" };
+  const repository = { id: 1, name: "ramulus-plugins", branch: "main" };
+  const personalSync = vi
+    .fn()
+    .mockResolvedValueOnce({ type: "status", binding: null })
+    .mockResolvedValueOnce({ type: "account", account: { id: 1, login: "old-account" }, repositories: [], more: true })
+    .mockResolvedValueOnce({ type: "account", account, repositories: [], more: false })
+    .mockResolvedValueOnce({ type: "account", account, repositories: [repository], more: true });
+  const view = renderPanel({ personalSync }, { command: vi.fn() });
+  fireEvent.click(view.getByText("Sync with GitHub"));
+  fireEvent.click(await view.findByText("Show more"));
+  expect(await view.findByText(repository.name)).toBeTruthy();
+  expect(view.queryByText("old-account")).toBeNull();
+  expect(view.queryByText("Create private ramulus-plugins")).toBeNull();
+  expect(personalSync.mock.calls.slice(1).map(([, request]) => request.page)).toEqual([1, 2, 1]);
+});
+
 it("links to the last successful commit without starting another sync", async () => {
   const commit = "a".repeat(40);
   const personalSync = vi.fn().mockResolvedValue({

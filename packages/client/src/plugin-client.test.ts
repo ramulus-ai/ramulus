@@ -481,7 +481,7 @@ it("backs off on empty successful handshakes followed by immediate EOF and permi
   }
 });
 
-it("revalidates two readers once after a lost batch with a simulated 150 ms round trip", async () => {
+it("keeps late readers suspended until one shared recovery after a lost batch", async () => {
   vi.useFakeTimers();
   try {
     const cursors: string[] = [];
@@ -504,7 +504,11 @@ it("revalidates two readers once after a lost batch with a simulated 150 ms roun
       b = vi.fn();
     const stop = observePlugins(client, "w-one", 1, a);
     const second = observePlugins(client, "w-one", 1, b);
-    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(200);
+    const late = vi.fn();
+    const third = observePlugins(client, "w-one", 1, late);
+    expect(late.mock.calls).toEqual([[null]]);
+    await vi.advanceTimersByTimeAsync(1800);
     expect(cursors).toEqual(["1", "2", "2"]);
     expect(a.mock.calls).toEqual([
       [{ seq: 2, reset: false, events: [change(2)] }],
@@ -512,8 +516,10 @@ it("revalidates two readers once after a lost batch with a simulated 150 ms roun
       [{ seq: 4, reset: true, events: [] }],
     ]);
     expect(b.mock.calls).toEqual(a.mock.calls);
+    expect(late.mock.calls).toEqual(a.mock.calls.slice(1));
     stop();
     second();
+    third();
     await vi.advanceTimersByTimeAsync(60000);
     expect(cursors).toHaveLength(3);
     expect(vi.getTimerCount()).toBe(0);

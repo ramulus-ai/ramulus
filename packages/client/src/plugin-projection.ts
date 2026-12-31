@@ -7,6 +7,7 @@ interface Channel {
   controller: AbortController;
   listeners: Set<Listener>;
   seq: number;
+  recovering: boolean;
 }
 const clients = new WeakMap<AbortSignal, Map<string, Channel>>();
 
@@ -20,12 +21,18 @@ export function observePlugins(client: PluginClient, workspaceId: string, since:
     clients.set(session, channels);
   }
   const existing = channels.get(workspaceId);
-  const channel: Channel = existing ?? { controller: new AbortController(), listeners: new Set(), seq: since };
+  const channel: Channel = existing ?? {
+    controller: new AbortController(),
+    listeners: new Set(),
+    seq: since,
+    recovering: false,
+  };
   channel.listeners.add(notify);
   if (!existing) {
     channels.set(workspaceId, channel);
     void follow(client, workspaceId, channel, session);
-  } else if (existing.seq > since) notify({ seq: existing.seq, reset: true, events: [] });
+  } else if (existing.recovering) notify(null);
+  else if (existing.seq > since) notify({ seq: existing.seq, reset: true, events: [] });
   return () => {
     channel.listeners.delete(notify);
     if (!channel.listeners.size && channels.get(workspaceId) === channel) {
@@ -45,7 +52,6 @@ async function follow(client: PluginClient, workspaceId: string, channel: Channe
     channel.listeners.clear();
   };
   let interruptions = 0;
-  let recovering = false;
   while (!signal.aborted) {
     const opened = Date.now();
     try {
@@ -53,10 +59,10 @@ async function follow(client: PluginClient, workspaceId: string, channel: Channe
         if (signal.aborted) return;
         if (batch.events.length) interruptions = 0;
         channel.seq = batch.seq;
-        if (!batch.reset && !batch.events.length && !recovering) continue;
-        for (const listener of channel.listeners)
-          listener(recovering ? { seq: batch.seq, events: [], reset: true } : batch);
-        recovering = false;
+        if (!batch.reset && !batch.events.length && !channel.recovering) continue;
+        const updates = channel.recovering ? { seq: batch.seq, events: [], reset: true } : batch;
+        channel.recovering = false;
+        for (const listener of channel.listeners) listener(updates);
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -71,9 +77,11 @@ async function follow(client: PluginClient, workspaceId: string, channel: Channe
     // response. Only a useful event or a full heartbeat interval proves health.
     if (Date.now() - opened >= 15000) interruptions = 0;
     if (++interruptions >= 6) return end();
-    if (!recovering) for (const listener of channel.listeners) listener(null);
+    if (!channel.recovering) {
+      channel.recovering = true;
+      for (const listener of channel.listeners) listener(null);
+    }
     if (signal.aborted) return;
-    recovering = true;
     const retry = 500 * 2 ** (interruptions - 1);
     await new Promise<void>((resolve) => {
       const finish = () => {

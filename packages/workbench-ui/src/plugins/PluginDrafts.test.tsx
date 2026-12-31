@@ -1,3 +1,4 @@
+import { HostRequestError } from "@ramulus/client";
 import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -68,6 +69,49 @@ it("opens only the original draft from an installation even after its conversati
   expect(view.queryByRole("button", { name: "Back" })).toBeNull();
   expect(view.queryByText("Create draft")).toBeNull();
 });
+
+it.each([
+  [false, 403, /doesn’t have permission/],
+  [true, 409, /scope changed/],
+  [true, 404, /Couldn’t load this plugin/],
+  [false, 503, /Disconnected/],
+] as const)(
+  "distinguishes draft read failures and only retries online (detail %s, status %i)",
+  async (detail, status, message) => {
+    const session = new AbortController().signal;
+    const read = vi
+      .fn()
+      .mockRejectedValueOnce(new HostRequestError(status, "test", "test"))
+      .mockRejectedValueOnce(new HostRequestError(403, "test", "test"));
+    const target = {
+      id: "local",
+      workspaceId: "w",
+      online: true,
+      operator: true,
+      session,
+      editingSession: session,
+      api: { session, drafts: read, draftActivity: read, conversationDrafts: read },
+    } as unknown as connection.PluginTarget;
+    vi.spyOn(connection, "usePluginTarget").mockImplementation(() => target);
+    const panel = () => (
+      <I18nProvider i18n={createI18n("en")}>
+        <ShellContext.Provider value={{ platform: {} } as ShellApi}>
+          <OverlayProvider>
+            <PluginDrafts target={target} agentId="a" {...(detail ? { initial: "d" } : {})} />
+          </OverlayProvider>
+        </ShellContext.Provider>
+      </I18nProvider>
+    );
+    const view = render(panel());
+    expect(await view.findByText(message)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+    expect(await view.findByText(/doesn’t have permission/)).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(2);
+    target.online = false;
+    view.rerender(panel());
+    expect(view.queryByRole("button", { name: "Refresh" })).toBeNull();
+  },
+);
 
 function webPages(worker: boolean) {
   vi.stubGlobal("isSecureContext", true);

@@ -308,7 +308,7 @@ function DraftDetails({
     (signal: AbortSignal) => target.api.draftActivity(target.workspaceId, id, signal, agentId),
     [target, id, agentId],
   );
-  const { data, offline, refresh } = usePluginProjection(
+  const { data, offline, readFailure, refresh } = usePluginProjection(
     target,
     `draft/${agentId ?? "private"}/${id}`,
     load,
@@ -323,10 +323,11 @@ function DraftDetails({
     const timer = setTimeout(refresh, Math.max(1000, expiresAt - Date.now() + 100));
     return () => clearTimeout(timer);
   }, [expiresAt, refresh]);
-  if (!data?.draft && !target.online) return <span role="status">{t("conn.reconnecting")}</span>;
+  if (!data?.draft && (!target.online || target.session.aborted))
+    return <span role="status">{t("conn.reconnecting")}</span>;
   if (!data?.draft)
     return offline ? (
-      <PluginProblem reason="unavailable" refresh={refresh} />
+      <PluginProblem reason={readFailure ?? "offline"} refresh={refresh} />
     ) : (
       <span role="status">{t("common.loading")}</span>
     );
@@ -417,7 +418,7 @@ export function DraftIndex({
         : target.api.drafts(target.workspaceId, signal),
     [target, agentId],
   );
-  const { data, offline, refresh } = usePluginProjection(
+  const { data, offline, readFailure, refresh } = usePluginProjection(
     selected ? null : target,
     agentId ? `draft-index/${agentId}` : "draft-index",
     load,
@@ -465,7 +466,12 @@ export function DraftIndex({
         </>
       ) : (
         <>
-          {failure || offline ? <PluginProblem reason={failure ?? "offline"} refresh={refresh} /> : null}
+          {failure || offline ? (
+            <PluginProblem
+              reason={readFailure ?? failure ?? "offline"}
+              refresh={target.online && !target.session.aborted ? refresh : undefined}
+            />
+          ) : null}
           {!data && !offline ? <span role="status">{t("common.loading")}</span> : null}
           {hub && data?.items.length === 0 ? (
             <div className="plugin-hub-empty" role="status">

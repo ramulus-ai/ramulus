@@ -80,6 +80,64 @@ function change(seq: number, reset = false): PluginChanges {
   };
 }
 
+it("keeps controls paused across HTTP reads until the shared stream and its fresh snapshot recover", async () => {
+  vi.useFakeTimers();
+  try {
+    const { target, notify } = feed();
+    const events = target.api.events;
+    let disconnect!: () => void;
+    const lost = new Promise<void>((resolve) => {
+      disconnect = resolve;
+    });
+    Object.assign(target.api, {
+      events: vi.fn(events).mockImplementationOnce(async function* () {
+        yield { seq: 1, reset: false, events: [] };
+        await lost;
+      }),
+    });
+    let slow!: (snapshot: { seq: number }) => void;
+    let fresh!: (snapshot: { seq: number }) => void;
+    const load = vi
+      .fn()
+      .mockResolvedValueOnce({ seq: 1 })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          slow = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({ seq: 2 })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          fresh = resolve;
+        }),
+      );
+    const { result } = renderHook(() => usePluginProjection(target, "one", load, () => true));
+    await act(async () => {});
+    expect(result.current.offline).toBe(false);
+    await act(async () => {
+      result.current.refresh();
+      disconnect();
+    });
+    expect(result.current.offline).toBe(true);
+    await act(async () => slow({ seq: 1 }));
+    expect(result.current.offline).toBe(true);
+    await act(async () => result.current.refresh());
+    expect(result.current.data?.seq).toBe(2);
+    expect(result.current.offline).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      notify({ seq: 2, reset: false, events: [] });
+    });
+    expect(load).toHaveBeenCalledTimes(4);
+    expect(result.current.offline).toBe(true);
+    await act(async () => fresh({ seq: 3 }));
+    expect(result.current.data?.seq).toBe(3);
+    expect(result.current.offline).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 function pendingCatalog() {
   const { target, notify } = feed();
   const copy = (installationId: string): PluginInstallation => ({
