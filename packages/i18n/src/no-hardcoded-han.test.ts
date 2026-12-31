@@ -1,6 +1,6 @@
 // Static i18n governance gate: ensures production source files in @ramulus/workbench-ui,
 // @ramulus/agents, @ramulus/engine, and @ramulus/client contain zero hardcoded Han characters
-// (outside code comments and explicitly allowed bilingual search keyword tables in settings/registry.ts).
+// outside comments, bilingual settings keywords and recognizer input patterns.
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -138,12 +138,27 @@ function maskRegistryKeywordArrays(src: string): string {
   return src.replace(/\bkeywords\s*:\s*\[[\s\S]*?\]/g, (match) => match.replace(/[^\n]/g, " "));
 }
 
+// Live speech parses recognizer input. Mask only Unicode regex literals and the
+// two fixed input tokens before apostrophes in patterns confuse the comment scanner.
+function maskSpeechGrammar(src: string): string {
+  return src
+    .replace(/(?:^|[=(!&|])[ \t]*\/(?:\\.|[^/\\\r\n])+\/[gi]*u\b/gm, (match) => " ".repeat(match.length))
+    .replace('{ 上: "下", 下: "上", 左: "右", 右: "左" }', "{}")
+    .replace('phrase.startsWith("点击")', "phrase.startsWith()");
+}
+
+function scanSource(file: string, rel: string) {
+  const raw = readFileSync(file, "utf8");
+  return stripCommentsPreservingLines(
+    rel === "packages/workbench-ui/src/computer/live-speech.ts" ? maskSpeechGrammar(raw) : raw,
+  );
+}
+
 function scanForHardcodedHan(files: readonly string[], maskRegistryKeywords = false): string[] {
   const violations: string[] = [];
   for (const file of files) {
     const rel = relative(REPO_ROOT, file).replace(/\\/g, "/");
-    const raw = readFileSync(file, "utf8");
-    let cleaned = stripCommentsPreservingLines(raw);
+    let cleaned = scanSource(file, rel);
     if (maskRegistryKeywords && rel.endsWith("packages/workbench-ui/src/settings/registry.ts")) {
       cleaned = maskRegistryKeywordArrays(cleaned);
     }
@@ -163,8 +178,7 @@ function scanForLeakedCjkPunctuation(files: readonly string[]): string[] {
   for (const file of files) {
     const rel = relative(REPO_ROOT, file).replace(/\\/g, "/");
     if (ALLOWED_CJK_PUNCT_PARSER_FILES.has(rel)) continue;
-    const raw = readFileSync(file, "utf8");
-    let cleaned = stripCommentsPreservingLines(raw);
+    let cleaned = scanSource(file, rel);
     if (rel.endsWith("packages/workbench-ui/src/settings/registry.ts")) {
       cleaned = maskRegistryKeywordArrays(cleaned);
     }
@@ -194,6 +208,13 @@ describe("no hardcoded Han characters in production UI, agent, engine & client s
     expect(files.length).toBeGreaterThan(0);
     const violations = scanForLeakedCjkPunctuation(files);
     expect(violations).toEqual([]);
+  });
+
+  it("keeps UI text beside speech patterns visible to both checks", () => {
+    const result = maskSpeechGrammar('const stop = /暂停|别，/iu; const label = "文案，";');
+    expect(result).not.toContain("暂停");
+    expect(result).toContain('"文案，"');
+    expect(maskSpeechGrammar('const path = "/中文/u";')).toContain("中文");
   });
 
   it("detects hardcoded Han in strings and JSX while ignoring comments", () => {
