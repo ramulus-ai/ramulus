@@ -138,10 +138,11 @@ import {
   countPendingAgents,
   type MigrationProgressEvent,
   openDb,
-  repairFtsIndexIfCorrupt,
+  prepareFtsRepair,
   runFtsAndVacuumMaintenance,
 } from "./storage/db.ts";
 import { DocumentExtractor } from "./storage/document-extractor.ts";
+import { historyIndexHint, probeFtsIndexes } from "./storage/fts-integrity.ts";
 import { GenuiStore } from "./storage/genui.ts";
 import { pruneAgedPreMigrationBackups } from "./storage/migrations.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
@@ -1979,21 +1980,20 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     }
   });
 
+  const hasInteractiveWork = () => runtime.hasInteractiveWork() || companion.dispatcher.getCapacityCounts().active > 0;
   const historyIndexer = new ConversationSearchIndexer({
     db,
     repo,
+    hasInteractiveWork,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
-    repairFts: () => {
-      const primary = repairFtsIndexIfCorrupt(db, "conv_fts");
-      const aux = repairFtsIndexIfCorrupt(db, "conv_fts_aux");
-      const needsReindex = Boolean(primary.needsReindex || aux.needsReindex);
-      const status = primary.status !== "ok" ? primary.status : aux.status !== "ok" ? aux.status : "ok";
-      const error = [primary.error, aux.error].filter(Boolean).join("; ") || undefined;
-      return { status, needsReindex, ...(error ? { error } : {}) };
+    fts: {
+      hint: () => historyIndexHint(db),
+      probe: async (signal) => prepareFtsRepair(db, await probeFtsIndexes(dbPath, signal)),
     },
     onIndexHealth(event) {
       if (event.code === "fts_repaired") {
         health.resolve("fts", "conv_fts_error");
+        health.resolve("fts", "conv_fts_repair_failed");
         health.record({
           subsystem: "fts",
           code: "conv_fts_repaired",
@@ -2463,7 +2463,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   health.runIsolated("startup", "companion_recover", () => companion.recover());
   health.runIsolated("startup", "companion_stage3", () => companion.startStage3());
   health.runIsolated("startup", "data_portability_scheduler", () => dataPortability.startScheduler());
-  health.runIsolated("startup", "runtime_recover", () => runtime.recover());
+  let wasCleanShutdown = false;
+  health.runIsolated("startup", "runtime_recover", () => {
+    wasCleanShutdown = runtime.recover().wasCleanShutdown;
+  });
   health.runIsolated("startup", "codex_subagent_repair", () => repairCodexSubagents(repo));
   health.runIsolated("startup", "orchestration_recover", () => orchestration.recover());
   health.runIsolated("startup", "worktrees_recover", () => worktrees.recover());
@@ -2491,42 +2494,17 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       }
     }
   });
-  health.runIsolated("startup", "history_post_migration_reindex", () =>
-    historyIndexer.scheduleBackgroundReindexIfNeeded(),
-  );
+  health.runIsolated("startup", "history_maintenance", () => historyIndexer.startMaintenance(wasCleanShutdown));
   const pruneToolOutputs = () => {
     void toolOutputs
       .pruneScheduledOutputs()
       .catch((error: unknown) => console.error("[host] tool output cleanup failed:", error));
   };
-  // Stagger startup maintenance (fast FTS5 integrity checks, retention pruning, orphan GC) across separate
-  // event-loop ticks so startup never causes a multi-hundred-millisecond synchronous freeze.
+  // Keep retention and orphan cleanup independent of the background FTS scan.
   let startupGcTimer: ReturnType<typeof setTimeout> | null = null;
-  let convNeedsReindex = false;
   const startupSteps: Array<() => void> = [
-    ...(["conv_fts", "conv_fts_aux"] as const).map((ftsTable) => () => {
-      health.runIsolated("maintenance", `startup_fts_check_${ftsTable}`, () => {
-        const res = repairFtsIndexIfCorrupt(db, ftsTable, { fast: true });
-        if (res.status !== "ok") {
-          health.record({
-            subsystem: "fts",
-            code: `${ftsTable}_auto_repaired`,
-            severity: "warn",
-            repaired: true,
-            detail: `${ftsTable} ${res.status} on startup${res.error ? ` (${res.error})` : ""}`,
-          });
-        }
-        if (res.needsReindex && (ftsTable === "conv_fts" || ftsTable === "conv_fts_aux")) {
-          convNeedsReindex = true;
-        }
-      });
-    }),
     () => {
-      if (convNeedsReindex) {
-        void historyIndexer
-          .reindexAll()
-          .catch((error: unknown) => console.error("[host] startup conv_fts reindex failed:", error));
-      }
+      void historyIndexer.checkIntegrity("maintenance");
     },
     () => {
       health.runIsolated("maintenance", "startup_prune", () => {
@@ -2645,8 +2623,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       () => {
         health.runIsolated("maintenance", "fts_and_vacuum", () => {
-          runFtsAndVacuumMaintenance(db);
+          if (!hasInteractiveWork() && !historyIndexer.isReindexing()) runFtsAndVacuumMaintenance(db);
         });
+        void historyIndexer.checkIntegrity("maintenance");
       },
       () => {
         if (!walCheckpoints?.active) {
@@ -2813,12 +2792,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     getWatcher: () => workspaceWatcher.getDiagnostics(),
     getMemoryPressure: () => probeMemoryPressure().catch(() => null),
   });
-  eventLoopMonitor.start(
-    () =>
-      resourceTelemetry.isSampling ||
-      runtime.hasInteractiveWork() ||
-      companion.dispatcher.getCapacityCounts().active > 0,
-  );
+  eventLoopMonitor.start(() => resourceTelemetry.isSampling || hasInteractiveWork());
 
   return {
     config,

@@ -805,8 +805,8 @@ export class HistoryService {
               )
               .all(metaExpr, FTS_PRIMARY_SCAN_LIMIT);
             for (const r of rows) convHits.add(r.agent_id);
-          } catch {
-            // ignore FTS syntax edge case
+          } catch (error) {
+            this.indexer.reportSearchError(error);
           }
         }
         for (const r of this.db
@@ -1206,8 +1206,8 @@ export class HistoryService {
               ? this.db.stmt<[string, string], { agent_id: string }>(sql).all(expr, ramJson)
               : this.db.stmt<[string], { agent_id: string }>(sql).all(expr);
             for (const r of rows) excluded.add(`ramulus:${r.agent_id}`);
-          } catch {
-            // ignore
+          } catch (error) {
+            this.indexer.reportSearchError(error);
           }
         }
       }
@@ -1381,8 +1381,8 @@ export class HistoryService {
           )
           .all(tmExpr, FTS_TITLE_META_SCAN_LIMIT, ...params, limit);
         if (tmRows.length > 0) lists.push(tmRows);
-      } catch {
-        // Fallback to full primary pass
+      } catch (error) {
+        this.indexer.reportSearchError(error);
       }
 
       // Pass 2: primary `conv_fts` (`title, meta, content`, no noisy `aux`)
@@ -1408,8 +1408,8 @@ export class HistoryService {
           .all(matchExpr, primaryScan, ...params, limit);
         if (primaryRows.length >= limit) truncated = true;
         if (primaryRows.length > 0) lists.push(primaryRows);
-      } catch {
-        // ignore invalid FTS syntax
+      } catch (error) {
+        this.indexer.reportSearchError(error);
       }
     }
 
@@ -1446,8 +1446,8 @@ export class HistoryService {
           )
           .all(matchExpr, auxScan, ...params, Math.min(limit, 300));
         if (auxRows.length > 0) lists.push(auxRows);
-      } catch {
-        // ignore
+      } catch (error) {
+        this.indexer.reportSearchError(error);
       }
     }
 

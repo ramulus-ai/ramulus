@@ -29,7 +29,7 @@
 
 1. **零后台外部目录扫描**：History 不再运行任何针对外部 Agent 目录（`~/.claude`、`~/.codex`、`~/.pi` 等）的后台扫描器，也不在 SQLite 中维护 `native_sessions_cache` 或 `native_fts*` 表。外部原生会话仅在用户主动打开工作区导入弹窗时按单个工作区按需查询（`GET /api/workspaces/:id/native-sessions?unimported=1`）。
 2. **单向分层与 Host 权威**：索引构建、脱敏、排序与权限校验全部归属 `apps/host`。客户端仅通过 `@ramulus/client` 访问，绝不直接触碰 SQLite。
-3. **流式热路径零阻塞**：`Repo.checkpointItem()`（流式中间态刷盘）**绝不写 FTS5**。仅在定稿态 `saveItem()` 与 `saveAgent()` 元数据变更时更新索引；全量重建以每片 200 个 Agent 礼貌让出事件循环。
+3. **流式写入隔离**。`Repo.checkpointItem()` 不写入 FTS5。条目定稿或 Agent 元数据更新时才维护索引。重建时每批最多处理 200 行，批次之间让出事件循环。
 4. **双层无内容 FTS5（消除冗余正文膨胀）**：`conv_fts`（主倒排表：标题、元数据、用户/助手正文、计划、错误、紧凑 Diff 摘要）与 `conv_fts_aux`（辅倒排表：思考过程与非读/搜工具输出）均采用 `content='', contentless_delete=1, tokenize='trigram'`。完整正文仅在 `items` 事实表存一份，`conv_fts_docs` 仅存轻元数据与 `text_hash`。
 5. **最小权限围栏与强制脱敏**：远程 `DeviceGrant` 与 `Ramulus-Agent` 令牌严禁越界读取未授权工作区或超出 `agentVisible` 范围的会话；所有进入 FTS5 索引与搜索片段的文本必须先经过 `sanitizeHistoryText()` 清洗脱敏，杜绝凭证泄露。
 6. **衍生索引完全可重建**：`conv_fts_docs`、`conv_fts` 与 `conv_fts_aux` 均为衍生索引，本机操作者可随时通过 `POST /api/history/reindex` 无损重建，不影响事实真相表。
@@ -180,7 +180,8 @@ Ramulus 对话采用**无内容可删除（Contentless-Delete）双层 FTS5** �
   - `user_message` / `agent_message`（仅在 `streaming === false` 定稿后）：正文限 32 KiB 入 `content`；引用路径与附件名入 `meta`。
   - `tool_call`（`status === "running"` 时跳过）：`title` 入 `title`；`toolKind`、`locations` 与 `diffs` 路径入 `meta`；紧凑 Diff 摘要限 1.5 KiB 入 `content`；仅非 `read`/`search` 工具（或失败工具）的剥离 ANSI 输出按 1.5 KiB 头 + 768 B 尾入 `conv_fts_aux`（跳过整文件读取/检索倾倒，绝不回读溢出大日志文件）。
   - 覆盖 `error`、`agent_report`、`note`、`question`、`cross_question`、`plan`、`delegation`、`worktree_op`、`computer_activity`、`subagent`、`follow_up`（跳过 `withdrawn` 与 `admitted`）、`fork_marker`、`carried_context`（标题与文件入 `title`/`meta`，摘要限 2 KiB 入 `aux` 以免翻倍索引父对话）及定稿态 `reasoning`（限 3 KiB 入 `conv_fts_aux`）；瞬态 `permission_request` 不入历史索引以免在记录中留痕。
-- **热路径隔离与后台分片重建**：`Repo.checkpointItem()` 绝不触发索引写入，流式或运行中条目在开启 SQLite `SAVEPOINT` 之前即快速跳过；仅在 `saveItem()` 定稿和 `saveAgent()` 元数据变更时随事务同步增量更新（并通过 `text_hash` 跳过未变更文档的重复写入）。全量 `reindex()` 按每片 200 个 Agent 让出事件循环并广播瞬态 SSE `history.index.updated`；Schema `v26` 升级及损坏自愈均在后台异步触发重建，绝不阻塞 Host 启动。
+- **增量更新**。流式或运行中的条目在开启 SQLite `SAVEPOINT` 前就会跳过索引。`Repo.saveItem()` 和 `Repo.saveAgent()` 在原事务内为定稿条目和元数据更新索引，利用 `text_hash` 跳过未变更的文本。索引写入失败时，Host 最多记录 32 个受影响的文档 ID，便于从已提交的数据中补写。
+- **校验与重建**。根据 [Host 维护策略](../../../apps/host/README.zh-CN.md#历史与全链路搜索)，正常重启可在 24 小时内复用上次成功校验或重建的结果。只读子进程负责检查两层索引。迁移、确认损坏或漏写超过上限时，Host 会分页读取 Agent 和条目来重建索引。每批目标耗时 20 毫秒，批次之间让出事件循环，单次 SQLite 操作可能超过该目标。Host 会发送瞬态 SSE 事件 `history.index.updated`，并保留持久化标记，直到最后一批提交才清除。
 
 ### 冷启动 `GET /api/snapshot` 归档窗口
 

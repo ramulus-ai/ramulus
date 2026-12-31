@@ -10,7 +10,8 @@ import { watchLinkedInstructions } from "./runtime/linked-instructions.ts";
 import { HostHealthRegistry, installProcessGuards } from "./runtime/resilience.ts";
 import { SecretVault } from "./security/vault.ts";
 import { createApp } from "./server.ts";
-import { countPendingAgents, openDb, repairFtsIndexIfCorrupt } from "./storage/db.ts";
+import { countPendingAgents, openDb } from "./storage/db.ts";
+import { readFtsIssues } from "./storage/fts-integrity.ts";
 import { Repo } from "./storage/repo.ts";
 import { runMaintenanceCheckpoint } from "./storage/wal-checkpoints.ts";
 import { createControlledAdapter } from "./testing/controlled-adapter.ts";
@@ -341,6 +342,21 @@ describe("Host fault tolerance and self-healing", () => {
     expect(rebooted.host.snapshot().agents.some((a) => a.id === agentId)).toBe(true);
   });
 
+  it("repairs a missing history index on search even after a recent verification", async () => {
+    const { host, root } = makeIsolatedHost();
+    cleanups.push(async () => {
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    host.repo.setKv("history_fts_verified_at", Date.now());
+    host.repo.db.exec("DROP TABLE conv_fts");
+    host.history.search({ q: "missingfixture" }, { kind: "operator" });
+    expect(host.repo.getKv("history_fts_verified_at")).toBeNull();
+    await expect.poll(() => host.repo.getKv("history_fts_verified_at"), { timeout: 5_000 }).not.toBeNull();
+    expect(readFtsIssues(host.repo.db.name)).toEqual([]);
+    expect(host.health.issues().find((issue) => issue.code === "conv_fts_repaired")?.count).toBe(1);
+  });
+
   it("isolates conv_fts index failure via SAVEPOINT so primary item writes commit and auto-repairs corrupt FTS5 indexes", async () => {
     const { root, dataDir, wsDir, adapter, host, client } = makeIsolatedHost();
     cleanups.push(async () => {
@@ -391,18 +407,24 @@ describe("Host fault tolerance and self-healing", () => {
       .get(itemId) as { count: number };
     expect(orphanDoc.count).toBe(0);
 
-    // Explicit FTS5 self-repair recreates contentless conv_fts cleanly and flags async reindex.
-    const repaired = repairFtsIndexIfCorrupt(host.repo.db, "conv_fts");
-    expect(repaired.status).toBe("recreated");
-    expect(repaired.needsReindex).toBe(true);
-    expect(repairFtsIndexIfCorrupt(host.repo.db, "conv_fts").status).toBe("ok");
-
-    // Contentless FTS5 drift (orphan index entry with no conv_fts_docs row) is detected & reset cleanly.
-    host.repo.db.exec("INSERT INTO conv_fts(rowid, title, meta, content) VALUES (999999, 'orphan', '', 'drift')");
-    const rebuilt = repairFtsIndexIfCorrupt(host.repo.db, "conv_fts");
-    expect(rebuilt.status).toBe("rebuilt");
-    expect(rebuilt.needsReindex).toBe(true);
-    expect(repairFtsIndexIfCorrupt(host.repo.db, "conv_fts").status).toBe("ok");
+    // Wait for the real deferred hook, including repopulation from the committed item.
+    await expect
+      .poll(
+        () =>
+          host.health
+            .issues()
+            .some(
+              (issue) =>
+                issue.code === "conv_fts_repaired" && issue.repaired && issue.detail.includes("conv_fts: missing"),
+            ),
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+    expect(readFtsIssues(host.repo.db.name)).toEqual([]);
+    const hit = host.repo.db
+      .prepare("SELECT d.item_id FROM conv_fts JOIN conv_fts_docs d ON d.rowid = conv_fts.rowid WHERE conv_fts MATCH ?")
+      .all("survives");
+    expect(hit).toContainEqual({ item_id: itemId });
 
     // Verify WAL maintenance checkpoint works cleanly against the real file-backed DB.
     const walResult = runMaintenanceCheckpoint(host.repo.db, join(dataDir, "host.db"));

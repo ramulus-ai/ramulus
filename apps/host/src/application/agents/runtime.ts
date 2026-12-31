@@ -1929,7 +1929,7 @@ export class AgentRuntime {
     return true;
   }
 
-  /** After a Host restart nothing is running: unsettled work becomes unknown, open requests expire. */
+  /** Consume the shutdown marker once for both turn recovery and Host maintenance. */
   recover() {
     const wasCleanShutdown = this.consumeCleanShutdownMarker();
     const interruptionKind: TurnInterruptionKind = wasCleanShutdown ? "host_restart" : "host_crash";
@@ -2010,6 +2010,7 @@ export class AgentRuntime {
         }
       }
     });
+    return { wasCleanShutdown };
   }
 
   // ── sessions ──
