@@ -22,7 +22,7 @@ export async function stageDesktopPluginFiles(root, resources) {
 
 // Guests and the compiler resolve these files at runtime. Stage their exact
 // inputs, without package installers, executable shims or a developer's cache.
-export async function stagePluginFiles(root, dir) {
+export async function stagePluginFiles(root, dir, { includeSnapshot = true } = {}) {
   const load = createRequire(join(root, "apps/host/package.json"));
   const host = join(dir, "host");
   const copy = (name, source, files) => {
@@ -54,5 +54,6 @@ export async function stagePluginFiles(root, dir) {
   ]);
   for await (const { name, root: source, paths } of declarationPackages()) copy(name, source, paths);
   const snapshot = join(root, "dist/plugin-registry", bundledRegistryDigest);
-  if (existsSync(snapshot)) await installRegistry(snapshot, join(host, "plugin-registry"), bundledRegistryDigest);
+  if (includeSnapshot && existsSync(snapshot))
+    await installRegistry(snapshot, join(host, "plugin-registry"), bundledRegistryDigest);
 }

@@ -14,6 +14,8 @@
 
 Ramulus Desktop 基于 Electron 运行。
 
+桌面 Nightly 在主导航末尾提供实验性「插件」。随附的 Host 运行内置改动排行。需要在本机创作脚本时，请使用 [Nightly 独立 Host](../../docs/zh-CN/engineering/plugin-distribution.md#nightly-实验功能) 的同源网页。正式版和 Beta 不显示这个入口。
+
 [Host 打包器](scripts/bundle-computer.ts)支持[独立插件 Host](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和显式选择的[本地 Mac 应用](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)。`package:local --private-plugins` 生成 **Ramulus Plugins.app**，使用单独的配置目录并随附带签名的 Node 和 Bun。普通打包流程拒绝混入私有运行时。单独安装受管 Bun 不会授予插件访问权。
 
 试用版默认使用独立目录 `~/.ramulus-plugins`。如需另行试用，请将 `RAMULUS_PLUGINS_HOME` 设为新目录的绝对路径。应用在打开 Electron 存储或启动 Host 之前检查目录归属与链接。旧试用包已标记为 `official` 的目录请原样保留，另选新目录。

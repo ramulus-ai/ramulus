@@ -49,17 +49,17 @@ function run(cmd: string, cmdArgs: string[], cwd = desktopRoot) {
   execFileSync(cmd, cmdArgs, { cwd, stdio: "inherit" });
 }
 
-export function runPnpm(pnpmArgs: string[], cwd = repoRoot): void {
+export function runPnpm(pnpmArgs: string[], cwd = repoRoot, env = process.env): void {
   const npmExecPath = process.env.npm_execpath?.trim();
   if (npmExecPath && /\.(?:c|m)?js$/iu.test(npmExecPath) && existsSync(npmExecPath)) {
-    execFileSync(process.execPath, [npmExecPath, ...pnpmArgs], { cwd, stdio: "inherit" });
+    execFileSync(process.execPath, [npmExecPath, ...pnpmArgs], { cwd, env, stdio: "inherit" });
     return;
   }
   if (process.platform === "win32") {
-    execFileSync("cmd.exe", ["/d", "/s", "/c", "pnpm", ...pnpmArgs], { cwd, stdio: "inherit" });
+    execFileSync("cmd.exe", ["/d", "/s", "/c", "pnpm", ...pnpmArgs], { cwd, env, stdio: "inherit" });
     return;
   }
-  execFileSync("pnpm", pnpmArgs, { cwd, stdio: "inherit" });
+  execFileSync("pnpm", pnpmArgs, { cwd, env, stdio: "inherit" });
 }
 
 export interface StageComputerBinaryOptions {
@@ -224,7 +224,7 @@ function copyHostNativePackage(pkgName: string, hostRequire: NodeRequire, target
 
 const BUILTIN_RUNTIME_SUBDIRS = ["skills", "profiles", "suites", "topics"] as const;
 
-export function stageBuiltinsCatalog(resourcesDir: string): string {
+export function stageBuiltinsCatalog(resourcesDir: string, pluginPreview = true): string {
   const builtinsSrc = resolve(repoRoot, "builtins");
   if (!existsSync(join(builtinsSrc, "skills"))) {
     throw new Error(`Unified builtins catalog not found at ${builtinsSrc}`);
@@ -237,7 +237,10 @@ export function stageBuiltinsCatalog(resourcesDir: string): string {
     if (!existsSync(srcSub)) continue;
     cpSync(srcSub, join(builtinsOut, sub), {
       recursive: true,
-      filter: (src) => !src.endsWith("/.DS_Store") && !src.endsWith("\\.DS_Store"),
+      filter: (src) =>
+        !src.endsWith("/.DS_Store") &&
+        !src.endsWith("\\.DS_Store") &&
+        (pluginPreview || src !== join(builtinsSrc, "skills", "ramulus-plugin")),
     });
   }
   console.log(`[bundle-computer] staged unified builtins catalog at ${builtinsOut}`);
@@ -611,6 +614,8 @@ export interface BundleHostRuntimeOptions {
   distribution?: "desktop" | "npm" | undefined;
   /** Explicit local standalone build. Never available to Electron or release staging. */
   privatePlugins?: boolean | undefined;
+  /** Standalone Apple silicon Nightly archive only. Plain serve keeps scripts off. */
+  experimentalPlugins?: boolean | undefined;
   managedRuntimes?: StageManagedRuntimesOptions | undefined;
 }
 
@@ -643,6 +648,7 @@ function writeHostBuildManifest(
   distribution: "desktop" | "npm",
   releaseVersion: string,
   privatePlugins = false,
+  experimentalPlugins = false,
 ): void {
   const hashFile = (filePath: string): string | null =>
     existsSync(filePath) ? createHash("sha256").update(readFileSync(filePath)).digest("hex") : null;
@@ -650,6 +656,7 @@ function writeHostBuildManifest(
     schemaVersion: 1,
     distribution,
     ...(privatePlugins ? { privatePlugins: true } : {}),
+    ...(experimentalPlugins ? { experimentalPlugins: true } : {}),
     releaseVersion,
     ...(process.env.RAMULUS_BUILD_SHA ? { buildSha: process.env.RAMULUS_BUILD_SHA } : {}),
     desktopHostProtocol: DESKTOP_HOST_PROTOCOL,
@@ -698,7 +705,17 @@ function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOption
   mkdirSync(cliOutDir, { recursive: true });
 
   const releaseVersion = process.env.RAMULUS_RELEASE_VERSION ?? "0.0.1";
-  const nightly = releaseVersion.includes("-nightly.");
+  const nightly = /^\d+\.\d+\.\d+-nightly\.\d+$/.test(releaseVersion);
+  if (
+    options.experimentalPlugins &&
+    (!nightly ||
+      options.distribution !== "npm" ||
+      options.privatePlugins ||
+      process.platform !== "darwin" ||
+      process.arch !== "arm64")
+  )
+    throw Error("Experimental scripts require the standalone macOS ARM64 Nightly Host");
+  const plugins = nightly || pluginPreview || !!options.privatePlugins;
   const buildSha = process.env.RAMULUS_BUILD_SHA;
   if (nightly && !/^[a-f0-9]{40}$/.test(buildSha ?? ""))
     throw new Error("Nightly Host packaging requires a full build SHA");
@@ -714,13 +731,20 @@ function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOption
   const esmRequireBanner =
     'import { createRequire as __ramulusCreateRequire } from "node:module"; const require = __ramulusCreateRequire(import.meta.url);' +
     (stamp ? `Object.assign(process.env, ${stamp});` : "");
-  const releaseDefines = { "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(releaseVersion) };
+  const releaseDefines = {
+    "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(releaseVersion),
+    __RAMULUS_PLUGIN_PREVIEW__: JSON.stringify(plugins),
+  };
 
   esbuild.buildSync({
     entryPoints: [
       join(
         hostRoot,
-        pluginPreview ? "src/desktop-plugins.ts" : options.privatePlugins ? "src/standalone-plugins.ts" : "src/main.ts",
+        pluginPreview
+          ? "src/desktop-plugins.ts"
+          : options.privatePlugins || options.experimentalPlugins
+            ? "src/standalone-plugins.ts"
+            : "src/main.ts",
       ),
     ],
     bundle: true,
@@ -850,7 +874,7 @@ function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOption
     console.warn(`[bundle-computer] apps/web/dist/index.html not found at ${webDist}; Host web UI will be omitted.`);
   }
 
-  stageBuiltinsCatalog(resourcesDir);
+  stageBuiltinsCatalog(resourcesDir, plugins);
   stageManagedRuntimes(resourcesDir, options.managedRuntimes);
   if (options.distribution !== "npm") {
     // Electron downloads its versioned archive on first require, including Chromium notices.
@@ -864,6 +888,7 @@ function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOption
     options.distribution ?? "desktop",
     releaseVersion,
     pluginPreview || options.privatePlugins,
+    options.experimentalPlugins,
   );
 
   console.log(`[bundle-computer] bundled local Host runtime at ${hostEntryOut}`);
@@ -1024,8 +1049,9 @@ export async function assembleLocalMacApp(
   const appName = preview ? PLUGIN_PREVIEW_NAME : LOCAL_MAC_APP_NAME;
   const bundleId = preview ? PLUGIN_PREVIEW_ID : LOCAL_MAC_BUNDLE_ID;
   if (!options.skipBuild) {
-    runPnpm(["--filter", "@ramulus/web", "build"], repoRoot);
-    runPnpm(["build"], desktopRoot);
+    const env = { ...process.env, VITE_RAMULUS_PRIVATE_PLUGINS: preview ? "1" : "" };
+    runPnpm(["--filter", "@ramulus/web", "build"], repoRoot, env);
+    runPnpm(["build"], desktopRoot, env);
   }
   const outDir = resolve(desktopRoot, "out");
   if (!existsSync(join(outDir, "main/index.js"))) {

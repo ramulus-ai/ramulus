@@ -39,11 +39,15 @@ Keep this terminal open. No root privileges, system Node, Desktop or system serv
 
 You can use the [general launcher](https://github.com/ramulus-ai/ramulus/blob/main/scripts/npm/README.md) on supported platforms with Node 24.x from 24.22.2 and tar. Run `npx --yes --ignore-scripts ramulus-ai --port 14317 serve`. The launcher downloads and verifies the runtime as needed. Pair with `npx --yes --ignore-scripts ramulus-ai --port 14317 host pair` from a second terminal. On Linux, use glibc on ARM64 or x64. The steps below use the portable archive.
 
+## Nightly experiment
+
+The standalone Apple silicon Nightly archive also supports the script commands below. Its default port is `24317`. Run `doctor`, `serve` and `pair` on the same port, open the pairing link in a local browser and choose Plugins. This archive ships the index only. Follow the online instructions below to fetch source. Desktop’s bundled Host and other Nightly platforms offer built-ins only.
+
 ## Local plugin build on Apple Silicon
 
 For local builds, `pnpm plugins:host` omits the surrounding Host’s commit from both manifests. Record the checkout and any local changes separately. The nightly packaging checks still require a release revision.
 
-Only the [private build](https://github.com/ramulus-ai/ramulus/blob/main/docs/en/engineering/plugin-distribution.md#local-standalone-host) lists `--plugin-scripts` in `node start.mjs --help`. Use a dedicated profile and the same port for every command. With the verified Node 24.22.2 binary on Darwin 27.3.0, run these commands from that directory.
+Both the [private build](https://github.com/ramulus-ai/ramulus/blob/main/docs/en/engineering/plugin-distribution.md#local-standalone-host) and the standalone Apple silicon Nightly archive list `--plugin-scripts` in `node start.mjs --help`. Use a dedicated profile and the same port for every command. With the verified Node 24.22.2 binary on Darwin 27.3.0, run these commands from that directory.
 
 ```sh
 node start.mjs --port 15321 doctor --plugin-scripts

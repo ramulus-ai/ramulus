@@ -74,14 +74,20 @@ export function standaloneIdentity(version = "") {
     : { bin: "ramulus-host", profile: ".ramulus-host-preview", port: "14317" };
 }
 
-export function parseCommand(argv, env, version, privatePlugins = false) {
+/** Both packaging and the standalone launcher enforce this narrow opt-in target.
+ * The version alone never grants scripts. A different entry is compiled into ordinary builds. */
+export function nightlyPluginTarget(version, name) {
+  return name === "@ramulus-ai/host-darwin-arm64" && /^\d+\.\d+\.\d+-nightly\.\d+$/.test(version);
+}
+
+export function parseCommand(argv, env, version, scriptBuild = false) {
   const rest = argv.slice();
   let port = env.RAMULUS_NPM_PORT ?? standaloneIdentity(version).port;
   if (rest[0] === "--port") port = rest.splice(0, 2)[1];
   const mode = rest.shift() ?? "serve";
   if (argv[0] === "serve" && rest[0] === "--port") port = rest.splice(0, 2)[1];
   if (!/^[1-9]\d{3,4}$/.test(port) || +port < 1024 || +port > 65535 || ["4317", "24784"].includes(port)) return null;
-  if (privatePlugins && mode === "plugin-bun") {
+  if (scriptBuild && mode === "plugin-bun") {
     const [flag] = rest;
     if (
       rest.length > 1 ||
@@ -90,8 +96,8 @@ export function parseCommand(argv, env, version, privatePlugins = false) {
       return null;
     return { mode, port, rest };
   }
-  if (privatePlugins && (mode === "serve" || mode === "doctor") && rest[0] === "--plugin-scripts") {
-    // Only the explicit private build can enter the plugin launcher. Leave
+  if (scriptBuild && (mode === "serve" || mode === "doctor") && rest[0] === "--plugin-scripts") {
+    // Only a script-capable build can enter the plugin launcher. Leave
     // connector names, ordering and path validation to its shared parser.
     if (rest.slice(1).some((arg) => !/^--plugin-(connectors|directory|operations)=.+$/.test(arg))) return null;
     return { mode, port, rest };
@@ -351,10 +357,14 @@ async function main() {
   const root = import.meta.dirname;
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const identity = standaloneIdentity(manifest.version);
+  const scriptBuild =
+    manifest.privatePlugins === true ||
+    (manifest.experimentalPlugins === true && nightlyPluginTarget(manifest.version, manifest.name));
   const usage = `${identity.bin} [--port ${identity.port}] [onboard | connect | serve [--virtual-desktop] | setup [--browser] [--wlroots] [--install | --json] | pair | status | doctor | patches on|off|status | cli <args...>]`;
   if (args[0] === "--help" || args[0] === "-h") {
     console.log(usage);
-    if (manifest.privatePlugins === true) {
+    if (scriptBuild) {
+      if (manifest.experimentalPlugins) console.log(t("Experimental plugins (opt in)", "实验性插件（需主动开启）"));
       console.log(
         `${identity.bin} [serve | doctor] --plugin-scripts [--plugin-connectors=bun,providers] [--plugin-directory=<file>] [--plugin-operations=<file>]`,
       );
@@ -394,7 +404,7 @@ async function main() {
   } catch {
     return fail(t("Invalid Host build metadata.", "Host 构建信息无效。"));
   }
-  const cmd = parseCommand(args, process.env, manifest.version, manifest.privatePlugins === true);
+  const cmd = parseCommand(args, process.env, manifest.version, scriptBuild);
   if (!cmd) return fail(usage);
   const { mode, rest, port } = cmd;
   if (mode === "setup") {
@@ -592,7 +602,7 @@ async function main() {
     }
   }
   if (mode === "cli") {
-    if (manifest.privatePlugins === true) process.env.RAMULUS_STANDALONE_CLI = "1";
+    if (scriptBuild) process.env.RAMULUS_STANDALONE_CLI = "1";
     process.argv = [process.execPath, cli, ...rest];
     await import("./cli/main.mjs");
     return;

@@ -453,22 +453,28 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
   const hostBuild = JSON.parse(readFileSync(join(hostDir, "build-manifest.json"), "utf8"));
   const pluginRuntime = join(root, "plugin-runtime");
   // The standalone builder verifies its fresh npm stage before adding the
-  // compiler and guest files. Only the private entry marker belongs here.
+  // compiler and guest files. Only the matching entry marker belongs here.
   const standaloneStage = options.standalonePluginStage === true;
+  const experimental =
+    hostBuild.experimentalPlugins === true &&
+    hostBuild.privatePlugins === undefined &&
+    /^\d+\.\d+\.\d+-nightly\.\d+$/.test(hostBuild.releaseVersion) &&
+    /^[a-f0-9]{40}$/.test(hostBuild.buildSha);
   if (
     standaloneStage &&
     (options.localPluginPreview ||
       platform !== "darwin" ||
       arch !== "arm64" ||
       hostBuild.distribution !== "npm" ||
-      hostBuild.privatePlugins !== true)
+      (!experimental && (hostBuild.privatePlugins !== true || hostBuild.experimentalPlugins !== undefined)))
   )
-    throw new Error("Expected a private macOS ARM64 standalone Host stage");
+    throw new Error("Expected a script-capable macOS ARM64 standalone Host stage");
   if (options.localPluginPreview) {
     if (
       platform !== "darwin" ||
       arch !== "arm64" ||
       hostBuild.distribution !== "desktop" ||
+      hostBuild.experimentalPlugins !== undefined ||
       hostBuild.privatePlugins !== true
     )
       throw new Error("Expected a private macOS ARM64 Desktop Host");
@@ -477,7 +483,7 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
       if (!binary.ok) throw new Error(`Invalid private plugin runtime ${tool}: ${binary.reason}`);
     }
   } else if (
-    (!standaloneStage && hostBuild.privatePlugins !== undefined) ||
+    (!standaloneStage && (hostBuild.privatePlugins !== undefined || hostBuild.experimentalPlugins !== undefined)) ||
     existsSync(pluginRuntime) ||
     existsSync(join(hostDir, "plugin-registry")) ||
     existsSync(join(hostModules, "@jitl"))

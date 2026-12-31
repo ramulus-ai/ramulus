@@ -39,11 +39,15 @@ cd ramulus-host
 
 也可以使用[通用启动器](https://github.com/ramulus-ai/ramulus/blob/main/scripts/npm/README.zh-CN.md)。在支持的平台上安装 Node 24.x（最低 24.22.2）和 tar 后，运行 `npx --yes --ignore-scripts ramulus-ai --port 14317 serve`。首次使用会按需下载并校验运行环境。配对时在另一个终端执行 `npx --yes --ignore-scripts ramulus-ai --port 14317 host pair`。Linux 需使用 glibc，支持 ARM64 和 x64。以下命令以便携包为例。
 
+## Nightly 实验功能
+
+Apple 芯片 Mac 的独立 Nightly 包也支持下面的脚本命令，默认端口为 `24317`。请用同一端口执行 `doctor`、`serve` 和 `pair`，在本机浏览器打开配对链接，再进入「插件」。该包只带推荐索引，按下方的在线流程获取源码。桌面内置 Host 和其他平台的 Nightly 包只提供内置插件。
+
 ## Apple 芯片上的本地插件构建
 
 本地构建命令 `pnpm plugins:host` 不会将外层 Host 的提交号写入两份清单。请单独记录工作树版本和本地修改。Nightly 打包仍须提供发行提交号。
 
-只有[私有构建](https://github.com/ramulus-ai/ramulus/blob/main/docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)的 `node start.mjs --help` 会列出 `--plugin-scripts`。请使用独立的配置目录，每次都指定同一端口。在 Darwin 27.3.0 上使用通过验证的 Node 24.22.2，进入构建目录执行以下命令。
+[私有构建](https://github.com/ramulus-ai/ramulus/blob/main/docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和 Apple 芯片 Mac 独立 Nightly 包的 `node start.mjs --help` 会列出 `--plugin-scripts`。请使用独立的配置目录，每次都指定同一端口。在 Darwin 27.3.0 上使用通过验证的 Node 24.22.2，进入构建目录执行以下命令。
 
 ```sh
 node start.mjs --port 15321 doctor --plugin-scripts

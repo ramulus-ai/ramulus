@@ -4,6 +4,14 @@
 
 **Proposal, policy review dated 2026-12-26.** The goal is to distribute the widest useful set of Ramulus extensions that each channel can support. This is a plan for engineering and review. No channel has approved this proposal. Recheck the applicable agreement, current policy, product category and region for each submission.
 
+## Nightly experiment
+
+The initial rollout targets Nightly. Stable, Beta and store clients omit the destination. Stable and Beta Hosts disable the plugin API, commands, events and Agent guide. The bundled Desktop Host and other ordinary Nightly Hosts offer the built-in change ranking. The Nightly Android APK stays limited to built-ins even when paired with a script-capable Host.
+
+To try the full local draft workflow, use the **Nightly standalone Host for Apple silicon** with signed standalone Node 24.22.2 on Darwin 27.3.0. In the package directory run `node start.mjs doctor --plugin-scripts`. When the checks pass, start `node start.mjs serve --plugin-scripts`. In a second terminal run `node start.mjs pair` and open Plugins in that Host’s same-origin Web client. Start with a template or Agent, preview the sample and review permissions before installation. The package carries a pinned catalog index. Selecting source requires a download. Personal GitHub sync starts off.
+
+For system tools only, follow the [launcher instructions](../../../scripts/npm/host/README.md#local-plugin-build-on-apple-silicon) to prepare the pinned Bun and add `--plugin-connectors=bun`. Each revision still requires local operator consent. Ordinary startup and failed checks leave third-party scripts off. Stop the Host and restart with plain `serve` to turn scripts off while retaining drafts in the same profile. Client labels and runtime environment variables cannot add a script loader to an ordinary package.
+
 ## Local use and GitHub distribution
 
 The default path is a local draft. A user can create, try, keep, edit, export and restore a tool without a GitHub account. A transfer carries only the reviewed source revision. The receiving Host checks the files, builds a private copy and asks for its own permissions.
@@ -45,7 +53,7 @@ Restoring a plugin creates a local draft with sync off. When restoring the curre
 To run a private Host away from the checkout, build an unpacked directory on macOS ARM64. The current qualification target is Darwin 27.3.0 with signed standalone Node 24.22.2. Use the repository toolchain, built workspace dependencies and the same pinned uv and ripgrep as the standalone Host build. The bundler reads them from the build machine or `RAMULUS_STAGE_RUNTIMES_DIR`. Use a fresh output directory and match the Web and Host versions.
 
 ```sh
-VITE_RAMULUS_RELEASE_VERSION=0.0.1 VITE_RAMULUS_WEB_MODE=local pnpm --filter @ramulus/web build
+VITE_RAMULUS_PRIVATE_PLUGINS=1 VITE_RAMULUS_RELEASE_VERSION=0.0.1 VITE_RAMULUS_WEB_MODE=local pnpm --filter @ramulus/web build
 pnpm plugins:snapshot --community
 pnpm plugins:host --out /absolute/path/to/private-host
 ```

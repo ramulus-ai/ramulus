@@ -2,6 +2,8 @@
 
 # Ramulus 的 TypeScript 插件设计
 
+**Nightly 实验功能。** 桌面和平板从主导航末尾进入「插件」，手机从「更多」进入。普通 Nightly Host 提供内置改动排行。试用 TypeScript 创作，请使用[支持脚本的独立 Host](../engineering/plugin-distribution.md#nightly-实验功能)。Stable、Beta 和商店包不显示这个入口。资源库里的原生 Agent 插件继续独立管理。
+
 **先在本地使用。** 可以让 Agent 写一个工具，也可以直接写一个 TypeScript 文件。面板用 TSX。Host 构建私人草稿并显示样例，出错时保留最近可用的预览。安装时确认目标 Host、修订和动作。即使 Host 无法运行第三方代码，也能使用内置改动排行。
 
 [插件主页面](../../../packages/workbench-ui/src/destinations/plugins.tsx)按 Host 展示统一目录。连接多个 Host 时可切换 Host，页面不设工作区侧栏或选择器。资源库提供跳转入口，仍负责管理原生 Agent 插件包。同一作者在该 Host 的各个工作区共用草稿、版本、启用状态和同步设置。Host 按调用者和分发渠道筛选可见内容。

@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { npmNotices } from "../distribution-notices.mjs";
 import { buildVersion, releaseVersion } from "../release-version.mjs";
+import { nightlyPluginTarget } from "./host/start.mjs";
 import { downloads, validateAsset } from "./launcher/assets.mjs";
 
 const base = import.meta.dirname;
@@ -83,6 +84,7 @@ export function releaseAssets(dir, version, desktopSource) {
       pkg.bin?.["ramulus-host"] !== "./start.mjs" ||
       pkg.scripts ||
       pkg.privatePlugins !== undefined ||
+      pkg.experimentalPlugins !== undefined ||
       pkg.private !== true ||
       pkg.publishConfig
     )
@@ -109,7 +111,11 @@ export function releaseAssets(dir, version, desktopSource) {
     );
     const pluginFiles =
       /^package\/(?:plugin-runtime|host\/(?:plugin-registry|node_modules\/(?:@jitl|quickjs-emscripten-core|typescript|bun-types)))(?:\/|$)/i;
-    if (build.privatePlugins !== undefined || [...files].some((path) => pluginFiles.test(path)))
+    if (
+      build.privatePlugins !== undefined ||
+      build.experimentalPlugins !== undefined ||
+      [...files].some((path) => pluginFiles.test(path))
+    )
       throw new Error("Private plugin resources in Host archive");
     seen.add(match[1]);
     const bytes = readFileSync(join(dir, file.name));
@@ -127,6 +133,14 @@ export function releaseAssets(dir, version, desktopSource) {
 
 export function distributionTarget(pkg) {
   if (pkg.privatePlugins !== undefined) throw new Error("Local plugin builds cannot enter release packaging");
+  if (
+    pkg.experimentalPlugins !== undefined &&
+    (pkg.experimentalPlugins !== true ||
+      !nightlyPluginTarget(pkg.version, pkg.name) ||
+      !/^[a-f0-9]{40}$/.test(pkg.buildSha) ||
+      pkg.bin?.["ramulus-host-nightly"] !== "./start.mjs")
+  )
+    throw new Error("Unexpected experimental plugin target");
   if (/^(?:ramulus-ai|@ramulus-ai\/(?:sdk|relay|plugin-sdk|create-plugin))$/.test(pkg.name)) {
     if (!pkg.private && pkg.publishConfig?.access === "public") return "npm";
   } else if (/^@ramulus-ai\/host(?:-[a-z0-9-]+)?$/.test(pkg.name) && pkg.private === true && !pkg.publishConfig) {
@@ -207,7 +221,7 @@ async function buildLauncher(stage, version, assets) {
     format: "esm",
     target: "node24",
     legalComments: "inline",
-    define: { "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(version) },
+    define: { "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(version), __RAMULUS_PLUGIN_PREVIEW__: "false" },
     banner: { js: 'import {createRequire as __r} from "node:module";const require=__r(import.meta.url);' },
   };
   await esbuild.build({

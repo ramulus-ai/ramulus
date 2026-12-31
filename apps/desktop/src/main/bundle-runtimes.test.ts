@@ -385,6 +385,20 @@ describe("stageManagedRuntimes", () => {
     const standalone = { ...target, requireWeb: true, requireRuntimes: true, standalonePluginStage: true };
     writeFileSync(build, JSON.stringify({ schemaVersion: 1, distribution: "npm" }));
     expect(() => verifyPackagedResources(resDir, standalone)).toThrow(/standalone Host/);
+    const experiment = {
+      schemaVersion: 1,
+      distribution: "npm",
+      experimentalPlugins: true,
+      buildSha: "a".repeat(40),
+      releaseVersion: "0.1.7-nightly.12",
+    };
+    writeFileSync(build, JSON.stringify(experiment));
+    expect(() => verifyPackagedResources(resDir, standalone)).not.toThrow();
+    expect(() => verifyPackagedResources(resDir, target)).toThrow(/Private plugin runtimes/);
+    for (const mismatch of [{ privatePlugins: true }, { releaseVersion: "0.1.7" }, { buildSha: "" }]) {
+      writeFileSync(build, JSON.stringify({ ...experiment, ...mismatch }));
+      expect(() => verifyPackagedResources(resDir, standalone)).toThrow(/standalone Host/);
+    }
     writeFileSync(build, JSON.stringify({ schemaVersion: 1, distribution: "npm", privatePlugins: true }));
     expect(() => verifyPackagedResources(resDir, standalone)).not.toThrow();
     expect(() => verifyPackagedResources(resDir, target)).toThrow(/Private plugin runtimes/);
@@ -441,6 +455,14 @@ describe("stageManagedRuntimes", () => {
 });
 
 describe("stageBuiltinsCatalog", () => {
+  it("omits the plugin authoring guide when the product has no plugin preview", () => {
+    const dir = makeTempDir("ramulus-builtins-channel-");
+    const staged = stageBuiltinsCatalog(dir, false);
+    expect(existsSync(join(staged, "skills/ramulus-plugin/SKILL.md"))).toBe(false);
+    expect(existsSync(join(staged, "skills/ramulus-library/SKILL.md"))).toBe(true);
+    stageBuiltinsCatalog(dir, true);
+    expect(existsSync(join(staged, "skills/ramulus-plugin/SKILL.md"))).toBe(true);
+  });
   it("stages the built-in catalog and Video Studio references in Resources/builtins", () => {
     const resDir = makeTempDir("ramulus-builtins-res-");
     const stagedDir = stageBuiltinsCatalog(resDir);

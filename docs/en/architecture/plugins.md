@@ -2,6 +2,8 @@
 
 # TypeScript plugins for Ramulus
 
+**Experimental in Nightly.** Open Plugins at the end of the desktop or tablet navigation, or under More on phones. A regular Nightly Host provides the built-in change ranking. Use the [eligible standalone Host](../engineering/plugin-distribution.md#nightly-experiment) to try TypeScript authoring. Stable, Beta and store builds omit this destination. Native Agent plugins remain separate in Library.
+
 **Start locally.** Ask an Agent for a tool or write one TypeScript file. Use TSX for a panel. The Host builds a private draft, shows a sample and keeps the last working preview through errors. Installation binds a reviewed revision and action set to the selected Host. The built-in change ranking works even when the Host cannot run third-party code.
 
 [Plugins](../../../packages/workbench-ui/src/destinations/plugins.tsx) shows one catalog per Host. Select a Host when several are connected. There is no workspace sidebar or picker. Library links here and still manages native Agent plugin bundles. Drafts, versions, enablement and sync settings follow the owner across workspaces on that Host. The Host filters the catalog by caller and distribution channel.

@@ -22,6 +22,7 @@ import {
   computerEnv,
   connectionHint,
   headless,
+  nightlyPluginTarget,
   pairingLink,
   parseCommand,
   resolveBuildSha,
@@ -97,6 +98,24 @@ test("only private builds expose the operator's explicit Bun install and repair 
     ["--plugin-scripts"],
   ])
     assert.equal(parseCommand(["plugin-bun", ...args], {}, "0.0.1", true), null);
+});
+
+test("script trials target the Nightly Apple silicon standalone Host and require opt-in", () => {
+  const name = "@ramulus-ai/host-darwin-arm64";
+  const version = "0.1.7-nightly.96";
+  assert.equal(nightlyPluginTarget(version, name), true);
+  for (const v of ["0.1.7", "0.1.7-beta.2", "nightly", "0.1.7-nightly.96-preview", undefined])
+    assert.equal(nightlyPluginTarget(v, name), false);
+  for (const arch of ["linux-arm64-gnu", "darwin-x64", "win32-x64"])
+    assert.equal(nightlyPluginTarget(version, `@ramulus-ai/host-${arch}`), false);
+  const env = { RAMULUS_PLUGIN_SCRIPTS: "1", RAMULUS_DISTRIBUTION: "nightly" };
+  assert.equal(parseCommand(["serve", "--plugin-scripts"], env, version), null);
+  assert.deepEqual(parseCommand([], env, version, true), { mode: "serve", port: "24317", rest: [] });
+  assert.deepEqual(parseCommand(["serve", "--plugin-scripts"], env, version, true), {
+    mode: "serve",
+    port: "24317",
+    rest: ["--plugin-scripts"],
+  });
 });
 
 test("only an explicit standalone plugin build accepts private launcher options", () => {

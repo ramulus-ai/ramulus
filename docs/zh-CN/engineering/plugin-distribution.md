@@ -4,6 +4,14 @@
 
 **提案，政策核对日期为 2026-12-26。** 目标是在各渠道允许的范围内，尽可能多地分发有用的 Ramulus 扩展。本文是工程和审核计划，尚未取得任何渠道对本方案的批准。每次提交前都要重新核对适用协议、最新政策、产品分类和地区。
 
+## Nightly 实验功能
+
+首批只向 Nightly 开放。Stable、Beta 和商店客户端隐藏入口，正式版和 Beta Host 关闭插件接口、命令、事件和 Agent 指南。桌面内置 Host 和其他普通 Nightly Host 只提供内置改动排行。Nightly Android 直装包即使配对了支持脚本的 Host，也仅能使用内置能力。
+
+要体验完整的本地草稿流程，下载 Apple 芯片 Mac 的 **Nightly 独立 Host**。使用签名的独立 Node 24.22.2 和 Darwin 27.3.0。在安装目录运行 `node start.mjs doctor --plugin-scripts`。确认检查通过后，用 `node start.mjs serve --plugin-scripts` 启动，在另一终端运行 `node start.mjs pair`，从该 Host 的同源网页进入「插件」。可以用模板或 Agent 创建草稿，在样例上预览，核对权限后安装。推荐列表使用固定索引，选择具体源码时才需要下载。个人 GitHub 同步默认关闭。
+
+只有需要系统工具时，才按[启动器说明](../../../scripts/npm/host/README.zh-CN.md#apple-芯片上的本地插件构建)准备固定版本的 Bun 并追加 `--plugin-connectors=bun`。每个版本仍需本机操作员确认。普通启动、检查失败或停止后改用 `serve` 均不运行第三方脚本。保留原数据目录即可保留草稿。客户端标记和运行时环境变量不能为普通安装包增加脚本执行能力。
+
 ## 本地使用与 GitHub 分发
 
 默认使用本地草稿。用户无需 GitHub 账号即可创建、试用、保留、修改、导出和恢复工具。传输内容限于复核过的源码修订。接收方 Host 检查文件，构建私人副本，单独请求权限。
@@ -45,7 +53,7 @@
 要在源码目录之外运行私有 Host，可在 macOS ARM64 上构建一个免解包目录。当前验证环境为 Darwin 27.3.0 和带签名的独立 Node 24.22.2。使用仓库规定的工具链、已构建的工作区依赖和独立 Host 固定版本的 uv 与 ripgrep。打包器从构建机或 `RAMULUS_STAGE_RUNTIMES_DIR` 读取这些工具。使用新的输出目录，确保 Web 与 Host 版本一致。
 
 ```sh
-VITE_RAMULUS_RELEASE_VERSION=0.0.1 VITE_RAMULUS_WEB_MODE=local pnpm --filter @ramulus/web build
+VITE_RAMULUS_PRIVATE_PLUGINS=1 VITE_RAMULUS_RELEASE_VERSION=0.0.1 VITE_RAMULUS_WEB_MODE=local pnpm --filter @ramulus/web build
 pnpm plugins:snapshot --community
 pnpm plugins:host --out /absolute/path/to/private-host
 ```

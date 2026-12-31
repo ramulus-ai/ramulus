@@ -1,4 +1,4 @@
-// Only the locally built standalone Host uses this entry. Plain serve keeps
+// Only private and eligible Nightly standalone Hosts use this entry. Plain serve keeps
 // the compiler, guest probes and trusted runtime out of the startup path.
 if (process.argv[2] === "plugin-bun") {
   process.argv.splice(2, 1);

@@ -116,6 +116,27 @@ test("checks the actual bytes before use, repairs corrupted cache and never fall
   assert.equal(await fetchAsset(entry, cache, dir), file);
 });
 
+test("only the matching standalone Nightly archive can carry the experimental runtime", () => {
+  const pkg = {
+    name: "@ramulus-ai/host-darwin-arm64",
+    bin: { "ramulus-host-nightly": "./start.mjs" },
+    private: true,
+    experimentalPlugins: true,
+    version: "0.1.7-nightly.12",
+    buildSha: "a".repeat(40),
+  };
+  assert.equal(distributionTarget(pkg), "github");
+  for (const wrong of [
+    { version: "0.1.7" },
+    { version: "0.1.7-beta.3" },
+    { name: "@ramulus-ai/host-darwin-x64" },
+    { bin: { "ramulus-host": "./start.mjs" } },
+    { buildSha: "" },
+    { experimentalPlugins: false },
+  ])
+    assert.throws(() => distributionTarget({ ...pkg, ...wrong }), /experimental plugin/);
+});
+
 test("rejects missing files and renamed platform packages, collects desktop installers dynamically, and recovers partial installs", async (t) => {
   const dir = fixture(t);
   const cache = join(dir, "cache");
@@ -165,6 +186,9 @@ test("rejects missing files and renamed platform packages, collects desktop inst
     writeFileSync(join(folder, file), "{}");
   }
   const build = join(folder, "host/build-manifest.json");
+  writeFileSync(build, JSON.stringify({ experimentalPlugins: true }));
+  createPackage(name);
+  assert.throws(() => releaseAssets(dir, version), /Private plugin/);
   writeFileSync(build, JSON.stringify({ privatePlugins: true }));
   createPackage(name);
   assert.throws(() => releaseAssets(dir, version), /Private plugin/);
