@@ -6097,7 +6097,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         workspaces: snap.workspaces,
         agents: snap.agents,
         ...(snap.archivedAgentTotal !== undefined ? { archivedAgentTotal: snap.archivedAgentTotal } : {}),
-        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : snap.library,
+        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : (snap.library ?? []),
         librarySettings: snap.librarySettings ?? DEFAULT_LIBRARY_SETTINGS,
         userPreferences: snap.userPreferences ?? null,
         permissionSettings: snap.permissionSettings,

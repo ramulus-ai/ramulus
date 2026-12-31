@@ -6443,7 +6443,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "После выхода cookie-файл сеанса в этом браузере будет удалён; для повторного подключения потребуется новый код сопряжения или ссылка. Продолжить?",
   "shell.accountsShortcut": "Аккаунты и модели",
-  "shell.accountsNeedsLogin": "Требуется вход: {n}",
+  "shell.accountsNeedsLogin":
+    "{n, plural, one {Войдите снова в # аккаунт} few {Войдите снова в # аккаунта} many {Войдите снова в # аккаунтов} other {Войдите снова в # аккаунта}}",
   "newAgent.authOverride": "Аккаунт",
   "newAgent.authShort": "Аккаунт",
   "newAgent.authOverrideDefault": "Аккаунт по умолчанию",

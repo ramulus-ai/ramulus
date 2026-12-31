@@ -6696,7 +6696,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "La déconnexion efface le cookie de session de ce navigateur ; vous aurez besoin d’un nouveau code ou lien d’appairage pour vous reconnecter. Continuer ?",
   "shell.accountsShortcut": "Comptes et modèles",
-  "shell.accountsNeedsLogin": "{n} à connecter",
+  "shell.accountsNeedsLogin": "{n, plural, one {Reconnectez-vous à # compte} other {Reconnectez-vous à # comptes}}",
   "newAgent.authOverride": "Compte",
   "newAgent.authShort": "Auth",
   "newAgent.authOverrideDefault": "Compte par défaut",

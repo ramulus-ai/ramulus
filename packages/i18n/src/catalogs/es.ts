@@ -6653,7 +6653,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "Al cerrar sesión se borrará la cookie de sesión de este navegador; necesitarás un nuevo código o enlace de emparejamiento para volver a conectarte. ¿Continuar?",
   "shell.accountsShortcut": "Cuentas y modelos",
-  "shell.accountsNeedsLogin": "{n} sin iniciar sesión",
+  "shell.accountsNeedsLogin":
+    "{n, plural, one {Vuelve a iniciar sesión en # cuenta} other {Vuelve a iniciar sesión en # cuentas}}",
   "newAgent.authOverride": "Cuenta",
   "newAgent.authShort": "Cuenta",
   "newAgent.authOverrideDefault": "Cuenta predeterminada",

@@ -6605,7 +6605,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "Sair limpa o cookie de sessão deste navegador; você precisará de um novo código ou link de pareamento para reconectar. Continuar?",
   "shell.accountsShortcut": "Contas e modelos",
-  "shell.accountsNeedsLogin": "{n} para entrar",
+  "shell.accountsNeedsLogin": "{n, plural, one {Entre novamente em # conta} other {Entre novamente em # contas}}",
   "newAgent.authOverride": "Conta",
   "newAgent.authShort": "Conta",
   "newAgent.authOverrideDefault": "Conta padrão",

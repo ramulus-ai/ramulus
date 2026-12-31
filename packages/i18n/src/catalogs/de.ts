@@ -6669,7 +6669,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "Beim Abmelden wird das Sitzungs-Cookie dieses Browsers gelöscht; zum erneuten Verbinden brauchst du einen neuen Kopplungscode oder -Link. Fortfahren?",
   "shell.accountsShortcut": "Konten & Modelle",
-  "shell.accountsNeedsLogin": "{n} nicht angemeldet",
+  "shell.accountsNeedsLogin": "{n, plural, one {Für # Konto erneut anmelden} other {Für # Konten erneut anmelden}}",
   "newAgent.authOverride": "Konto",
   "newAgent.authShort": "Konto",
   "newAgent.authOverrideDefault": "Standardkonto",
