@@ -6471,6 +6471,10 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "Démontage uniquement — les fichiers sur disque restent intacts.",
   "auth.interrupted": "Suivi de la connexion interrompu",
   "auth.interruptedHint": "Réessayez pour vérifier la même session sans recommencer.",
+  "auth.agyNeedsLogin":
+    "Antigravity demande encore une connexion. Exécutez agy acp --login sur l’hôte, puis réessayez.",
+  "auth.agyUnconfirmed":
+    "Impossible de vérifier la connexion à Antigravity. Vérifiez la connexion à l’hôte et actualisez l’état du compte.",
   "auth.googleSignIn": "Se connecter avec Google",
   "auth.starting": "Connexion en cours…",
   "auth.wizardTitle": "Se connecter à {name}",

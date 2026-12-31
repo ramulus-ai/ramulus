@@ -2,7 +2,7 @@
 // accurate auth methods, and zero fake-ready states.
 import { access, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import {
   type AccountSummary,
   type AuthMethodDescriptor,
@@ -17,6 +17,7 @@ import { type AcpAgentConfig, buildDefaultAcpAuthMethods } from "./acp.ts";
 import { normalizeEffortOptions } from "./internal/acp-catalog.ts";
 import {
   AGY_API_KEY_MODE_ENV,
+  agyHome,
   agyUsesFileStore,
   isolateAgyDiscovery,
   isolateClineDiscovery,
@@ -2491,9 +2492,8 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
       const agyDir = parsedDirs.appDataPath;
       const geminiHome = parsedDirs.geminiHome;
       const defaultHome = resolve(homedir());
-      const effectiveHome = resolve(env.HOME || env.USERPROFILE || defaultHome);
-      const isCustomHome =
-        parsedDirs.hasExplicitArgs || Boolean(env.ANTIGRAVITY_APP_DATA_DIR?.trim()) || effectiveHome !== defaultHome;
+      const effectiveHome = resolve(agyHome(env));
+      const isCustomHome = agyUsesFileStore(env, parsedDirs) || relative(defaultHome, effectiveHome) !== "";
 
       const hasApiKey = Boolean(env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim());
       const explicitApiKey = env[AGY_API_KEY_MODE_ENV] === "1" && hasApiKey;

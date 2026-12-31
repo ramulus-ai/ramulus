@@ -6,9 +6,8 @@ import { existsSync } from "node:fs";
 import { access, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { UsageQuotaWindow } from "@ramulus/core";
-import { parseAgyDirArgs } from "./internal/acp-discovery.ts";
+import { parseAgyDirArgs, parseAgyWorkspaceUris } from "./internal/acp-discovery.ts";
 import { nativeAcpDb } from "./internal/acp-session-db.ts";
 import { MAX_LINE_BYTES, readJsonlHead, readJsonlTail, streamJsonlLines } from "./internal/bounded-jsonl.ts";
 import { arr, type JsonObject, num, obj, parseLine, redact, str } from "./internal/json.ts";
@@ -1249,34 +1248,6 @@ interface DiscoveredAgyTranscript extends DiscoveredFile {
   brainRoot: string;
 }
 
-function parseAgyWorkspaceUri(raw: unknown): string | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  const trimmed = raw.trim();
-  let firstUri: string | null = null;
-  if (trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (Array.isArray(parsed)) {
-        const hit = parsed.find((v): v is string => typeof v === "string" && v.trim().length > 0);
-        if (hit) firstUri = hit.trim();
-      }
-    } catch {
-      return null;
-    }
-  } else {
-    firstUri = trimmed;
-  }
-  if (!firstUri) return null;
-  if (firstUri.startsWith("file://")) {
-    try {
-      return fileURLToPath(firstUri);
-    } catch {
-      return null;
-    }
-  }
-  return firstUri;
-}
-
 function extractAgyUserRequestSnippet(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u.exec(raw);
@@ -1305,7 +1276,7 @@ async function loadAgySummaryMeta(
       const id = typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
       if (!id) continue;
       const title = typeof row.title === "string" ? cleanTitle(row.title) : null;
-      const cwd = parseAgyWorkspaceUri(row.workspace_uris);
+      const cwd = parseAgyWorkspaceUris(row.workspace_uris)[0] ?? null;
       if (title || cwd) map.set(id, { title, cwd });
     }
   } catch {

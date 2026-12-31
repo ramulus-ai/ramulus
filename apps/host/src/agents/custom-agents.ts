@@ -171,10 +171,11 @@ export class CustomAgentsService {
     return toManifestSummary(buildCustomAgentManifest(def));
   }
 
-  getCustomLogin(id: ExecutorId): { command: string; loginArgs: string[]; name: string } | null {
+  getCustomLogin(id: ExecutorId) {
     const def = this.#agents.get(id);
     if (!def || !def.enabled) return null;
-    return { command: def.command, loginArgs: def.loginArgs ? [...def.loginArgs] : [], name: def.name };
+    const { command, name, args, env, loginArgs, distribution } = def;
+    return { command, name, args, env, loginArgs, distribution };
   }
 
   /** Undefined identifies a built-in. A custom adapter can itself declare no key variable. */

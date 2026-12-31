@@ -6311,6 +6311,10 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "マウント解除のみ行われ、ディスク上のファイルはそのまま残ります。",
   "auth.interrupted": "ログイン状態の更新が中断されました",
   "auth.interruptedHint": "再試行すると、同じログインの状態を確認できます。",
+  "auth.agyNeedsLogin":
+    "Antigravity へのログインが必要です。ホストで agy acp --login を実行してから再試行してください。",
+  "auth.agyUnconfirmed":
+    "Antigravity のログイン状態を確認できませんでした。ホストへの接続を確認し、アカウントの状態を更新してください。",
   "auth.googleSignIn": "Google でログイン",
   "auth.starting": "ログインを開始しています…",
   "auth.wizardTitle": "{name} にサインイン",

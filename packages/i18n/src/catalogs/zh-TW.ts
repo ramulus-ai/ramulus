@@ -6057,6 +6057,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "僅會卸載，磁碟上的檔案將完整保留。",
   "auth.interrupted": "登入狀態更新中斷",
   "auth.interruptedHint": "點選重試即可繼續檢查這次登入，無需重新授權。",
+  "auth.agyNeedsLogin": "Antigravity 仍需登入。請在主機上執行 agy acp --login 後重試。",
+  "auth.agyUnconfirmed": "暫時無法確認 Antigravity 登入狀態。請檢查主機連線，再重新整理帳號狀態。",
   "auth.googleSignIn": "使用 Google 帳號登入",
   "auth.starting": "正在啟動登入…",
   "auth.wizardTitle": "登入 {name}",

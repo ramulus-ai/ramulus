@@ -47,6 +47,39 @@ function denySymlinks() {
   if (process.platform !== "win32") vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
   vi.mocked(symlink).mockRejectedValue(denied("EPERM"));
 }
+it("uses the Windows user profile for agy when a shell supplies a different HOME", async () => {
+  vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+  const env = { HOME: join(root, "shell"), USERPROFILE: home };
+  const source = join(gemini, "antigravity-cli");
+  mkdirSync(source);
+  writeFileSync(join(source, "antigravity-oauth-token"), "synthetic");
+  expect(await agy.probeLogin!("agy", env)).toMatchObject({ state: "ready" });
+  expect(await agy.probeLogin!("agy", { Home: env.HOME, UserProfile: home })).toMatchObject({ state: "ready" });
+  const view = await isolateAgyDiscovery(dest, root, { env, extraArgs: [] }, "catalog");
+  expect(view.env).toMatchObject({ USERPROFILE: home, HOME: env.HOME });
+  expect(existsSync(join(dest, ".gemini", "antigravity-cli", "antigravity-oauth-token"))).toBe(true);
+  const args = ["--gemini-dir", profile, "--app-data-dir", "antigravity-cli"];
+  expect(await agy.probeLogin!("agy", env, undefined, args)).toMatchObject({ state: "needs-login" });
+  const isolated = await isolateAgyDiscovery(join(dest, "isolated"), root, { env, extraArgs: args }, "catalog");
+  expect(isolated.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
+  expect(isolated.env.USERPROFILE).not.toBe(home);
+});
+
+it("retains agy's terminal login and rejects a stale profile even when a token file exists", async () => {
+  const fx = fixtureEnv("agy", "fake-acp.mjs", { FAKE_ACP_AGY_AUTH: "1", FAKE_AUTH_REQUIRED: "1" });
+  fixtures.push(fx.dir);
+  writeFileSync(join(profile, "antigravity-cli", "antigravity-oauth-token"), "stale");
+  const adapter = createAcpAdapter({ ...agy, readRateLimits: async () => null }, { env: fx.env });
+  const extraArgs = ["--gemini-dir", profile, "--app-data-dir", "antigravity-cli"];
+  const env = { ...fx.env, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" };
+  const result = await adapter.probe(undefined, env, { extraArgs });
+  expect(result.status).toBe("needs-login");
+  expect(result.auth?.methods[0]).toMatchObject({ id: "auth_pty", recommendedForLocal: true });
+  expect(result.auth?.methods[0]?.terminalArgs).toBeUndefined();
+  expect(result.auth?.methods.find((m) => m.id === "oauth-personal")).toMatchObject({ recommendedForLocal: false });
+  expect(await adapter.auth!.probeProfile!(env, extraArgs)).toEqual({ state: "unauthenticated", account: null });
+});
+
 it("keeps the macOS login home for native agy discovery while redirecting session data", async () => {
   vi.stubGlobal("process", Object.create(process, { platform: { value: "darwin" } }));
   const env = { HOME: home, USERPROFILE: home };

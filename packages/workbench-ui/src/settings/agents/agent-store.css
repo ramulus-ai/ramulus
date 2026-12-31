@@ -2034,6 +2034,9 @@
   color: var(--text);
   max-width: 42ch;
 }
+.auth-fail-msg code {
+  white-space: nowrap;
+}
 .auth-fail-acts {
   display: flex;
   flex-wrap: wrap;

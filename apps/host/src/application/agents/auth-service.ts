@@ -22,8 +22,11 @@ import type {
   AuthSessionStartRequest,
   AuthSessionState,
   AuthSessionView,
+  CustomAcpAgent,
+  ExecutorAuthInfo,
   ExecutorBinding,
   ExecutorId,
+  Readiness,
 } from "@ramulus/core";
 import * as pty from "node-pty";
 import { accountCommandEnv, type ProfileService, profileLaunchConfig } from "../../agents/profiles.ts";
@@ -48,6 +51,8 @@ const SESSION_TIMEOUT_MS = 10 * 60_000;
 const FINISHED_SESSION_RETENTION_MS = 10 * 60_000;
 const MAX_STORED_SESSIONS = 128;
 const POST_AUTH_REFRESH_TIMEOUT_MS = 12_000;
+// Allow agy's ACP catalog and optional usage lookup to finish within the Host probe deadline.
+const AGY_REFRESH_TIMEOUT_MS = 46_000;
 const TERMINAL_STATES = new Set<AuthSessionState>(["succeeded", "failed", "cancelled", "expired"]);
 const URL_RE = /https?:\/\/[^\s<>"'`)\]]+/g;
 const DEVICE_CODE_RE = /(?:^|[\s:(["'=])([A-Z0-9]{4}-[A-Z0-9]{4})(?=$|[\s.,;:)\]"'])/g;
@@ -287,6 +292,30 @@ interface LiveSession {
   evictTimer: ReturnType<typeof setTimeout> | null;
 }
 
+type CustomLogin = Pick<CustomAcpAgent, "command" | "name" | "args" | "env" | "loginArgs" | "distribution">;
+
+/** A terminal method can extend the ACP command with flags or name its own subcommand. */
+export function customTerminalArgs(
+  { args: launch, distribution }: Pick<CustomLogin, "args" | "distribution">,
+  terminal: readonly string[],
+): string[] {
+  // Registry runners must keep their package even for a standalone login subcommand.
+  const runner =
+    distribution.kind === "npx"
+      ? ["-y", distribution.package]
+      : distribution.kind === "uvx"
+        ? [distribution.package]
+        : [];
+  const startsWith = (args: readonly string[], prefix: readonly string[]) =>
+    prefix.every((arg, index) => args[index] === arg);
+  if (runner.length && startsWith(terminal, runner)) return [...terminal];
+  const invocation = runner.length && startsWith(launch, runner) ? launch.slice(runner.length) : launch;
+  if (terminal[0]?.startsWith("-") && !startsWith(terminal, invocation)) {
+    return [...runner, ...invocation, ...terminal];
+  }
+  return [...runner, ...terminal];
+}
+
 export class AgentAuthService {
   readonly #repo: Repo;
   readonly #executors: Executors;
@@ -294,9 +323,7 @@ export class AgentAuthService {
   readonly #profiles: ProfileService;
   readonly #dataDir: string;
   readonly #getBaseEnv: () => NodeJS.ProcessEnv;
-  readonly #resolveCustomLogin:
-    | ((executor: ExecutorId) => { command: string; loginArgs: string[]; name: string } | null)
-    | null;
+  readonly #resolveCustomLogin: ((executor: ExecutorId) => CustomLogin | null) | null;
   readonly #onAuthCompleted: ((executor: ExecutorId) => void) | null;
   readonly #sessions = new Map<string, LiveSession>();
   readonly #activeByKey = new Map<string, string>();
@@ -309,7 +336,7 @@ export class AgentAuthService {
     profiles: ProfileService;
     dataDir: string;
     env: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
-    resolveCustomLogin?: (executor: ExecutorId) => { command: string; loginArgs: string[]; name: string } | null;
+    resolveCustomLogin?: (executor: ExecutorId) => CustomLogin | null;
     onAuthCompleted?: (executor: ExecutorId) => void;
   }) {
     this.#repo = options.repo;
@@ -460,6 +487,43 @@ export class AgentAuthService {
     return false;
   }
 
+  private defaultBinding(executor: ExecutorId) {
+    return this.#repo.executorBindings(executor).find((b) => b.scope.kind === "executor_default");
+  }
+
+  private checkBinding(s: LiveSession, expected: ExecutorBinding | undefined) {
+    if (isDeepStrictEqual(this.defaultBinding(s.executor), expected)) return true;
+    this.transition(
+      s,
+      "failed",
+      "Executor binding changed during sign-in. Check the native account and current binding.",
+    );
+    return false;
+  }
+
+  private verifyAgyLogin(
+    s: LiveSession,
+    status: Readiness["status"] | undefined,
+    auth: ExecutorAuthInfo | null | undefined,
+  ) {
+    if (status === "needs-login" || auth?.state === "unauthenticated") {
+      s.requiresLogin = true;
+      this.transition(s, "failed", "Antigravity still requires sign-in. Run agy acp --login on the Host and retry.");
+      return false;
+    }
+    if (
+      status !== "ready" ||
+      auth?.state !== "authenticated" ||
+      auth.accounts.some(
+        (a) => a.isActive && (a.authKind === "api_key" || a.status === "invalid" || a.status === "expired"),
+      )
+    ) {
+      this.transition(s, "failed", "Could not verify the Antigravity sign-in.");
+      return false;
+    }
+    return true;
+  }
+
   /**
    * Transitions through `verifying`, reconciles conflicting default Vault bindings on native login,
    * then checks readiness. A profile must confirm its own login before SSE reports success.
@@ -470,18 +534,45 @@ export class AgentAuthService {
     s.state = "verifying";
     this.emitState(s);
 
+    const nativeAgy = s.executor === "agy" && s.channel !== "api_key";
+    const timeoutMs = nativeAgy ? AGY_REFRESH_TIMEOUT_MS : POST_AUTH_REFRESH_TIMEOUT_MS;
+    const withBoundedWait = async <T>(task: Promise<T>) => {
+      let timeout: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          task,
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, timeoutMs);
+            timeout.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
+    };
+
+    // A normal refresh can read a different account. Verify the native store directly
+    // before switching away from a Vault key or while a profile or pool remains selected.
+    const target = s.initialBinding?.target.kind;
+    const keepSelection = target === "isolated_profile" || target === "account_pool";
+    if (nativeAgy && !s.profileId && (target === "host_credential" || keepSelection)) {
+      const adapter = this.#executors.adapter(s.executor);
+      const result =
+        adapter &&
+        (await withBoundedWait(adapter.probe(AbortSignal.timeout(timeoutMs), this.baseEnv(s.executor))).catch(
+          () => null,
+        ));
+      if (TERMINAL_STATES.has(s.state)) return;
+      if (!this.verifyAgyLogin(s, result?.status, result?.auth) || !result) return;
+      s.account = result.auth?.accounts.find((a) => a.isActive) ?? null;
+      s.modelCount = result.models.length;
+    }
+
     // If the user just completed a native sign-in (OAuth / device code / PTY), clear any conflicting
     // executor_default `host_credential` binding while preserving proxy envOverrides and customBinary.
     if (!s.profileId && s.channel !== "api_key") {
-      const existingDefault = this.#repo.executorBindings(s.executor).find((b) => b.scope.kind === "executor_default");
-      if (!isDeepStrictEqual(existingDefault, s.initialBinding)) {
-        this.transition(
-          s,
-          "failed",
-          "Executor binding changed during sign-in. Check the native account and current binding.",
-        );
-        return;
-      }
+      const existingDefault = s.initialBinding;
+      if (!this.checkBinding(s, existingDefault)) return;
       const keepDroidModels =
         s.executor === "factory-droid" &&
         existingDefault?.target.kind === "host_credential" &&
@@ -490,21 +581,6 @@ export class AgentAuthService {
         this.restoreNativeDefault(existingDefault);
       }
     }
-
-    const withBoundedWait = async <T>(task: Promise<T>) => {
-      let timeout: ReturnType<typeof setTimeout> | null = null;
-      try {
-        return await Promise.race([
-          task,
-          new Promise<void>((resolve) => {
-            timeout = setTimeout(resolve, POST_AUTH_REFRESH_TIMEOUT_MS);
-            timeout.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timeout) clearTimeout(timeout);
-      }
-    };
 
     if (s.profileId) {
       // A zero exit or protocol acknowledgement does not establish which account the CLI used.
@@ -525,26 +601,21 @@ export class AgentAuthService {
         return;
       }
       s.account = result.account;
-    } else {
+    } else if (!(nativeAgy && keepSelection)) {
+      const expected = this.defaultBinding(s.executor);
       // A native login may succeed on a runtime without account introspection.
-      const refreshed = await withBoundedWait(
-        this.#executors
-          .refreshOne(s.executor, { invalidate: true })
-          .then(() => {
-            const updated = this.#executors.info(s.executor);
-            s.account = updated?.auth?.accounts.find((a) => a.isActive) ?? updated?.auth?.accounts[0] ?? null;
-            s.modelCount = updated?.readiness.models.length ?? null;
-            if (s.executor === "factory-droid" && updated?.readiness.status === "needs-login") {
-              s.requiresLogin = true;
-            }
-            return updated;
-          })
-          .catch(() => {}),
-      );
-      if (s.executor === "agy" && s.channel !== "api_key" && refreshed?.readiness.status === "needs-login") {
-        this.transition(s, "failed", null);
+      const updated = await withBoundedWait(
+        this.#executors.refreshOne(s.executor, { invalidate: true }).then(() => this.#executors.info(s.executor)),
+      ).catch(() => null);
+      if (TERMINAL_STATES.has(s.state)) return;
+      if (
+        nativeAgy &&
+        (!this.checkBinding(s, expected) || !this.verifyAgyLogin(s, updated?.readiness.status, updated?.auth))
+      )
         return;
-      }
+      s.account = updated?.auth?.accounts.find((a) => a.isActive) ?? updated?.auth?.accounts[0] ?? null;
+      s.modelCount = updated?.readiness.models.length ?? null;
+      if (s.executor === "factory-droid" && updated?.readiness.status === "needs-login") s.requiresLogin = true;
     }
 
     try {
@@ -677,9 +748,7 @@ export class AgentAuthService {
       buffer: "",
       cleanBuffer: "",
       completing: false,
-      initialBinding: profileId
-        ? undefined
-        : this.#repo.executorBindings(req.executor).find((b) => b.scope.kind === "executor_default"),
+      initialBinding: profileId ? undefined : this.defaultBinding(req.executor),
       listeners: new Set(),
       timer: setTimeout(() => {
         void this.terminateSession(session, "expired", "Auth session timed out (10 minutes)");
@@ -997,16 +1066,20 @@ export class AgentAuthService {
     const validatedTerminalArgs =
       terminalArgs && terminalArgs.length > 0 ? validateTerminalAuthArgs(terminalArgs) : null;
     let args: string[];
-    if (profileArgs.length && req.executor === "agy") {
-      // Profile switches belong to the acp subcommand even if ACP advertises terminal args.
-      args = buildAllowlistedPtyArgs(req.executor, req.methodId, inputs, profileArgs);
-    } else if (validatedTerminalArgs) {
-      args = [...profileArgs, ...validatedTerminalArgs];
-    } else if (customLogin) {
-      if (!customLogin.loginArgs.length)
+    if (customLogin) {
+      const { loginArgs } = customLogin;
+      if (validatedTerminalArgs && !(req.methodId === "auth_pty" && loginArgs?.length)) {
+        args = [...profileArgs, ...customTerminalArgs(customLogin, validatedTerminalArgs)];
+      } else if (loginArgs?.length) {
+        args = [...profileArgs, ...loginArgs];
+      } else {
         throw new AuthSessionError(400, "unsupported", `${req.executor} does not support terminal sign-in`);
-      args = [...profileArgs, ...customLogin.loginArgs];
+      }
+    } else if (validatedTerminalArgs && req.executor !== "agy" && !(req.executor === "cline" && profileArgs.length)) {
+      args = [...profileArgs, ...validatedTerminalArgs];
     } else {
+      // Cached terminal flags can be relative to the ACP subcommand. Keep agy's prefix and
+      // profile switches together even when the default account has no switches.
       args = buildAllowlistedPtyArgs(req.executor, req.methodId, inputs, profileArgs);
     }
 
@@ -1016,7 +1089,8 @@ export class AgentAuthService {
     if (!found) {
       throw new AuthSessionError(400, "not_installed", `${displayName} executable not found; install it first`);
     }
-    const launch = prepareAgentSpawn(found.path, args, { ...baseEnv, ...profileEnv });
+    const defaults = req.executor === "agy" ? { AGY_CLI_DISABLE_AUTO_UPDATE: "true" } : customLogin?.env;
+    const launch = prepareAgentSpawn(found.path, args, { ...defaults, ...baseEnv, ...profileEnv });
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(launch.env)) {
       if (typeof v === "string") env[k] = v;

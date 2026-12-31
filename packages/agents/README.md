@@ -289,6 +289,10 @@ Every adapter checks the supplied temporary directories again at launch so a rem
 
 Codex readiness reads its account and model catalog over one app-server connection. An isolated-profile check uses the account and quota RPCs and skips the model catalog. Antigravity (`agy`) isolated-profile quota probing links the selected credential files into a disposable Gemini home so `agy usage --json` inspects only the isolated account without reading the host login; Claude Code turns forward native `rate_limit_event` stream notices as `status.notice` (`code: "rate_limited"`, `retryDelayMs`) for passive profile cooldown tracking.
 
+For Antigravity on Windows, the native CLI uses `USERPROFILE` even when a shell sets a different `HOME`. Discovery, account checks, usage and history follow the same directory. A credential in Windows Credential Manager can work without a token file. ACP checks the session before confirming the account. The terminal command is `agy acp --login`, including when ACP advertises only `--login`.
+
+Agent tool locations and diffs use the workspace's path format. Windows locations such as `/D:/repo/image.png` refer to drive D. Explicit file URLs are decoded once. Literal filenames retain percent signs and fragment characters.
+
 For isolated Antigravity accounts the Host requests file storage with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. Sign-in, discovery, usage and turns share the profile’s Gemini directory. The adapter ignores `user_settings.pb` alone as login evidence in this mode. Treat a mounted profile directory as private account data.
 
 On macOS, background checks for the default Antigravity account inspect installation and sign-in metadata without starting `agy`. A local credential is a hint and leaves authentication unconfirmed. On selection or manual refresh, ACP uses the login home for Keychain access and a disposable `--gemini-dir` for session data. Isolated profiles and explicit API-key discovery keep their private homes and use file storage.

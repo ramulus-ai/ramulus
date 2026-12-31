@@ -6223,6 +6223,10 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "Только отключает каталог — файлы на диске останутся нетронутыми.",
   "auth.interrupted": "Обновление статуса входа прервано",
   "auth.interruptedHint": "Повторите попытку, чтобы проверить текущий сеанс без повторного входа.",
+  "auth.agyNeedsLogin":
+    "Antigravity по-прежнему требует входа. Выполните agy acp --login на хосте и повторите попытку.",
+  "auth.agyUnconfirmed":
+    "Не удалось подтвердить вход в Antigravity. Проверьте соединение с хостом и обновите статус аккаунта.",
   "auth.googleSignIn": "Войти через Google",
   "auth.starting": "Начинаем вход…",
   "auth.wizardTitle": "Вход в {name}",

@@ -40,6 +40,7 @@ import { WorktreeDiffView } from "./WorktreeDiffView.tsx";
 afterEach(() => {
   cleanup();
   resetFileSessionsForTest();
+  vi.unstubAllGlobals();
 });
 
 const SAMPLE_WORKSPACES: WorkspacePathCandidate[] = [
@@ -1359,6 +1360,111 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     });
   });
 
+  it("repairs legacy Windows URI-rooted tool paths mangled onto the process drive", () => {
+    const ws = {
+      id: "w-main",
+      path: "D:\\workspace\\games\\巷口便当铺\\巷口便当铺",
+      hostId: "h1",
+      repoKey: null,
+      branch: null,
+      name: "巷口便当铺",
+      archived: false,
+    };
+    const target = resolveToolPathTarget(
+      "C:/D:/workspace/games/巷口便当铺/巷口便当铺/tests/ui-baseline/04-settings.png",
+      true,
+      "w-main",
+      [ws],
+    );
+    expect(target).toMatchObject({
+      workspaceId: "w-main",
+      path: "tests/ui-baseline/04-settings.png",
+      crossWorkspace: false,
+    });
+    expect(resolveToolPathTarget("C:/C:/Users/me/shot.png", true, "w-main", [ws])).toMatchObject({
+      workspaceId: "hostfs_c",
+      path: "Users/me/shot.png",
+    });
+  });
+
+  it("repairs Windows records only in Windows workspaces and keeps the active Host", () => {
+    const active = { id: "peer~w", path: "D:\\repo", hostId: "one", repoKey: "r" };
+    const sibling = { ...active, id: "peer~other", path: "D:/other" };
+    const foreign = { id: "w-foreign", path: "E:/private", hostId: "two" };
+    const workspaces = [active, sibling, foreign];
+    for (const raw of [
+      "C:/D:/other/a.png",
+      "/d:/other/a.png",
+      "\\D:\\other\\a.png",
+      "file:///D:/other/a.png",
+      "file:///C:/D:/other/a.png",
+      "file:///D%3A/other/a.png",
+    ]) {
+      expect(resolveToolPathTarget(raw, true, active.id, workspaces)).toMatchObject({
+        workspaceId: sibling.id,
+        path: "a.png",
+        isSiblingWorktree: true,
+      });
+    }
+    expect(resolveToolPathTarget("C:/E:/private/p.png", true, active.id, workspaces)).toMatchObject({
+      workspaceId: "peer~hostfs_e",
+      path: "private/p.png",
+    });
+    expect(resolveToolPathTarget("C:/D:/repo/a.png", undefined, active.id, workspaces)).toMatchObject({
+      workspaceId: active.id,
+      path: "a.png",
+    });
+    expect(resolveToolPathTarget("C:/D:/repo/a.png", false, "linux", [{ id: "linux", path: "/repo" }])).toMatchObject({
+      workspaceId: "linux",
+      path: "C:/D:/repo/a.png",
+      hostFs: false,
+    });
+    expect(resolveToolPathTarget("C:/d:/img.png", true, active.id, [{ ...active, path: "D:\\" }])).toMatchObject({
+      workspaceId: active.id,
+      path: "img.png",
+    });
+  });
+
+  it("resolves only registered UNC shares on this Host and rejects malformed file URLs", () => {
+    const active = { id: "local", path: "D:/repo" };
+    const share = { id: "share", path: "\\\\Server\\share\\project" };
+    const workspaces = [active, share, { id: "peer~w", path: "C:/repo" }];
+    for (const raw of [
+      "//server/share/project/a #1.png",
+      "\\\\server\\share\\project\\a #1.png",
+      "file://server/share/project/a%20%231.png",
+    ]) {
+      expect(resolveToolPathTarget(raw, true, active.id, workspaces)).toMatchObject({
+        workspaceId: share.id,
+        path: "a #1.png",
+      });
+    }
+    for (const raw of [
+      "//other/share/img.png",
+      "file://other/share/img.png",
+      "file:///D:/repo/a%2Fb",
+      "file:///D:/repo/%zz",
+      "https://other/share/img.png",
+    ]) {
+      expect(resolveToolPathTarget(raw, true, active.id, workspaces)).toBeNull();
+      expect(resolveToolPathTarget(raw, false, active.id, workspaces)).toBeNull();
+    }
+    expect(resolveToolPathTarget("file://localhost/D:/repo/a%2520.png", true, active.id, workspaces)).toMatchObject({
+      workspaceId: active.id,
+      path: "a%20.png",
+    });
+    expect(resolveToolPathTarget("D:/repo/a.png", false, active.id, workspaces)).toMatchObject({
+      workspaceId: active.id,
+      path: "a.png",
+    });
+    expect(resolveToolPathTarget("D:/C:/repo/a.png", true, active.id, workspaces)).toMatchObject({
+      workspaceId: "hostfs_c",
+      path: "repo/a.png",
+    });
+    expect(resolveWorkspaceHref("file://other/path.png", "/repo")).toEqual({ kind: "none" });
+    expect(resolveWorkspaceHref("//server/share/img.png", "D:/repo")).toEqual({ kind: "none" });
+  });
+
   it("linkifies inline outside-workspace file code refs while leaving bare shell binaries plain", () => {
     const onOpenFile = vi.fn();
     const onLink = vi.fn();
@@ -1571,87 +1677,118 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     }
   });
 
-  it("keeps sibling-worktree external tool locations clickable in ThreadView with branch badge", async () => {
-    const openFile = vi.fn();
-    const openDiff = vi.fn();
-    const ctx = makeTestShell();
-    const actions: ThreadActions = {
-      agent: {
-        id: "a1",
-        workspaceId: "w-main",
-        workspacePath: "/Users/dev/dev/ramulus",
-        executor: "codex",
-        title: "Main Agent",
-      },
-      workspaces: SAMPLE_WORKSPACES,
-      openFile,
-      openDiff,
-      answerPermission: vi.fn(),
-      focusQuestion: vi.fn(),
-      stop: vi.fn(),
-      canStop: false,
-      inspectTurn: vi.fn(),
-      checkTurn: vi.fn(),
-      restoreInput: vi.fn(),
-      copy: vi.fn(),
-      onLink: vi.fn(),
-    };
+  it.each([
+    {
+      main: "/Users/dev/dev/ramulus",
+      sibling: "/Users/dev/dev/ramulus-feat",
+      raw: "/Users/dev/dev/ramulus-feat/src/shared.ts",
+      expected: "src/shared.ts",
+    },
+    { main: "D:/main", sibling: "D:/feat", raw: "C:/D:/feat/images/图 #1%20.png", expected: "images/图 #1%20.png" },
+    {
+      main: "D:/main",
+      sibling: "D:/feat",
+      raw: "file:///D:/feat/images/shot%20one.png",
+      expected: "images/shot one.png",
+    },
+  ])(
+    "keeps the preview and clickable sibling-worktree location together for $raw",
+    async ({ main, sibling, raw, expected }) => {
+      const openFile = vi.fn();
+      const openDiff = vi.fn();
+      const ctx = makeTestShell();
+      // happy-dom does not deliver layout-driven intersection callbacks. Exercise the eager fallback.
+      vi.stubGlobal("IntersectionObserver", undefined);
+      const readPreview = vi
+        .spyOn(ctx.client, "readFilePreview")
+        .mockResolvedValue(new Blob(["fixture"], { type: "image/png" }));
+      const actions: ThreadActions = {
+        agent: {
+          id: "a1",
+          workspaceId: "w-main",
+          workspacePath: main,
+          executor: "codex",
+          title: "Main Agent",
+        },
+        workspaces: SAMPLE_WORKSPACES.map((ws) =>
+          ws.id === "w-main" ? { ...ws, path: main } : ws.id === "w-feat" ? { ...ws, path: sibling } : ws,
+        ),
+        openFile,
+        openDiff,
+        answerPermission: vi.fn(),
+        focusQuestion: vi.fn(),
+        stop: vi.fn(),
+        canStop: false,
+        inspectTurn: vi.fn(),
+        checkTurn: vi.fn(),
+        restoreInput: vi.fn(),
+        copy: vi.fn(),
+        onLink: vi.fn(),
+      };
 
-    render(
-      <I18nProvider i18n={ctx.i18n}>
-        <UiContext.Provider value={ctx.ui}>
-          <ShellContext.Provider value={ctx.api}>
-            <ThreadView
-              entries={[
-                {
-                  k: "tool",
-                  id: "tc1",
-                  live: false,
-                  item: {
-                    id: "tc1",
-                    kind: "tool_call",
-                    agentId: "a1",
-                    turnId: "turn1",
-                    order: 0,
-                    callId: "call1",
-                    toolKind: "read",
-                    title: "Read sibling file",
-                    status: "completed",
-                    input: null,
-                    output: "ok",
-                    outputTruncated: false,
-                    outputTotalBytes: 2,
-                    exitCode: 0,
-                    locations: [{ path: "/Users/dev/dev/ramulus-feat/src/shared.ts", line: 34, external: true }],
-                    diffs: [],
-                    createdAt: 1000,
-                    completedAt: 1500,
-                  },
-                },
-              ]}
-              actions={actions}
-              freshIds={new Set()}
-              meta={{
-                unresolvedTurnId: null,
-                checkingTurn: null,
-                restorableTurnId: null,
-                requestErrors: {},
-                pendingRequests: new Set(),
-              }}
-            />
-          </ShellContext.Provider>
-        </UiContext.Provider>
-      </I18nProvider>,
-    );
+      render(
+        <I18nProvider i18n={ctx.i18n}>
+          <UiContext.Provider value={ctx.ui}>
+            <HostProvider store={ctx.store}>
+              <ShellContext.Provider value={ctx.api}>
+                <ThreadView
+                  entries={[
+                    {
+                      k: "tool",
+                      id: "tc1",
+                      live: false,
+                      item: {
+                        id: "tc1",
+                        kind: "tool_call",
+                        agentId: "a1",
+                        turnId: "turn1",
+                        order: 0,
+                        callId: "call1",
+                        toolKind: "read",
+                        title: "Read sibling file",
+                        status: "completed",
+                        input: null,
+                        output: "ok",
+                        outputTruncated: false,
+                        outputTotalBytes: 2,
+                        exitCode: 0,
+                        locations: [{ path: raw, line: 34, external: true }],
+                        diffs: [],
+                        createdAt: 1000,
+                        completedAt: 1500,
+                      },
+                    },
+                  ]}
+                  actions={actions}
+                  freshIds={new Set()}
+                  meta={{
+                    unresolvedTurnId: null,
+                    checkingTurn: null,
+                    restorableTurnId: null,
+                    requestErrors: {},
+                    pendingRequests: new Set(),
+                  }}
+                />
+              </ShellContext.Provider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>,
+      );
 
-    // Expand the tool row to inspect locations
-    fireEvent.click(screen.getByRole("button", { name: /Read sibling file/ }));
-    const locBtn = await screen.findByRole("button", { name: /feat\/cross-tree.*src\/shared\.ts:34/ });
-    expect((locBtn as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(locBtn);
-    expect(openFile).toHaveBeenCalledWith("src/shared.ts", 34, { workspaceId: "w-feat" });
-    ctx.client.dispose();
-  });
+      if (expected.endsWith(".png")) {
+        await waitFor(() => expect(readPreview.mock.calls[0]?.slice(0, 2)).toEqual(["w-feat", expected]));
+      }
+      // Expand the tool row to inspect locations
+      fireEvent.click(screen.getByRole("button", { name: /Read sibling file/ }));
+      const locBtn = await screen.findByRole("button", {
+        name: (name) => name.includes("feat/cross-tree") && name.includes(`${expected}:34`),
+      });
+      expect((locBtn as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(locBtn);
+      expect(openFile).toHaveBeenCalledWith(expected, 34, { workspaceId: "w-feat" });
+      ctx.client.dispose();
+    },
+  );
 
   it("converts Host workspaces to lightweight candidates cleanly", () => {
     const out = toWorkspaceCandidates([

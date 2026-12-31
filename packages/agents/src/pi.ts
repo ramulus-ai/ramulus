@@ -826,7 +826,7 @@ function summarizeNestedToolArgs(
   const rawPath = str(args.path) || str(args.file_path) || str(args.filePath) || str(args.target_file);
   const norm = rawPath ? normalizeWorkspacePath(rawPath, cwd) : null;
   const line = num(args.offset) ?? num(args.line);
-  const locations: Location[] = norm
+  const locations: Location[] = norm?.path
     ? [
         {
           path: norm.path,
@@ -956,6 +956,7 @@ function piDiffs(name: string, args: JsonObject, cwd = "", details?: JsonObject)
   const raw = str(args.path) || str(args.file_path);
   if (!raw) return null;
   const norm = normalizeWorkspacePath(raw, cwd);
+  if (!norm.path) return null;
   const base = { path: norm.path, ...(norm.external ? { external: true } : {}) };
   const lower = name.toLowerCase();
   const patch = str(details?.patch) || null;
@@ -2270,7 +2271,7 @@ class PiSession implements AgentSession {
           ? `${name}: ${str(args.command)}`
           : searchTerm
             ? `${name}: ${searchTerm}`
-            : norm
+            : norm?.path
               ? `${name}: ${norm.path}`
               : name;
         this.#core.emit({
@@ -2281,7 +2282,7 @@ class PiSession implements AgentSession {
           input: liveTool
             ? { steps: arr(args.steps).map((step) => ({ kind: str(obj(step).kind) })) }
             : (frame.args ?? null),
-          locations: norm ? [{ path: norm.path, line, ...(norm.external ? { external: true } : {}) }] : [],
+          locations: norm?.path ? [{ path: norm.path, line, ...(norm.external ? { external: true } : {}) }] : [],
           ...(subagentId ? { subagentId } : {}),
         });
         return;

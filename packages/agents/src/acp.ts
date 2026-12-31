@@ -1218,20 +1218,23 @@ function diffsOf(content: unknown, cwd = ""): FileDiff[] {
         oldText,
         newText: str(c.newText),
       });
-    });
+    })
+    .filter((diff) => diff.path);
 }
 
 function locationsOf(value: unknown, cwd = ""): { path: string; line: number | null; external?: boolean }[] {
-  return arr(value).map((l) => {
-    const loc = obj(l);
-    const norm = normalizeWorkspacePath(str(loc.path), cwd);
-    const line = num(loc.line);
-    return {
-      path: norm.path,
-      line: line === null ? null : Math.trunc(line),
-      ...(norm.external ? { external: true } : {}),
-    };
-  });
+  return arr(value)
+    .map((l) => {
+      const loc = obj(l);
+      const norm = normalizeWorkspacePath(str(loc.path), cwd);
+      const line = num(loc.line);
+      return {
+        path: norm.path,
+        line: line === null ? null : Math.trunc(line),
+        ...(norm.external ? { external: true } : {}),
+      };
+    })
+    .filter((location) => location.path);
 }
 
 type Pending =
@@ -2573,7 +2576,8 @@ class AcpSession implements AgentSession {
       await this.#initialize(10_000);
       await withTimeout(
         this.#conn.agent.request("authenticate", { methodId }),
-        30_000,
+        // Interactive browser approval can take the entire Host sign-in session.
+        10 * 60_000,
         `${this.#config.name} authenticate`,
       );
     } finally {
@@ -6086,6 +6090,7 @@ const ACP_SECONDARY_ENTERPRISE_RE =
 function mergeAcpAuthMethods(
   existing: readonly AuthMethodDescriptor[],
   acpAuthMethods: readonly JsonObject[],
+  preferNativeTerminal: boolean,
 ): AuthMethodDescriptor[] {
   const result: AuthMethodDescriptor[] = existing.map((m) => ({ ...m }));
   const hasBuiltinApiKey = result.some((m) => m.channel === "api_key");
@@ -6114,7 +6119,8 @@ function mergeAcpAuthMethods(
     if (isTerminal) {
       const existingPty = result.find((m) => m.id === "auth_pty" && m.channel === "auth_pty");
       if (existingPty) {
-        if (!existingPty.terminalArgs?.length && terminalArgs?.length) {
+        // agy advertises ["--login"] relative to "agy acp". Its built-in command owns that prefix.
+        if (!preferNativeTerminal && !existingPty.terminalArgs?.length && terminalArgs?.length) {
           existingPty.terminalArgs = terminalArgs;
         }
         continue;
@@ -6131,7 +6137,8 @@ function mergeAcpAuthMethods(
       continue;
     }
 
-    const isPrimaryPersonalOAuth = !isTerminal && ACP_PRIMARY_OAUTH_METHOD_RE.test(normalizedId);
+    const isPrimaryPersonalOAuth =
+      !preferNativeTerminal && !isTerminal && ACP_PRIMARY_OAUTH_METHOD_RE.test(normalizedId);
     const isSecondaryEnterprise = !isTerminal && ACP_SECONDARY_ENTERPRISE_RE.test(normalizedId);
     const descriptor: AuthMethodDescriptor = {
       id,
@@ -6181,6 +6188,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
   // Keep cancellation and cleanup inside the Host deadline, including cold local gateways.
   const loginBudgetMs = Math.max(config.modelCatalog ? 43_000 : 26_000, config.loginTimeoutMs ?? 0);
   const { switchAccount, readRateLimits: readRateLimitsFn } = config;
+  const preferNativeTerminal = !config.custom && config.id === "agy";
   const defaultMethods = config.authMethods
     ? [...config.authMethods]
     : buildDefaultAcpAuthMethods(config.id, config.name, config.loginCommand);
@@ -6641,7 +6649,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                   ? {
                       auth: {
                         ...report.auth,
-                        methods: mergeAcpAuthMethods(report.auth.methods, init.authMethods),
+                        methods: mergeAcpAuthMethods(report.auth.methods, init.authMethods, preferNativeTerminal),
                         ...(init.supportsLogout ? { canLogout: true } : {}),
                       },
                     }
@@ -6778,7 +6786,11 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
                     ? {
                         auth: {
                           ...report.auth,
-                          methods: mergeAcpAuthMethods(report.auth.methods, failedInit.authMethods),
+                          methods: mergeAcpAuthMethods(
+                            report.auth.methods,
+                            failedInit.authMethods,
+                            preferNativeTerminal,
+                          ),
                           ...(failedInit.supportsLogout ? { canLogout: true } : {}),
                         },
                       }
@@ -6853,7 +6865,7 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
             const prevAuth = report.auth as ExecutorAuthInfo;
             const accounts = applyRateLimits(prevAuth.accounts, liveRateLimits);
             if (init) {
-              const mergedMethods = mergeAcpAuthMethods(prevAuth.methods, init.authMethods);
+              const mergedMethods = mergeAcpAuthMethods(prevAuth.methods, init.authMethods, preferNativeTerminal);
               report = {
                 ...report,
                 ...(init.agentVersion ? { version: init.agentVersion } : {}),
@@ -6970,9 +6982,12 @@ export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): 
           }
         : {}),
       async probeProfile(env, extraArgs, signal) {
-        if (!config.custom && (config.id === "factory-droid" || config.id === "minimax-code")) {
-          // These runtimes report account status over ACP, without a separate login command.
+        if (!config.custom && ["factory-droid", "minimax-code", "agy"].includes(config.id)) {
+          // A local agy token may be stale. Require the same ACP check as a native login.
           const report = await adapter.probe(signal, env, extraArgs ? { extraArgs } : {});
+          if (config.id === "agy" && report.status !== "ready" && report.status !== "needs-login") {
+            return { state: "unknown", account: null };
+          }
           return {
             state: report.auth?.state ?? (report.status === "needs-login" ? "unauthenticated" : "unknown"),
             account: report.auth?.accounts.find((a) => a.isActive) ?? null,

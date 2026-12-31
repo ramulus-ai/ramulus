@@ -6447,6 +6447,10 @@ export const de: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "Hebt nur die Einbindung auf — Dateien auf dem Datenträger bleiben unberührt.",
   "auth.interrupted": "Anmeldestatus nicht verfügbar",
   "auth.interruptedHint": "Versuche es erneut, um dieselbe Sitzung zu prüfen.",
+  "auth.agyNeedsLogin":
+    "Antigravity erfordert weiterhin eine Anmeldung. Führe agy acp --login auf dem Host aus und versuche es erneut.",
+  "auth.agyUnconfirmed":
+    "Die Anmeldung bei Antigravity konnte nicht bestätigt werden. Prüfe die Hostverbindung und aktualisiere den Kontostatus.",
   "auth.googleSignIn": "Mit Google anmelden",
   "auth.starting": "Anmeldung wird gestartet…",
   "auth.wizardTitle": "Bei {name} anmelden",

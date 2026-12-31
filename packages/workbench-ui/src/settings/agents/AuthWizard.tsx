@@ -114,6 +114,18 @@ const KNOWN_METHOD_I18N_IDS = new Set([
 const LOOPBACK_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
 const ENTERPRISE_METHOD_RE = /(?:business|enterprise|vertex|platform|sso|console|manual_token)/i;
 
+function AgyLoginHint({ message }: { message: string }) {
+  const command = "agy acp --login";
+  const [before, after] = message.split(command);
+  return (
+    <>
+      {before}
+      <code>{command}</code>
+      {after}
+    </>
+  );
+}
+
 function safeUrlHost(raw: string | null | undefined): string | null {
   if (!raw) return null;
   try {
@@ -726,13 +738,20 @@ function AuthWizardBody({
           onSuccessRef.current?.();
         }
       } else if (authEnded(next)) {
-        setError(
-          next.profileId && next.requiresLogin
-            ? t("accounts.profileMissing")
-            : next.error === "Could not verify the isolated profile after sign-in."
-              ? t("accounts.profileUnconfirmed")
-              : next.error,
-        );
+        if (next.profileId && next.requiresLogin) setError(t("accounts.profileMissing"));
+        else if (next.error === "Could not verify the isolated profile after sign-in.") {
+          setError(t("accounts.profileUnconfirmed"));
+        } else if (
+          next.executor === "agy" &&
+          !next.profileId &&
+          next.state === "failed" &&
+          next.channel !== "api_key"
+        ) {
+          // Older Hosts sent a failed session with no error when the CLI still required sign-in.
+          if (next.requiresLogin || !next.error) setError(t("auth.agyNeedsLogin"));
+          else if (next.error === "Could not verify the Antigravity sign-in.") setError(t("auth.agyUnconfirmed"));
+          else setError(next.error);
+        } else setError(next.error);
       }
     },
     [t],
@@ -889,18 +908,21 @@ function AuthWizardBody({
     await startMethod(selectedMethod);
   }, [cancelLiveSession, selectedMethod, startMethod]);
 
-  const switchToDeviceCode = useCallback(async () => {
-    if (!deviceCodeMethod || startingRef.current) return;
-    await cancelLiveSession();
-    if (!mountedRef.current) return;
-    setSession(null);
-    selectMethod(deviceCodeMethod);
-    if (deviceCodeMethod.fields.length) {
-      setStep(0);
-      return;
-    }
-    await startMethod(deviceCodeMethod, initFieldValues(deviceCodeMethod));
-  }, [cancelLiveSession, deviceCodeMethod, selectMethod, startMethod]);
+  const switchLoginMethod = useCallback(
+    async (method: AuthMethodDescriptor) => {
+      if (startingRef.current) return;
+      await cancelLiveSession();
+      if (!mountedRef.current) return;
+      setSession(null);
+      selectMethod(method);
+      if (method.fields.length) {
+        setStep(0);
+        return;
+      }
+      await startMethod(method, initFieldValues(method));
+    },
+    [cancelLiveSession, selectMethod, startMethod],
+  );
 
   // Auto-start immediately when there is only a single zero-input non-API-key login method.
   useEffect(() => {
@@ -1125,6 +1147,10 @@ function AuthWizardBody({
     ? localizeAuthMethod(selectedMethod, executor, t)
     : { title: executor.name, description: undefined };
 
+  const googleTerminal =
+    rawExecutorId === "agy" && selectedMethod?.channel === "acp_authenticate"
+      ? methods.find((m) => m.id === "auth_pty" && m.channel === "auth_pty")
+      : undefined;
   const needsFactorySignIn =
     rawExecutorId === "factory-droid" &&
     (session?.requiresLogin ||
@@ -1497,7 +1523,11 @@ function AuthWizardBody({
                 </span>
                 <WizardHead title={session?.state === "expired" ? t("auth.expiredTitle") : t("auth.failedTitle")} />
                 <p className="auth-fail-msg" role="alert">
-                  {error || selectedMethodLocalized.title}
+                  {error === t("auth.agyNeedsLogin") ? (
+                    <AgyLoginHint message={error} />
+                  ) : (
+                    error || t("auth.incompleteRetry")
+                  )}
                 </p>
                 <div className="auth-fail-acts">
                   {profileId && session && client.profiles ? (
@@ -1506,7 +1536,23 @@ function AuthWizardBody({
                       {t("accounts.profileProbe")}
                     </button>
                   ) : null}
-                  <button type="button" className="btn sm primary" disabled={busy} onClick={() => void retryMethod()}>
+                  {googleTerminal ? (
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      disabled={busy}
+                      onClick={() => void switchLoginMethod(googleTerminal)}
+                    >
+                      <Icon name="globe" cls="xs" />
+                      {t("auth.googleSignIn")}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={googleTerminal ? "btn sm" : "btn sm primary"}
+                    disabled={busy}
+                    onClick={() => void retryMethod()}
+                  >
                     <Icon name="reload" cls="xs" />
                     {t("auth.retry")}
                   </button>
@@ -1654,7 +1700,7 @@ function AuthWizardBody({
                   type="button"
                   className="btn ghost auth-switch-code"
                   disabled={busy}
-                  onClick={() => void switchToDeviceCode()}
+                  onClick={() => void switchLoginMethod(deviceCodeMethod)}
                 >
                   <Icon name="phone" cls="xs" />
                   {t("auth.remote.useDeviceCode")}

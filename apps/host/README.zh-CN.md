@@ -696,6 +696,8 @@ Agent 软件管理（`GET/POST /api/agent-software*`）、自定义 ACP 注册�
 
 账号、Host `SecretVault`（`/api/vault/*`）、可选隔离配置档（`/api/profiles*`）、认证绑定（`/api/bindings*`）与统一四通道 `AuthSession`（`/api/auth-sessions*`，含白名单 Auth PTY 与防 SSRF 回环回调中继）要求回环 `Ramulus-Host` 令牌或持有 `manage_auth` 权限的远程设备授权。加密密钥存储于 `<dataDir>/vault.enc`（权限 `0o600`，AES-256-GCM），由 macOS Keychain / Linux Secret Service / 环境变量主密钥 / `0600` 密钥文件回退保护，并动态注册至密钥脱敏器。登录回调仅可转发至当前登录流程已声明的回环端口。会话结束时，Host 清除终端回放、登录链接和设备码，保留结果供重连查询。本机 AI 服务发现仅探测 `127.0.0.1`（Magpie、Ollama、LM Studio），单次探测预算为 600 ms。
 
+Antigravity 的终端命令或浏览器授权结束后，Host 通过 ACP 核对本次登录的账号。验证失败时，Host 区分仍需登录和暂时无法确认两种情况。替换 Vault 密钥绑定前，Host 先检查原生账号。已选的隔离账号或账号池保持原有绑定，其状态不会被用来证明原生登录成功。
+
 Claude Code 登录使用原生 `claude auth login` 命令。仅明确选择订阅登录时才添加 `--claudeai`。通用终端将选择交给 CLI，Host 拒绝未知登录方式。Claude 账号凭据应留在原生客户端。新建或更新 API 密钥、网关凭据时，Vault 会拒绝密钥字段或请求头中可识别的 Claude OAuth 令牌及导出的凭据。这项检查不会扫描已有条目或原生登录状态，也无法识别所有令牌格式。
 
 Computer 媒体通道消费一次性 WebRTC 升级票据前核验当前设备授权和会话。打洞直连和仅用 TURN 的托管中继各自需要 Host 与观看端同意。TURN 还需要 Host 请求签名和有效账号权益。详见 [Viewer 串流](../../docs/zh-CN/architecture/viewer-streaming.md)。

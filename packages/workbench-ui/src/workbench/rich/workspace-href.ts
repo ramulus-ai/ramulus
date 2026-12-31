@@ -4,6 +4,8 @@
 // workspace-absolute, `../` sibling-worktree, and `~/` paths along with `:line[:col][-endLine]`,
 // `#Lline[Ccol][-LendLine]`, `?line=`, and `#heading-anchor` targets.
 
+import { workspaceIdScope } from "@ramulus/core";
+
 export interface FileLocationRange {
   line?: number;
   col?: number;
@@ -232,8 +234,10 @@ function collapseRelativeSegments(rawPath: string): string | null {
 function normalizeAbsolutePosix(absPath: string): string {
   const norm = normalizeSlashes(absPath);
   const winDrive = /^([A-Za-z]:)(\/.*)?$/.exec(norm);
-  const prefix = winDrive ? `${winDrive[1]}/` : norm.startsWith("/") ? "/" : "";
-  const rest = winDrive ? (winDrive[2] ?? "") : norm.startsWith("/") ? norm.slice(1) : norm;
+  // The server/share pair is a single Windows root. ".." cannot cross it.
+  const share = /^\/\/[^/]+\/[^/]+(?=\/|$)/.exec(norm)?.[0];
+  const prefix = share ? `${share}/` : winDrive ? `${winDrive[1]}/` : norm.startsWith("/") ? "/" : "";
+  const rest = norm.slice(prefix.length);
   const segs: string[] = [];
   for (const seg of rest.split("/")) {
     if (!seg || seg === ".") continue;
@@ -250,12 +254,17 @@ function canonicalizeMacPrivatePrefix(p: string): string {
   return p.startsWith("/private/tmp/") || p.startsWith("/private/var/") ? p.slice("/private".length) : p;
 }
 
+export function isWindowsWorkspace(path?: string | null): boolean {
+  return !!path && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(path);
+}
+
 function stripWorkspacePrefix(absPath: string, workspacePath: string): string | null {
   const normWs = canonicalizeMacPrivatePrefix(normalizeSlashes(workspacePath).replace(/\/+$/, ""));
   if (!normWs) return null;
   const normAbs = canonicalizeMacPrivatePrefix(normalizeAbsolutePosix(absPath));
-  const wsLower = WINDOWS_DRIVE_RE.test(normWs) ? normWs.toLowerCase() : normWs;
-  const absLower = WINDOWS_DRIVE_RE.test(normWs) ? normAbs.toLowerCase() : normAbs;
+  const windows = isWindowsWorkspace(workspacePath);
+  const wsLower = windows ? normWs.toLowerCase() : normWs;
+  const absLower = windows ? normAbs.toLowerCase() : normAbs;
   if (absLower.startsWith(`${wsLower}/`)) {
     return normAbs.slice(normWs.length + 1);
   }
@@ -269,12 +278,22 @@ function inferHomePrefix(workspacePath?: string | null): string | null {
   return m?.[1] ?? null;
 }
 
-function extractFileSchemePath(raw: string): string | null {
-  if (/^file:\/\//i.test(raw)) {
-    let filePath = raw.replace(/^file:\/\/(?:localhost)?/i, "");
-    filePath = safeDecodePath(filePath);
-    if (/^\/[A-Za-z]:\//.test(filePath)) filePath = filePath.slice(1);
-    return normalizeSlashes(filePath);
+function extractFileSchemePath(raw: string, workspacePath?: string | null): string | null {
+  if (/^file:\//i.test(raw)) {
+    try {
+      const url = new URL(raw);
+      const windows = isWindowsWorkspace(workspacePath);
+      if (/%2f/i.test(url.pathname) || (windows && /%5c/i.test(url.pathname))) return null;
+      const path = decodeURIComponent(url.pathname);
+      if (path.includes("\0")) return null;
+      if (url.hostname) return windows ? `//${url.hostname}${path}` : null;
+      if ((windows || !workspacePath) && /^\/[A-Za-z]:\//.test(path)) {
+        return path.replace(/^\/(?:[a-z]:\/(?=[a-z]:\/))?/i, "");
+      }
+      return windows && !path.startsWith("//") ? null : path;
+    } catch {
+      return null;
+    }
   }
   if (EDITOR_FILE_SCHEME_RE.test(raw)) {
     let filePath = raw.replace(EDITOR_FILE_SCHEME_RE, "/");
@@ -302,9 +321,9 @@ export function resolveWorkspaceHref(
   if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) return { kind: "none" };
 
   // Handle `file://` and editor `vscode://file/...` URLs explicitly.
-  if (/^file:\/\//i.test(trimmed) || EDITOR_FILE_SCHEME_RE.test(trimmed)) {
+  if (/^file:\//i.test(trimmed) || EDITOR_FILE_SCHEME_RE.test(trimmed)) {
     const { path: stripped, location } = stripLocationSuffixes(trimmed);
-    const filePath = extractFileSchemePath(stripped);
+    const filePath = extractFileSchemePath(stripped, workspacePath);
     if (!filePath) return { kind: "none" };
     if (workspacePath) {
       const rel = stripWorkspacePrefix(filePath, workspacePath);
@@ -325,7 +344,8 @@ export function resolveWorkspaceHref(
   const normSlashes = normalizeSlashes(trimmed);
   const { path: rawPath, location } = stripLocationSuffixes(normSlashes);
   // Trim the link syntax before decoding so an encoded space stays part of the filename.
-  const decoded = safeDecodePath(rawPath.trim());
+  const decodedPath = safeDecodePath(rawPath.trim());
+  const decoded = isWindowsWorkspace(workspacePath) ? decodedPath.replace(/^\/(?=[a-z]:\/)/i, "") : decodedPath;
   if (!decoded) return { kind: "none" };
 
   // Expand `~/...` when workspacePath reveals the user's home directory on this Host.
@@ -416,21 +436,29 @@ export function resolveFileTarget(options: {
     if (home) absPath = normalizeAbsolutePosix(`${home}/${absPath.slice(2)}`);
   }
 
+  return resolveAbsoluteFileTarget(absPath, activeWorkspaceId, workspaces, loc);
+}
+
+/** Match decoded absolute filenames directly, without interpreting URL or Markdown delimiters. */
+export function resolveAbsoluteFileTarget(
+  absPath: string,
+  activeWorkspaceId?: string | null,
+  workspaces?: readonly WorkspacePathCandidate[] | null,
+  loc: FileLocationRange = {},
+): ResolvedFileTarget {
+  const activeWs = workspaces?.find((w) => w.id === activeWorkspaceId);
   // Match against same-Host registered workspaces (longest path prefix wins; non-archived and sibling worktrees preferred).
   if (workspaces?.length && (absPath.startsWith("/") || WINDOWS_DRIVE_RE.test(absPath))) {
     const activeHostId = activeWs?.hostId;
     const activeRepoKey = activeWs?.repoKey ?? null;
-    const activeSourcePrefix =
-      activeWorkspaceId && activeWorkspaceId.includes("~")
-        ? activeWorkspaceId.slice(0, activeWorkspaceId.indexOf("~") + 1)
-        : null;
+    const activeSourcePrefix = workspaceIdScope(activeWorkspaceId);
 
     let best: { ws: WorkspacePathCandidate; rel: string; score: number } | null = null;
     for (const candidate of workspaces) {
       if (!candidate.path) continue;
       // Enforce same-Host boundary: never resolve a path on Host A to a workspace on Host B.
       if (activeHostId && candidate.hostId && candidate.hostId !== activeHostId) continue;
-      if (activeSourcePrefix && !candidate.id.startsWith(activeSourcePrefix)) continue;
+      if (workspaceIdScope(candidate.id) !== activeSourcePrefix) continue;
 
       const rel = stripWorkspacePrefix(absPath, candidate.path);
       if (rel === null) continue;
@@ -463,6 +491,8 @@ export function resolveFileTarget(options: {
     }
   }
 
+  // Host filesystem IDs represent local roots and drive letters only.
+  if (absPath.startsWith("//")) return { kind: "none" };
   return { kind: "external-local", absPath, ...loc };
 }
 

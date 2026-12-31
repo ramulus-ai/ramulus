@@ -6386,6 +6386,9 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "Apenas desmonta — os arquivos no disco permanecem intactos.",
   "auth.interrupted": "Atualização de login interrompida",
   "auth.interruptedHint": "Tente novamente para verificar a mesma sessão sem recomeçar.",
+  "auth.agyNeedsLogin": "O Antigravity ainda exige login. Execute agy acp --login no host e tente de novo.",
+  "auth.agyUnconfirmed":
+    "Não foi possível confirmar o login no Antigravity. Verifique a conexão com o host e atualize o status da conta.",
   "auth.googleSignIn": "Entrar com o Google",
   "auth.starting": "Iniciando sessão…",
   "auth.wizardTitle": "Entrar em {name}",

@@ -835,18 +835,20 @@ function codexChangeKind(kind: unknown): FileDiff["changeKind"] {
 
 export function changeDiffs(changes: unknown, cwd = ""): FileDiff[] {
   // Codex reports unified diffs per file, not before/after text: preserve the unified patch cleanly.
-  return arr(changes).map((c) => {
-    const change = obj(c);
-    const norm = normalizeWorkspacePath(str(change.path), cwd);
-    return {
-      path: norm.path,
-      ...(norm.external ? { external: true } : {}),
-      changeKind: codexChangeKind(change.kind),
-      oldText: null,
-      newText: "",
-      patch: str(change.diff) || null,
-    };
-  });
+  return arr(changes)
+    .map((c) => {
+      const change = obj(c);
+      const norm = normalizeWorkspacePath(str(change.path), cwd);
+      return {
+        path: norm.path,
+        ...(norm.external ? { external: true } : {}),
+        changeKind: codexChangeKind(change.kind),
+        oldText: null,
+        newText: "",
+        patch: str(change.diff) || null,
+      };
+    })
+    .filter((diff) => diff.path);
 }
 
 function toolTitle(item: JsonObject, cwd = ""): string {
@@ -854,7 +856,9 @@ function toolTitle(item: JsonObject, cwd = ""): string {
     case "commandExecution":
       return redactApproval(classifyCodexCommand(item, cwd).title);
     case "fileChange": {
-      const paths = arr(item.changes).map((c) => normalizeWorkspacePath(str(obj(c).path), cwd).path);
+      const paths = arr(item.changes)
+        .map((c) => normalizeWorkspacePath(str(obj(c).path), cwd).path)
+        .filter(Boolean);
       return paths.length ? `Edit ${paths.join(", ")}` : "Edit files";
     }
     case "mcpToolCall":
@@ -969,18 +973,20 @@ function toolLocations(item: JsonObject, cwd = ""): Location[] {
     return classifyCodexCommand(item, cwd).locations;
   }
   if (type === "fileChange") {
-    return arr(item.changes).map((c) => {
-      const norm = normalizeWorkspacePath(str(obj(c).path), cwd);
-      return { path: norm.path, line: null, ...(norm.external ? { external: true } : {}) };
-    });
+    return arr(item.changes)
+      .map((c) => {
+        const norm = normalizeWorkspacePath(str(obj(c).path), cwd);
+        return { path: norm.path, line: null, ...(norm.external ? { external: true } : {}) };
+      })
+      .filter((location) => location.path);
   }
   if (type === "imageView" && str(item.path)) {
     const norm = normalizeWorkspacePath(str(item.path), cwd);
-    return [{ path: norm.path, line: null, ...(norm.external ? { external: true } : {}) }];
+    return norm.path ? [{ path: norm.path, line: null, ...(norm.external ? { external: true } : {}) }] : [];
   }
   if (type === "imageGeneration" && str(item.savedPath).trim()) {
     const norm = normalizeWorkspacePath(str(item.savedPath), cwd);
-    return [{ path: norm.path, line: null, ...(norm.external ? { external: true } : {}) }];
+    return norm.path ? [{ path: norm.path, line: null, ...(norm.external ? { external: true } : {}) }] : [];
   }
   return [];
 }

@@ -6902,6 +6902,8 @@ export const zhCN = {
   // Unified Guided Auth Wizard & Auth PTY
   "auth.interrupted": "登录状态更新中断",
   "auth.interruptedHint": "点重试即可继续检查这次登录，无需重新授权。",
+  "auth.agyNeedsLogin": "Antigravity 仍需要登录。请在主机上运行 agy acp --login，然后重试。",
+  "auth.agyUnconfirmed": "暂时无法确认 Antigravity 登录状态。请检查主机连接，再刷新账号状态。",
   "auth.googleSignIn": "使用 Google 账号登录",
   "auth.starting": "正在启动登录…",
   "auth.wizardTitle": "登录 {name}",

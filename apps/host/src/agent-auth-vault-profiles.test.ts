@@ -27,7 +27,11 @@ import {
 } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { profileLaunchConfig } from "./agents/profiles.ts";
-import { buildAllowlistedPtyArgs, validateTerminalAuthArgs } from "./application/agents/auth-service.ts";
+import {
+  buildAllowlistedPtyArgs,
+  customTerminalArgs,
+  validateTerminalAuthArgs,
+} from "./application/agents/auth-service.ts";
 import { prepareWork } from "./application/agents/dispatch.ts";
 import { executeCommand } from "./application/commands.ts";
 import { createHost } from "./host.ts";
@@ -1555,6 +1559,138 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     expect(afterLogout.status).toBe(401);
   });
 
+  it("keeps the registered package in ACP terminalArgs without repeating the runner or ACP subcommand", () => {
+    for (const kind of ["npx", "uvx"] as const) {
+      const runner = kind === "npx" ? ["-y", "example-agent"] : ["example-agent"];
+      const config = {
+        distribution: { kind, package: "example-agent", args: ["acp"] },
+        args: [...runner, "acp"],
+      };
+      expect(customTerminalArgs(config, ["--login"])).toEqual([...runner, "acp", "--login"]);
+      expect(customTerminalArgs(config, ["acp", "--login"])).toEqual([...runner, "acp", "--login"]);
+      expect(customTerminalArgs(config, ["login", "--browser"])).toEqual([...runner, "login", "--browser"]);
+      expect(customTerminalArgs(config, [...runner, "login"])).toEqual([...runner, "login"]);
+    }
+  });
+
+  it("runs real node-pty for agy acp --login and verifies both Google flows before reporting success", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy 登录 "));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const cli = join(dir, "agy.mjs");
+    writeFileSync(
+      cli,
+      `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.ARGV_LOG, JSON.stringify(process.argv.slice(2)));
+if (process.argv[2] !== "acp" || process.argv[3] !== "--login") process.exit(2);
+if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "true") process.exit(3);
+`,
+      { mode: 0o755 },
+    );
+    const adapter = createControlledAdapter("agy");
+    const probe = adapter.probe.bind(adapter);
+    let status: "needs-login" | "ready" | "error" = "needs-login";
+    adapter.probe = async (...args) => ({
+      ...(await probe(...args)),
+      status,
+      auth: {
+        topology: "single-account",
+        state: status === "ready" ? "authenticated" : status === "error" ? "unknown" : "unauthenticated",
+        accounts: [],
+        activeAccountId: null,
+        canLogout: false,
+        canSwitchAccount: false,
+        supportsIsolatedProfiles: true,
+        manualCommand: "agy acp --login",
+        lastCheckedAt: Date.now(),
+        methods: [
+          {
+            id: "auth_pty",
+            label: "Google",
+            channel: "auth_pty",
+            terminalArgs: ["--login"],
+            provider: "google",
+            description: null,
+            remoteCompatible: true,
+            recommendedForLocal: true,
+            recommendedForRemote: false,
+            fields: [],
+          },
+          {
+            id: "oauth-personal",
+            label: "OAuth",
+            channel: "acp_authenticate",
+            provider: "google",
+            description: null,
+            remoteCompatible: false,
+            recommendedForLocal: false,
+            recommendedForRemote: false,
+            fields: [],
+          },
+        ],
+      },
+    });
+    adapter.auth = {
+      startProtocolLogin: async () => ({
+        browserUrl: null,
+        deviceCode: null,
+        completed: Promise.resolve({ success: true, error: null }),
+        cancel: async () => {},
+      }),
+    };
+    const log = join(dir, "argv.json");
+    const { host, origin } = await startFixture({
+      adapter,
+      env: { PATH: process.env.PATH, RAMULUS_AGENT_AGY_BIN: cli, ARGV_LOG: log, SystemRoot: process.env.SystemRoot },
+    });
+    const auth = createHostClient({ baseUrl: origin, token: host.token }).agentAuth!;
+    const login = async (methodId: string) => {
+      const session = await auth.start({ executor: "agy", methodId });
+      for await (const ev of auth.events(session.id, AbortSignal.timeout(8000))) {
+        if (ev.type === "auth.state" && ["succeeded", "failed"].includes(ev.session.state)) return ev.session;
+      }
+      throw new Error("missing auth result");
+    };
+    const terminal = await login("auth_pty");
+    expect(JSON.parse(readFileSync(log, "utf8"))).toEqual(["acp", "--login"]);
+    expect(terminal).toMatchObject({ state: "failed", requiresLogin: true, error: expect.stringMatching(/sign-in/i) });
+    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "failed", requiresLogin: true });
+    status = "error";
+    await expect(login("oauth-personal")).resolves.toMatchObject({
+      state: "failed",
+      error: expect.stringMatching(/verify/i),
+    });
+    const key = await host.authService.start({ executor: "agy", methodId: "api_key", inputs: { apiKey: "synthetic" } });
+    expect(key.state).toBe("succeeded");
+    const binding = host.repo.executorBindings("agy")[0];
+    expect(binding?.target.kind).toBe("host_credential");
+    status = "needs-login";
+    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "failed", requiresLogin: true });
+    expect(host.repo.executorBindings("agy")[0]).toEqual(binding);
+    status = "ready";
+    await expect(login("auth_pty")).resolves.toMatchObject({ state: "succeeded" });
+    expect(host.repo.executorBindings("agy")).toHaveLength(0);
+    // The selected profile is not proof of a new native sign-in, and must remain selected.
+    const profile = await host.profiles.create({
+      executor: "agy",
+      name: "Selected",
+      mode: "managed",
+      cloneBaseConfig: false,
+    });
+    const selected = { ...binding!, target: { kind: "isolated_profile" as const, profileId: profile.id } };
+    host.repo.write(() => host.repo.saveExecutorBinding(selected));
+    const nativeProbe = adapter.probe.bind(adapter);
+    adapter.probe = async (...args) => {
+      if (args[2]?.extraArgs?.length) throw new Error("Unexpected probe of the selected profile");
+      return nativeProbe(...args);
+    };
+    status = "needs-login";
+    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "failed", requiresLogin: true });
+    status = "ready";
+    await expect(login("oauth-personal")).resolves.toMatchObject({ state: "succeeded" });
+    expect(host.repo.executorBindings("agy")[0]).toEqual(selected);
+  });
+
   it("runs real node-pty cli_device_code flow against fake CLI, detects device code & URL, and settles via verifying -> succeeded", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "ramulus-pty 登录 "));
     cleanup.push(() => rmSync(tmpDir, { recursive: true, force: true }));
@@ -1826,6 +1962,7 @@ if (args[0] === "login" && args.includes("--device-auth")) {
       fakeCustom,
       `#!/usr/bin/env node
 import { writeFileSync } from "node:fs";
+if (process.env.FIXTURE_ACP_LOGIN !== "enabled") process.exit(7);
 writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify(process.argv.slice(2)));
 process.stdout.write("Custom terminal sign-in ok\\n");
 setTimeout(() => process.exit(0), 50);
@@ -1840,6 +1977,7 @@ setTimeout(() => process.exit(0), 50);
         name: "Demo Terminal ACP",
         command: fakeCustom,
         args: ["--acp"],
+        env: { FIXTURE_ACP_LOGIN: "enabled" },
       },
       { probe: false },
     );
@@ -1872,6 +2010,18 @@ setTimeout(() => process.exit(0), 50);
             recommendedForRemote: false,
             fields: [],
             terminalArgs: ["auth", "login", "--web"],
+          },
+          {
+            id: "acp_term_flag",
+            channel: "auth_pty",
+            label: "Terminal flag",
+            description: null,
+            provider: "custom",
+            remoteCompatible: true,
+            recommendedForLocal: false,
+            recommendedForRemote: false,
+            fields: [],
+            terminalArgs: ["--login"],
           },
           {
             id: "acp_term_unsafe",
@@ -1931,6 +2081,10 @@ setTimeout(() => process.exit(0), 50);
     const sse = await fetch(hCustom.origin + AuthSessionRoutes.events(okSession.id), { headers: hCustom.operator });
     await sse.text();
     expect(JSON.parse(readFileSync(markerFile, "utf8"))).toEqual(["auth", "login", "--web"]);
+    const flag = await hCustom.host.authService.start({ executor: "demo-term-acp", methodId: "acp_term_flag" });
+    const flagEvents = await fetch(hCustom.origin + AuthSessionRoutes.events(flag.id), { headers: hCustom.operator });
+    await flagEvents.text();
+    expect(JSON.parse(readFileSync(markerFile, "utf8"))).toEqual(["--acp", "--login"]);
   });
 
   it("clones copilot profiles cleanly into config/copilot, honors USERPROFILE fallback, and normalizes POSIX cloneExclude paths", async () => {

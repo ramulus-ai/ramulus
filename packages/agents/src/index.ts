@@ -53,7 +53,7 @@ export {
 } from "./distribution.ts";
 export type { FakeAdapter, FakeForkOptions, FakeScript, FakeSession, FakeStep, FakeTurn } from "./fake.ts";
 export { createFakeAdapter, fakeText } from "./fake.ts";
-export { AGY_API_KEY_MODE_ENV, miniMaxConfigDir } from "./internal/acp-discovery.ts";
+export { AGY_API_KEY_MODE_ENV, agyHome, miniMaxConfigDir, parseAgyDirArgs } from "./internal/acp-discovery.ts";
 export {
   isAnonymousMagpieKey,
   MAGPIE_ACP_BINDING_ENV,

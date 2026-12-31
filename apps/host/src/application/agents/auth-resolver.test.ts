@@ -714,6 +714,21 @@ describe("AuthResolver credential binding priority", () => {
     expect(seenPaths).toEqual(["/api/paas/v4/models"]);
   });
 
+  it("watches agy login changes in the selected profile, including its legacy credentials", () => {
+    const home = join(tmpdir(), "host-home");
+    const profile = join(tmpdir(), "isolated-home");
+    const app = join(profile, "antigravity-cli");
+    const paths = nativeAuthWatchPaths("agy", { HOME: home, USERPROFILE: home, ANTIGRAVITY_APP_DATA_DIR: app }, [
+      "--gemini-dir",
+      profile,
+      "--app-data-dir",
+      "antigravity-cli",
+    ]);
+    expect(paths).toContain(join(app, "antigravity-oauth-token"));
+    expect(paths).toContain(join(profile, "oauth_creds.json"));
+    expect(paths).not.toContain(join(home, ".gemini", "oauth_creds.json"));
+  });
+
   it("watches Kiro data.sqlite3 and native CodeBuddy shared OAuth directory in nativeAuthWatchPaths", () => {
     const kiroPaths = nativeAuthWatchPaths("kiro", { HOME: "/fake-home", KIRO_DATA_DIR: "/fake-kiro-data" });
     expect(kiroPaths).toContain("/fake-kiro-data/data.sqlite3");

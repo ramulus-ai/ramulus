@@ -6447,6 +6447,9 @@ export const en: Record<keyof typeof zhCN, string> = {
   // Unified Guided Auth Wizard & Auth PTY
   "auth.interrupted": "Sign-in updates paused",
   "auth.interruptedHint": "Retry to check the same session without starting over.",
+  "auth.agyNeedsLogin": "Antigravity still requires sign-in. Run agy acp --login on the Host, then retry.",
+  "auth.agyUnconfirmed":
+    "Could not verify your Antigravity sign-in. Check the Host connection and refresh the account status.",
   "auth.googleSignIn": "Sign in with Google",
   "auth.starting": "Starting sign-in…",
   "auth.wizardTitle": "Sign In to {name}",

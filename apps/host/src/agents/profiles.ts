@@ -5,7 +5,13 @@ import { cp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/prom
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { binaryOverrideVar, getAgentManifest, stripJsonProviderSecrets, stripYamlInlineApiKeys } from "@ramulus/agents";
+import {
+  agyHome,
+  binaryOverrideVar,
+  getAgentManifest,
+  stripJsonProviderSecrets,
+  stripYamlInlineApiKeys,
+} from "@ramulus/agents";
 import type { AgentProfile, AgentProfileCreateInput, AgentProfileUpdateInput, ProfileProbeResult } from "@ramulus/core";
 import type { Executors } from "../application/agents/executors.ts";
 import type { SecretVault } from "../security/vault.ts";
@@ -231,7 +237,7 @@ export class ProfileService {
     const manifest = getAgentManifest(executor);
     if (!manifest) return false;
     const baseEnv = this.#getBaseEnv();
-    const home = baseEnv.HOME || baseEnv.USERPROFILE || homedir();
+    const home = executor === "agy" ? agyHome(baseEnv) : baseEnv.HOME || baseEnv.USERPROFILE || homedir();
     const excludeSet = new Set(manifest.profile.cloneExclude.map((x) => x.replaceAll("\\", "/").toLowerCase()));
 
     let sourceDir: string | null = null;

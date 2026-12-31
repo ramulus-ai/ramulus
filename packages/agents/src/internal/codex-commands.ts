@@ -1,9 +1,7 @@
 // Classify Codex v2 `commandExecution` items from `commandActions` or a strictly conservative read-only shell parser.
-import { isAbsolute, posix, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Location, ToolKind } from "@ramulus/core";
 import { arr, type JsonObject, obj, str } from "./json.ts";
-import { normalizeWorkspacePath } from "./paths.ts";
+import { agentFilePath, normalizeWorkspacePath, resolveAgentPath } from "./paths.ts";
 
 export interface ClassifiedCodexCommand {
   toolKind: ToolKind;
@@ -304,38 +302,6 @@ function normalizeCommandName(raw: string): string | null {
   return raw.includes("/") ? null : raw;
 }
 
-function stripFileUri(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  if (/^file:\/\//i.test(trimmed)) {
-    if (!trimmed.includes("#") && !trimmed.includes("?")) {
-      try {
-        return fileURLToPath(trimmed);
-      } catch {
-        // Fall through to manual stripping for non-standard host or malformed percent-encoding.
-      }
-    }
-    const rest = trimmed.replace(/^file:\/\//i, "");
-    const withoutHost = /^localhost(?=\/)/i.test(rest) ? rest.slice("localhost".length) : rest;
-    try {
-      return decodeURIComponent(withoutHost);
-    } catch {
-      return withoutHost;
-    }
-  }
-  if (/^file:/i.test(trimmed)) {
-    const rest = trimmed.slice(5);
-    if (rest.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rest)) {
-      try {
-        return decodeURIComponent(rest);
-      } catch {
-        return rest;
-      }
-    }
-  }
-  return trimmed;
-}
-
 function shellQuoteArg(arg: string): string {
   if (arg.length > 0 && /^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
   return `'${arg.replaceAll("'", "'\\''")}'`;
@@ -400,12 +366,8 @@ export function normalizeCodexCommandText(raw: unknown): string {
 }
 
 function joinEffectiveCwd(currentCwd: string, nextDir: string): string {
-  const clean = stripFileUri(nextDir);
-  if (!clean) return currentCwd;
-  if (isAbsolute(clean)) return resolve(clean);
-  if (!currentCwd) return posix.normalize(clean.replaceAll("\\", "/"));
-  if (isAbsolute(currentCwd)) return resolve(currentCwd, clean);
-  return posix.normalize(posix.join(currentCwd.replaceAll("\\", "/"), clean.replaceAll("\\", "/")));
+  const clean = agentFilePath(nextDir, currentCwd);
+  return clean ? resolveAgentPath(currentCwd, clean) : currentCwd;
 }
 
 function resolveCommandLocation(
@@ -415,23 +377,14 @@ function resolveCommandLocation(
   normRoot: string,
   line: number | null = null,
 ): Location | null {
-  const trimmed = stripFileUri(rawPath);
+  const baseCwd = effectiveCwd || workspaceCwd;
+  const trimmed = agentFilePath(rawPath, baseCwd);
   if (!trimmed || trimmed === "-") return null;
   if (trimmed === "~" || trimmed.startsWith("~/") || SIMPLE_VAR_REF_RE.test(trimmed)) {
     return { path: trimmed, line, external: true };
   }
-  const baseCwd = stripFileUri(effectiveCwd) || stripFileUri(workspaceCwd);
-  let target: string;
-  if (!baseCwd) {
-    target = trimmed;
-  } else if (isAbsolute(trimmed)) {
-    target = resolve(trimmed);
-  } else if (isAbsolute(baseCwd)) {
-    target = resolve(baseCwd, trimmed);
-  } else {
-    target = posix.normalize(posix.join(baseCwd.replaceAll("\\", "/"), trimmed.replaceAll("\\", "/")));
-  }
-  const norm = normalizeWorkspacePath(target, stripFileUri(normRoot));
+  const target = baseCwd ? resolveAgentPath(baseCwd, trimmed) : trimmed;
+  const norm = normalizeWorkspacePath(target, normRoot);
   if (!norm.path) return null;
   return { path: norm.path, line, ...(norm.external ? { external: true } : {}) };
 }
@@ -1805,8 +1758,8 @@ export function classifyCodexCommand(item: JsonObject, workspaceCwd = ""): Class
     locations: [],
   });
 
-  const itemCwd = stripFileUri(str(item.cwd));
-  const cleanWorkspaceCwd = stripFileUri(workspaceCwd);
+  const cleanWorkspaceCwd = agentFilePath(workspaceCwd);
+  const itemCwd = agentFilePath(str(item.cwd), cleanWorkspaceCwd);
   const normRoot = cleanWorkspaceCwd || itemCwd;
   const rawActions = arr(item.commandActions ?? item.command_actions ?? item.parsed_cmd);
 

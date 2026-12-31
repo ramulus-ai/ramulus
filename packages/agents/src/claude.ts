@@ -917,6 +917,7 @@ function toolLocations(
     (name === "LS" || name === "Grep" || name === "Glob" ? str(input.path) : "");
   if (!raw) return [];
   const norm = normalizeWorkspacePath(raw, cwd);
+  if (!norm.path) return [];
   const line = name === "NotebookEdit" ? num(input.cell_number) : num(input.offset);
   return [
     { path: norm.path, line: line === null ? null : Math.trunc(line), ...(norm.external ? { external: true } : {}) },
@@ -928,6 +929,7 @@ export function claudeDiffs(name: string, input: JsonObject, cwd = "", result?: 
   const raw = name === "NotebookEdit" ? str(input.notebook_path) || str(input.file_path) : str(input.file_path);
   if (!raw) return null;
   const norm = normalizeWorkspacePath(raw, cwd);
+  if (!norm.path) return null;
   const base = { path: norm.path, ...(norm.external ? { external: true } : {}) };
   if (name === "Edit") {
     return [{ ...base, changeKind: "edit", oldText: str(input.old_string), newText: str(input.new_string) }];

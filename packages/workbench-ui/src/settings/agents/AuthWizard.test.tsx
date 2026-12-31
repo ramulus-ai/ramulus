@@ -254,6 +254,60 @@ describe("AuthWizard", () => {
     }
   });
 
+  it.each([
+    { error: null, requiresLogin: false, hint: "agy acp --login" },
+    { error: "Sign-in required", requiresLogin: true, hint: "agy acp --login" },
+    { error: "Could not verify the Antigravity sign-in.", requiresLogin: false, hint: "刷新账号状态" },
+  ])(
+    "explains a failed native Antigravity login ($error) without falling back to its label",
+    async ({ error, requiresLogin, hint }) => {
+      const method = {
+        ...piExecutor.auth!.methods[0]!,
+        id: "oauth-personal",
+        channel: "acp_authenticate" as const,
+        fields: [],
+      };
+      const executor = {
+        ...piExecutor,
+        id: "agy",
+        name: "Antigravity",
+        auth: {
+          ...piExecutor.auth!,
+          methods: [
+            method,
+            piExecutor.auth!.methods[2]!,
+            { ...piExecutor.auth!.methods[0]!, recommendedForLocal: false, fields: [] },
+          ],
+        },
+      };
+      const start = vi.fn<AgentAuthClient["start"]>().mockResolvedValue(
+        authView({
+          executor: "agy",
+          methodId: method.id,
+          channel: method.channel,
+          state: "failed",
+          error,
+          requiresLogin,
+        }),
+      );
+      const h = makeHarness({ agentAuth: mockAuthClient(start) });
+      const view = h.renderWithTrigger((api) => openAuthWizard(api, { executor }));
+      try {
+        const dlg = within(await screen.findByRole("dialog", { name: "登录 Antigravity" }));
+        fireEvent.click(dlg.getByRole("button", { name: "继续" }));
+        expect((await dlg.findByRole("alert")).textContent).toContain(hint);
+        const fallback = !error;
+        fireEvent.click(dlg.getByRole("button", { name: fallback ? "使用 Google 账号登录" : "重试" }));
+        await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+        expect(start.mock.calls[1]?.[0].methodId).toBe(fallback ? "auth_pty" : "oauth-personal");
+      } finally {
+        view.unmount();
+        h.store.stop();
+        h.base.dispose();
+      }
+    },
+  );
+
   it("keeps Antigravity sign-in and recovery scoped to the selected profile", async () => {
     const executor = {
       ...piExecutor,

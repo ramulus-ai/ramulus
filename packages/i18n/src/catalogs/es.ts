@@ -6428,6 +6428,10 @@ export const es: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "Solo desmonta: los archivos en el disco permanecen intactos.",
   "auth.interrupted": "Se interrumpió el seguimiento del inicio de sesión",
   "auth.interruptedHint": "Vuelve a intentarlo para consultar la misma sesión sin empezar de nuevo.",
+  "auth.agyNeedsLogin":
+    "Antigravity sigue solicitando iniciar sesión. Ejecuta agy acp --login en el host y vuelve a intentarlo.",
+  "auth.agyUnconfirmed":
+    "No se pudo confirmar el inicio de sesión en Antigravity. Comprueba la conexión con el host y actualiza el estado de la cuenta.",
   "auth.googleSignIn": "Iniciar sesión con Google",
   "auth.starting": "Iniciando sesión…",
   "auth.wizardTitle": "Iniciar sesión en {name}",

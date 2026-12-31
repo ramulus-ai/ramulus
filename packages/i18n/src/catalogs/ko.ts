@@ -6233,6 +6233,9 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "accounts.profileExternalDeleteSafe": "마운트만 해제되며 디스크의 파일은 그대로 유지됩니다.",
   "auth.interrupted": "로그인 상태 업데이트가 중단됨",
   "auth.interruptedHint": "다시 시도하면 기존 로그인 상태를 확인할 수 있어요.",
+  "auth.agyNeedsLogin": "Antigravity에 로그인이 필요합니다. 호스트에서 agy acp --login을 실행한 후 다시 시도하세요.",
+  "auth.agyUnconfirmed":
+    "Antigravity 로그인 상태를 확인할 수 없습니다. 호스트 연결을 확인하고 계정 상태를 새로 고치세요.",
   "auth.googleSignIn": "Google 계정으로 로그인",
   "auth.starting": "로그인을 시작하는 중…",
   "auth.wizardTitle": "{name} 로그인",

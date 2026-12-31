@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
 import { createHostClient } from "@ramulus/client";
 import { AccountVaultRoutes, type AgentAdapter, type ProfileProbeResult } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProfileDiscoveryService } from "./agents/profile-discovery.ts";
 import { ProfileImportService } from "./agents/profile-import.ts";
 import { PROFILE_OAUTH_VAULT_NAMESPACE } from "./agents/profiles.ts";
@@ -545,6 +545,34 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
     expect(deferred.warnings).toContain("verify_deferred");
     expect(deferred.probe.state).toBe("unknown");
     expect(host.profiles.get(deferred.profile.id)).not.toBeNull();
+  });
+
+  it("finds Windows Antigravity accounts under USERPROFILE even with a separate shell HOME", async () => {
+    const { host, home } = await startMultiAccountFixture();
+    const profile = join(home, "windows");
+    const app = join(profile, ".gemini", "antigravity-cli");
+    mkdirSync(app, { recursive: true });
+    writeFileSync(
+      join(app, "antigravity-oauth-token"),
+      JSON.stringify({ refresh_token: "test-only-refresh-token", email: "dev@google.test" }),
+    );
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    try {
+      for (const shellHome of [home, join(home, "missing")]) {
+        const discovery = new ProfileDiscoveryService({
+          repo: host.repo,
+          baseEnv: { HOME: shellHome, USERPROFILE: profile },
+        });
+        const { candidates } = await discovery.discover();
+        expect(candidates.find((c) => c.executor === "agy")).toMatchObject({
+          sourceKind: "agy_current_file",
+          email: "dev@google.test",
+        });
+        expect(JSON.stringify(candidates)).not.toContain("test-only-refresh-token");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("requires explicit consent for macOS Keychain-only agy login and blocks Ramulus-Agent tokens on all discovery/import routes", async () => {
