@@ -145,13 +145,20 @@ export const CodeBlock = memo(function CodeBlock({
       ],
       { ...timing, fill: "forwards" },
     );
+    // The browser can retest :hover between the height change and scroll
+    // anchoring. Keep the trigger's feedback continuous through that frame.
+    body.dataset.folding = "";
+    const clear = () => {
+      delete body.dataset.folding;
+      animation.cancel();
+    };
     animation.onfinish = () => {
       if (closing) setClosing(false);
-      else animation.cancel();
+      else clear();
     };
     return () => {
       animation.onfinish = null;
-      animation.cancel();
+      clear();
     };
   }, [expanded, closing]);
   const shownCode = foldable && !expanded && !closing ? code.slice(0, foldEnd) : code;

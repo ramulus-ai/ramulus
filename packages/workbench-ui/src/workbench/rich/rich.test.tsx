@@ -939,6 +939,7 @@ describe("Step 6 rich rendering primitives", () => {
     fireEvent.click(toggle);
     expect(body.textContent).toBe(code);
     expect(animate).toHaveBeenCalledTimes(1);
+    expect(body.hasAttribute("data-folding")).toBe(true);
     height = 70;
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -950,6 +951,7 @@ describe("Step 6 rich rendering primitives", () => {
     );
     act(() => animate.mock.results[1]?.value.onfinish?.());
     expect(body.textContent).toBe("one\ntwo");
+    expect(body.hasAttribute("data-folding")).toBe(false);
   });
 
   it("releases hidden incremental parsers and resumes with the latest text", async () => {
