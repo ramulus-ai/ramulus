@@ -33,8 +33,9 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_action_names, copy_bool_attr, copy_children, copy_number_attr, copy_string_attr, copy_url_attr,
-    kAXErrorSuccess, perform_action, set_number_attr, set_range_attr, set_string_attr, AXUIElementRef,
+    copy_action_names, copy_bool_attr, copy_children, copy_children_checked, copy_number_attr, copy_string_attr,
+    copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr, set_range_attr, set_string_attr, AXUIElementRef,
+    AXUIElementSetMessagingTimeout,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -647,14 +648,28 @@ fn finder_rename_result(
             } else {
                 FILE_NAME_NEEDS_RENAME
             };
-            ToolResult::error(format!(
-                "set_value refused ({code}): renaming \"{old_name}\" through \
-             Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
-                refusal.code, refusal.reason
-            ))
-            .with_structured(serde_json::json!({
+            let (effect, message) = match refusal.code {
+                "automation_timeout" | "rename_unconfirmed" => (
+                    "indeterminate",
+                    format!(
+                        "set_value could not confirm the rename of \"{old_name}\" ({code}, {}: {}). \
+                         The rename may have reached Finder. Read the item's name in a fresh \
+                         get_window_state before renaming again.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+                _ => (
+                    "refused",
+                    format!(
+                        "set_value refused ({code}): renaming \"{old_name}\" through \
+                         Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+            };
+            ToolResult::error(message).with_structured(serde_json::json!({
                 "code": code,
-                "effect": "refused",
+                "effect": effect,
                 "path": "apple_events",
                 "pid": pid,
                 "window_id": window_id,
@@ -1204,19 +1219,15 @@ fn set_value_blocking(
             result => result,
         }
     } else {
-        // Default path: write AXValue directly. Numeric controls (AXSlider /
-        // AXStepper) reject a CFString with -25201 and need a CFNumber; text
-        // fields take a CFString. Try numeric first when the value parses as a
-        // number, then fall back to a string write.
-        // Numeric target carried through so we can step toward it if the
-        // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
-        // write with -25200 yet exposes a readable AXValue + increment/decrement
-        // actions).
-        let numeric_target = value.trim().parse::<f64>().ok();
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
         unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
         let before = unsafe { copy_string_attr(element, "AXValue") };
+        // A string field can contain a number with significant leading zeros.
+        // Only a numeric AXValue permits a CFNumber write or stepper fallback.
+        let numeric_target = numeric_write_target(value, || {
+            before.is_none() && unsafe { copy_number_attr(element, "AXValue") }.is_some()
+        });
         let err = match numeric_target {
             Some(n) => {
                 let e = unsafe { set_number_attr(element, "AXValue", n) };
@@ -1575,6 +1586,23 @@ fn select_all_text(element: AXUIElementRef, utf16_length: usize) -> bool {
         && unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some("")
 }
 
+fn numeric_write_target(value: &str, holds_number: impl FnOnce() -> bool) -> Option<f64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && holds_number())
+}
+
+#[test]
+fn numeric_looking_strings_preserve_their_text() {
+    assert_eq!(numeric_write_target("0012", || false), None);
+    assert_eq!(numeric_write_target(" 12.5 ", || true), Some(12.5));
+    for text in ["NaN", "inf", "1e999", "x"] {
+        assert_eq!(numeric_write_target(text, || panic!("unnecessary AX read")), None);
+    }
+}
+
 fn value_equal(observed: &str, expected: &str, numeric: bool) -> bool {
     if observed == expected {
         return true;
@@ -1685,6 +1713,18 @@ const POPUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_milli
 /// menu-tracking loop inside the AXPress, so the call would otherwise block
 /// for the full default timeout (~1.5 s) with the menu already open.
 const POPUP_PRESS_TIMEOUT_SECONDS: f32 = 0.5;
+/// Per-IPC AX messaging timeout while inspecting a Chromium popup's direct
+/// children, matching the other bounded probes in this crate.
+const POPUP_CHILD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Positive floor for `AXUIElementSetMessagingTimeout`: macOS treats `0.0` as
+/// resetting to the process/system default timeout.
+const MIN_POPUP_CHILD_READ_TIMEOUT_SECONDS: f32 = 0.01;
+/// Total wall-clock budget for `popup_has_menu_children`. Exhausting it fails
+/// closed so a stalled renderer cannot block the caller or bypass the refusal.
+const POPUP_CHILD_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// Maximum direct children inspected before failing closed as a native menu.
+/// Page-drawn dropdown triggers carry only a small set of label/icon children.
+const MAX_POPUP_CHILDREN: usize = 128;
 
 /// One selectable entry of a popup: the retained AX element plus the title
 /// and value it reports.
@@ -1801,10 +1841,107 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     }
 }
 
-/// Whether pressing `element` would open a Chromium or Electron `<select>`
-/// menu: an `AXPopUpButton` inside web content of a Chromium renderer. The
-/// browser's own toolbar popups have no web-area ancestor and do not match.
-pub(super) fn is_chromium_web_select(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
+/// Restores a borrowed `AXUIElementRef` to the standard walker messaging
+/// timeout on drop so a short probe budget never lingers past the read.
+struct RestoreMessagingTimeout(AXUIElementRef);
+
+impl Drop for RestoreMessagingTimeout {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(self.0, crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS);
+        }
+    }
+}
+
+/// Owns a list of +1 retained AX children and releases every element on drop,
+/// even when inspection returns early or exits via panic.
+struct RetainedChildren(Vec<AXUIElementRef>);
+
+impl Drop for RetainedChildren {
+    fn drop(&mut self) {
+        for child in self.0.drain(..) {
+            unsafe { CFRelease(child as _) };
+        }
+    }
+}
+
+/// Per-element AX timeout in seconds clamped to the remaining deadline while
+/// staying strictly positive so macOS never resets to the default timeout.
+/// Returns `None` once the deadline has passed.
+fn popup_probe_timeout_seconds(deadline: std::time::Instant, now: std::time::Instant) -> Option<f32> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(
+        remaining
+            .min(POPUP_CHILD_READ_TIMEOUT)
+            .as_secs_f32()
+            .max(MIN_POPUP_CHILD_READ_TIMEOUT_SECONDS),
+    )
+}
+
+/// Whether a popup button carries its options as AX children. A `<select>`
+/// does, open or closed. A page-drawn dropdown (`<button aria-haspopup>`) is
+/// also an `AXPopUpButton` in Chromium but has none: its list is ordinary page
+/// content, so opening it raises nothing. Unreadable or oversized child lists,
+/// unreadable or empty child roles, and exhausted probe budgets all count as
+/// menu children so a `<select>` is never missed.
+// shortcut: a <select> with no <option> looks page-drawn here; add a DOM check if that ever matters.
+fn popup_has_menu_children(popup: AXUIElementRef) -> bool {
+    let deadline = std::time::Instant::now() + POPUP_CHILD_PROBE_BUDGET;
+    let bound = |element: AXUIElementRef| {
+        let timeout = popup_probe_timeout_seconds(deadline, std::time::Instant::now())?;
+        let status = unsafe { AXUIElementSetMessagingTimeout(element, timeout) };
+        (status == kAXErrorSuccess).then_some(())
+    };
+    let children = {
+        if bound(popup).is_none() {
+            return true;
+        }
+        let _restore = RestoreMessagingTimeout(popup);
+        let Ok(children) = (unsafe { copy_children_checked(popup) }) else {
+            return true;
+        };
+        RetainedChildren(children)
+    };
+    popup_children_count_as_menu(&children.0, MAX_POPUP_CHILDREN, |&child| {
+        bound(child)?;
+        unsafe { copy_string_attr(child, "AXRole") }
+    })
+}
+
+fn is_menu_child_role(role: &str) -> bool {
+    matches!(role, "AXMenu" | "AXMenuItem")
+}
+
+/// Whether a child's `AXRole` read should count as a native menu child.
+/// Unreadable (`None`) and empty roles fail closed so a failed or timed-out AX
+/// read never lets a `<select>` pass as page-drawn.
+fn popup_child_role_counts_as_menu(role: Option<&str>) -> bool {
+    role.is_none_or(|role| role.is_empty() || is_menu_child_role(role))
+}
+
+/// Whether `children` indicate a native menu or cannot be safely cleared as
+/// page-drawn. Stops reading as soon as a child matches or fails to read, and
+/// fails closed without reading any child when `max_children` is exceeded.
+fn popup_children_count_as_menu<T>(
+    children: &[T],
+    max_children: usize,
+    mut read_role: impl FnMut(&T) -> Option<String>,
+) -> bool {
+    if children.len() > max_children {
+        return true;
+    }
+    children
+        .iter()
+        .any(|child| popup_child_role_counts_as_menu(read_role(child).as_deref()))
+}
+
+/// Whether `element` is an `AXPopUpButton` inside web content of a Chromium or
+/// Electron renderer: a `<select>`, or a page-drawn dropdown. The browser's own
+/// toolbar popups have no web-area ancestor and do not match.
+fn is_chromium_web_popup(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
     unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && super::type_text::is_chromium_embedder(pid)
         && super::type_text::target_in_web_area(pid, Some((element as usize, None)), Some(window_id))
@@ -1869,7 +2006,7 @@ impl std::error::Error for PopupMenuWouldRaise {}
 /// Refusal for a background press or show-menu on `element` when it would
 /// open a popup menu that raises the window: a Chromium `<select>` always
 /// (its window stays raised), any other popup button while another app's
-/// window covers its window.
+/// window covers its window. A Chromium page-drawn dropdown is never refused.
 pub(super) fn background_popup_open_refusal(
     pid: i32,
     window_id: u32,
@@ -1879,8 +2016,11 @@ pub(super) fn background_popup_open_refusal(
     if unsafe { copy_string_attr(element, "AXRole") }.as_deref() != Some("AXPopUpButton") {
         return None;
     }
-    if is_chromium_web_select(pid, window_id, element) {
-        return Some(chromium_select_open_refusal(pid, window_id, element_index, element));
+    if is_chromium_web_popup(pid, window_id, element) {
+        // A page-drawn dropdown opens its list in the page, which raises no
+        // window even when another app's window covers the browser.
+        return popup_has_menu_children(element)
+            .then(|| chromium_select_open_refusal(pid, window_id, element_index, element));
     }
     if popup_menu_is_open(element) || !crate::key_focus_guard::menu_open_would_raise(pid, window_id) {
         return None;
@@ -2209,6 +2349,12 @@ fn select_appkit_popup_by_type_select(
             return Err(TypeSelectMiss::NotFocused);
         }
     };
+    // A background press can leave its app active with no key window. AppKit
+    // ignores type-select then, while Accessibility still names the window as
+    // focused.
+    if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
+        crate::input::skylight::post_window_key_records(pid, None, window_id);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     loop {
         let _ = crate::input::ax_actions::focus_element(popup_address);
@@ -2940,6 +3086,101 @@ fn hex_digit(n: u8) -> char {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_menu_roles_mark_a_popup_as_a_native_select() {
+        assert!(super::is_menu_child_role("AXMenu"));
+        assert!(super::is_menu_child_role("AXMenuItem"));
+        assert!(!super::is_menu_child_role("AXStaticText"));
+        assert!(!super::is_menu_child_role(""));
+    }
+
+    #[test]
+    fn unreadable_and_empty_popup_child_roles_fail_closed() {
+        assert!(super::popup_child_role_counts_as_menu(Some("AXMenu")));
+        assert!(super::popup_child_role_counts_as_menu(Some("AXMenuItem")));
+        assert!(super::popup_child_role_counts_as_menu(None));
+        assert!(super::popup_child_role_counts_as_menu(Some("")));
+        assert!(!super::popup_child_role_counts_as_menu(Some("AXStaticText")));
+        assert!(!super::popup_child_role_counts_as_menu(Some("AXImage")));
+        assert!(!super::popup_child_role_counts_as_menu(Some("AXGroup")));
+        assert!(!super::popup_child_role_counts_as_menu(Some("AXUnknown")));
+    }
+
+    #[test]
+    fn popup_children_scan_short_circuits_and_respects_cap() {
+        let mut reads = 0;
+        let empty: &[Option<&str>] = &[];
+        assert!(!super::popup_children_count_as_menu(empty, 4, |_| {
+            reads += 1;
+            None
+        }));
+        assert_eq!(reads, 0);
+
+        let page_drawn = [Some("AXStaticText"), Some("AXImage"), Some("AXGroup")];
+        assert!(!super::popup_children_count_as_menu(&page_drawn, 3, |role| {
+            reads += 1;
+            role.map(str::to_string)
+        }));
+        assert_eq!(reads, 3);
+
+        reads = 0;
+        let native = [
+            Some("AXStaticText"),
+            Some("AXMenu"),
+            Some("AXStaticText"),
+            Some("AXImage"),
+        ];
+        assert!(super::popup_children_count_as_menu(&native, 8, |role| {
+            reads += 1;
+            role.map(str::to_string)
+        }));
+        assert_eq!(reads, 2);
+
+        reads = 0;
+        let unreadable = [Some("AXStaticText"), None, Some("AXStaticText")];
+        assert!(super::popup_children_count_as_menu(&unreadable, 8, |role| {
+            reads += 1;
+            role.map(str::to_string)
+        }));
+        assert_eq!(reads, 2);
+
+        reads = 0;
+        let empty_role = [Some(""), Some("AXStaticText")];
+        assert!(super::popup_children_count_as_menu(&empty_role, 8, |role| {
+            reads += 1;
+            role.map(str::to_string)
+        }));
+        assert_eq!(reads, 1);
+
+        reads = 0;
+        let oversized = [Some("AXStaticText"); 5];
+        assert!(super::popup_children_count_as_menu(&oversized, 4, |role| {
+            reads += 1;
+            role.map(str::to_string)
+        }));
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn popup_probe_timeout_is_bounded_and_strictly_positive() {
+        let now = std::time::Instant::now();
+        assert_eq!(super::popup_probe_timeout_seconds(now, now), None);
+        assert_eq!(
+            super::popup_probe_timeout_seconds(now, now + Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            super::popup_probe_timeout_seconds(now + Duration::from_secs(5), now),
+            Some(super::POPUP_CHILD_READ_TIMEOUT.as_secs_f32())
+        );
+        let mid = super::popup_probe_timeout_seconds(now + Duration::from_millis(100), now).expect("mid budget");
+        assert!((mid - 0.1).abs() < 1e-6);
+        assert_eq!(
+            super::popup_probe_timeout_seconds(now + Duration::from_nanos(1), now),
+            Some(super::MIN_POPUP_CHILD_READ_TIMEOUT_SECONDS)
+        );
+    }
+
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record, classify_write,
         commit_written_value, file_name_needs_rename, honest_verdict, is_file_name_cell, is_get_info_name_field,
@@ -2961,6 +3202,10 @@ mod tests {
     fn a_finder_rename_publishes_a_confirmed_system_api_record() {
         let record = super::rename_record();
         assert!(record.validate().is_ok());
+        let text = |result: &ramulus_computer_core::protocol::ToolResult| match &result.content[0] {
+            ramulus_computer_core::protocol::Content::Text { text, .. } => text.clone(),
+            _ => String::new(),
+        };
         let path = std::path::Path::new("/tmp/a.txt");
         let ok = super::finder_rename_result(7, 42, path, "b.txt", Ok(Ok("/tmp/b.txt".into())));
         assert_eq!(ok.is_error, None);
@@ -2976,8 +3221,10 @@ mod tests {
             })),
         );
         assert_eq!(refused.is_error, Some(true));
+        assert!(text(&refused).contains("keeps its name"));
         let data = refused.structured_content.unwrap();
         assert_eq!(data["code"], "file_name_needs_rename");
+        assert_eq!(data["effect"], "refused");
         assert_eq!(data["cause"], "automation_denied");
         let refused = super::finder_rename_result(
             7,
@@ -2998,6 +3245,37 @@ mod tests {
             data["reason"],
             "Grant Finder access in System Settings > Privacy & Security > Automation"
         );
+        for (code, reason) in [
+            ("automation_timeout", "the app did not answer within 30 s"),
+            (
+                "rename_unconfirmed",
+                "Finder accepted the rename, but /tmp does not list \"b.txt\"",
+            ),
+        ] {
+            let unsure = super::finder_rename_result(
+                7,
+                42,
+                path,
+                "b.txt",
+                Ok(Err(crate::apple_events::ScriptRefusal {
+                    code,
+                    reason: reason.into(),
+                })),
+            );
+            let unsure_text = text(&unsure);
+            assert!(unsure_text.contains("may have reached Finder"), "{unsure_text}");
+            assert!(!unsure_text.contains("keeps its name"), "{unsure_text}");
+            assert!(!unsure_text.contains("refused"), "{unsure_text}");
+            assert!(!unsure_text.contains("did not complete"), "{unsure_text}");
+            assert!(unsure_text.contains("get_window_state"), "{unsure_text}");
+            assert_eq!(unsure.is_error, Some(true));
+            let data = unsure.structured_content.unwrap();
+            assert_eq!(data["effect"], "indeterminate");
+            assert_eq!(data["code"], "file_name_needs_rename");
+            assert_eq!(data["cause"], code);
+            assert_eq!(data["reason"], reason);
+            assert_eq!(data["path"], "apple_events");
+        }
     }
 
     #[test]

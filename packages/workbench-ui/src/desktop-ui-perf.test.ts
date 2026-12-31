@@ -130,7 +130,7 @@ describe("workbench UI performance invariants", () => {
     for (const name of [
       "st-orbit",
       "st-pursuit",
-      "shimmer",
+      "activity-pulse",
       "ti-spin",
       "ti-cursor-pulse",
       "spine-pulse",
@@ -154,6 +154,18 @@ describe("workbench UI performance invariants", () => {
     );
     expect(css).toMatch(/animation:\s*continue-track-sweep [^;]*infinite;/);
     expect(css).toMatch(/\.tool-ico\[data-running="true"\]::after\s*\{[^}]*background: var\(--status-running\)/);
+  });
+
+  it("keeps the live label stationary across animation pauses", () => {
+    const base = read("styles/base.css");
+    expect(base).toMatch(
+      /\.shine\s*\{[^}]*contain:\s*style\s+paint;[^}]*--live-animation, activity-pulse [^;]*infinite\);/,
+    );
+    expect(base).not.toMatch(/\.shine[^{]*\{[^}]*content:\s*attr\(/);
+    const pulse = /@keyframes activity-pulse\s*\{[\s\S]*?\n\}/.exec(base)?.[0];
+    expect(pulse).toContain("opacity:");
+    expect(pulse).not.toMatch(/transform|translate/);
+    expect(read("styles/thread.css")).toMatch(/\.conv\[data-executing="false"\] \.shine[^{]*\{\s*animation: none;/);
   });
 
   it("moves only outer layers of live thread icons and keeps keyframes compositor-friendly", () => {
@@ -211,13 +223,6 @@ describe("workbench UI performance invariants", () => {
     expect(keyframeBlock(effort, "effort-bar-pulse")).not.toContain("filter:");
     expect(keyframeBlock(thread, "queue-dot-pulse")).not.toContain("box-shadow");
     expect(keyframeBlock(thread, "continue-emblem-pulse")).not.toContain("box-shadow");
-    expect(base).toMatch(/\.shine\s*\{[^}]*contain:\s*style\s+paint;/);
-    expect(base).toMatch(
-      /\.shine > \[data-label\]\s*\{[^}]*transform: translateX\(-100%\);[^}]*--live-animation, shimmer [^;]*linear infinite\);/,
-    );
-    expect(base).toMatch(
-      /\.shine > \[data-label\]::before\s*\{[^}]*--live-animation, shimmer [^;]*linear infinite reverse\);/,
-    );
     expect(thread).toMatch(
       /\.jump-dock\[data-visible="true"\] \.jump\.is-live \.i\s*\{[^}]*jump-arrow-bob [^;]* infinite\);/,
     );
@@ -231,7 +236,10 @@ describe("workbench UI performance invariants", () => {
     expect(keyframeBlock(goal, "goal-sweep")).toContain("translate3d(");
     expect(keyframeBlock(workbench, "thread-skel-wave")).toContain("translate3d(");
     expect(keyframeBlock(workbench, "thread-skel-wave")).not.toContain("background-position");
-    expect(keyframeBlock(workbench, "voice-dot-pulse")).not.toContain("box-shadow");
+    const voiceEntry = keyframeBlock(workbench, "voice-dock-in");
+    expect(voiceEntry).toContain("opacity:");
+    expect(voiceEntry).not.toMatch(/box-shadow|filter:|background/);
+    expect(workbench).toMatch(/\.voice-wave-bar\s*\{[^}]*transition:\s*transform /);
     expect(keyframeBlock(base, "shimmer")).toContain("translate3d(");
     expect(keyframeBlock(base, "shimmer")).not.toContain("background-position");
     expect(keyframeBlock(read("computer/computer.css"), "comp-breath")).not.toContain("box-shadow");

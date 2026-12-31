@@ -1,7 +1,7 @@
 // First-class Delegation Handoff Card used both in Companion conversation stream
 // and in the flat right panel (Outbound / Inbound delegation sections).
 import type { CompanionDelegation, CompanionSummary } from "@ramulus/core";
-import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
+import { companionFsWorkspaceId, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -10,7 +10,9 @@ import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { canAnimateStage } from "../shell/stage-motion.ts";
 import { motionTime } from "../ui/gesture-motion.ts";
+import { fileKey } from "../workbench/keys.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { CompanionTabButton } from "./CompanionTabButton.tsx";
 import {
   type CompanionDelegationTarget,
   rawCompanionId,
@@ -222,7 +224,6 @@ export function CompanionDelegationCard({
         </div>
         <span className="companion-del-pill" data-tone={tone}>
           {tone === "ok" ? <Icon name="check" cls="xs" /> : null}
-          {active && !needsInput ? <span className="companion-del-dot is-live" aria-hidden="true" /> : null}
           <span>{t(`companion.delegate.status.${delegation.status}`)}</span>
         </span>
       </header>
@@ -255,13 +256,20 @@ export function CompanionDelegationCard({
                 type="text"
                 className="input companion-del-reply-input"
                 value={replyText}
-                placeholder={t("companion.delegate.replyPlaceholder")}
+                aria-label={t("companion.delegate.reply")}
+                aria-description={t("companion.delegate.replyPlaceholder")}
+                placeholder={t("companion.delegate.reply")}
                 disabled={replyBusy}
                 onChange={(e) => setReplyText(e.target.value)}
               />
-              <button type="submit" className="btn xs primary" disabled={!replyText.trim() || replyBusy}>
-                {replyBusy ? <span className="spin" /> : <Icon name="arrowUp" cls="xs" />}
-                <span>{t("common.send")}</span>
+              <button
+                type="submit"
+                className="btn primary"
+                aria-label={t("common.send")}
+                data-tip={t("common.send")}
+                disabled={!replyText.trim() || replyBusy}
+              >
+                {replyBusy ? <span className="spin" /> : <Icon name="arrowUp" cls="sm" />}
               </button>
             </form>
           ) : null}
@@ -272,15 +280,20 @@ export function CompanionDelegationCard({
       {delegation.resultArtifacts.length > 0 ? (
         <div className="companion-del-artifacts">
           {delegation.resultArtifacts.map((art) => (
-            <button
+            <CompanionTabButton
               key={`${art.sha256}:${art.name}`}
-              type="button"
+              tabKey={
+                variant === "panel" && onOpenArtifact
+                  ? fileKey(companionFsWorkspaceId(currentCompanionId), art.immutableRelPath)
+                  : undefined
+              }
+              dragTitle={art.name}
               className="companion-ref-pill"
               onClick={() => onOpenArtifact?.(art.immutableRelPath, art.name)}
             >
               <Icon name="file" cls="xs" />
               <span className="ell">{art.name}</span>
-            </button>
+            </CompanionTabButton>
           ))}
         </div>
       ) : null}

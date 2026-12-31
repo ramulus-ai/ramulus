@@ -15,8 +15,8 @@ import {
   type Schedule,
   splitHostScope,
 } from "@ramulus/core";
+import { cadenceText } from "../destinations/plan-time.ts";
 import type { T } from "../i18n.tsx";
-import { cadenceText } from "../model/schedule-cadence.ts";
 
 export type AutomationSupport = NonNullable<PluginDetails["automation"]>;
 export type Subscription = PluginAutomation | PluginTurnHook;

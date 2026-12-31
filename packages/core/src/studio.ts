@@ -21,6 +21,7 @@ export {
   type Point as StudioPointerPoint,
   parseStudioPointer,
   type Sample as StudioPointerSample,
+  studioClickFrames,
   studioClipPointer,
   studioCursorMotion,
   studioCursorSize,

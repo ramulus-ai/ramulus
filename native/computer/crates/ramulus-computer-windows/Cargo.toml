@@ -105,5 +105,6 @@ windows = { version = "0.61", features = [
 base64 = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }
 tempfile = "3"

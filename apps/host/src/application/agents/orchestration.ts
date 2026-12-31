@@ -53,6 +53,7 @@ import {
 } from "@ramulus/core";
 import { type ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
 import type { PeerHostManager } from "../../connections/peers.ts";
+import { hostText } from "../../i18n.ts";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { HistoryService } from "../history/service.ts";
@@ -72,7 +73,7 @@ import {
 import type { Executors } from "./executors.ts";
 import { checkExecutionPolicy, launchPermission, transferPermission } from "./launch-permission.ts";
 import { libraryAccountSnapshot } from "./library-account.ts";
-import { type DelegationUpdates, ParentWakeQueue } from "./parent-wake.ts";
+import { ParentWakeQueue } from "./parent-wake.ts";
 import type { AgentRuntime } from "./runtime.ts";
 
 const execFileAsync = promisify(execFile);
@@ -228,7 +229,12 @@ function topoSortDagNodes<T extends { key: string; dependsOnKeys: readonly strin
 }
 
 export interface OrchestrationServiceOptions {
-  wakeParent: (agentId: string, updates: DelegationUpdates, active: boolean) => void;
+  admitMessage: (
+    agentId: string,
+    text: string,
+    authorityId: string | null,
+    origin?: "orchestration",
+  ) => Record<string, string>;
   wakeCompanion?: (companionId: string, promptText: string) => void;
   policyProvider?: HostPolicyProvider | undefined;
   repo: CommandStore;
@@ -266,6 +272,7 @@ export class OrchestrationService {
   private readonly worktrees: WorktreeService | undefined;
   private readonly peers: PeerHostManager;
   private readonly parentWakes: ParentWakeQueue;
+  private readonly admitMessage: OrchestrationServiceOptions["admitMessage"];
   private readonly wakeCompanion: OrchestrationServiceOptions["wakeCompanion"];
   private readonly hostId: string;
   private readonly hostName: string;
@@ -298,6 +305,7 @@ export class OrchestrationService {
     this.worktrees = options.worktrees;
     this.peers = options.peers;
     this.parentWakes = new ParentWakeQueue(options);
+    this.admitMessage = options.admitMessage;
     this.wakeCompanion = options.wakeCompanion;
     this.hostId = options.hostId;
     this.hostName = options.hostName;
@@ -1158,6 +1166,7 @@ export class OrchestrationService {
       profileName: assignment.profile,
       ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
       activeInstructionSetId: settings.activeInstructionSetId,
+      instructionSets: settings.instructionSets,
       resolveRevision: (entryId, rev) => this.repo.libraryEntryRevision(entryId, rev),
       ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
       builtinSkillsPolicy: inheritedBuiltinSkills,
@@ -2764,6 +2773,7 @@ export class OrchestrationService {
         ) {
           const cancelledQ: CrossAgentQuestion = { ...q, status: "cancelled", answeredAt: now };
           this.repo.saveCrossQuestion(cancelledQ);
+          this.runtime.removeQuestionWake(q.toAgent.agentId, q.id);
           this.upsertCrossQuestionItem(cancelledQ.fromAgent.agentId, cancelledQ);
           if (cancelledQ.toAgent.agentId !== cancelledQ.fromAgent.agentId) {
             this.upsertCrossQuestionItem(cancelledQ.toAgent.agentId, cancelledQ);
@@ -2910,6 +2920,10 @@ export class OrchestrationService {
         this.repo.write(() => {
           const latestAsgn = this.repo.assignment(asgn.id) ?? asgn;
           const freshAgent = this.repo.agent(agent.id);
+          if (freshAgent && !freshAgent.archived && this.keepWaitingForReply(latestAsgn)) {
+            resolvedStatus = "blocked";
+            return;
+          }
           const latestTurn = this.repo.latestTurn(agent.id);
           const now = this.now();
           const activeNow = this.runtime.isActive(agent.id) || this.runtime.isStarting(agent.id);
@@ -3054,21 +3068,24 @@ export class OrchestrationService {
         latest.toAgent?.agentId !== toAgent.agentId
       )
         return;
-      const origin = this.repo.assignmentCompanionOrigin(latest);
+      const origin =
+        toAgent.hostId === this.hostId
+          ? this.repo.assignmentCompanionOrigin(latest)
+          : this.agentAccess.remoteCompanionOrigin(latest);
       if (!origin || (latest.fromCompanionId && latest.fromCompanionId !== origin.companionId)) return;
-      const source = this.repo.companionTurn(origin.turnId);
-      const pet = this.repo.companion(origin.companionId);
-      if (
-        !pet ||
-        pet.status !== "active" ||
-        source?.companionId !== pet.companionId ||
-        source.sourceKind === "internal_wake" ||
-        source.untrustedSource ||
-        source.grantCap === "readonly_triage"
-      )
-        return;
-      const defaults = this.repo.companionDefaults();
       if (toAgent.hostId === this.hostId) {
+        const source = this.repo.companionTurn(origin.turnId);
+        const pet = this.repo.companion(origin.companionId);
+        if (
+          !pet ||
+          pet.status !== "active" ||
+          source?.companionId !== pet.companionId ||
+          source.sourceKind === "internal_wake" ||
+          source.untrustedSource ||
+          source.grantCap === "readonly_triage"
+        )
+          return;
+        const defaults = this.repo.companionDefaults();
         const child = this.repo.agent(toAgent.agentId);
         const ws = this.repo.workspace(toAgent.workspaceId);
         if (
@@ -3083,25 +3100,6 @@ export class OrchestrationService {
           ) === "none"
         )
           return;
-      } else {
-        const peer = this.repo.peerHost(toAgent.hostId);
-        if (
-          !defaults?.allowCrossHostDelegation ||
-          !peer?.enabled ||
-          peer.dataEpoch !== toAgent.dataEpoch ||
-          peer.paired === false ||
-          peer.expiresAt <= this.now() ||
-          peer.connection === "unauthorized" ||
-          peer.connection === "disabled" ||
-          !peer.capabilities.includes("dispatch")
-        )
-          return;
-        const scope = peer.delegationWorkspaceIds?.length
-          ? peer.delegationWorkspaceIds
-          : peer.scope === "selected_workspaces"
-            ? peer.allowedWorkspaceIds
-            : null;
-        if (scope && !scope.includes(toAgent.workspaceId)) return;
       }
       // Only send references. Report prose and artifacts stay behind the
       // existing scoped report reader, out of the prompt preview and chat.
@@ -3118,7 +3116,7 @@ export class OrchestrationService {
         }),
       ].join("\n");
       try {
-        this.wakeCompanion?.(pet.companionId, prompt);
+        this.wakeCompanion?.(origin.companionId, prompt);
       } catch {
         // The report is already committed. An unavailable Main must not turn
         // its receipt into a failure and cause the child to resubmit.
@@ -3333,16 +3331,75 @@ export class OrchestrationService {
     }
   }
 
+  private hasOpenQuestion(asgn: Assignment) {
+    const id = asgn.blockerDetail?.questionId;
+    if (asgn.status !== "blocked" || !id) return false;
+    const question = this.repo.crossQuestion(id);
+    return question?.status === "open" && question.blocking && question.assignmentId === asgn.id;
+  }
+
+  /** An old completed turn cannot satisfy a dependency while its answer is still queued. */
+  private keepWaitingForReply(asgn: Assignment) {
+    if (this.hasOpenQuestion(asgn)) return true;
+    if (
+      !asgn.toAgent ||
+      !["running", "blocked"].includes(asgn.status) ||
+      !this.repo
+        .pendingFollowUps(asgn.toAgent.agentId)
+        .some(
+          (item) => item.replyToQuestionId && this.repo.crossQuestion(item.replyToQuestionId)?.assignmentId === asgn.id,
+        )
+    )
+      return false;
+    const blocked: Assignment = {
+      ...asgn,
+      status: "blocked",
+      reason: hostText("Waiting for the worker to receive a queued reply", "等待工作 Agent 接收队列中的回复"),
+      blockerDetail: null,
+      updatedAt: this.now(),
+    };
+    this.repo.write(() => {
+      this.repo.saveAssignment(blocked);
+      this.upsertDelegationItem(blocked);
+    });
+    return true;
+  }
+
+  private blockOnQuestion(asgn: Assignment, question: CrossAgentQuestion) {
+    const blocked: Assignment = {
+      ...asgn,
+      status: "blocked",
+      reason: question.question.slice(0, 200),
+      blockerDetail: normalizeAssignmentBlockerDetail({
+        kind: "question",
+        questionId: question.id,
+        summary: question.question.slice(0, 260),
+        options: question.options.slice(0, 8),
+      }),
+      updatedAt: this.now(),
+    };
+    if (question.toAgent.agentId === asgn.fromAgent.agentId) this.parentWakes.mark(blocked);
+    this.repo.afterCommit(() => this.clearTimeoutTimer(blocked.id));
+    this.repo.saveAssignment(blocked);
+    this.upsertDelegationItem(blocked);
+  }
+
   /** Handles `agent.ask` cross-Agent structured question. */
   askQuestion(cmd: CommandOf<"agent.ask">): Record<string, string> {
     const from = this.repo.agent(cmd.fromAgentId);
     const to = this.repo.agent(cmd.toAgentId);
     if (!from || !to) throw new CommandError("not_found", "Asking or target Agent not found");
+    const assignmentId = cmd.assignmentId ?? from.assignmentId ?? null;
+    const assignment = assignmentId ? this.repo.assignment(assignmentId) : null;
+    if (assignment && (assignment.toAgent?.agentId !== from.id || assignment.toAgent.hostId !== this.hostId)) {
+      throw new CommandError("invalid_request", "Question assignment does not belong to the asking Agent");
+    }
     const now = this.now();
     const q: CrossAgentQuestion = {
       id: newId("xq"),
-      coordinationId: cmd.coordinationId ?? from.coordinationId ?? to.coordinationId ?? null,
-      assignmentId: cmd.assignmentId ?? from.assignmentId ?? null,
+      coordinationId:
+        assignment?.coordinationId ?? cmd.coordinationId ?? from.coordinationId ?? to.coordinationId ?? null,
+      assignmentId,
       fromAgent: this.agentRef(from),
       toAgent: this.agentRef(to),
       question: cmd.question,
@@ -3357,30 +3414,13 @@ export class OrchestrationService {
     this.repo.saveCrossQuestion(q);
     this.upsertCrossQuestionItem(from.id, q);
     if (to.id !== from.id) this.upsertCrossQuestionItem(to.id, q);
-    if (q.blocking && q.assignmentId) {
-      const asgn = this.repo.assignment(q.assignmentId);
-      if (asgn && asgn.status === "running") {
-        const blocked: Assignment = {
-          ...asgn,
-          status: "blocked",
-          reason: q.question.slice(0, 200),
-          blockerDetail: normalizeAssignmentBlockerDetail({
-            kind: "question",
-            questionId: q.id,
-            summary: q.question.slice(0, 260),
-            options: q.options.slice(0, 8),
-          }),
-          updatedAt: now,
-        };
-        this.repo.saveAssignment(blocked);
-        this.upsertDelegationItem(blocked);
-      }
-    }
+    if (q.blocking && assignment && (assignment.status === "running" || assignment.status === "partial"))
+      this.blockOnQuestion(assignment, q);
     return { questionId: q.id };
   }
 
   /** Handles `agent.reply` to resolve an open CrossAgentQuestion, unblock assignment, and deliver answer to asking Agent. */
-  replyQuestion(cmd: CommandOf<"agent.reply">, authorityId: string): Record<string, string> {
+  replyQuestion(cmd: CommandOf<"agent.reply">, repliedBy: string, authorityId: string | null): Record<string, string> {
     const q = this.repo.crossQuestion(cmd.questionId);
     if (!q) throw new CommandError("not_found", "Cross-Agent question not found");
     if (q.status !== "open") throw new CommandError("invalid_state", "Question is already closed or answered");
@@ -3389,10 +3429,11 @@ export class OrchestrationService {
       ...q,
       status: "answered",
       reply: cmd.reply,
-      repliedBy: authorityId,
+      repliedBy,
       answeredAt: now,
     };
     this.repo.saveCrossQuestion(updated);
+    this.runtime.removeQuestionWake(q.toAgent.agentId, q.id);
     this.upsertCrossQuestionItem(updated.fromAgent.agentId, updated);
     if (updated.toAgent.agentId !== updated.fromAgent.agentId) {
       this.upsertCrossQuestionItem(updated.toAgent.agentId, updated);
@@ -3400,64 +3441,85 @@ export class OrchestrationService {
     if (updated.assignmentId) {
       const asgn = this.repo.assignment(updated.assignmentId);
       if (asgn && asgn.status === "blocked" && asgn.blockerDetail?.questionId === updated.id) {
-        const unblocked: Assignment = {
-          ...asgn,
-          status: "running",
-          reason: null,
-          blockerDetail: null,
-          updatedAt: now,
-        };
-        this.repo.saveAssignment(unblocked);
-        this.upsertDelegationItem(unblocked);
-      }
-    }
-    // Deliver the answer back to the asking local Agent when it has settled (idle/waiting/done/interrupted/paused)
-    // so it seamlessly resumes with the reply. If waking fails, keep the assignment visibly blocked instead of stuck running.
-    if (updated.fromAgent.hostId === this.hostId) {
-      const askingAgent = this.repo.agent(updated.fromAgent.agentId);
-      if (
-        askingAgent &&
-        !askingAgent.archived &&
-        !isNativeSubagent(askingAgent) &&
-        !this.runtime.isActive(askingAgent.id) &&
-        (askingAgent.state === "idle" ||
-          askingAgent.state === "waiting" ||
-          askingAgent.state === "done" ||
-          askingAgent.state === "interrupted" ||
-          askingAgent.state === "paused")
-      ) {
-        const replyPrompt = `[Cross-Agent Reply · question=${updated.id} · from=${authorityId}]\nQuestion: ${updated.question}\nReply: ${updated.reply}`;
-        try {
-          this.runtime.startTurn(askingAgent.id, { text: replyPrompt, mentions: [] });
-        } catch (err) {
-          if (updated.assignmentId) {
-            const stuck = this.repo.assignment(updated.assignmentId);
-            if (stuck && stuck.status === "running") {
-              const msg = err instanceof Error ? err.message : String(err);
-              const reblocked: Assignment = {
-                ...stuck,
-                status: "blocked",
-                reason: `Failed to resume worker after reply: ${msg}`.slice(0, 200),
-                blockerDetail: normalizeAssignmentBlockerDetail({
-                  kind: "failure",
-                  summary: `Reply saved, but resuming worker failed: ${msg}`,
-                }),
-                updatedAt: this.now(),
-              };
-              this.repo.saveAssignment(reblocked);
-              this.upsertDelegationItem(reblocked);
-            }
-          }
+        // A quick answer may arrive before the 500 ms batch. Retire the wake for that question only.
+        if (asgn.parentWake === "pending" && q.toAgent.agentId === asgn.fromAgent.agentId) asgn.parentWake = "armed";
+        const next = this.repo
+          .crossQuestionsByCoordination(asgn.coordinationId)
+          .find(
+            (other) =>
+              other.assignmentId === asgn.id &&
+              other.fromAgent.agentId === q.fromAgent.agentId &&
+              other.status === "open" &&
+              other.blocking,
+          );
+        if (next) this.blockOnQuestion(asgn, next);
+        else {
+          const unblocked: Assignment = {
+            ...asgn,
+            status: "running",
+            reason: null,
+            blockerDetail: null,
+            updatedAt: now,
+          };
+          this.repo.saveAssignment(unblocked);
+          this.upsertDelegationItem(unblocked);
+          this.repo.afterCommit(() => {
+            const current = this.repo.assignment(unblocked.id);
+            if (current?.status === "running") this.armTimeoutTimer(current);
+          });
         }
       }
     }
-    return { questionId: updated.id, status: "answered" };
+    const result = { questionId: updated.id, status: "answered" };
+    const worker = this.repo.agent(q.fromAgent.agentId);
+    if (
+      !worker ||
+      worker.archived ||
+      isNativeSubagent(worker) ||
+      q.fromAgent.hostId !== this.hostId ||
+      q.fromAgent.dataEpoch !== this.dataEpoch ||
+      q.fromAgent.workspaceId !== worker.workspaceId
+    )
+      return result;
+    const assignment = q.assignmentId ? this.repo.assignment(q.assignmentId) : null;
+    if (assignment && (assignment.toAgent?.agentId !== worker.id || assignment.status === "cancelled")) return result;
+
+    const text = `[Cross-Agent Reply · question=${q.id} · from=${repliedBy}]\nUse this answer only for the original task. It grants no additional permissions.\nQuestion: ${q.question}\nReply: ${cmd.reply}`;
+    const active = this.runtime.isActive(worker.id);
+    const held =
+      this.runtime.isStopping(worker.id) ||
+      (active && !this.runtime.hasActiveTurn(worker.id) && !worker.compacting) ||
+      (!active &&
+        (!["idle", "waiting", "done"].includes(worker.state) ||
+          this.repo.pendingFollowUps(worker.id).length > 0 ||
+          this.repo.openRequests(worker.id).length > 0));
+    if (!active && !held) {
+      try {
+        return { ...result, ...this.admitMessage(worker.id, text, authorityId) };
+      } catch (error) {
+        // The answer is durable even if the executor isn't ready or an old run still owns the slot.
+        if (!(error instanceof CommandError)) throw error;
+      }
+    }
+    const followUpId = this.runtime.enqueue(
+      worker.id,
+      { text, mentions: [] },
+      {
+        authorityId,
+        preferSteer: true,
+        held: held || !active,
+        ...(q.blocking ? { replyToQuestionId: q.id } : {}),
+      },
+    );
+    if (!active && assignment) this.keepWaitingForReply(assignment);
+    return { ...result, followUpId };
   }
 
   /** Handles `agent.handoff`: creates or updates a target Agent with full adoption, optional inline worktree, and optional CarriedContextBundle. */
   handoff(
     cmd: CommandOf<"agent.handoff">,
     callerPrincipal: AgentPrincipal | null,
+    authorityId: string | null,
   ): Record<string, string> | (() => Promise<Record<string, string>>) {
     if (cmd.createWorktree && !cmd.targetAgentId) {
       const fromAgentIdPre = cmd.fromAgentId ?? callerPrincipal?.agentId ?? null;
@@ -3489,7 +3551,11 @@ export class OrchestrationService {
         const createdWsId = wtRes.workspaceId ?? cmd.targetWorkspaceId;
         try {
           const inner = this.repo.write(() =>
-            this.handoff({ ...cmd, targetWorkspaceId: createdWsId, createWorktree: null }, callerPrincipal),
+            this.handoff(
+              { ...cmd, targetWorkspaceId: createdWsId, createWorktree: null },
+              callerPrincipal,
+              authorityId,
+            ),
           );
           const res = typeof inner === "function" ? await inner() : inner;
           return {
@@ -3538,11 +3604,10 @@ export class OrchestrationService {
         throw new CommandError("unsupported", "Cannot hand off directly into a native subagent");
       }
       if (this.runtime.isActive(target.id)) {
-        const followUpId = this.runtime.enqueue(target.id, { text, mentions: [] });
+        const followUpId = this.runtime.enqueue(target.id, { text, mentions: [] }, { authorityId });
         return { agentId: target.id, followUpId, queued: "true" };
       }
-      const turn = this.runtime.startTurn(target.id, { text, mentions: [] });
-      return { agentId: target.id, turnId: turn.id };
+      return this.admitMessage(target.id, text, authorityId);
     }
     this.assertParentCanSpawn(fromAgent, callerPrincipal);
     const fallbackExecutor =
@@ -3636,6 +3701,7 @@ export class OrchestrationService {
       suiteName: null,
       profileName: agent.profile ?? null,
       activeInstructionSetId: settings.activeInstructionSetId,
+      instructionSets: settings.instructionSets,
       resolveRevision: (entryId, rev) => this.repo.libraryEntryRevision(entryId, rev),
       ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
       builtinSkillsPolicy: inheritedBuiltinSkills,
@@ -3744,6 +3810,8 @@ export class OrchestrationService {
         } else if (agent.archived) {
           nextStatus = "cancelled";
           reason = "Child Agent is archived";
+        } else if (this.keepWaitingForReply(asgn)) {
+          continue;
         } else if (
           (latestTurn && latestTurn.index > 0 && latestTurn.status === "completed") ||
           agent.state === "idle" ||
@@ -3810,7 +3878,7 @@ export class OrchestrationService {
     if (!agent?.assignmentId) return;
     const asgn = this.repo.assignment(agent.assignmentId);
     if (!asgn || asgn.toAgent?.agentId !== agentId) return;
-    if (asgn.status === "running" || asgn.status === "completed") return;
+    if (asgn.status === "running" || asgn.status === "completed" || this.hasOpenQuestion(asgn)) return;
     const now = this.now();
     this.repo.write(() => {
       const updated: Assignment = {
@@ -3831,7 +3899,12 @@ export class OrchestrationService {
     if (!agent.assignmentId) return;
     const asgn = this.repo.assignment(agent.assignmentId);
     if (!asgn || (asgn.toAgent && asgn.toAgent.agentId !== agentId)) return;
-    if (asgn.hasExplicitReport || ["completed", "failed", "cancelled"].includes(asgn.status)) return;
+    if (
+      asgn.hasExplicitReport ||
+      ["completed", "failed", "cancelled"].includes(asgn.status) ||
+      this.hasOpenQuestion(asgn)
+    )
+      return;
     const now = this.now();
     if (agent.state === "waiting" || agent.attention === "approval" || agent.attention === "question") {
       const blockerDetail = this.inspectBlockerDetail(agent, asgn);
@@ -3902,7 +3975,8 @@ export class OrchestrationService {
       return;
     }
     if (["completed", "cancelled"].includes(asgn.status)) return;
-    if (asgn.status === "blocked" && asgn.blockerDetail?.kind === "question") return;
+    if (asgn.status === "blocked" && asgn.blockerDetail?.kind === "question" && !asgn.blockerDetail.questionId) return;
+    if (this.keepWaitingForReply(asgn)) return;
     const now = this.now();
 
     if (turn.status === "failed") {
@@ -4069,12 +4143,19 @@ export class OrchestrationService {
   /** Syncs remote Assignment status from PeerHostManager SSE observer. */
   /** Mirrors a structured `AgentReport` emitted by a remote peer Agent onto its parent Assignment & thread. */
   onRemoteReport(peerHostId: string, remoteReport: AgentReport): void {
-    const matching =
-      this.repo.assignmentForTarget(peerHostId, remoteReport.agentId) ??
-      (remoteReport.assignmentId ? this.repo.assignment(remoteReport.assignmentId) : null);
-    if (!matching || matching.targetHostId !== peerHostId) return;
+    const matching = this.repo.assignmentForTarget(peerHostId, remoteReport.agentId);
+    if (
+      !matching ||
+      matching.status === "cancelled" ||
+      matching.targetHostId !== peerHostId ||
+      matching.toAgent?.dataEpoch !== this.repo.peerHost(peerHostId)?.dataEpoch ||
+      matching.toAgent?.workspaceId !== matching.targetWorkspaceId ||
+      (remoteReport.assignmentId && remoteReport.assignmentId !== matching.id) ||
+      (remoteReport.coordinationId && remoteReport.coordinationId !== matching.coordinationId)
+    )
+      return;
     const mirroredId = `rep-r-${peerHostId.slice(0, 8)}-${remoteReport.id}`;
-    const alreadyExists = Boolean(this.repo.report(mirroredId));
+    if (this.repo.report(mirroredId)) return;
     const mirrored: AgentReport = {
       ...remoteReport,
       id: mirroredId,
@@ -4092,7 +4173,7 @@ export class OrchestrationService {
     const now = this.now();
     this.repo.write(() => {
       this.repo.saveReport(mirrored);
-      if (!alreadyExists && matching.fromAgent.hostId === this.hostId && matching.fromAgent.agentId !== "operator") {
+      if (matching.fromAgent.hostId === this.hostId && matching.fromAgent.agentId !== "operator") {
         this.appendConversationItem(matching.fromAgent.agentId, {
           kind: "agent_report",
           reportId: mirrored.id,
@@ -4121,10 +4202,10 @@ export class OrchestrationService {
         updatedAt: now,
         completedAt: nextStatus === "completed" || nextStatus === "failed" ? (cur.completedAt ?? now) : null,
       };
-      if (!alreadyExists && matching.toAgent?.agentId === mirrored.agentId) this.parentWakes.mark(updated);
+      this.parentWakes.mark(updated);
       this.repo.saveAssignment(updated);
       this.upsertDelegationItem(updated);
-      if (!alreadyExists && matching.toAgent?.hostId === peerHostId) this.notifyCompanion(updated, mirrored);
+      this.notifyCompanion(updated, mirrored);
       if (nextStatus === "completed" || nextStatus === "failed" || nextStatus === "partial") {
         this.clearTimeoutTimer(updated.id);
       }
@@ -4142,7 +4223,12 @@ export class OrchestrationService {
 
   onRemoteAgentState(peerHostId: string, remoteAgentId: string, state: string, attention: string | null): void {
     const matching = this.repo.assignmentForTarget(peerHostId, remoteAgentId);
-    if (!matching || ["completed", "failed", "cancelled"].includes(matching.status)) return;
+    if (
+      !matching ||
+      matching.toAgent?.dataEpoch !== this.repo.peerHost(peerHostId)?.dataEpoch ||
+      ["completed", "failed", "cancelled"].includes(matching.status)
+    )
+      return;
     const nextStatus: Assignment["status"] | null =
       state === "idle" || state === "done"
         ? "completed"

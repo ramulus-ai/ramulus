@@ -1,6 +1,7 @@
 // Ramulus GenUI (`ramulus-genui`) shared contracts, directive parser, and constants.
 // Pure rules and schemas only — no Host, SQLite, transport, or UI dependencies.
 import { z } from "zod";
+import { genuiRawBlocks } from "./genui-stream.ts";
 import { Id } from "./model.ts";
 
 export {
@@ -9,6 +10,7 @@ export {
   type GenuiCompletenessIssue,
   type GenuiCompletenessIssueCode,
   type GenuiCompletenessResult,
+  genuiRawBlocks,
   type StabilizedStreamingHtml,
   type StabilizeStreamingHtmlOptions,
   stabilizeStreamingHtml,
@@ -105,7 +107,6 @@ const DIRECTIVE_LINE_RE = /^[ \t]*::genui\{([^{}\r\n]{1,512})\}[ \t]*$/;
 const DIRECTIVE_ATTR_RE =
   /(?<![a-zA-Z0-9_-])([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s"'{}]+))/g;
 const GENUI_FENCE_INFO_RE = /^(?:ramulus-genui|genui)(?::([a-zA-Z0-9_-]+))?(?:[\s]+([\s\S]*))?$/i;
-const SCRIPT_OR_STYLE_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const HTML_TITLE_PATTERNS: readonly RegExp[] = [
   /<title\b[^>]*>([\s\S]*?)<\/title>/i,
   /<[a-z][a-z0-9]*\b[^>]*\bclass\s*=\s*(?:"[^"]*\brm-title\b[^"]*"|'[^']*\brm-title\b[^']*')[^>]*>([\s\S]*?)<\/[a-z][a-z0-9]*>/i,
@@ -208,18 +209,16 @@ function decodeHtmlTitleEntities(text: string): string {
   });
 }
 
-function stripHtmlComments(input: string, replacement = ""): string {
-  let out = input;
-  let searchFrom = 0;
-  while (true) {
-    const idx = out.indexOf("<!--", searchFrom);
-    if (idx === -1) break;
-    const end = out.indexOf("-->", idx + 4);
-    if (end === -1) break;
-    out = out.slice(0, idx) + replacement + out.slice(end + 3);
-    searchFrom = Math.max(0, idx - 3);
+function stripRawBlocks(input: string, remove: "comments" | "styles-and-comments" | "all" = "all"): string {
+  let out = "";
+  let cursor = 0;
+  for (const { tag, start, end } of genuiRawBlocks(input)) {
+    if (tag === "script" && remove !== "all") continue;
+    if (tag === "style" && remove === "comments") continue;
+    out += `${input.slice(cursor, start)} `;
+    cursor = end;
   }
-  return out;
+  return out + input.slice(cursor);
 }
 
 function stripRepeated(input: string, pattern: RegExp, replacement: string): string {
@@ -235,7 +234,7 @@ function stripRepeated(input: string, pattern: RegExp, replacement: string): str
 /** Infers a concise human-readable title from GenUI HTML (`<title>`, `.rm-title`, `<h1>`, or `<h2>`). */
 export function inferGenuiTitleFromHtml(html: string): string | null {
   if (!html) return null;
-  const cleaned = stripRepeated(html, SCRIPT_OR_STYLE_RE, " ");
+  const cleaned = stripRawBlocks(html);
   for (const pattern of HTML_TITLE_PATTERNS) {
     const m = pattern.exec(cleaned);
     if (!m?.[1]) continue;
@@ -374,7 +373,6 @@ export interface GenuiLintResult {
 }
 
 const WINDOWS_ABS_PATH_RE = /^[A-Za-z]:[\\/]/;
-const STYLE_TAG_RE = /<style\b[^>]*>[\s\S]*?<\/style[^>]*>/gi;
 const LINT_EXTERNAL_URL_RE =
   /<(?:script|link|img|iframe|video|audio|source)\b[^>]*?(?<![A-Za-z0-9_-])(?:src|href)\s*=\s*(?:"https?:\/\/[^"]+"|'https?:\/\/[^']+')/i;
 const LINT_RAW_MEDIA_TAG_RE = /<(img|video|audio|source)\b([^>]*)>/gi;
@@ -401,10 +399,31 @@ const LINT_LOAD_MEDIA_CALL_RE = /\bramulus\.(?:loadImage|loadMedia)\s*\(\s*(?:"(
 const LINT_WORKSPACE_PATH_ATTR_RE = /\b(?:data-path|data-file)\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/gi;
 const LINT_WORKSPACE_RPC_CALL_RE =
   /\bramulus\.(?:readFile|readDiff|readJson|openFile|openDiff)\s*\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/gi;
-const LINT_SCRIPT_BODY_RE = /<script\b[^>]*>([\s\S]*?)<\/script[^>]*>/gi;
-const LINT_DIRECT_ICON_NODE_RE =
-  /(?:\.(?:replaceWith|appendChild|append|prepend|before|after)\s*\([^;\n)]*|\.(?:textContent|innerText)\s*=\s*[^;\n]*)\bramulus\??\.icon\s*\(/;
-const LINT_ICON_BINDING_RE = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*\bramulus\??\.icon\s*\(/g;
+const ICON_CALL_RE = /\bramulus\??\.icon\s*\(/;
+const ICON_BINDING_RE = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/;
+const ICON_NODE_TARGET_RE =
+  /\.(?:replaceWith|appendChild|append|prepend|before|after)\s*\(|\.(?:textContent|innerText)\s*=/g;
+
+function usesIconAsNode(body: string): boolean {
+  if (!body.includes("icon")) return false;
+  const bindings = new Set<string>();
+  const used = new Set<string>();
+  for (const statement of body.split(/[;\n]/)) {
+    const call = statement.search(ICON_CALL_RE);
+    if (call >= 0) {
+      const binding = ICON_BINDING_RE.exec(statement.slice(0, call))?.[1];
+      if (binding) bindings.add(binding);
+    }
+    const lastClose = call < 0 ? -1 : statement.lastIndexOf(")", call);
+    for (const target of statement.matchAll(ICON_NODE_TARGET_RE)) {
+      const start = target.index + target[0].length;
+      if (call >= start && (target[0].endsWith("=") || lastClose < start)) return true;
+      const name = /^\s*([A-Za-z_$][\w$]*)/.exec(statement.slice(start))?.[1];
+      if (name) used.add(name);
+    }
+  }
+  return [...bindings].some((name) => used.has(name));
+}
 
 /** Normalizes a `file://` URI into a plain POSIX or Windows filesystem path; returns other strings trimmed. */
 export function normalizeLocalFileUri(rawPath: string): string {
@@ -457,9 +476,9 @@ export function lintGenuiHtml(html: string): GenuiLintResult {
     });
   }
 
-  const noComments = stripHtmlComments(html);
-  const noStyleOrComments = stripRepeated(noComments, STYLE_TAG_RE, "");
-  const markupOnly = stripRepeated(noComments, SCRIPT_OR_STYLE_RE, "");
+  const noComments = stripRawBlocks(html, "comments");
+  const noStyleOrComments = stripRawBlocks(noComments, "styles-and-comments");
+  const markupOnly = stripRawBlocks(noComments);
 
   if (LINT_EXTERNAL_URL_RE.test(noStyleOrComments)) {
     errors.push({
@@ -488,7 +507,7 @@ export function lintGenuiHtml(html: string): GenuiLintResult {
 
   // Local/relative <script src="..."> or stylesheet <link href="...">
   const localResourceTags: string[] = [];
-  for (const m of markupOnly.matchAll(LINT_SCRIPT_SRC_TAG_RE)) {
+  for (const m of noStyleOrComments.matchAll(LINT_SCRIPT_SRC_TAG_RE)) {
     const attrs = m[1] ?? "";
     const srcMatch = LINT_SRC_ATTR_RE.exec(attrs);
     const val = (srcMatch?.[1] ?? srcMatch?.[2] ?? "").trim();
@@ -652,26 +671,11 @@ export function lintGenuiHtml(html: string): GenuiLintResult {
   }
 
   let iconUsedAsDomNode = false;
-  for (const scriptMatch of noComments.matchAll(LINT_SCRIPT_BODY_RE)) {
-    const body = scriptMatch[1] ?? "";
-    if (!body.includes("icon")) continue;
-    if (LINT_DIRECT_ICON_NODE_RE.test(body)) {
+  for (const { tag, body } of genuiRawBlocks(noComments)) {
+    if (tag === "script" && usesIconAsNode(body)) {
       iconUsedAsDomNode = true;
       break;
     }
-    for (const bindMatch of body.matchAll(LINT_ICON_BINDING_RE)) {
-      const ident = bindMatch[1];
-      if (!ident) continue;
-      const escapedIdent = ident.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const varMisuseRe = new RegExp(
-        `(?:\\.(?:replaceWith|appendChild|append|prepend|before|after)\\s*\\(\\s*${escapedIdent}\\s*[,)]|\\.(?:textContent|innerText)\\s*=\\s*${escapedIdent}\\b)`,
-      );
-      if (varMisuseRe.test(body)) {
-        iconUsedAsDomNode = true;
-        break;
-      }
-    }
-    if (iconUsedAsDomNode) break;
   }
   if (iconUsedAsDomNode) {
     warnings.push({
@@ -693,8 +697,7 @@ export function lintGenuiHtml(html: string): GenuiLintResult {
 /** Strips `<script>`, `<style>`, and HTML tags to produce clean searchable visible text from a GenUI snippet. */
 export function stripGenuiHtmlToText(html: string, maxChars = 1200): string {
   if (!html) return "";
-  const noScripts = stripRepeated(html, SCRIPT_OR_STYLE_RE, " ");
-  const noComments = stripHtmlComments(noScripts, " ");
+  const noComments = stripRawBlocks(html);
   const cleaned = decodeHtmlTitleEntities(stripRepeated(noComments, /<[^<>]+>/g, " "))
     .replace(/\s+/g, " ")
     .trim();

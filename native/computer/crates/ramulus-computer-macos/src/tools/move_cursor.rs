@@ -132,6 +132,12 @@ impl Tool for MoveCursorTool {
     }
 }
 
+// Chromium uses the inspected subtree to decide whether to recommend
+// browser hover. Capture the task-local mode before entering the worker.
+fn inspect_hover(chromium: bool) -> bool {
+    chromium || !ramulus_computer_core::step_pacing::live_pointing()
+}
+
 impl MoveCursorTool {
     /// `target: {kind: "window", pid, window_id}`: x/y are window-local
     /// screenshot pixels, as for `click`. Moves the agent cursor there. It
@@ -152,7 +158,7 @@ impl MoveCursorTool {
             Ok(ratio) => ratio,
             Err(refusal) => return refusal,
         };
-        let frame = match super::px_frame::resolve_or_refuse(wid).await {
+        let frame = match super::px_frame::resolve_input_frame(args, pid, wid, false).await {
             Ok(frame) => frame,
             Err(refusal) => return refusal,
         };
@@ -190,12 +196,23 @@ impl MoveCursorTool {
         })
         .await
         .unwrap_or(false);
-        let ax =
-            tokio::task::spawn_blocking(move || crate::input::hover::reveal_alternate_ui(pid, wid, screen_x, screen_y))
-                .await
-                .ok()
-                .flatten();
-        if let Some(reveal) = ax {
+        use crate::input::hover::{hover_window, AxHover};
+        let inspect = inspect_hover(chromium);
+        let ax = tokio::task::spawn_blocking(move || hover_window(pid, wid, screen_x, screen_y, inspect))
+            .await
+            .ok()
+            .flatten();
+        if let Some(outcome) = ax {
+            let AxHover::Inspected(reveal) = outcome else {
+                return ToolResult::text(format!(
+                    "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). \
+                     Sent AXShowAlternateUI. The Host observes the result."
+                ))
+                .with_action_record(ActionExecutionRecord::cursor_move(
+                    ActionTransport::AgentCursorOverlay,
+                    args,
+                ));
+            };
             let label = if reveal.label.is_empty() {
                 String::new()
             } else {
@@ -324,6 +341,20 @@ fn inactive_app_note(app: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn only_live_pointing_outside_chromium_leaves_hover_inspection_to_the_host() {
+        use ramulus_computer_core::step_pacing::{live_window, scope, LiveGlide, StepPacing};
+        assert!(super::inspect_hover(false));
+        scope(StepPacing::Batched, async { assert!(super::inspect_hover(false)) }).await;
+        live_window(LiveGlide::Feedback, async { assert!(super::inspect_hover(false)) }).await;
+        live_window(LiveGlide::Point, async {
+            assert!(!super::inspect_hover(false));
+            assert!(super::inspect_hover(true));
+        })
+        .await;
+        assert!(super::inspect_hover(false));
+    }
+
     #[test]
     fn the_background_hover_note_names_both_routes_and_the_alternatives() {
         let note = super::BACKGROUND_HOVER_NOTE;

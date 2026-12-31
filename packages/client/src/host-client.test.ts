@@ -1,7 +1,9 @@
 import {
   type InviteRequest,
   type Receipt,
+  VOICE_ACCEPT_HEADER,
   VOICE_CATALOG_ACCEPT,
+  VOICE_CLOUD_STT_ACCEPT,
   VOICE_KOKORO_ACCEPT,
   VOICE_VOCABULARY_ACCEPT,
 } from "@ramulus/core";
@@ -14,6 +16,32 @@ const input = { name: "Example" };
 const clientFor = (fetch: typeof globalThis.fetch) => createHostClient({ baseUrl: "http://host", fetch });
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("opts into the Apple inventory while accepting an older Host response", async () => {
+  const legacy = { instance: "old", devices: [], issues: [] };
+  const current = {
+    ...legacy,
+    apple: { discovery: "available", runtimes: [] },
+    devices: [
+      {
+        kind: "apple",
+        id: "apple:test",
+        name: "Test",
+        detail: "iOS",
+        state: "ready",
+        apple: { family: "iPhone", capture: false },
+      },
+    ],
+  };
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json(legacy))
+    .mockResolvedValueOnce(Response.json(current));
+  const devices = clientFor(fetch).nativeDevices!;
+  expect(await devices.list()).toEqual(legacy);
+  expect(await devices.list()).toEqual(current);
+  expect(String(fetch.mock.calls[0]?.[0])).toContain("/native/devices?apple=1");
+});
 
 it("reuses the displayed native frame only for the same target and never retries input", async () => {
   const digest = "a".repeat(64);
@@ -39,6 +67,83 @@ it("reuses the displayed native frame only for the same target and never retries
     }),
   ).rejects.toThrow();
   expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it("checks native file exports and binds upload and cancellation to a single receipt", async () => {
+  const digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  const key = { instance: crypto.randomUUID(), commandId: `c-${crypto.randomUUID()}` };
+  const response = (hash: string) =>
+    new Response("abc", { headers: { "content-type": "application/octet-stream", etag: `"${hash}"` } });
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(response(digest))
+    .mockResolvedValueOnce(response("0".repeat(64)))
+    .mockResolvedValueOnce(Response.json({ ...key, state: "running" }))
+    .mockResolvedValueOnce(Response.json({ ...key, state: "failed", transfer: "cancelled" }));
+  const devices = clientFor(fetch).nativeDevices!;
+  const signal = new AbortController().signal;
+  const blob = await devices.download!("a", "Demo", "sample.txt", signal);
+  expect(await blob.text()).toBe("abc");
+  await expect(devices.download!("a", "Demo", "sample.txt", signal)).rejects.toThrow();
+  const input = { ...key, id: "android:4:emulator-5556", avd: "Demo", name: "sample.txt" };
+  await devices.upload!(input, blob, signal);
+  const data = fetch.mock.calls[2]?.[1]?.body as FormData;
+  expect(JSON.parse(String(data.get("request")))).toEqual({ ...input, digest });
+  expect((await devices.cancelUpload!(key)).transfer).toBe("cancelled");
+  expect(JSON.parse(String(fetch.mock.calls[3]?.[1]?.body))).toEqual(key);
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it("loads native artwork on demand and tolerates absent bitmaps without replaying the read", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(new Uint8Array([1, 2]), { headers: { "content-type": "image/png" } }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(new Response("unexpected"));
+  const artwork = clientFor(fetch).nativeDevices!.artwork!;
+  const signal = new AbortController().signal;
+  const snapshot = { kind: "snapshotImage", id: "a", avd: "Demo", name: "First", savedAt: 123 } as const;
+  expect((await artwork(snapshot, signal))?.size).toBe(2);
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual(snapshot);
+  expect(await artwork({ kind: "appIcon", id: "a", appId: "dev.test" }, signal)).toBeNull();
+  await expect(artwork(snapshot, signal)).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("binds snapshot reads to both transport and AVD and rejects malformed responses", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json({ snapshots: [{ name: "Baseline" }] }))
+    .mockResolvedValueOnce(Response.json({ snapshots: [{ name: "../bad" }] }));
+  const devices = clientFor(fetch).nativeDevices!;
+  expect(await devices.snapshots!("android:3:emulator-5554", "Demo")).toEqual({ snapshots: [{ name: "Baseline" }] });
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
+    kind: "snapshots",
+    id: "android:3:emulator-5554",
+    avd: "Demo",
+  });
+  await expect(devices.snapshots!("android:3:emulator-5554", "Demo")).rejects.toThrow();
+});
+
+it("keeps APK bytes out of control JSON, binds the receipt and never replays a lost upload", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json({ apps: ["dev.test"] }))
+    .mockRejectedValueOnce(new Error("lost"));
+  const devices = clientFor(fetch).nativeDevices!;
+  const key = {
+    instance: crypto.randomUUID(),
+    commandId: `c-${crypto.randomUUID()}`,
+    id: "android:3:a",
+    open: true as const,
+  };
+  expect(await devices.apps!(key.id)).toEqual({ apps: ["dev.test"] });
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ id: key.id, kind: "apps" });
+  await expect(devices.installApk!(key, new Blob(["data"]))).rejects.toThrow();
+  const body = fetch.mock.calls[1]?.[1]?.body as FormData;
+  expect(JSON.parse(String(body.get("request")))).toEqual(key);
+  expect(await (body.get("apk") as Blob).text()).toBe("data");
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it("negotiates the high-rate Studio timeline on project and camera responses", async () => {
@@ -748,6 +853,58 @@ describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
     expect(new Headers(fetch.mock.calls[2]?.[1]?.headers).get("range")).toBe(`bytes=${block}-${2 * block - 1}`);
   });
 
+  it("isolates preview ETags from editor prefixes and clears both after a write", async () => {
+    const validators: (string | null)[] = [];
+    const file = { path: "a.json", size: 2, text: "{", truncated: true, version: "one" };
+    const client = clientFor(async (input, init) => {
+      if (init?.method === "PUT") return Response.json({ ...file, text: "{}", truncated: false, version: "two" });
+      const preview = new URL(String(input)).searchParams.get("preview") === "text";
+      const etag = preview ? '"one:preview"' : '"one"';
+      const validator = new Headers(init?.headers).get("if-none-match");
+      validators.push(validator);
+      return validator === etag
+        ? new Response(null, { status: 304, headers: { etag } })
+        : Response.json(preview ? { ...file, previewTail: "}" } : file, { headers: { etag } });
+    });
+    const read = (textPreview: boolean) => client.readFile("w1", "a.json", undefined, { textPreview });
+    for (let i = 0; i < 2; i++) {
+      expect((await read(false)).previewTail).toBeUndefined();
+      expect((await read(true)).previewTail).toBe("}");
+    }
+    await client.writeFile("w1", "a.json", "{}");
+    await read(false);
+    await read(true);
+    expect(validators).toEqual([null, null, '"one"', '"one:preview"', null, null]);
+  });
+
+  it("rejects partial full-asset reads while accepting a decoded compressed body", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("part", { status: 206 }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-range": "bytes 0-3/8" } }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-length": "12" } }))
+      .mockResolvedValueOnce(
+        new Response("decoded", { headers: { "content-length": "12", "content-encoding": "gzip" } }),
+      );
+    const client = clientFor(fetch);
+    await expect(client.readAttachment!("att")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.readFileThumbnail!("w1", "a.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.getGenuiAsset!("g1", "image.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    expect(await (await client.readAttachment!("att")).text()).toBe("decoded");
+  });
+
+  it("rejects a changed original size before buffering the response", async () => {
+    const response = new Response("changed", {
+      headers: { "content-type": "application/octet-stream", "content-length": "7" },
+    });
+    const read = vi.spyOn(response, "blob");
+    const client = clientFor(async () => response);
+    await expect(
+      client.readFilePreview("w1", "a.md", undefined, undefined, { download: true, expectedSize: 2 }),
+    ).rejects.toMatchObject({ code: "file_changed" });
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it("requests original archive bytes only for explicit downloads and rejects partial results", async () => {
     const bytes = new Uint8Array([80, 75, 0, 255]);
     const headers = { "content-type": "application/octet-stream", "content-length": "4" };
@@ -963,13 +1120,13 @@ describe("System Environment Doctor client", () => {
     });
 
     const report = await client.getSystemDoctor();
-    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor");
+    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?catalog=2");
     expect(seenMethod).toBe("GET");
     expect(seenAuth).toBe("Ramulus-Host op-secret");
     expect(report).toEqual(sampleReport);
 
     await client.getSystemDoctor({ fresh: true });
-    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?fresh=1");
+    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?catalog=2&fresh=1");
   });
 
   it("posts RuntimeInstallInput and validates RuntimeInstallResult", async () => {
@@ -1308,6 +1465,10 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     ttsLocalModelId: "kokoro-int8-multi-lang-v1_1" as const,
     ttsLocalSpeakerId: 3,
     ttsVoice: null,
+    cloudStt: {
+      preset: "volcengine" as const,
+      fallbackToLocal: true,
+    },
   };
 
   const sampleVoiceStatus = {
@@ -1351,6 +1512,37 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     expect(new Headers(calls[2]?.headers).get("accept")).not.toBe("audio/mpeg, audio/wav;q=0.8");
   });
 
+  it("serializes a typed Cloud preview discard request with the operator headers", async () => {
+    const session = crypto.randomUUID();
+    const calls: Array<{ url: string; method: string; auth: string; accept: string; body: unknown }> = [];
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      token: "op",
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        calls.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          auth: headers.get("authorization") ?? "",
+          accept: headers.get("accept") ?? "",
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return Response.json({ ok: true });
+      },
+    });
+
+    await expect(client.discardVoicePreview!(session)).resolves.toEqual({ ok: true });
+    expect(calls).toEqual([
+      {
+        url: "http://127.0.0.1:4317/api/voice/preview/discard",
+        method: "POST",
+        auth: "Ramulus-Host op",
+        accept: VOICE_ACCEPT_HEADER,
+        body: { session },
+      },
+    ]);
+  });
+
   it("avoids lossy vocabulary writes to older Hosts and reuses advertised support", async () => {
     const terms = [{ term: "issue", aliases: ["衣袖"] }];
     const calls: string[] = [];
@@ -1389,11 +1581,22 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
         if (url.endsWith("/api/voice/status")) {
           const accept = new Headers(init?.headers).get("accept");
+          expect(accept).toBe(VOICE_ACCEPT_HEADER);
           expect(new TextEncoder().encode(accept ?? "").byteLength).toBeLessThanOrEqual(128);
+          expect(accept).toContain(VOICE_CLOUD_STT_ACCEPT);
           expect(accept).toContain(VOICE_VOCABULARY_ACCEPT);
           expect(accept).toContain(VOICE_CATALOG_ACCEPT);
           expect(accept).toContain(VOICE_KOKORO_ACCEPT);
           return Response.json(sampleVoiceStatus);
+        }
+        if (url.endsWith("/api/voice/cloud/test")) {
+          return Response.json({
+            ok: true,
+            latencyMs: 120,
+            preset: "volcengine",
+            model: "seed-asr-realtime-2.5-261225",
+            message: "Connected (120 ms).",
+          });
         }
         if (url.endsWith("/api/voice/prepare")) return Response.json({ ok: true });
         if (url.endsWith("/api/voice/config")) {
@@ -1438,6 +1641,13 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     });
 
     await expect(client.getVoiceStatus!()).resolves.toEqual(sampleVoiceStatus);
+    await expect(client.testCloudStt!({ preset: "volcengine" })).resolves.toEqual({
+      ok: true,
+      latencyMs: 120,
+      preset: "volcengine",
+      model: "seed-asr-realtime-2.5-261225",
+      message: "Connected (120 ms).",
+    });
     await expect(client.prepareVoiceDictation!()).resolves.toBe(true);
     await expect(client.updateVoiceConfig!({ mirror: "cn_mirror", ttsRate: 1.25 })).resolves.toEqual({
       ...sampleVoiceConfig,
@@ -1471,6 +1681,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4317/api/voice/status",
+      "POST http://127.0.0.1:4317/api/voice/cloud/test",
       "POST http://127.0.0.1:4317/api/voice/prepare",
       "PUT http://127.0.0.1:4317/api/voice/config",
       "POST http://127.0.0.1:4317/api/voice/runtime/install",
@@ -2213,9 +2424,9 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
 
     // Truncated thumbnail response (size !== content-length) fails cleanly instead of returning corrupt image bytes.
     truncatedThumb = true;
-    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toThrow(
-      /Incomplete thumbnail received/,
-    );
+    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toMatchObject({
+      code: "invalid_preview",
+    });
   });
 
   it("extends timeout budgets and sets x-ramulus-long-op for clone commands and library Git routes, and decodes git_clone SSE", async () => {
@@ -2394,5 +2605,95 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
       abortTimeoutSpy.mockRestore();
       setTimeoutSpy.mockRestore();
     }
+  });
+});
+
+describe("native preview", () => {
+  const type = "application/x-ramulus-device-preview-v1";
+  const jpg = [0, 0, 0, 8, 255, 216, 1, 2, 3, 4, 255, 217];
+  const png = [0, 0, 0, 8, 137, 80, 78, 71, 13, 10, 26, 10];
+  const stream = (...parts: number[][]) =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          for (const part of parts) c.enqueue(Uint8Array.from(part));
+          c.close();
+        },
+      }),
+      { headers: { "content-type": type } },
+    );
+
+  it("reassembles packet boundaries, reuses confirmed frames and renews only the read", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        stream(jpg.slice(0, 2), jpg.slice(2, 6), [...jpg.slice(6), 0, 0, 0, 0, 255, 255, 255, 255]),
+      )
+      .mockResolvedValueOnce(stream(png));
+    const device = clientFor(fetch).nativeDevices!;
+    const reader = device.preview!("android:5:demo", new AbortController().signal)[Symbol.asyncIterator]();
+    const first = await reader.next();
+    expect(first.value.type).toBe("image/jpeg");
+    expect((await reader.next()).value).toBe(first.value);
+    expect((await reader.next()).value.type).toBe("image/png");
+    await expect(reader.next()).rejects.toThrow("Interrupted");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetch.mock.calls) {
+      expect(JSON.parse(String(init?.body))).toEqual({ id: "android:5:demo", kind: "preview" });
+      expect(new Headers(init?.headers).get("accept")).toBe(type);
+    }
+  });
+
+  it.each([
+    [0, 0, 0, 0],
+    [1, 255, 255, 255],
+    [0, 0, 0, 10, 255, 216],
+    [0, 0, 0, 2, 33, 44],
+  ])("rejects malformed frames without reconnecting (%s)", async (...data) => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(stream(data));
+    const viewer = clientFor(fetch).nativeDevices!.preview!("android:5:demo", new AbortController().signal);
+    await expect(viewer[Symbol.asyncIterator]().next()).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("stops previews when data saver engages and does not probe while constrained", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(stream([...jpg, ...jpg]));
+    let save = false;
+    const devices = createHostClient({
+      baseUrl: "http://host",
+      fetch,
+      getLowBandwidthMode: () => (save ? "on" : "auto"),
+    }).nativeDevices!;
+    const open = () => devices.preview!("android:5:demo", new AbortController().signal)[Symbol.asyncIterator]();
+    const reader = open();
+    expect((await reader.next()).done).toBe(false);
+    save = true;
+    expect((await reader.next()).done).toBe(true);
+    expect((await open().next()).done).toBe(true);
+    const video = devices.video!("android:5:emulator-5554", "Phone", new AbortController().signal);
+    expect((await video[Symbol.asyncIterator]().next()).done).toBe(true);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a stalled frame read on pause", async () => {
+    const cancel = vi.fn();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(Uint8Array.from(jpg));
+          },
+          cancel,
+        }),
+        { headers: { "content-type": type } },
+      ),
+    );
+    const abort = new AbortController();
+    const reader = clientFor(fetch).nativeDevices!.preview!("android:5:demo", abort.signal)[Symbol.asyncIterator]();
+    await reader.next();
+    const pending = reader.next();
+    abort.abort();
+    await expect(pending).rejects.toThrow();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });

@@ -486,9 +486,9 @@ describe("Desktop renderer bridge", () => {
     native.effects.snapshot.mockResolvedValue({
       host: { id: "local", kind: "local", instanceId: "current-instance" },
       workspaces: [
-        { hostId: "local", path: workspace },
-        { hostId: "away", path: remote },
-        { hostId: "local", path: retargeted },
+        { id: "original", hostId: "local", path: workspace },
+        { id: "remote", hostId: "away", path: remote },
+        { id: "redirect", hostId: "local", path: retargeted },
       ],
     });
     native.effects.pickFolder.mockResolvedValue({ canceled: false, filePaths: [workspace] });
@@ -540,6 +540,7 @@ describe("Desktop renderer bridge", () => {
       "onWindowFullscreenChanged",
       "onWindowResizePhase",
       "openExternal",
+      "openHtmlFile",
       "openSystemPrivacySettings",
       "pickFolder",
       "pickFolders",
@@ -988,6 +989,9 @@ describe("Desktop renderer bridge", () => {
       await expect(bridge.saveHostBindings("{}")).rejects.toThrow("untrusted sender");
       await expect(bridge.pickFolder()).rejects.toThrow("untrusted sender");
       await expect(bridge.openExternal("https://example.com/help")).rejects.toThrow("untrusted sender");
+      await expect(bridge.openHtmlFile({ kind: "snapshot", html: "<p>Example</p>" })).rejects.toThrow(
+        "untrusted sender",
+      );
       await expect(bridge.magpieApp("open")).rejects.toThrow("untrusted sender");
       await expect(bridge.openSystemPrivacySettings("accessibility")).rejects.toThrow("untrusted sender");
       await expect(bridge.systemPermissions.inspect()).rejects.toThrow("untrusted sender");
@@ -1047,6 +1051,9 @@ describe("Desktop renderer bridge", () => {
 
   it("ignores non-web links, unrelated directories, remote workspaces and redirected roots", async () => {
     await bridge.openExternal("file:///example");
+    await expect(
+      bridge.openHtmlFile({ kind: "local", hostId: "local", workspaceId: "remote", path: "a.html" }),
+    ).resolves.toBe(false);
     await bridge.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
     await bridge.revealPath("relative/path");
     await bridge.revealPath(unregistered);

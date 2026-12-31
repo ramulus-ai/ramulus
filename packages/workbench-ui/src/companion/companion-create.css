@@ -100,3 +100,41 @@
 :root:is([data-tier="medium-sheet"], [data-tier="mobile"]) .companion-create-done {
   padding-bottom: 12px;
 }
+
+.companion-wiz-name {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+
+.companion-wiz-name .field {
+  flex: 1;
+  min-width: 0;
+}
+
+.companion-wiz-name .link-btn {
+  align-self: flex-start;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: start;
+}
+
+.companion-wiz-more.rm-disc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.companion-wiz-shell :is(.wiz-sec-h, .seg) {
+  flex-wrap: wrap;
+}
+
+.companion-wiz-shell .seg button {
+  flex: 1 1 auto;
+}
+
+@media (pointer: coarse) {
+  .companion-wiz-shell :is(.seg button, .rm-disc-sum, .btn) {
+    min-height: 44px;
+  }
+}

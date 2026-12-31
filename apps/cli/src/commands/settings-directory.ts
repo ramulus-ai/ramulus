@@ -1,4 +1,4 @@
-import { agentPreferenceOperation, NativeCliId, type PreferenceOperation, preferenceIndex } from "@ramulus/core";
+import { agentPreferenceOperation, NativeToolId, type PreferenceOperation, preferenceIndex } from "@ramulus/core";
 
 // Page-only entries never imply a writable CLI option. Keep this index in sync with SETTING_ITEMS.
 const pages: Record<string, string[]> = {
@@ -60,12 +60,14 @@ const pages: Record<string, string[]> = {
     "host.computer.cursor",
     "host.computer.advanced",
   ],
-  nativeCli: NativeCliId.options.map((id) => `nativeCli.${id}`),
+  nativeCli: NativeToolId.options.map((id) => `nativeCli.${id}`),
   system: [
     "host.diagCmd",
     "system.cli",
     "system.checks",
     "system.runtimes",
+    "system.rg",
+    "system.jq",
     "system.mirror",
     "system.env",
     "system.diagnostics",
@@ -114,6 +116,8 @@ const routes: Record<string, string> = {
   "general.notifyQuietHours": "settings list --group notifications",
   "system.checks": "settings doctor",
   "system.runtimes": "settings doctor",
+  "system.rg": "settings doctor",
+  "system.jq": "settings doctor",
   "system.env": "settings doctor",
   "system.diagnostics": "settings doctor",
   "system.mirror": "settings runtime install --help",
@@ -199,6 +203,9 @@ const terms: Record<string, string> = {
   typography: "排版",
 };
 const itemTerms: Record<string, string> = {
+  "nativeCli.delta": "git diff git-delta 差异",
+  "system.rg": "ripgrep grep search 搜索",
+  "system.jq": "json query 提取",
   "nativeCli.gh": "GitHub 拉取请求 pull request",
   "nativeCli.android": "安卓 Android SDK",
   "nativeCli.adb": "安卓 调试 Android Debug Bridge platform-tools",

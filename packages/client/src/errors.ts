@@ -13,6 +13,22 @@ export interface HostErrorNextAction {
   [key: string]: unknown;
 }
 
+/** The Host accepted a video read and closed it without sending any bytes. */
+export class DeviceVideoEmptyStream extends Error {
+  constructor() {
+    super("Missing device keyframe");
+    this.name = "DeviceVideoEmptyStream";
+  }
+}
+
+/** A connected device video stream missed its first complete keyframe deadline. */
+export class DeviceVideoKeyframeTimeout extends Error {
+  constructor() {
+    super("Device video keyframe timed out");
+    this.name = "DeviceVideoKeyframeTimeout";
+  }
+}
+
 export class HostRequestError extends Error {
   readonly status: number;
   readonly code: string;

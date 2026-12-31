@@ -4,6 +4,93 @@
 
 Cloudflare WSS on port 443 provides pairing, signaling and fallback. The first verified path is usable immediately. In automatic mode paired devices can then upgrade ordinary application traffic to a direct path without installing Tailscale. Video and managed TURN have separate controls. The regional and media pilot targets below remain proposals from the 2026-12-12 design review.
 
+## Registration trials
+
+Keep additional URLs within the same administrative domain. They share credentials. An online backup can serve ordinary requests while the primary’s webhook, UDP endpoint or invite discovery is unavailable. Check each registration’s generation and tier when investigating a mismatch. A repeatedly superseded alternate stays parked. Check whether both names reach the same registry before restarting it.
+
+| Owner | Isolated setting | Recovery |
+| --- | --- | --- |
+| Host operator | `RAMULUS_RELAY_EGRESS=observe`, `fair`, `pace` or `adaptive` | Call `withdrawEgress("pacing")` and then `withdrawEgress("all")` on the connector. Unset the option before the next Host restart. Existing invitations and SQLite state need no migration. |
+| Peer operator | `RAMULUS_RELAY_UPLOAD_PACING=1` | Call `host.peers.withdrawUploadPacing()` and clear the setting before restarting. Recheck uploads by receipt and digest. |
+| Client or peer operator | `setRelayStandby(true)` or `RAMULUS_RELAY_STANDBY=1` | Call `setRelayStandby(false)` or `host.peers.withdrawRelayStandby()` before removing a route. Confirm the remaining route and the last applied event cursor. |
+| Self-hosted Relay operator | `RAMULUS_RELAY_FAIR_INGRESS=1` with optional `RAMULUS_RELAY_INGRESS_MBPS` | Call `withdrawIngress()` in the server process to lift the cap. Existing queues drain in order and new registrations forward directly. Unset both options before restarting. |
+| Native Host operator | `RAMULUS_RUST_RELAY_MUX=1` | Disable the pilot and confirm the old registration stopped before reconnecting with Node. |
+
+For additional same-operator registrations, the Host runtime can read `regionEgressStats()` in diagnostic index order and call `withdrawSecondary(index)`. Index 0 stays reserved for the primary. Withdrawal removes the alternate from new invitations and stops its connection until the runtime restarts. Remove its configured URL before restarting if it must stay disabled. A wake probe starts on all remaining registrations and completes with the first successful reply.
+
+All trials default to off. A hard disconnect can interrupt a response. Check the command receipt with its original ID before resubmitting an identical payload. Keep an uncertain external outcome pending. Resume events from the last applied cursor and restart a file unless the verified range recovery contract holds. Keep unknown or constrained routes on conservative credit and media settings. No cross-operator credential exchange, QUIC transport or managed service change is enabled.
+
+Run these commands in a disposable environment with fresh identities. The shared benchmark models ordered TCP delay and serialization. Its known-capacity option is a lab control. Real loss, separate physical uplinks, provider hibernation and billing require independent trials.
+
+```sh
+pnpm exec node scripts/bench-relay-liveness.ts
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --modes=off,observe,fair,pace,adaptive,known
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --files=0 --devices=1 --layouts=same --modes=off,adaptive
+pnpm exec node scripts/bench-peer-relay.ts --bidirectional --duplex --parallel=3 --delay=60 --mbps=30 --egress=adaptive --payload-windows --withdraw-upload
+pnpm exec node scripts/bench-peer-relay.ts --bidirectional --duplex --parallel=3 --delay=35 --mbps=30 --host-delay=25 --host-mbps=20 --host-down-mbps=16 --dip-location=host --dip-mbps=4 --egress=adaptive
+pnpm exec node scripts/bench-relay-shared.ts --upload --layouts=other,split --fair-ingress --ingress-mbps=7.6
+pnpm exec node scripts/bench-relay-soak.ts --mode=adaptive --seconds=1800 --idle=300
+pnpm exec node scripts/check-relay-registrations.ts --hold-ms=61000 --policy-switch
+pnpm exec node scripts/bench-relay-regions.ts --startup --runs=50
+pnpm exec node scripts/bench-relay-regions.ts --startup --cold-backup --runs=50
+pnpm exec node scripts/bench-relay-regions.ts --fault=hard --runs=100
+pnpm exec node scripts/bench-relay-regions.ts --withdraw
+pnpm exec node scripts/check-relay-compat.ts --release-dir="$RELEASE_CHECKOUT"
+```
+
+For a mixed-version run, point `RELEASE_CHECKOUT` at a trusted dependency-ready release. Each of the eight combinations uses new identities. Repeat with `--cut=before`, `--cut=commit`, `--cut=body` and `--cut=file` to interrupt the request at different stages. Use `--cut=event` for an update decoded before application and `--cut=effect` for a controlled Agent that loses its acknowledgement. The latter must retain `outcome_unknown` after reopening SQLite, with exactly one call to the adapter. Add `--check-scope` to check resync after HTTP 410, rotate the disposable Host's data epoch while it is stopped, reject the stale binding and verify separate in-memory media caches by epoch and grant. The pre-dispatch test returns 503 after closing on the old Host. Use `--reject-on-close` separately to reproduce its unhandled rejection. The optional `--row=7 --test-rust-socket=...` case reconfigures an isolated test daemon. It interrupts the control socket, checks recovery, reopens the Host on Node and verifies the receipt, conflict, bytes and revocation. It also pauses three simultaneous HTTP responses under two authenticated keys, cancels one and checks the other two payloads and released reservations.
+
+On a POSIX Host, add `--check-terminal` to check the paired SDK before shutdown and again after the Host reopens with egress disabled. A disposable terminal disables local echo and runs `cat`. Wait for its readiness line and send two distinct inputs in order. Each session must return both lines through one duplex stream. The Host counts duplex opens and rejects the trial if it sees SSE or separate HTTP input. Only transport counts, modes and echo times enter the report.
+
+Add `--check-handshakes` to the mixed-version fixture to test XX and a cached Node IK advertisement with separate connections and disposable identities. Record actual WebSocket upgrades and the authenticated Host echo for each case. The single-region Rust implementation accepts XX only. The cached attempt must fail there, then one explicit dial on the same adapter must succeed with XX. Verify both paths again after returning to Node. These checks send no early business request and never retry a write.
+
+Use `--policy-switch` to swap metering tiers between two independent Relay processes and then restore them. Each SDK keeps its paired connection for all three rounds. Check upload credits, reported tier, the contents of each 1 MiB attachment and retirement of previous allowances. Both processes still share one machine and Host.
+
+Add `--host-process` to `bench-relay-shared.ts` to run the synthetic Host handler in a child process. Its active and idle CPU counters exclude the shaper, Relay and clients. The `threadCpuMs` figure isolates the main thread. Apply the resource review threshold to `cpuMs` for the entire Host process. Use `--idle-ms=3000` to extend the idle observation. Compare message counts, handler calls, reads and scheduler wakes alongside CPU.
+
+For a disk-backed run use `pnpm exec node scripts/bench-relay-shared.ts --workspace-host --layouts=split --runs=5 --modes=off,adaptive --trace-files --idle-ms=1000`. The child starts a disposable Host and uses its configured Relay registration. Each shaped client proves the Host identity, redeems a separate read-only invitation for that workspace and verifies its own grant. The fixture counts Host and device WebSocket upgrades at the Relay. It reconciles them with the TCP sockets accepted by the shapers, accounting separately for Host discovery at `/v1/info`. A second registration fails the run. During the timed interval every probe reads that grant and each file uses the authorized download endpoint. The Host counts successful grant and file responses and their declared file bytes. The clients check each byte. `pulls` is null because the fixture does not instrument filesystem reads. Keep these trials separate from synthetic handlers. Store metered trials (`--metered`) separately too. The controlled loopback path excludes WAN loss and device power costs.
+
+Metered workspace trials use automatic downloads. The fixture cannot confirm a large transfer interactively, so it checks each file against the Host's automatic limit (currently 5 MiB) before starting. For a short three-file sample, add `--metered --mbps=30 --mib=5 --probes=30` to the disk-backed command above. Report this sample separately from the extended 30 Mbps run.
+
+The shared fixture records `probeIntervalMs` and signed launch offsets. In `shared` and `fairness` reports, `probeCoverage.byPendingFiles[n]` counts probes launched with exactly n file requests outstanding, including stalled readers. A deliberately late file enters the count at request time. `duringCommonInterval` counts probes from the last file's first observed payload until the first completion, excluding the completion itself. These counts describe overlap only. Neither removes samples from latency percentiles. With no files or no recorded interval, coverage is omitted. Keep different probe intervals and legacy results in separate comparison groups.
+
+Node duplex trials shape the device connection by default. Add `--host-leg` alone to move the same bottleneck to the registration. To shape both legs, keep the device settings and add `--host-mbps`, with optional `--host-down-mbps` and one-way `--host-delay`. Directions are relative to the device. Select affected links with `--dip-location=device|host|both` and directions with `--dip-leg=up|down|both`. Each link reports separate queue peaks and wire bytes per second. Use verified application bytes for throughput.
+
+For a local scheduling delay in the single-process Node duplex fixture, pass `--stall-ms=32`. The process pauses for 32 ms at 600, 1200, 1800 and 2400 ms after measurement starts. Both endpoints, probes and link shapers pause together. Choose a transfer long enough for all four pauses, inspect the actual start times in `interruptions` and pair runs with identical pause settings. This does not simulate a single endpoint failure or packet loss.
+
+Use `--jitter=60 --jitter-seed=17` for independent propagation bursts up to 60 ms per direction. Each 150 ms interval has a common delay and preserves byte order. For repeated drops add `--saw-count=3 --dip-duration=1200` to a dip trial. Each of the three 1200 ms cycles starts at the reduced rate and returns to capacity in eight steps. Report these cycles separately from a single drop or real packet loss.
+
+For the multi-device upload trial, give three uploads to one sender with `--upload-devices=1` or one each to three separately paired senders with `--upload-devices=3`. A separate client drives the duplex terminal, command and event subscription. Each device has its own shaped connection by default. Add `--host-leg` to move the bottleneck to the single Relay-to-Host socket. Repeat with `--pause-upload-ms=2000` to stall the first attachment handler, then compare `--fair-ingress` alone and with the laboratory limit `--ingress-mbps=7.6`. Keep each combination in a separate JSONL file. The `uploads` report checks validated file sizes, echoes, reads and credit counters. `receivedByStream` counts application payload in successive one-second intervals starting at upload time. Jain’s index uses the complete seconds between the latest first payload and the earliest last payload. A short overlap or a paused receiver cannot establish the 30-second fairness result. Keep the 4 MiB latency trial separate from extended trials with `--mib=16`.
+
+Use one clock and one unit in the offline two-region quota exercise. Each row carries a nondecreasing integer `at`, a numeric `region` (0 or 1) and an `action`. The `offline` and `online` actions change ledger connectivity only. An `issue` adds an integer allocation number `lease`, an amount `units` and an expiration `until`. The `spend` action records an increment for a lease. Both `report` and `close` record its cumulative total. Use `units` for all three. Reuse unspent units only after expiry and reconciliation. The exercise requires spending in both regions and settlement of all leases. It checks synthetic records only. Actual operator ledger, recovery and billing checks remain separate.
+
+For a separate rollback run, add `--fair-ingress --ingress-mbps=2.5 --withdraw-ingress` to the three-device shared upload trial. Withdraw the cap on command arrival and check drain time, original connection, receipt, event and file contents. Report this trial separately.
+
+For native scheduling trials use `scripts/bench-relay-shared.ts --test-rust-socket=... --modes=off,rust --layouts=split --devices=9 --shared-sessions=8 --mib=18 --probes=360 --delay=40 --mbps=8` with a dedicated, idle test daemon. Eight file sessions share one authenticated key, the ninth uses a second key and a separate device requests interactive reads. Report per-key fairness over the fully shared interval. This fixture uses a synthetic HTTP origin. Use the mixed-version fixture for Host authorization and SQLite recovery.
+
+Add `--idle-ms=5000` to the shared trial to record an extra idle interval after the last verified read. `nodeUsage` includes the Node endpoints, shaper, verifier and Relay, and excludes the native daemon. It reports CPU time, event-loop active and idle time, context switches and end-of-interval memory. Context switches cannot measure device wakeups. Subtract `traffic` from `idleWindow.traffic` for idle session traffic. `egress.timerFires` counts scheduler callbacks, including those that cannot issue a grant.
+
+**Reading trial results.** Store one workload per JSONL file. Keep each failure and the original sample order. Compare alternating control and trial runs with `off` as the control. The report uses nearest-rank percentiles, pairs throughput by run order, and reports per-run and pooled latency separately. Timing on an ordered local proxy excludes TCP retransmission. The duplex report measures terminal echo and shows the first second after a drop separately. Raw wire counters include framing and control traffic.
+
+For a sustained recovery check, add `--payload-windows --mib=16` to both Node duplex runs. Keep the same delay, link rates, parallelism and modes. Enable the dip only in the recovery run. Save the alternating pairs in `stable.jsonl` and `recovery.jsonl`. The receiving applications count file bytes and check the totals against the verified transfers. Index zero of `payloadBins` collects all bytes before restoration. Further entries cover successive one-second windows from restoration, or from the start on a stable link. Compare each direction against 85% of its own mode’s median stable goodput. Two consecutive windows must reach the target within five seconds. Each direction must deliver payload in every one of the first ten seconds and again beyond ten seconds. The report rejects data in a window starting after that direction finished, allowing for the measured clock offset at startup and rounding. Inspect sustained load and the full-transfer throughput ratios separately.
+
+For a separate overlap check, choose `--probe-offset-ms=1000` before the run. The first probe is due 1,100 ms after the file requests start. The rest keep their 100 ms spacing, including when responses run late. Keep the offset identical across paired runs and stable references. Use `probeCoverage.duringCommonInterval` to verify how many probes actually started between the last file's first byte and the first file's completion. Keep every probe in the latency results. The default offset remains zero for the original workload.
+
+For a shared download test use `bench-relay-shared.ts --workspace-host --layouts=split --modes=off,adaptive --runs=5 --mbps=30 --delay=60 --mib=18 --probes=165 --payload-windows --trace-files`. Run it again with `--dip-leg=down --dip-mbps=4 --dip-from=1000 --dip-until=4000`. Supply the first run as the stable file to `report-relay-trials.ts shared --stable=stable.jsonl < recovery.jsonl`. Match the topology, payload, observations and settings for each mode. The report uses actual probe launch times and aligns received bytes to the restoration instant, even between whole seconds. It checks the same 85% rule for downloads and requires payload in each of the first ten seconds and beyond ten seconds. Inspect the common transfer interval separately. This test covers shared downloads and grant reads. Use the duplex test for simultaneous uploads and terminal echoes.
+
+For costs, supply one aggregate for each arm (`control` and `trial`) per completed UTC day for at least seven consecutive days. Each record has exactly `day` (YYYY-MM-DD), `arm`, `activeSeconds`, `eligibleSeconds`, `hotSeconds`, `messages`, `billableUnits` and `totalMicros`. Deduplicate overlapping foreground activity locally for each device and Host. Use a common currency and billing unit. Include idle and standby expenses. Use zero eligible seconds for an arm with no standby trial. The absolute budget covers the full trial period. An unavailable unit comparison, unit increase above 10%, eligible standby coverage below 90% or spending above budget stops expansion. A passing cost comparison still requires the independent operational review.
+
+```sh
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --modes=off,adaptive --layouts=split > shared.jsonl
+pnpm exec node scripts/report-relay-trials.ts shared < shared.jsonl
+pnpm exec node scripts/report-relay-trials.ts quota --quota-units=100 < exercise.jsonl
+pnpm exec node scripts/bench-peer-relay.ts --upload --duplex --parallel=3 --upload-devices=3 --delay=40 --mbps=8 --host-leg --egress=adaptive > uploads.jsonl
+pnpm exec node scripts/report-relay-trials.ts uploads < uploads.jsonl
+pnpm exec node scripts/report-relay-trials.ts duplex < duplex.jsonl
+pnpm exec node scripts/report-relay-trials.ts duplex --stable=stable.jsonl < recovery.jsonl
+pnpm exec node scripts/report-relay-trials.ts costs --budget-micros="$TRIAL_BUDGET_MICROS" < daily.jsonl
+```
+
 ## Working tree results
 
 The deployment observations and controlled comparisons below document the starting point. [Viewer implementation status](viewer-streaming.md) covers consent and switching.

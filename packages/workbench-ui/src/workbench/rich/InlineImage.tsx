@@ -749,31 +749,15 @@ function InlineImageTile({ source, inGallery = false, overflowBadge = 0, onClick
 
     const lbItem = buildLightboxItem();
     const downloadFilename = lbItem.fileName || sourceFileName(source);
+    // Only a data or external URL is itself an original. Host preview URLs
+    // can be thumbnails, placeholders or a normalized copy of an SVG.
+    const originalUrl = source.kind === "data" || source.kind === "url" ? source.url : null;
     const resolveRawFullBlob = async (): Promise<Blob | null> => {
       if (lbItem.rawBlob) return lbItem.rawBlob;
-      if (lbItem.loadRawFull) {
-        try {
-          const ac = new AbortController();
-          return await lbItem.loadRawFull(ac.signal);
-        } catch {
-          // Fall back below if full raw fetch fails.
-        }
-      }
-      if (lbItem.blob) return lbItem.blob;
-      if (lbItem.loadFull) {
-        try {
-          const ac = new AbortController();
-          return await lbItem.loadFull(ac.signal);
-        } catch {
-          // Fall back to displayed preview URL below.
-        }
-      }
-      const fallbackSrc = url ?? lbItem.previewUrl;
-      if (fallbackSrc) {
-        const res = await fetch(fallbackSrc);
-        if (res.ok) return res.blob();
-      }
-      return null;
+      if (lbItem.loadRawFull) return lbItem.loadRawFull(new AbortController().signal);
+      if (!originalUrl) return null;
+      const res = await fetch(originalUrl);
+      return res.ok ? res.blob() : null;
     };
 
     const runCopy = (mode: "image" | "file" | "svg-source") => {
@@ -798,7 +782,7 @@ function InlineImageTile({ source, inGallery = false, overflowBadge = 0, onClick
         localPath: lbItem.localPath,
         loadStreamUrl: lbItem.loadStreamUrl,
         loadBlob: resolveRawFullBlob,
-        url: !lbItem.loadRawFull && !lbItem.loadFull ? (url ?? lbItem.previewUrl) : null,
+        url: originalUrl,
         platform: api.platform,
         overlays: api.overlays,
         t,

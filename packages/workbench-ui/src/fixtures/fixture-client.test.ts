@@ -85,7 +85,7 @@ describe("fixture client", () => {
     expect(software?.some((s) => s.executor === "codex" && s.updateAvailable)).toBe(true);
 
     const doctor = await client.getSystemDoctor();
-    expect(doctor.runtimes.map((r) => r.id)).toEqual(["bun", "uv", "rg", "git", "ffmpeg"]);
+    expect(doctor.runtimes.map((r) => r.id)).toEqual(["bun", "uv", "rg", "jq", "git", "ffmpeg"]);
     expect(doctor.runtimes.find((r) => r.id === "ffmpeg")?.status).toBe("missing");
 
     const installed = await client.installManagedRuntime({ runtimeId: "ffmpeg", mirror: "cn" });

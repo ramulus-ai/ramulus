@@ -2,7 +2,6 @@ import { type ComputerStreamConnection, newCommandId } from "@ramulus/client";
 import type { ComputerControlEnvelope } from "@ramulus/core";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
-import { useShell } from "../shell/context.ts";
 import {
   closeAudioContextQuietly,
   createPcmEncoder,
@@ -34,12 +33,13 @@ type Channel = {
 /** Authenticated, run-scoped realtime audio. No offline recording, upload,
  * transcription model, or automatic microphone restart after reconnection. */
 export function useLiveAudio(run: string | undefined, connection: RefObject<ComputerStreamConnection | null>) {
-  const api = useShell();
   const t = useT();
   const [phase, setPhase] = useState<"idle" | "starting" | "listening">("idle");
+  const [error, setError] = useState<string | null>(null);
   const [levels, setLevels] = useState<number[]>([]);
   const [speaker, setSpeaker] = useState(false);
   const channel = useRef<Channel | null>(null);
+  const speakerMuted = useRef(false);
   const owner = useRef(run);
   owner.current = run;
   const stopMic = useCallback(() => {
@@ -61,6 +61,7 @@ export function useLiveAudio(run: string | undefined, connection: RefObject<Comp
 
   const cancel = useCallback(() => {
     const current = channel.current;
+    setError(null);
     if (!current) return;
     clearTimeout(current.timer);
     stopMic();
@@ -73,13 +74,14 @@ export function useLiveAudio(run: string | undefined, connection: RefObject<Comp
   }, [stopMic]);
 
   useEffect(() => {
+    speakerMuted.current = false;
     if (channel.current?.run !== run) cancel();
     return cancel;
   }, [run, cancel]);
   const fail = (current: Channel, denied = false) => {
     if (current !== channel.current) return;
     cancel();
-    api.overlays.toast(t(denied ? "chat.dictateMicDenied" : "computer.liveTask.audioFailed"), { kind: "err" });
+    setError(t(denied ? "chat.dictateMicDenied" : "computer.liveTask.audioFailed"));
   };
   function join(): Channel | null {
     const transport = connection.current;
@@ -97,13 +99,14 @@ export function useLiveAudio(run: string | undefined, connection: RefObject<Comp
     };
     channel.current = next;
     next.player.unlock();
-    next.player.setEnabled(true);
-    setSpeaker(true);
+    next.player.setEnabled(!speakerMuted.current);
+    setSpeaker(!speakerMuted.current);
     next.timer = setTimeout(() => fail(next), 3000);
     void transport.sendControl({ type: "live.audio.open", channelId: next.id, liveRunId: run }).catch(() => fail(next));
     return next;
   }
   function toggleSpeaker() {
+    speakerMuted.current = speaker;
     if (!channel.current) {
       join();
       return;
@@ -122,8 +125,10 @@ export function useLiveAudio(run: string | undefined, connection: RefObject<Comp
       if (!speaker) cancel();
       return;
     }
+    const keepPlayback = Boolean(channel.current && speaker);
     const current = join();
     if (!current) return;
+    setError(null);
     const context = createUnlockedAudioContext();
     if (!context) {
       fail(current);
@@ -162,16 +167,21 @@ export function useLiveAudio(run: string | undefined, connection: RefObject<Comp
       mic.processor = processor;
       const encode = createPcmEncoder(context.sampleRate);
       let callbacks = 0;
+      let peak = 0;
       processor.onaudioprocess = (event) => {
         if (!valid()) return;
         const samples = event.inputBuffer.getChannelData(0);
         if (!samples.length) return;
         const pcm = encode(samples);
         if (!pcm.length) return;
-        if (current.ready && callbacks++ % 6 === 0) {
-          let peak = 0;
+        if (current.ready) {
+          // Keep a short trace of real peaks, including syllables between UI updates.
           for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
-          setLevels([Math.min(1, peak)]);
+          if (callbacks++ % 6 === 0) {
+            const level = Math.min(1, peak ** 0.65);
+            setLevels((previous) => [...previous.slice(-6), level]);
+            peak = 0;
+          }
         }
         // Store raw bytes until dispatch so consecutive callbacks can share one
         // envelope without concatenating independently padded base64 strings.
@@ -188,7 +198,13 @@ export function useLiveAudio(run: string | undefined, connection: RefObject<Comp
       processor.connect(context.destination);
       if (current.ready) setPhase("listening");
     } catch (err) {
-      if (valid()) fail(current, err instanceof Error && err.name === "NotAllowedError");
+      if (!valid()) return;
+      const denied = err instanceof Error && err.name === "NotAllowedError";
+      if (!keepPlayback || speakerMuted.current) fail(current, denied);
+      else {
+        stopMic();
+        setError(t(denied ? "chat.dictateMicDenied" : "computer.liveTask.audioFailed"));
+      }
     }
   }
 
@@ -262,5 +278,17 @@ export function useLiveAudio(run: string | undefined, connection: RefObject<Comp
       fail(current);
     }
   }
-  return { phase, levels, speaker, toggleSpeaker, toggle, cancel, receive, interimText: "", bargeInActive: false };
+  return {
+    phase,
+    error,
+    dismissError: () => setError(null),
+    levels,
+    speaker,
+    toggleSpeaker,
+    toggle,
+    cancel,
+    receive,
+    interimText: "",
+    bargeInActive: false,
+  };
 }

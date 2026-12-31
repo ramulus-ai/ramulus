@@ -1,5 +1,6 @@
 // HTTP routes for Ramulus Computer V2 mounted at `/api/computer/*`.
 // Stateless L1 handler delegating domain/security/media logic to `ComputerCoordinator` & `MediaBroker`.
+import { randomUUID } from "node:crypto";
 import {
   type CompanionTokenPrincipal,
   ComputerControlBatchRequest,
@@ -10,6 +11,7 @@ import {
   ComputerLiveInstruction,
   ComputerLiveModeTransferRequest,
   ComputerLiveOverlayUpsertRequest,
+  ComputerLivePlanRequest,
   ComputerLiveRunnerStartRequest,
   ComputerLoopTelemetryEntry,
   ComputerObserveAfterOptions,
@@ -22,6 +24,7 @@ import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { AgentPrincipal } from "../application/agents/access.ts";
+import { relayBudgetSignal } from "../connections/relay-regions.ts";
 import type { HostInstance } from "../host.ts";
 import { type ComputerActor, ComputerError } from "./coordinator.ts";
 
@@ -368,13 +371,20 @@ export function computerHttpRoutes(host: HostInstance, opts?: { relay?: boolean 
         "x-content-type-options": "nosniff",
       });
     }
-    const relayLite = isRelaySurface && host.remoteAccess.isFreeRelayTier();
-    const stream = mediaBroker.openHttpStream(sessionId, actor, c.req.raw.signal, { relayLite });
+    const relayLite = isRelaySurface && host.remoteAccess.isFreeRelayTier(c.req.raw);
+    const viewerId = randomUUID();
+    const budget = isRelaySurface && !relayLite ? relayBudgetSignal(c.req.raw) : undefined;
+    const stream = mediaBroker.openHttpStream(sessionId, actor, c.req.raw.signal, {
+      relayLite,
+      viewerId,
+      ...(budget ? { budget } : {}),
+    });
     return c.newResponse(stream, 200, {
       "content-type": "application/octet-stream",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
       "x-ramulus-stream": "1",
+      "x-ramulus-viewer-id": viewerId,
       ...(relayLite ? { "x-ramulus-relay-lite": "1" } : {}),
     });
   });
@@ -382,6 +392,10 @@ export function computerHttpRoutes(host: HostInstance, opts?: { relay?: boolean 
   app.post("/sessions/:id/control", limitBody(CONTROL_BODY_BYTES), async (c) => {
     const parsed = ComputerControlEnvelope.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "bad_request", "Invalid computer control envelope");
+    if (parsed.data.type === "overlay.viewer") {
+      const ok = mediaBroker.setHttpViewerAnnotations(c.req.param("id"), actorFrom(c), parsed.data);
+      return c.json({ ok });
+    }
     return c.json(await computer.dispatchControl(c.req.param("id"), parsed.data, actorFrom(c), c.req.raw.signal));
   });
 
@@ -822,6 +836,12 @@ export function computerHttpRoutes(host: HostInstance, opts?: { relay?: boolean 
     const parsed = ComputerLiveInstruction.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "bad_request", "Invalid Live instruction");
     return c.json(await computer.sendLiveInstruction(c.req.param("id"), parsed.data, actorFrom(c)));
+  });
+
+  app.post("/sessions/:id/input/live-plan", limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const parsed = ComputerLivePlanRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "bad_request", "Invalid Live plan");
+    return c.json(await computer.executeLivePlan(c.req.param("id"), parsed.data, actorFrom(c), c.req.raw.signal));
   });
 
   app.post("/sessions/:id/live-loop/stop", async (c) => {

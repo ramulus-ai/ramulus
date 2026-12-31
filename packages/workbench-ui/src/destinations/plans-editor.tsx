@@ -19,7 +19,6 @@ import { useLocale, useT } from "../i18n.tsx";
 import { AgentMark, ExecMark, Icon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { useHostPermissionPrefs } from "../model/host-permission-settings.ts";
-import { weekName } from "../model/schedule-cadence.ts";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { openAuthWizard } from "../settings/agents/AuthWizard.tsx";
 import { useFormTier, useShell } from "../shell/context.ts";
@@ -52,13 +51,10 @@ import {
 } from "../workbench/model/composer.ts";
 import { PERM_ICON } from "../workbench/PermPicker.tsx";
 import { useModelEffortOptions } from "../workbench/use-model-effort-options.ts";
+import { scheduleKey, scheduleTime, weekName } from "./plan-time.ts";
 import { canManagePlansWorkspace, PlanMutationStatus, usePlanMutation } from "./plans-mutation.tsx";
 
 const WEEKDAY_NUMBERS = [0, 1, 2, 3, 4, 5, 6] as const;
-
-export function scheduleKey(id: string) {
-  return `schedule:${id}`;
-}
 
 function weekShortName(day: number, locale: string) {
   const cjk = isCjkLocale(resolveLocalePreference(locale));
@@ -66,10 +62,6 @@ function weekShortName(day: number, locale: string) {
     weekday: cjk ? "narrow" : "short",
     timeZone: "UTC",
   }).format(Date.UTC(2026, 10, 29 + day));
-}
-
-export function scheduleTime(instant: number, timeZone: string, locale: string) {
-  return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short", timeZone }).format(instant);
 }
 
 const cadences = ["hourly", "daily", "weekdays", "weekly"] as const;

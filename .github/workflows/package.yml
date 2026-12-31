@@ -330,7 +330,7 @@ jobs:
               echo "- Exact Rust cache match ${CACHE_HIT:-false}"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Stage pinned uv, uvx, and ripgrep from runtime-pins.json
+      - name: Stage pinned uv, uvx, ripgrep, and jq from runtime-pins.json
         shell: bash
         env:
           RUNTIME_TARGET: ${{ matrix.runtime_target }}
@@ -562,7 +562,7 @@ jobs:
       - name: Setup Rust toolchain for static PCRE2 ripgrep on macOS arm64
         if: matrix.target == 'darwin-arm64'
         uses: dtolnay/rust-toolchain@stable
-      - name: Stage pinned uv, uvx, and ripgrep from runtime-pins.json
+      - name: Stage pinned uv, uvx, ripgrep, and jq from runtime-pins.json
         env:
           RUNTIME_TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target == 'darwin-arm64' && '13.0' || '' }}

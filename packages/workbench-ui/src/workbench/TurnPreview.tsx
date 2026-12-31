@@ -1,0 +1,110 @@
+import type { ConversationState } from "@ramulus/client";
+import { useMemo } from "react";
+import { useHostStore, useStreamingItem } from "../host.tsx";
+import { useT } from "../i18n.tsx";
+import { Icon } from "../icons.tsx";
+import { useHostResource } from "../model/use-host-resource.ts";
+import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { previewLines, turnPreview } from "./model/turn-navigation.ts";
+
+interface TurnPreviewProps {
+  agentId: string;
+  scope: string;
+  conversation: ConversationState;
+  index: number;
+  live: boolean;
+  open: boolean;
+  bookmark: string | undefined;
+  onBookmark: (id: string) => void;
+  onJump: () => void;
+}
+
+export function TurnPreviewCard({
+  agentId,
+  scope,
+  conversation,
+  index,
+  live,
+  open,
+  bookmark,
+  onBookmark,
+  onJump,
+}: TurnPreviewProps) {
+  const t = useT();
+  const host = useHostStore();
+  const local = useMemo(() => {
+    const turn = conversation.turns.find((turn) => turn.index === index);
+    return turn && turnPreview(turn, conversation.items);
+  }, [conversation.turns, conversation.items, index]);
+  // A pointer sweeping across the rail should not replace or page the reading window.
+  const dwell = useDelayedPending(!local && live && open);
+  const remote = useHostResource(
+    host,
+    local ? null : `turn-preview:${scope}:${index}`,
+    async (signal) => {
+      const page = await host.client.conversation(agentId, { aroundTurn: index, compact: true, limit: 1, signal });
+      const turn = page.turns.find((row) => row.index === index);
+      if (!turn) throw new Error(t("thread.noPreview"));
+      const preview = turnPreview(turn, page.items);
+      // Never cache a whole streaming item alongside the short excerpt.
+      delete preview.stream;
+      return preview;
+    },
+    { enabled: dwell, staleTimeMs: 30_000, gcTimeMs: 120_000 },
+  );
+  const preview = local ?? remote.data;
+  const stream = useStreamingItem(local?.stream, Boolean(local?.stream));
+  const unavailable = !preview && (!live || !!remote.error);
+  const saved = preview ? bookmark === preview.id : !!bookmark;
+  const title = preview?.automatic
+    ? t("autoResume.capsule.title")
+    : preview?.question || t("context.turnLabel", { n: index });
+  const answer = stream ? previewLines(stream.text) : preview?.answer;
+  const waitingForReply = !answer && preview?.status === "running";
+  const loading = live && !unavailable && (!preview || waitingForReply);
+  const status = preview?.status ?? "unknown";
+  const stateLabel = status === "completed" ? "state.done" : (`state.${status}` as const);
+  const excerpt =
+    answer || (unavailable || waitingForReply ? t(live ? "thread.noPreview" : "host.disconnected") : t(stateLabel));
+  const turnId = preview?.id ?? bookmark;
+  const label = t(saved ? "thread.unbookmark" : "thread.bookmark");
+
+  return (
+    <>
+      <button
+        type="button"
+        className="turn-preview-copy"
+        onClick={onJump}
+        disabled={!local && !live}
+        aria-label={t("context.consumerJumpTip", { n: index })}
+        aria-description={loading ? t("conv.loading") : `${title} · ${excerpt}`}
+        aria-busy={loading}
+      >
+        {preview || unavailable ? <strong dir="auto">{title}</strong> : <span className="skel turn-preview-title" />}
+        {loading ? (
+          <span className="turn-preview-loading" role="status" aria-label={t("conv.loading")}>
+            <span className="skel" />
+            <span className="skel" />
+            <span className="skel" />
+          </span>
+        ) : (
+          <span className="turn-preview-answer" dir="auto">
+            {excerpt}
+          </span>
+        )}
+      </button>
+      <button
+        type="button"
+        className="turn-bookmark ibtn"
+        aria-label={label}
+        aria-pressed={saved}
+        disabled={!turnId}
+        onClick={() => {
+          if (turnId) onBookmark(turnId);
+        }}
+      >
+        <Icon name="bookmark" />
+      </button>
+    </>
+  );
+}

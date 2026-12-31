@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 export function isExecutable(path: string): boolean {
   try {
@@ -48,4 +48,37 @@ export function findHeadlessBrowserExecutable(env: NodeJS.ProcessEnv = process.e
     if (isExecutable(candidate)) return candidate;
   }
   return null;
+}
+
+export function linuxFirefoxFallback(
+  env: NodeJS.ProcessEnv,
+  chromium = findHeadlessBrowserExecutable(env),
+): string | null {
+  const override = env.RAMULUS_FIREFOX_BIN?.trim();
+  if (env.RAMULUS_BROWSER_BIN?.trim() || override === "0") return null;
+  if (override) return isAbsolute(override) && isExecutable(override) ? override : null;
+  if (chromium) return null;
+  return ["/usr/bin/firefox-esr", "/usr/bin/firefox"].find(isExecutable) ?? null;
+}
+
+// The standalone helper and its children must never inherit Host credentials or loader hooks.
+export function firefoxEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const keys = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "PATH",
+    "TMPDIR",
+    "TZ",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+  ];
+  const child = Object.fromEntries(keys.filter((key) => env[key]).map((key) => [key, env[key]]));
+  if (/^(?:unix)?:\d+(?:\.\d+)?$/.test(env.DISPLAY ?? "")) child.DISPLAY = env.DISPLAY;
+  return child;
 }

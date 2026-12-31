@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
@@ -1229,6 +1229,31 @@ mod tests {
         let d = md5_digest(b"user:realm:pass");
         let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, "8493fbc53ba582fb4c044c456bdc40eb");
+    }
+
+    #[test]
+    fn rfc5769_long_term_request_matches_message_integrity() {
+        // RFC 5769 section 2.4, with the password after SASLprep.
+        let username = "マトリックス";
+        let key = md5_digest(format!("{username}:example.org:TheMatrIX").as_bytes());
+        let packet = encode_stun_message(
+            MSG_BINDING_REQUEST,
+            [0x78, 0xad, 0x34, 0x33, 0xc6, 0xad, 0x72, 0xc0, 0x29, 0xda, 0x41, 0x2e],
+            &[
+                (ATTR_USERNAME, username.as_bytes()),
+                (ATTR_NONCE, b"f//499k954d6OL34oL9FSTvy64sA"),
+                (ATTR_REALM, b"example.org"),
+            ],
+            Some(&key),
+            false,
+        );
+        assert_eq!(
+            &packet[92..],
+            &[
+                0x00, 0x08, 0x00, 0x14, 0xf6, 0x70, 0x24, 0x65, 0x6d, 0xd6, 0x4a, 0x3e, 0x02, 0xb8, 0xe0, 0x71, 0x2e,
+                0x85, 0xc9, 0xa2, 0x8c, 0xa8, 0x96, 0x66,
+            ]
+        );
     }
 
     #[tokio::test]

@@ -1031,7 +1031,9 @@ export class AutoResumeCoordinator {
             this.scheduler.resumeHeldRun(waitingHeld.run.id);
           } else {
             const pending = pendingFollowUps(this.repo.items(agent.id));
-            if (pending[0]) {
+            // Recovered native history confirms only this turn. A paused queue or an
+            // unacknowledged steer still needs an explicit decision before replay.
+            if (pending[0]?.afterTurnId === latestTurn.id) {
               const followCmdId = autoResumeCommandId(freshCheck.rootTurnId, freshCheck.priorAttempts + 1);
               try {
                 this.scheduler.admitAutoResume(

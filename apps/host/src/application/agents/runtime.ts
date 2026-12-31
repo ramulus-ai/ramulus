@@ -15,6 +15,7 @@ import {
   type AgentEvent,
   AgentFailure,
   type AgentLiveObservation,
+  type AgentLivePlan,
   type AgentSession,
   type AttachmentRef,
   type AttentionKind,
@@ -75,6 +76,7 @@ import { type MemoryPressureLevel, resolveWarmIdleSessionPolicy } from "../../ru
 import type { AttachmentStore } from "../../storage/attachments.ts";
 import {
   INLINE_TOOL_OUTPUT_MAX_BYTES,
+  readInlineToolOutput,
   ToolOutputSpill,
   type ToolOutputStore,
   truncateToolOutput,
@@ -181,6 +183,13 @@ export class RuntimeError extends Error {
   }
 }
 
+/** A known refusal with no input echo, never a transport error. */
+export class LiveSteerUnavailable extends RuntimeError {
+  constructor() {
+    super("live_input_cancelled", "The native turn ended before accepting this correction.");
+  }
+}
+
 class SessionCleanupError extends Error {
   constructor(cause: unknown) {
     super("Unable to confirm that the native Agent session closed", { cause });
@@ -222,6 +231,10 @@ interface ActiveTurn {
   dispatched: boolean;
   /** True once the turn prompt was actually accepted by the native runtime (not aborted pre-wire). */
   nativeDelivered?: boolean;
+  /** Only the original turn can accept a queued coordination message during startup. */
+  pendingSteers?: Map<string, number>;
+  /** Completion must not advance the queue until all native steering outcomes are known. */
+  deferredFollowUps?: boolean;
   /** True when the adapter explicitly signalled `turn.done` with `undelivered: true`. */
   undeliveredFromAdapter?: boolean;
   /** Snapshot of pendingExecutorSwitch before send so an undelivered turn can restore undo state. */
@@ -337,6 +350,24 @@ interface Run {
   idleTimer: ReturnType<typeof setTimeout> | null;
 }
 
+interface LiveSpeechWheel {
+  sessionId: string;
+  runId: string;
+  dx: number;
+  dy: number;
+}
+
+function reversesPreview(preview: LiveSpeechWheel | undefined, wheel: LiveSpeechWheel | undefined) {
+  return !!(
+    wheel &&
+    preview &&
+    wheel.sessionId === preview.sessionId &&
+    wheel.runId === preview.runId &&
+    wheel.dx === -preview.dx &&
+    wheel.dy === -preview.dy
+  );
+}
+
 export interface TurnStartMeta {
   accountTransferCommandId?: string;
   /** Answering one message does not dismiss the other questions on the same thread. */
@@ -345,6 +376,15 @@ export interface TurnStartMeta {
    * visual input when resuming a native session. */
   protectedInput?: {
     guideRunId?: string;
+    plan?: AgentLivePlan;
+    /** The original operator image is historical, not a result for the model. */
+    localSpeechAction?: true;
+    /** Only the provisional, continuous Act scroll that opened this turn. */
+    previewWheel?: LiveSpeechWheel;
+    /** The wheel proposed for a protected correction, before any local input. */
+    correctionWheel?: LiveSpeechWheel;
+    openingReceipt?: () => Promise<AgentLiveObservation | undefined>;
+    preparePlanView?: () => Promise<void>;
     admission?: { signal: AbortSignal; waitMs: number };
     context: string;
     verify: () => void;
@@ -689,17 +729,7 @@ export class AgentRuntime {
     if (this.toolOutputs && (item.completedAt == null || item.outputTruncated || activeSpill)) {
       return this.toolOutputs.readPageAsync(agentId, itemId, offset, limit, item.output);
     }
-    const buf = Buffer.from(item.output, "utf8");
-    const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
-    const safeLimit = Math.min(131_072, Math.max(1, Math.trunc(Number.isFinite(limit) ? limit : 65_536)));
-    const slice = safeOffset >= buf.length ? Buffer.alloc(0) : buf.subarray(safeOffset, safeOffset + safeLimit);
-    return {
-      itemId,
-      offset: safeOffset,
-      totalBytes: buf.length,
-      text: slice.toString("utf8"),
-      hasMore: safeOffset + slice.length < buf.length,
-    };
+    return readInlineToolOutput(itemId, item.output, offset, limit);
   }
 
   isActive(agentId: string): boolean {
@@ -795,21 +825,31 @@ export class AgentRuntime {
 
   /** An undispatched Guide turn can still accept a correction in its first
    * prompt. Otherwise wait outside the transaction for native steering. */
-  async prepareLiveSteer(agentId: string, signal: AbortSignal, guideRunId?: string): Promise<() => void> {
+  async prepareLiveSteer(agentId: string, signal: AbortSignal, guideRunId?: string) {
     const run = this.runs.get(agentId);
     const active = run?.turn;
     if (!run || !active) throw new RuntimeError("not_running", "Agent is not currently running");
-    const verify = () => {
-      if (
-        this.closing ||
-        this.draining ||
-        run.turn !== active ||
-        active.stopping ||
-        active.stopTimer ||
-        signal.aborted
-      ) {
-        throw new RuntimeError("live_input_cancelled", "Live sharing or the original turn ended.");
+    const verify = (wheel?: LiveSpeechWheel): "active" | "completed" => {
+      if (!this.closing && !this.draining && !active.stopping && !active.stopTimer && !signal.aborted) {
+        if (run.turn === active) return "active";
+        // A preview can finish during capture or explicitly refuse a
+        // reversal as it closes. Never transfer an uncertain native input.
+        // A replacement turn, even one that has already finished, wins.
+        const preview = active.protectedInput?.previewWheel;
+        if (
+          reversesPreview(preview, wheel) &&
+          active.nativeDelivered &&
+          !active.liveSteers?.length &&
+          !active.pendingSteers?.size &&
+          this.runs.get(agentId) === run &&
+          !run.starting &&
+          !this.isActive(agentId)
+        ) {
+          const last = this.repo.latestTurn(agentId);
+          if (last?.id === active.turn.id && last.status === "completed") return "completed";
+        }
       }
+      throw new RuntimeError("live_input_cancelled", "Live sharing or the original turn ended.");
     };
     verify();
     if (active.protectedInput && !active.nativeDelivered && !this.canJoinGuide(active, guideRunId)) {
@@ -839,6 +879,7 @@ export class AgentRuntime {
     active.liveObservation?.lifetime.abort();
     const controller = new AbortController();
     const pace = new LivePacing();
+    const nativePlan = !!input.plan && session.executor === "pi";
     active.liveObservation = { lifetime: controller, pace };
     input.follow(controller.signal, async (view) => {
       const activity = !!view.hasActionResult;
@@ -847,9 +888,14 @@ export class AgentRuntime {
         return false;
       }
       const now = performance.now();
-      if (run.requests.size || !pace.ready(now, activity)) return false;
+      const step = nativePlan && (view.duringInput || activity) ? view.planInput : undefined;
+      // Each explicit wait can request one changed view as the control
+      // becomes enabled. Do not drop it behind an earlier click receipt.
+      const readyView = nativePlan && view.controlReady;
+      if (run.requests.size || (!readyView && !pace.planReady(step, activity) && !pace.ready(now, activity)))
+        return false;
       if (!(await send(view))) return false;
-      pace.accepted(now, activity);
+      pace.accepted(now, activity, step);
       return true;
     });
   }
@@ -1891,7 +1937,7 @@ export class AgentRuntime {
     return true;
   }
 
-  /** After a Host restart nothing is running: unsettled work becomes unknown, open requests expire. */
+  /** Consume the shutdown marker once for both turn recovery and Host maintenance. */
   recover() {
     const wasCleanShutdown = this.consumeCleanShutdownMarker();
     const interruptionKind: TurnInterruptionKind = wasCleanShutdown ? "host_restart" : "host_crash";
@@ -1972,6 +2018,7 @@ export class AgentRuntime {
         }
       }
     });
+    return { wasCleanShutdown };
   }
 
   // ── sessions ──
@@ -3267,7 +3314,10 @@ export class AgentRuntime {
       // Overlap attachment extraction with native CLI boot & protocol handshake.
       const timing = active.protectedInput?.timing;
       const preparing = timing ? performance.now() : 0;
-      const attachmentsPromise = this.resolveAttachmentsFor(agentId, input.attachments);
+      const attachmentsPromise = this.resolveAttachmentsFor(
+        agentId,
+        active.protectedInput?.localSpeechAction ? undefined : input.attachments,
+      );
       if (timing)
         void attachmentsPromise.then(
           () => timing("attachmentResolve", performance.now() - preparing),
@@ -3432,6 +3482,11 @@ export class AgentRuntime {
         }
       }
       active.committedPendingSwitch = latestAgentBeforeSend.pendingExecutorSwitch ?? null;
+      if (active.protectedInput?.preparePlanView && !active.guideCorrection) {
+        active.protectedInput.verify();
+        await active.protectedInput.preparePlanView();
+        if (this.closing || this.draining || r.turn !== active || r.session !== session || active.stopTimer) return;
+      }
       const correction = active.guideCorrection;
       if (active.protectedInput) {
         active.protectedInput.verify();
@@ -3450,7 +3505,12 @@ export class AgentRuntime {
       verifyAccount();
       if (timing) active.liveSendStarted = performance.now();
       active.dispatched = true;
-      await session.send(turnInput);
+      const plan = active.protectedInput?.plan;
+      const opening = active.protectedInput?.openingReceipt;
+      if (plan && !correction) await session.send(turnInput, plan);
+      else if (opening && !correction && (session.executor === "pi" || session.executor === "codex"))
+        await session.send(turnInput, undefined, opening);
+      else await session.send(turnInput);
       if (this.closing) return;
       if (r.turn !== active) {
         const persisted = this.repo.turns(agentId).find((t) => t.id === active.turn.id);
@@ -3497,6 +3557,10 @@ export class AgentRuntime {
         correction?.guard.sent();
         active.nativeDelivered = true;
         active.liveAdmission?.abort();
+        if (active.pendingSteers && r.turn === active) {
+          for (const [id, revision] of active.pendingSteers) this.offerQueuedSteer(agentId, id, revision);
+          active.pendingSteers.clear();
+        }
         if (!active.liveSteers?.length) this.followLive(r, active, session, correction?.guard ?? active.protectedInput);
       }
       if (inlineAdoptionContext && r.session === session) {
@@ -3677,24 +3741,90 @@ export class AgentRuntime {
     });
   }
 
-  enqueueDelegationUpdates(agentId: string, updates: DelegationUpdates) {
+  enqueueDelegationUpdates(agentId: string, updates: DelegationUpdates, held: boolean) {
     const tail = this.repo.pendingFollowUps(agentId).at(-1);
     if (tail?.delegationUpdates && !this.steeringFollowUps.has(tail.id)) {
-      const byId = new Map([...tail.delegationUpdates, ...updates].map((entry) => [entry.assignmentId, entry]));
+      const byId = new Map(
+        [...tail.delegationUpdates, ...updates].map((entry) => [entry.questionId ?? entry.assignmentId, entry]),
+      );
       const combined = [...byId.values()];
       this.saveFollowUp(tail, { text: delegationMessage(combined), delegationUpdates: combined });
-      return { itemId: tail.id, updated: true };
+      if (!held && tail.afterTurnId && updates.some((entry) => entry.status !== "partial")) {
+        this.repo.afterCommit(() => this.offerQueuedSteer(agentId, tail.id, tail.revision + 1));
+      }
+      return;
     }
-    const itemId = this.enqueue(agentId, { text: delegationMessage(updates), mentions: [] }, updates);
-    return { itemId, updated: false };
+    this.enqueue(
+      agentId,
+      { text: delegationMessage(updates), mentions: [] },
+      {
+        authorityId: `agent:${agentId}`,
+        delegationUpdates: updates,
+        preferSteer: updates.some((entry) => entry.status !== "partial"),
+        held,
+      },
+    );
   }
 
-  enqueue(agentId: string, input: TurnInput, delegationUpdates?: DelegationUpdates) {
+  removeQuestionWake(agentId: string, questionId: string) {
+    for (const item of this.repo.pendingFollowUps(agentId)) {
+      if (!item.delegationUpdates || this.steeringFollowUps.has(item.id)) continue;
+      const remaining = item.delegationUpdates.filter((entry) => entry.questionId !== questionId);
+      if (remaining.length === item.delegationUpdates.length) continue;
+      if (remaining.length)
+        this.saveFollowUp(item, { text: delegationMessage(remaining), delegationUpdates: remaining });
+      else {
+        this.saveFollowUp(item, { status: "withdrawn", afterTurnId: null });
+        this.scheduling?.forgetFollowUp?.(item.id);
+      }
+    }
+  }
+
+  /** Queue first, then offer this exact revision to the active native turn, never interrupting it. */
+  private offerQueuedSteer(agentId: string, itemId: string, revision: number) {
+    const r = this.runs.get(agentId);
+    const active = r?.turn;
+    if (!active || this.closing || this.draining || active.stopping || active.stopTimer || active.protectedInput)
+      return;
+    if (!active.nativeDelivered) {
+      active.pendingSteers ??= new Map();
+      active.pendingSteers.set(itemId, revision);
+      return;
+    }
+    const agent = this.repo.agent(agentId);
+    if (
+      !r.session?.steer ||
+      !agent ||
+      agent.archived ||
+      agent.state !== "running" ||
+      (this.scheduling?.canContinueFollowUp && !this.scheduling.canContinueFollowUp(itemId, agent.workspaceId))
+    )
+      return;
+    void this.steerFollowUp(agentId, itemId, revision, { automatic: true }).catch((err: unknown) => {
+      if (!(err instanceof RuntimeError || err instanceof AgentFailure))
+        console.warn("[runtime] Unable to confirm queued steering", itemId);
+    });
+  }
+
+  enqueue(
+    agentId: string,
+    input: TurnInput,
+    options: {
+      authorityId?: string | null;
+      delegationUpdates?: DelegationUpdates;
+      replyToQuestionId?: string;
+      preferSteer?: boolean;
+      held?: boolean;
+    } = {},
+  ) {
     const r = this.run(agentId);
     const active = r.turn;
-    const afterTurnIdBase = active?.turn.id ?? (r.compacting ? r.compactingTurnId : null);
+    const afterTurnIdBase =
+      active?.turn.id ??
+      (r.compacting ? r.compactingTurnId : null) ??
+      (options.held ? this.repo.latestTurn(agentId)?.id : null);
     if (!afterTurnIdBase) throw new RuntimeError("not_running", "Agent is not currently running");
-    if (active?.stopTimer) throw new RuntimeError("busy", "Agent is stopping");
+    if (!options.held && (active?.stopTimer || active?.stopping)) throw new RuntimeError("busy", "Agent is stopping");
     const agent = this.agent(agentId);
     const attachmentRefs = this.validateAttachments(agent.workspaceId, agent.executor, input.attachments);
     if (attachmentRefs?.length && this.attachments) {
@@ -3705,15 +3835,23 @@ export class AgentRuntime {
       kind: "follow_up" as const,
       text: input.text,
       mentions: input.mentions,
-      ...(delegationUpdates ? { delegationUpdates } : {}),
+      ...(options.delegationUpdates ? { delegationUpdates: options.delegationUpdates } : {}),
+      ...(options.replyToQuestionId ? { replyToQuestionId: options.replyToQuestionId } : {}),
       ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
       position: (pending.at(-1)?.position ?? -1) + 1,
       revision: 0,
       status: "pending" as const,
-      afterTurnId: pending[0]?.afterTurnId === null ? null : afterTurnIdBase,
+      afterTurnId: options.held || pending[0]?.afterTurnId === null ? null : afterTurnIdBase,
       admittedTurnId: null,
     };
-    return (active ? this.addItem(agentId, body, active) : this.appendItemToTurn(agentId, afterTurnIdBase, body)).id;
+    const itemId = (
+      active ? this.addItem(agentId, body, active) : this.appendItemToTurn(agentId, afterTurnIdBase, body)
+    ).id;
+    if (options.authorityId !== undefined) this.scheduling?.rememberFollowUp?.(itemId, options.authorityId);
+    if (options.preferSteer && body.afterTurnId && active) {
+      this.repo.afterCommit(() => this.offerQueuedSteer(agentId, itemId, body.revision));
+    }
+    return itemId;
   }
 
   enqueueCompact(agentId: string, instructions?: string): { followUpId: string; updated: boolean } {
@@ -3842,7 +3980,7 @@ export class AgentRuntime {
     agentId: string,
     itemId: string,
     revision: number,
-    options?: { interruptIfUnsupported?: boolean | undefined; commandId?: string },
+    options?: { interruptIfUnsupported?: boolean | undefined; automatic?: boolean; commandId?: string },
   ): Promise<{ turnId: string } | null> {
     const agent = this.agent(agentId);
     if (agent.archived) throw new RuntimeError("archived", "Agent is archived");
@@ -3860,7 +3998,7 @@ export class AgentRuntime {
     }
     const item = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
     if (!item) throw new RuntimeError("follow_up_gone", "This queued follow-up has already been processed");
-    if (item.revision !== revision) {
+    if (item.revision !== revision || (options?.automatic && item.afterTurnId !== active?.turn.id)) {
       throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
     }
     if (item.action === "compact") {
@@ -3899,7 +4037,11 @@ export class AgentRuntime {
           throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
         }
         const ordered = idx === 0 ? pending : [current, ...pending.slice(0, idx), ...pending.slice(idx + 1)];
-        const turn = this.repo.write(() => this.admitFollowUp(agentId, ordered, options.commandId));
+        const turn = this.repo.write(() => {
+          const admitted = this.admitFollowUp(agentId, ordered, options?.commandId);
+          this.scheduling?.forgetFollowUp?.(itemId);
+          return admitted;
+        });
         return { turnId: turn.id };
       } catch (err) {
         if (active && r.turn !== active) {
@@ -3922,12 +4064,33 @@ export class AgentRuntime {
     const activeTurn = active;
     const activeSession = session;
     const steerFn = session.steer.bind(session);
-    const resolvedAttachments = await this.resolveAttachmentsFor(agentId, attachmentRefs);
-    if (this.closing || r.turn !== activeTurn || r.session !== activeSession || activeTurn.stopTimer) {
-      throw new RuntimeError("not_running", "Agent is not currently running");
-    }
     this.steeringFollowUps.add(itemId);
+    let submitted = false;
+    let acknowledged = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      const resolvedAttachments = attachmentRefs?.length
+        ? await this.resolveAttachmentsFor(agentId, attachmentRefs)
+        : undefined;
+      if (
+        this.closing ||
+        this.draining ||
+        r.turn !== activeTurn ||
+        r.session !== activeSession ||
+        activeTurn.stopTimer ||
+        activeTurn.stopping
+      ) {
+        throw new RuntimeError("not_running", "Agent is not currently running");
+      }
+      if (options?.automatic && attachmentRefs?.length) {
+        const current = this.repo.item(itemId);
+        if (
+          current?.kind !== "follow_up" ||
+          current.revision !== revision ||
+          current.afterTurnId !== activeTurn.turn.id
+        )
+          throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
+      }
       // Attachment resolution can yield to an edit, withdrawal or queue advance.
       this.repo.write(() => {
         const pending = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
@@ -3935,67 +4098,112 @@ export class AgentRuntime {
           throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
         this.agentHooks?.onFollowUpAdmission?.(agentId, itemId, "steer", options?.commandId);
       });
-      await steerFn({
+      submitted = true;
+      const delivery = steerFn({
         text: item.delegationUpdates ? delegationPrompt(item.text) : item.text,
         mentions: item.mentions,
         ...(resolvedAttachments?.length ? { attachments: resolvedAttachments } : {}),
       });
+      if (options?.automatic) {
+        // Bound queue advancement even when a native session never returns an acknowledgement.
+        await Promise.race([
+          delivery,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new RuntimeError("outcome_unknown", "Steering timed out")), 30_000);
+            timer.unref();
+          }),
+        ]);
+      } else await delivery;
+      acknowledged = true;
+      if (this.closing) return null;
+      this.repo.write(() => {
+        const current = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
+        if (current) {
+          this.saveFollowUp(current, { status: "admitted", afterTurnId: null, admittedTurnId: activeTurn.turn.id });
+          this.scheduling?.forgetFollowUp?.(current.id);
+        }
+        if (attachmentRefs?.length) this.attachments?.bindToAgent(agent.workspaceId, agentId, attachmentRefs);
+        const message = {
+          kind: "user_message" as const,
+          text: item.text,
+          mentions: item.mentions,
+          ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
+        };
+        if (r.turn === activeTurn) this.addItem(agentId, message, activeTurn);
+        else {
+          this.appendItemToTurn(agentId, activeTurn.turn.id, message);
+          // A completed turn waited for this answer's ACK. Re-evaluate only that turn, never its successor.
+          if (item.replyToQuestionId && !r.turn) {
+            const latest = this.repo.latestTurn(agentId);
+            if (latest?.id === activeTurn.turn.id && latest.status === "completed") {
+              this.repo.afterCommit(() => this.agentHooks?.onTurnReconciled?.(agentId, latest));
+            }
+          }
+        }
+      });
+      return null;
     } catch (err) {
-      if (r.turn !== activeTurn) {
+      if (acknowledged || this.closing) throw err;
+      const declined =
+        err instanceof AgentFailure &&
+        (err.code === "unsupported" ||
+          err.code === "invalid_request" ||
+          (err.code === "protocol_error" && err.nativeCode !== null));
+      if (options?.automatic && submitted && !declined) {
+        // A lost acknowledgement may hide a successful steer. Never replay it automatically.
+        this.repo.write(() => {
+          this.pauseFollowUps(agentId, true);
+          const note = {
+            kind: "note" as const,
+            text: hostText(
+              "Delivery to the active turn is uncertain. Check the conversation before continuing the queue.",
+              "无法确认消息是否已送达当前轮。请先检查对话，再决定是否继续发送。",
+            ),
+          };
+          if (r.turn === activeTurn) this.addItem(agentId, note, activeTurn);
+          else this.appendItemToTurn(agentId, activeTurn.turn.id, note);
+        });
+      } else if (r.turn !== activeTurn && !(options?.automatic && activeTurn.deferredFollowUps)) {
         this.repo.write(() => {
           const current = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
-          if (current && current.afterTurnId === activeTurn.turn.id) {
-            this.saveFollowUp(current, { afterTurnId: null });
-          }
+          if (current?.afterTurnId === activeTurn.turn.id) this.saveFollowUp(current, { afterTurnId: null });
         });
       }
       throw err;
     } finally {
+      if (timer) clearTimeout(timer);
       this.steeringFollowUps.delete(itemId);
+      if (!acknowledged && !this.closing && item.delegationUpdates) {
+        // Questions can close while the native adapter is deciding whether to accept the notification.
+        for (const { questionId } of item.delegationUpdates) {
+          if (questionId && this.repo.crossQuestion(questionId)?.status !== "open")
+            this.repo.write(() => this.removeQuestionWake(agentId, questionId));
+        }
+      }
+      if (activeTurn.deferredFollowUps) this.resumeAfterSteering(agentId, activeTurn);
     }
-    this.repo.write(() => {
-      const current = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
-      if (current) {
-        this.saveFollowUp(current, { status: "admitted", afterTurnId: null, admittedTurnId: activeTurn.turn.id });
-      }
-      if (attachmentRefs?.length) this.attachments?.bindToAgent(agent.workspaceId, agentId, attachmentRefs);
-      if (r.turn === activeTurn) {
-        this.addItem(
-          agentId,
-          {
-            kind: "user_message",
-            text: item.text,
-            mentions: item.mentions,
-            ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
-          },
-          activeTurn,
-        );
-      } else {
-        const nextOrder =
-          this.repo.itemsForTurns(agentId, [activeTurn.turn.id], false).reduce((max, i) => Math.max(max, i.order), -1) +
-          1;
-        this.repo.saveItem({
-          id: newId("i"),
-          agentId,
-          turnId: activeTurn.turn.id,
-          order: nextOrder,
-          createdAt: this.now(),
-          kind: "user_message",
-          text: item.text,
-          mentions: item.mentions,
-          ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
-        });
-      }
-    });
-    return null;
+  }
+
+  private resumeAfterSteering(agentId: string, active: ActiveTurn) {
+    if (this.closing || this.draining) return;
+    const pending = this.repo.pendingFollowUps(agentId).filter((i) => i.afterTurnId === active.turn.id);
+    if (pending.some((i) => this.steeringFollowUps.has(i.id))) return;
+    active.deferredFollowUps = false;
+    if (!this.isActive(agentId) && this.repo.latestTurn(agentId)?.id === active.turn.id) {
+      this.drainFollowUps(agentId, active.turn.id);
+    } else {
+      this.repo.write(() => {
+        for (const i of pending) this.saveFollowUp(i, { afterTurnId: null });
+      });
+    }
   }
 
   continueFollowUps(agentId: string, itemId: string) {
     if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     if (this.isActive(agentId)) throw new RuntimeError("busy", "Agent is currently running");
-    if (this.steeringFollowUps.has(itemId))
-      throw new RuntimeError("busy", "This queued follow-up is currently being injected into the active turn");
     const pending = this.repo.pendingFollowUps(agentId);
+    if (pending.some((entry) => this.steeringFollowUps.has(entry.id)))
+      throw new RuntimeError("busy", "A queued follow-up is currently being injected into the active turn");
     const idx = pending.findIndex((entry) => entry.id === itemId);
     const target = idx >= 0 ? pending[idx] : undefined;
     if (!target) throw new RuntimeError("follow_up_changed", "Queue has changed; review before continuing");
@@ -4053,7 +4261,10 @@ export class AgentRuntime {
     const agent = this.agent(agentId);
     const attachmentRefs = this.validateAttachments(agent.workspaceId, agent.executor, input.attachments);
     const resolving = protectedInput ? performance.now() : 0;
-    const resolvedAttachments = await this.resolveAttachmentsFor(agentId, attachmentRefs);
+    const resolvedAttachments = await this.resolveAttachmentsFor(
+      agentId,
+      protectedInput?.localSpeechAction ? undefined : attachmentRefs,
+    );
     protectedInput?.timing?.("attachmentResolve", performance.now() - resolving);
     const join = preparingGuide && this.canJoinGuide(active, protectedInput?.guideRunId);
     // Native dispatch can win the race while the new frame is being
@@ -4074,22 +4285,26 @@ export class AgentRuntime {
     }
     protectedInput?.verify();
     verify?.();
-    // Commit each instruction separately, even if they share one native send.
-    const recordInput = () =>
+    // Reserve order before native output. An exact speech reversal can
+    // cross a turn boundary on a definitive refusal, so write its single
+    // history item only once the owning turn is known.
+    const identity = this.itemIdentity(agentId, active);
+    let recorded = false;
+    const recordInput = () => {
+      if (recorded) return;
       this.repo.write(() => {
         if (attachmentRefs?.length) this.attachments?.bindToAgent(agent.workspaceId, agentId, attachmentRefs);
-        return this.addItem(
-          agentId,
-          {
-            kind: "user_message",
-            ...(protectedInput ? { computerLiveInput: true } : {}),
-            text: input.text,
-            mentions: input.mentions,
-            ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
-          },
-          active,
-        );
+        this.saveItem({
+          ...identity,
+          kind: "user_message",
+          ...(protectedInput ? { computerLiveInput: true } : {}),
+          text: input.text,
+          mentions: input.mentions,
+          ...(attachmentRefs?.length ? { attachments: attachmentRefs } : {}),
+        });
       });
+      recorded = true;
+    };
     if (join && protectedInput) {
       const image = resolvedAttachments?.[0];
       if (!image || image.kind !== "image" || resolvedAttachments?.length !== 1)
@@ -4101,7 +4316,15 @@ export class AgentRuntime {
     }
     if (!active.dispatched || !session) throw new RuntimeError("not_running", "Agent is not currently running");
     if (!session.steer) throw new RuntimeError("unsupported", "This Agent does not support mid-turn steering");
-    const itemId = recordInput().id;
+    const itemId = identity.id;
+    const reversal =
+      !active.liveSteers?.length &&
+      reversesPreview(active.protectedInput?.previewWheel, protectedInput?.correctionWheel);
+    let refused = false;
+    const onTurnUnavailable = () => {
+      refused = true;
+    };
+    if (!reversal) recordInput();
     // Register before steer(), as an adapter may emit output before its ACK.
     // Only the latest accepted steer and newer pending ones need to stay alive.
     const sentAt = protectedInput ? performance.now() : 0;
@@ -4116,8 +4339,9 @@ export class AgentRuntime {
           mentions: input.mentions,
           ...(resolvedAttachments?.length ? { attachments: resolvedAttachments } : {}),
         },
-        protectedInput ? { inputItemId: itemId } : undefined,
+        protectedInput ? { inputItemId: itemId, ...(reversal ? { onTurnUnavailable } : {}) } : undefined,
       );
+      if (reversal) recordInput();
       if (protectedInput && active.liveSteers) {
         const index = active.liveSteers.findIndex((entry) => entry.itemId === itemId);
         if (index > 0) active.liveSteers.splice(0, index);
@@ -4132,7 +4356,11 @@ export class AgentRuntime {
     } catch (err) {
       if (protectedInput && active.liveSteers) {
         const index = active.liveSteers.findIndex((entry) => entry.itemId === itemId);
+        const unobserved = index >= 0 && active.liveSteers[index]?.echoedAt === undefined;
         if (index >= 0) active.liveSteers.splice(index, 1);
+        if (refused && unobserved && !active.liveSteers.length && r.session === session && err instanceof AgentFailure)
+          throw new LiveSteerUnavailable();
+        if (reversal) recordInput();
         protectedInput.failed();
       }
       if (!this.closing && r.turn === active) {
@@ -4383,7 +4611,7 @@ export class AgentRuntime {
         }
       });
       if (succeeded) {
-        this.drainPostCompactQueue(agentId, lastTurn.id);
+        this.drainFollowUps(agentId, lastTurn.id);
       } else {
         this.touchIdle(agentId);
       }
@@ -4393,8 +4621,8 @@ export class AgentRuntime {
   async continueCompactFollowUp(agentId: string, itemId: string): Promise<Record<string, string>> {
     if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     if (this.isActive(agentId)) throw new RuntimeError("busy", "Agent is currently running");
-    if (this.steeringFollowUps.has(itemId)) {
-      throw new RuntimeError("busy", "This queued follow-up is currently being processed");
+    if (this.repo.pendingFollowUps(agentId).some((entry) => this.steeringFollowUps.has(entry.id))) {
+      throw new RuntimeError("busy", "A queued follow-up is currently being processed");
     }
     const agent = this.agent(agentId);
     if (agent.archived) throw new RuntimeError("archived", "Agent is archived");
@@ -4443,7 +4671,7 @@ export class AgentRuntime {
         }
       });
       if (succeeded) {
-        this.drainPostCompactQueue(agentId, lastTurn.id);
+        this.drainFollowUps(agentId, lastTurn.id);
       } else {
         this.touchIdle(agentId);
       }
@@ -4587,14 +4815,14 @@ export class AgentRuntime {
         }
       });
       if (succeeded) {
-        this.drainPostCompactQueue(agentId, afterTurnId);
+        this.drainFollowUps(agentId, afterTurnId);
       } else {
         this.touchIdle(agentId);
       }
     }
   }
 
-  private drainPostCompactQueue(agentId: string, afterTurnId: string): void {
+  private drainFollowUps(agentId: string, afterTurnId: string): void {
     if (this.draining || this.closing) return;
     const pending = this.repo
       .pendingFollowUps(agentId)
@@ -8039,11 +8267,12 @@ export class AgentRuntime {
         }
       });
     }
+    const canAdvance = status === "completed" && !t.stopTimer && !t.stopping && !this.draining && !this.closing;
     const pending = this.repo
       .pendingFollowUps(agentId)
-      .filter((item) => item.afterTurnId === t.turn.id && !this.steeringFollowUps.has(item.id));
-    const first =
-      status === "completed" && !t.stopTimer && !t.stopping && !this.draining && !this.closing ? pending[0] : undefined;
+      .filter((item) => item.afterTurnId === t.turn.id && (canAdvance || !this.steeringFollowUps.has(item.id)));
+    const deferAdvance = canAdvance && pending.some((item) => this.steeringFollowUps.has(item.id));
+    const first = canAdvance && !deferAdvance ? pending[0] : undefined;
     const currentAgent = this.agent(agentId);
     const advanceCompact =
       first?.action === "compact" &&
@@ -8140,7 +8369,11 @@ export class AgentRuntime {
         void this.runQueuedCompact(agentId, t.turn.id, queuedCompactInstructions);
       }
     });
-    if (accountContinuationId) {
+    if (deferAdvance) {
+      this.repo.afterCommit(() => {
+        t.deferredFollowUps = true;
+      });
+    } else if (accountContinuationId) {
       for (const item of pending) this.saveFollowUp(item, { afterTurnId: accountContinuationId });
     } else if (advanceCompact && first) {
       this.saveFollowUp(first, { status: "admitted", afterTurnId: null, admittedTurnId: t.turn.id });

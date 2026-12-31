@@ -10,7 +10,7 @@ import {
   supportsLiveObservations,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { formatUserError } from "../errors.ts";
 import { runCommand, useConversation, useHostTree } from "../host.tsx";
@@ -26,18 +26,39 @@ import { agentKey, computerKey } from "../workbench/keys.ts";
 import { ModelChip, type ModelChipProps } from "../workbench/ModelPicker.tsx";
 import { useObserveAgent } from "../workbench/use-observed-agents.ts";
 import { openComputerWizard } from "./ComputerWizard.tsx";
+import { decideLiveSpeech, LIVE_INPUT_LIMIT, sameLiveSpeech } from "./live-speech.ts";
 import { defaultLiveDraft, hasLiveProvider, liveModelSelected, warmLiveAgent } from "./live-warm.ts";
-
-const LIVE_INPUT_LIMIT = 4000;
-// A short rolling phrase is useful context, while a one-word preview creates
-// noisy turns and makes a later correction look like a separate task.
-const LIVE_VOICE_PREVIEW_MIN_CHARS = 18;
-const LIVE_VOICE_PREVIEW_MIN_WORDS = 3;
-const LIVE_VOICE_PREVIEW_DELAY_MS = 420;
 
 type Delivery = ComputerLiveCapsuleSubmission["status"];
 type Draft = { text: string; source: "field" | "voice" | "capsule" };
+// Keep each provisional command tied to its own receipt and utterance.
+// A matching final can wait behind that command using the very same draft.
+type VoiceRevision = { draft: Draft; transcript: string; accepted: boolean };
+type Utterance = {
+  heard: string;
+  catchingUp?: boolean;
+  candidate?: {
+    text: string;
+    mode: ComputerSession["liveSubMode"];
+    targetId: string | undefined;
+    queued: boolean;
+  };
+  timer?: ReturnType<typeof setTimeout> | undefined;
+  revision?: VoiceRevision;
+  firstPreview?: string;
+  frozen?: Promise<boolean>;
+  interruptFailed?: boolean;
+};
+
+function cancelCandidate(speech: Utterance) {
+  clearTimeout(speech.timer);
+  speech.timer = undefined;
+  delete speech.candidate;
+}
+
 type Instruction = {
+  preview?: VoiceRevision;
+  superseded?: boolean;
   draft: Draft;
   previousInput?: { turnId: string; order: number };
   steering: boolean;
@@ -132,19 +153,18 @@ export function useLiveTask({
   const changes = useRef(Promise.resolve());
   const [busy, setBusy] = useState(false);
   const current = useRef({ run, id });
-  const pending = useRef<string | null>(null);
+  const pending = useRef<Instruction | null>(null);
   // Only consecutive finals from one uninterrupted mic session can follow
   // an acknowledged voice command. Typed edits and receipt recovery stay manual.
   const voiceChain = useRef<"starting" | "sending" | "accepted" | null>(null);
   const onsets = useRef(new Set<Promise<unknown>>());
   const [interrupting, setInterrupting] = useState(false);
   const speaking = useRef(false);
-  const voicePreview = useRef<{
-    sent: string;
-    pending: string;
-    timer: ReturnType<typeof setTimeout> | null;
-    attempts: number;
-  }>({ sent: "", pending: "", timer: null, attempts: 0 });
+  const utterance = useRef<Utterance>({ heard: "" });
+  const resetSpeech = useCallback(() => {
+    cancelCandidate(utterance.current);
+    utterance.current = { heard: "" };
+  }, []);
   // A create receipt and the Agent projection travel independently. Keep
   // listening during that gap, but do not submit to an unverified recipient.
   const [voiceCreate, setVoiceCreate] = useState<{ workspaceId: string; agentId?: string } | null>(null);
@@ -290,8 +310,7 @@ export function useLiveTask({
     voiceChain.current = null;
     pending.current = null;
     retry.current = null;
-    if (voicePreview.current.timer) clearTimeout(voicePreview.current.timer);
-    voicePreview.current = { sent: "", pending: "", timer: null, attempts: 0 };
+    resetSpeech();
     setAccepted(null);
     inbox.current = [];
     setDrafts([]);
@@ -301,10 +320,11 @@ export function useLiveTask({
     setConfiguring(false);
     return () => {
       current.current = { run: undefined, id: undefined };
+      resetSpeech();
       onsets.current.clear();
       pending.current = null;
     };
-  }, [run, id]);
+  }, [run, id, resetSpeech]);
 
   function resolveCapsule(submissionId: string | undefined, status: Delivery) {
     if (!id || !run || !submissionId || current.current.id !== id || current.current.run !== run) return;
@@ -324,12 +344,12 @@ export function useLiveTask({
     retry.current = null;
   }
 
-  const submit = async (
+  const deliver = async (
     raw: string,
     source: Draft["source"],
     submissionId?: string,
     nextVoice?: Draft,
-    provisional = false,
+    preview?: VoiceRevision,
   ): Promise<Delivery> => {
     const instruction = raw.trim();
     if (
@@ -341,7 +361,6 @@ export function useLiveTask({
       !(source === "capsule" ? capsuleActive : active)
     )
       return "rejected";
-    if (source === "voice" && !provisional) speaking.current = false;
     const original = retry.current;
     // Usually the onset was acknowledged long before transcription. On a
     // slow link the final must not overtake that stop and get blocked by it.
@@ -353,9 +372,9 @@ export function useLiveTask({
       waitingOnSpeech ||
       (!configured && !(original?.command && api.host.recoverReceipt)) ||
       pending.current ||
-      (!provisional && source === "voice" && (original || error || (inbox.current.length && !nextVoice)))
+      (source === "voice" && (original || error || (inbox.current.length && !nextVoice)))
     ) {
-      if (source === "voice" && !provisional) {
+      if (source === "voice" && !preview) {
         replaceDrafts([...inbox.current.filter((item) => item.text.trim()), { text: instruction, source }]);
       }
       return "rejected";
@@ -372,19 +391,33 @@ export function useLiveTask({
     if (!original) onInstruction?.();
     const attempt: Instruction = original ?? {
       draft,
+      ...(preview ? { preview } : {}),
       commandId,
       ...(input ? { previousInput: { turnId: input.turnId, order: input.order } } : {}),
       ...(submissionId ? { submissionId } : {}),
       steering: agent?.state === "running" || agent?.state === "waiting",
       sentBefore: loop?.instructionsSent ?? 0,
     };
-    pending.current = commandId;
+    pending.current = attempt;
+    if (!original) delete utterance.current.frozen;
+    if (source !== "voice") cancelCandidate(utterance.current);
     voiceChain.current = standard && source === "voice" && !original ? "sending" : null;
     setBusy(true);
     setError("");
-    const valid = () => current.current.run === run && current.current.id === id && pending.current === commandId;
-    const retain = (status: "unknown" | "rejected", reason: string): Delivery => {
+    const valid = () => current.current.run === run && current.current.id === id && pending.current === attempt;
+    const retain = (status: "unknown" | "rejected", reason: string, code?: string): Delivery => {
       if (!valid()) return "unknown";
+      if (status === "rejected" && attempt.superseded) {
+        // Never put a cancelled preview or coalesced command back in front
+        // of its correction. A denial or a manual recovery breaks the chain.
+        const cancelled = code === "cancelled" || code === "live_input_cancelled";
+        voiceChain.current = cancelled && voiceChain.current === "sending" ? "starting" : null;
+        if (original) advance("rejected");
+        else if (inbox.current.includes(draft)) replaceDrafts(inbox.current.filter((item) => item !== draft));
+        if (!cancelled) setError(reason);
+        setVoiceCreate(null);
+        return status;
+      }
       voiceChain.current = null;
       setVoiceCreate(null);
       if (status === "rejected" && original?.submissionId) {
@@ -397,7 +430,7 @@ export function useLiveTask({
       // A definite capsule rejection restores the input in its own window.
       // Unknown delivery also exposes a way to check the original in Workbench.
       if (status === "unknown" || source !== "capsule") {
-        if (inbox.current[0] !== draft) replaceDrafts([draft, ...inbox.current]);
+        if (inbox.current[0] !== draft) replaceDrafts([draft, ...inbox.current.filter((item) => item !== draft)]);
       }
       setError(reason);
       return status;
@@ -409,6 +442,9 @@ export function useLiveTask({
           computerSessionId: id,
           computerLiveRunId: run,
           ...(follow ? { computerLiveFollow: true } : {}),
+          ...(source === "voice" && loop?.standardPreview === true
+            ? { computerLiveSpeechPhase: preview ? ("preview" as const) : ("final" as const) }
+            : {}),
           text: instruction,
           mentions: [],
         };
@@ -429,7 +465,13 @@ export function useLiveTask({
         let receipt = original ? await api.host.recoverReceipt?.(command) : null;
         if (!valid()) return "unknown";
         if (!receipt) {
-          if (original && (inbox.current.length > 1 || api.host.recoverReceipt || original.draft.source === "capsule"))
+          if (
+            original &&
+            (original.preview ||
+              inbox.current.length > 1 ||
+              api.host.recoverReceipt ||
+              original.draft.source === "capsule")
+          )
             return unknown();
           const { type, commandId: cid, ...input } = command;
           receipt = await api.host.command(type, input, cid);
@@ -437,7 +479,11 @@ export function useLiveTask({
         }
         if (!receipt || receipt.commandId !== commandId || receipt.error?.code === "outcome_unknown") return unknown();
         if (receipt.status !== "accepted")
-          return retain("rejected", formatUserError(receipt.error ?? t("host.operation.failed"), t));
+          return retain(
+            "rejected",
+            formatUserError(receipt.error ?? t("host.operation.failed"), t),
+            receipt.error?.code,
+          );
         const agentId = receipt.result?.agentId ?? (command.type === "agent.send" ? command.agentId : undefined);
         if (command.type === "agent.create") {
           setVoiceCreate(
@@ -471,7 +517,9 @@ export function useLiveTask({
         if (!valid() || next.liveRunId !== run || next.sessionId !== id) return unknown();
         onStatus(next);
       }
-      if (!provisional && inbox.current[0] === draft) advance("accepted");
+      if (attempt.preview) attempt.preview.accepted = true;
+      if (inbox.current[0] === draft) advance("accepted");
+      else if (preview && inbox.current.includes(draft)) replaceDrafts(inbox.current.filter((item) => item !== draft));
       return "accepted";
     } catch (err) {
       if (
@@ -480,7 +528,7 @@ export function useLiveTask({
         err.code !== "outcome_unknown" &&
         [400, 401, 403, 404, 409, 413, 422, 429].includes(err.status)
       )
-        return retain("rejected", formatUserError(err, t));
+        return retain("rejected", formatUserError(err, t), err.code);
       return unknown();
     } finally {
       if (valid()) {
@@ -490,77 +538,16 @@ export function useLiveTask({
     }
   };
 
-  /**
-   * Admit a rolling voice phrase before the recognizer emits a final segment.
-   * This remains separate from the visible draft queue. The eventual final
-   * transcript still uses the normal correction path, so the preview can be
-   * replaced without replaying it as a second independent task.
-   */
-  function previewVoice(raw: string) {
-    const phrase = raw.trim();
-    const state = voicePreview.current;
-    if (
-      !phrase ||
-      phrase.length > LIVE_INPUT_LIMIT ||
-      !standard ||
-      !active ||
-      !ready ||
-      retry.current ||
-      error ||
-      voiceBacklogFull
-    ) {
-      if (!phrase || phrase.length > LIVE_INPUT_LIMIT) {
-        state.pending = "";
-        state.attempts = 0;
-        if (state.timer) {
-          clearTimeout(state.timer);
-          state.timer = null;
-        }
-      }
-      return;
-    }
-    const words = phrase.split(/\s+/u).filter(Boolean).length;
-    if (phrase.length < LIVE_VOICE_PREVIEW_MIN_CHARS || words < LIVE_VOICE_PREVIEW_MIN_WORDS) {
-      if (state.pending && phrase.length + 4 < state.pending.length) {
-        state.pending = "";
-        if (state.timer) {
-          clearTimeout(state.timer);
-          state.timer = null;
-        }
-      }
-      return;
-    }
-    if (state.sent && (phrase === state.sent || phrase.length < state.sent.length + 6)) return;
-    if (phrase === state.pending && state.timer) return;
-    state.pending = phrase;
-    if (state.timer) clearTimeout(state.timer);
-    state.attempts = 0;
-    const flush = () => {
-      state.timer = null;
-      const next = state.pending;
-      if (!next || next === state.sent || !active || !ready || retry.current || error || voiceBacklogFull) return;
-      if (pending.current || busy || onsets.current.size) {
-        if (state.attempts++ < 12) state.timer = setTimeout(flush, 120);
-        return;
-      }
-      state.sent = next;
-      state.pending = "";
-      void submit(next, "voice", undefined, { text: next, source: "voice" }, true);
-    };
-    state.timer = setTimeout(flush, LIVE_VOICE_PREVIEW_DELAY_MS);
+  function speechActive() {
+    return standard && active && !!run && !!id && current.current.run === run && current.current.id === id;
   }
 
-  function beginSpeech() {
-    if (!standard || !active || !run || !id || current.current.run !== run || current.current.id !== id) return;
-    voicePreview.current.sent = "";
-    voicePreview.current.pending = "";
-    voicePreview.current.attempts = 0;
-    if (voicePreview.current.timer) {
-      clearTimeout(voicePreview.current.timer);
-      voicePreview.current.timer = null;
-    }
-    speaking.current = true;
-    const pendingCommandId = pending.current ?? retry.current?.commandId;
+  // This notification has its own channel. Do not queue it behind the
+  // previous screenshot, receipt, recognizer endpoint or a debounce.
+  function freezeSpeech() {
+    const speech = utterance.current;
+    if (!run || !id || speech.frozen) return;
+    const pendingCommandId = pending.current?.commandId ?? retry.current?.commandId;
     const onset = computer.triggerBargeIn?.(id, "vad_speech_onset", undefined, {
       liveRunId: run,
       ...(pendingCommandId ? { pendingCommandId } : {}),
@@ -568,29 +555,163 @@ export function useLiveTask({
     if (!onset) return;
     onsets.current.add(onset);
     setInterrupting(true);
-    void onset
-      .catch(() => {})
+    speech.frozen = onset
+      .then((result) => result.ok && result.sessionId === id && !result.paused)
+      .catch(() => false)
+      .then((ok) => {
+        speech.interruptFailed = !ok;
+        return ok;
+      })
       .finally(() => {
         if (onsets.current.delete(onset) && !onsets.current.size) setInterrupting(false);
       });
   }
 
-  function continueVoice(listening: boolean) {
-    if (!listening) {
-      voicePreview.current.pending = "";
-      voicePreview.current.sent = "";
-      voicePreview.current.attempts = 0;
-      if (voicePreview.current.timer) {
-        clearTimeout(voicePreview.current.timer);
-        voicePreview.current.timer = null;
+  function beginSpeech() {
+    if (!speechActive()) return;
+    if (utterance.current.revision && pending.current?.preview === utterance.current.revision)
+      pending.current.superseded = true;
+    resetSpeech();
+    speaking.current = true;
+    freezeSpeech();
+  }
+
+  function recognize(raw: string, phase: "preview" | "final") {
+    const speech = utterance.current;
+    const revision = speech.revision;
+    const decision = decideLiveSpeech({
+      text: raw,
+      phase,
+      mode: session?.liveSubMode,
+      previous: revision?.draft.text,
+      previousTranscript: revision?.transcript,
+      firstPreview: loop?.standardPreview ? speech.firstPreview : undefined,
+      accepted: revision?.accepted ? revision.draft.text : undefined,
+    });
+    if (decision.interrupt) {
+      delete speech.revision;
+      const issued = pending.current ?? retry.current;
+      if (issued?.draft.source === "voice") issued.superseded = true;
+      freezeSpeech();
+      // A stop cancels the voice backlog. In Act, never concatenate
+      // superseded actions with a correction. Keep manual/recovery drafts.
+      const supersedes = decision.action === "stop" || revision || decision.text !== raw.trim();
+      if (voiceChain.current && !retry.current && (supersedes || session?.liveSubMode !== "guide")) {
+        const remaining = inbox.current.filter((item) => item.source !== "voice" || item === pending.current?.draft);
+        if (remaining.length !== inbox.current.length) replaceDrafts(remaining);
       }
     }
+    return decision;
+  }
+
+  function flushPreview() {
+    const speech = utterance.current;
+    const { candidate } = speech;
+    if (!candidate || speech.timer || pending.current || onsets.current.size || awaitingVoiceAgent) return;
+    if (
+      !speechActive() ||
+      !ready ||
+      candidate.mode !== session?.liveSubMode ||
+      candidate.targetId !== session?.targetId ||
+      (candidate.queued && !voiceChain.current) ||
+      !computer.triggerBargeIn ||
+      speech.interruptFailed ||
+      retry.current ||
+      error ||
+      inbox.current.length ||
+      (voiceChain.current === "accepted" && (agent?.id !== accepted?.agentId || !accepted?.turnId))
+    ) {
+      cancelCandidate(speech);
+      return;
+    }
+    const draft: Draft = { text: candidate.text, source: "voice" };
+    delete speech.candidate;
+    speech.revision = { draft, transcript: speech.heard, accepted: false };
+    if (loop?.standardPreview && candidate.mode === "act") speech.firstPreview ??= draft.text;
+    void deliver(draft.text, "voice", undefined, draft, speech.revision);
+  }
+
+  // A timer runs against the current run, recipient, permissions and draft.
+  // Receipts and onset acknowledgements wake a blocked preview without polling.
+  const flushAfterDelay = useEffectEvent(flushPreview);
+  function previewVoice(raw: string, catchingUp = false) {
+    if (!speechActive()) return;
+    const phrase = raw.trim();
+    // An empty interim can precede a final. Preserve its receipt until a
+    // final or a fresh phrase actually arrives (including VAD-less clients).
+    if (phrase && !utterance.current.heard && utterance.current.revision) beginSpeech();
+    const speech = utterance.current;
+    if (phrase === speech.heard && catchingUp === !!speech.catchingUp) return;
+    speech.heard = phrase;
+    speech.catchingUp = catchingUp;
+    if (!phrase) return cancelCandidate(speech);
+    speaking.current = true;
+    // Keep interruption immediate. A delayed transcript may revoke work,
+    // but it cannot start or queue an action until the current audio agrees.
+    const decision = recognize(phrase, "preview");
+    if (
+      catchingUp ||
+      decision.action !== "submit" ||
+      retry.current ||
+      error ||
+      voiceBacklogFull ||
+      (pending.current && !voiceChain.current) ||
+      (inbox.current.length && !voiceChain.current)
+    )
+      return cancelCandidate(speech);
+    // Harmless recognizer updates must not keep pushing back the deadline.
+    if (speech.candidate && !decision.interrupt && sameLiveSpeech(speech.candidate.text, decision.text)) return;
+    cancelCandidate(speech);
+    speech.candidate = {
+      text: decision.text,
+      mode: session?.liveSubMode,
+      targetId: session?.targetId,
+      queued: !!pending.current,
+    };
+    if (!decision.delayMs) return flushPreview();
+    speech.timer = setTimeout(() => {
+      speech.timer = undefined;
+      if (speech === utterance.current) flushAfterDelay();
+    }, decision.delayMs);
+  }
+
+  async function submit(raw: string, source: Draft["source"], submissionId?: string): Promise<Delivery> {
+    if (source !== "voice") return deliver(raw, source, submissionId);
+    if (!speechActive()) return "rejected";
+    speaking.current = false;
+    const decision = recognize(raw, "final");
+    const { revision, frozen } = utterance.current;
+    resetSpeech();
+    if (decision.action === "stop") {
+      const confirmed = await frozen;
+      if (!confirmed && speechActive() && !retry.current) setError(t("computer.liveTask.deliveryFailed"));
+      return confirmed ? "accepted" : "unknown";
+    }
+    if (decision.action === "duplicate") return "accepted";
+    if (decision.action === "wait") {
+      if (decision.text) replaceDrafts([...inbox.current, { text: decision.text, source }]);
+      return "rejected";
+    }
+    if (revision) {
+      // The final beat the receipt. Retain it for review on rejection or
+      // recovery, but remove only this exact draft on confirmed acceptance.
+      if (!inbox.current.includes(revision.draft)) replaceDrafts([...inbox.current, revision.draft]);
+      return "unknown";
+    }
+    return deliver(decision.text, source);
+  }
+
+  function continueVoice(listening: boolean, finalizing = false) {
     if (!listening || !active || !standard || retry.current || error) {
+      // A mic flush can still yield the final for the last accepted preview.
+      if (!active || !standard || (!listening && !finalizing)) resetSpeech();
+      else cancelCandidate(utterance.current);
       voiceChain.current = null;
       speaking.current = false;
       if (voiceCreate) setVoiceCreate(null);
       return;
     }
+    flushPreview();
     const queued = inbox.current;
     if (
       pending.current ||
@@ -620,7 +741,7 @@ export function useLiveTask({
     }
     const next: Draft = { text, source: "voice" };
     replaceDrafts([next]);
-    void submit(text, "voice", undefined, next);
+    void deliver(text, "voice", undefined, next);
   }
 
   function submitCapsule(raw: string, submissionId?: string) {
@@ -628,7 +749,7 @@ export function useLiveTask({
       if (submissions.current.has(submissionId)) return;
       submissions.current.add(submissionId);
     }
-    void submit(raw, "capsule", submissionId).then((status) => resolveCapsule(submissionId, status));
+    void deliver(raw, "capsule", submissionId).then((status) => resolveCapsule(submissionId, status));
   }
 
   function openTask() {
@@ -658,6 +779,7 @@ export function useLiveTask({
       if (!currentRun() || !id || !workspaceId) return;
       manualSelection.current = true;
       voiceChain.current = null;
+      cancelCandidate(utterance.current);
       if (bound) {
         // Rebinding a shared task requires fresh consent. Cancellation leaves the original intact.
         openComputerWizard(api, {
@@ -738,6 +860,7 @@ export function useLiveTask({
   const pickModel: ModelChipProps["onPick"] = (change) => {
     if (!id || !currentRun() || !executorInfo) return;
     voiceChain.current = null;
+    cancelCandidate(utterance.current);
     if (!agent && template && !selected) {
       const store = useComputerDestStore.getState();
       const latest = store.liveDrafts[id];
@@ -785,10 +908,15 @@ export function useLiveTask({
   const checkOnly =
     uncertain &&
     standard &&
-    (drafts.length > 1 || !!api.host.recoverReceipt || retry.current?.draft.source === "capsule");
+    (!!retry.current?.preview ||
+      drafts.length > 1 ||
+      !!api.host.recoverReceipt ||
+      retry.current?.draft.source === "capsule");
   const canSend =
     (ready || (active && checkOnly && !!api.host.recoverReceipt)) &&
     !busy &&
+    (!retry.current?.preview || !!api.host.recoverReceipt) &&
+    text.trim().length <= LIVE_INPUT_LIMIT &&
     !!text.trim() &&
     !(uncertain && !standard && drafts.length > 1);
   const discardLabel = [t("draft.discardSaved"), text].filter(Boolean).join(" · ");
@@ -857,6 +985,7 @@ export function useLiveTask({
         }}
       >
         <div className="comp-live-task-field">
+          <Icon name="keyboard" cls="comp-live-keyboard" />
           <input
             ref={field}
             onFocus={() => {
@@ -872,6 +1001,7 @@ export function useLiveTask({
             onChange={(e) => {
               if (uncertain) return;
               voiceChain.current = null;
+              cancelCandidate(utterance.current);
               const value = e.currentTarget.value;
               replaceDrafts(
                 !value && inbox.current.length <= 1
@@ -938,7 +1068,10 @@ export function useLiveTask({
             </div>
           ) : null}
           {standard && !problem && !uncertain && !error && text.trim() ? (
-            <div className="comp-live-task-info">{sharingNotice}</div>
+            <div className="comp-live-sharing-note">
+              <Icon name="lock" cls="sm" />
+              {sharingNotice}
+            </div>
           ) : null}
         </div>
       </form>

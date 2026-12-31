@@ -22,6 +22,7 @@ import type { PlatformKind } from "../../platform.ts";
 import { openExternalUrl } from "../../platform-io.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../../ui/use-delayed-pending.ts";
 import {
   WizardDone,
@@ -293,7 +294,7 @@ export function openAuthWizard(api: ShellApi, options: OpenAuthWizardOptions): v
 
   api.overlays.dialog(
     (close) => (
-      <AuthWizardBody
+      <AuthWizardEntry
         api={api}
         client={client}
         authClient={authClient}
@@ -326,6 +327,47 @@ export function openAuthWizard(api: ShellApi, options: OpenAuthWizardOptions): v
         if (succeeded) options.onSuccessClose?.();
       },
     },
+  );
+}
+
+// The form initializes its selected method on mount. Never initialize it with
+// legacy fallback methods when the Host marked the real list as deferred.
+function AuthWizardEntry(props: Parameters<typeof AuthWizardBody>[0]) {
+  const { api, hostKey, executor, rawExecutorId, close } = props;
+  const t = useT();
+  const [ready, setReady] = useState<ExecutorInfo | null>(executor.deferredSetup ? null : executor);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (ready || error) return;
+    const controller = new AbortController();
+    const load = async () => {
+      await api.host.ensureExecutorSetup?.(hostKey, controller.signal);
+      if (controller.signal.aborted) return;
+      const current = api.host.directory?.hostState?.(hostKey) ?? (hostKey === "local" ? api.host.getState() : null);
+      const info = current?.executors.find((item) => item.id === rawExecutorId);
+      if (!info || info.deferredSetup || current?.connection === "unauthorized") setError(t("host.disconnected"));
+      else setReady(info);
+    };
+    void load().catch((err) => {
+      if (!controller.signal.aborted) setError(formatUserError(err, t));
+    });
+    return () => controller.abort();
+  }, [api.host, hostKey, rawExecutorId, ready, error, t]);
+  if (ready) return <AuthWizardBody {...props} executor={ready} />;
+  return (
+    <div className="wiz-shell">
+      {error ? (
+        <>
+          <div role="alert">{error}</div>
+          <button type="button" className="btn sm primary" onClick={() => setError(null)}>
+            {t("common.retry")}
+          </button>
+        </>
+      ) : (
+        <SurfacePending />
+      )}
+      <WizardFooter onCancel={close} cancelLabel={t("common.close")} />
+    </div>
   );
 }
 

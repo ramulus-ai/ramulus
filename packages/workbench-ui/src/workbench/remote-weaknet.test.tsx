@@ -1,5 +1,5 @@
 import { CommandOutcomeUnknownError, createHostStore, HostRequestError, type HostSourceSummary } from "@ramulus/client";
-import type { Agent, AttachmentRef, FileContent, GraphDag, Item, Turn } from "@ramulus/core";
+import type { Agent, AttachmentRef, FileContent, FileEntry, GraphDag, Item, Turn } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect, useState } from "react";
@@ -17,6 +17,7 @@ import { DiffView } from "./DiffView.tsx";
 import { FileView } from "./FileView.tsx";
 import { GraphView } from "./GraphView.tsx";
 import { HostChip } from "./HostChip.tsx";
+import { ToolCallHoverPeek } from "./HoverPeeks.tsx";
 import { workbenchDest } from "./index.tsx";
 import { buildEntries } from "./model/entries.ts";
 import { notifyWorkspaceFilesChanged } from "./model/file-sessions.ts";
@@ -460,6 +461,93 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
     },
   );
 
+  function spilledTool(): Extract<Item, { kind: "tool_call" }> {
+    return {
+      id: "tool-1",
+      agentId: "a-1",
+      turnId: "t-1",
+      order: 1,
+      createdAt: 100,
+      kind: "tool_call",
+      callId: "c-1",
+      toolKind: "execute",
+      title: "pnpm test",
+      input: null,
+      output: "truncated line 1",
+      outputTruncated: true,
+      status: "completed",
+      exitCode: 0,
+      locations: [],
+      diffs: [],
+    };
+  }
+
+  it.each([
+    { character: "é", legacy: true },
+    { character: "中", legacy: true },
+    { character: "😀", legacy: true },
+    { character: "😀", legacy: false },
+  ])(
+    "joins paged $character output in the tool row and hover preview (legacy Host $legacy)",
+    async ({ character, legacy }) => {
+      // A replacement character in the original text must survive. A legacy Host
+      // emits a second one for the partial character at the end of the page.
+      const prefix = `${"a".repeat(65_532)}\uFFFD`;
+      const suffix = `${character}XYZ`;
+      const cursor = 65_535;
+      const totalBytes = cursor + new TextEncoder().encode(suffix).length;
+      const readToolOutput = vi.fn(async (itemId: string, offset: number) => {
+        if (offset === 0) {
+          return {
+            itemId,
+            offset,
+            totalBytes,
+            hasMore: true,
+            ...(legacy ? { text: `${prefix}\uFFFD` } : { text: prefix, nextOffset: cursor }),
+          };
+        }
+        return {
+          itemId,
+          offset,
+          totalBytes,
+          hasMore: false,
+          text: suffix,
+          ...(legacy ? {} : { nextOffset: totalBytes }),
+        };
+      });
+      const item = spilledTool();
+      const actions = makeActions({ readToolOutput });
+      const entries = buildEntries([makeTurn({ id: "t-1" })], [item]);
+      const { container } = render(
+        <Harness>
+          <ThreadView entries={entries} actions={actions} meta={emptyMeta} freshIds={new Set()} />
+          <div data-testid="tool-peek">
+            <ToolCallHoverPeek
+              item={item}
+              actions={actions}
+              ctx={{ close: vi.fn(), togglePin: vi.fn(), pinned: false, isSheet: false }}
+            />
+          </div>
+        </Harness>,
+      );
+
+      fireEvent.click(container.querySelector("button.tool")!);
+      const rowButton = () => container.querySelector(".tool-detail .tool-output-button");
+      await waitFor(() => expect(rowButton()).toBeTruthy());
+      fireEvent.click(rowButton()!);
+      await waitFor(() => expect(container.querySelector(".tool-detail .out")?.textContent).toBe(prefix));
+      fireEvent.click(rowButton()!);
+      await waitFor(() => expect(container.querySelector(".tool-detail .out")?.textContent).toBe(prefix + suffix));
+      expect(rowButton()).toBeNull();
+
+      const peek = screen.getByTestId("tool-peek");
+      fireEvent.click(peek.querySelector(".tool-output-button")!);
+      await waitFor(() => expect(peek.querySelector(".hcard-output")?.textContent).toBe(prefix + suffix));
+      expect(peek.querySelector(".tool-output-button")).toBeNull();
+      expect(readToolOutput.mock.calls.map(([, offset]) => offset)).toEqual([0, cursor, 0, cursor]);
+    },
+  );
+
   it("surfaces inline error + Retry when ToolRow.loadFullPage fails and succeeds on Retry", async () => {
     let calls = 0;
     const readToolOutput = vi.fn(async (itemId: string, offset: number) => {
@@ -467,28 +555,7 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       if (calls === 1) throw new Error("504 gateway timeout");
       return { itemId, offset, text: "full output chunk", totalBytes: 17, hasMore: false };
     });
-    const turns = [makeTurn({ id: "t-1" })];
-    const items: Item[] = [
-      {
-        id: "tool-1",
-        agentId: "a-1",
-        turnId: "t-1",
-        order: 1,
-        createdAt: 100,
-        kind: "tool_call",
-        callId: "c-1",
-        toolKind: "execute",
-        title: "pnpm test",
-        input: null,
-        output: "truncated line 1",
-        outputTruncated: true,
-        status: "completed",
-        exitCode: 0,
-        locations: [],
-        diffs: [],
-      },
-    ];
-    const entries = buildEntries(turns, items);
+    const entries = buildEntries([makeTurn({ id: "t-1" })], [spilledTool()]);
 
     const { container } = render(
       <Harness>
@@ -1480,6 +1547,52 @@ describe("Pillar 2 — GraphView, DiffView & FileView weak-network resilience", 
 
     await waitFor(() => expect(container.textContent).toContain("Keep editing offline"));
     client.dispose();
+  });
+
+  it("shows the first directory response during continuous writes and coalesces a trailing refresh", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const responses: ((entries: FileEntry[]) => void)[] = [];
+    const list = vi.spyOn(client, "listFiles").mockImplementation(
+      () =>
+        new Promise<FileEntry[]>((resolve) => {
+          responses.push(resolve);
+        }),
+    );
+    let host: ReturnType<typeof createHostStore> | undefined;
+    render(
+      <Harness client={client} onReady={({ store }) => (host = store)}>
+        <FilesPanel
+          wsId="w-renderer"
+          wsPath="/work"
+          archived={false}
+          unavailable={null}
+          activeFilePath={null}
+          overlay={false}
+          visible
+        />
+      </Harness>,
+    );
+    try {
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+      vi.useFakeTimers();
+      await act(async () => {
+        if (!host) throw new Error("Host store did not mount");
+        for (let i = 0; i < 4; i++) {
+          host.invalidateWorkspaceFiles?.("w-renderer", ["build.log"]);
+          await vi.advanceTimersByTimeAsync(300);
+        }
+      });
+      expect(list.mock.calls[0]?.[2]?.aborted).toBe(false);
+      expect(list).toHaveBeenCalledTimes(1);
+      await act(async () => responses[0]!([{ name: "src", path: "src", kind: "dir", size: null }]));
+      expect(screen.getByRole("treeitem", { name: "src" })).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+      await act(async () => responses[1]!([{ name: "build.log", path: "build.log", kind: "file", size: 5 }]));
+      expect(screen.getByRole("treeitem", { name: "build.log" })).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("refreshes just the affected directory once after a local file mutation", async () => {

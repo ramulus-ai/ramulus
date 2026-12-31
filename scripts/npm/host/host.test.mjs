@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { buildHost, bundleLinuxSetup, stageComputerBinary, verifyHostStamp } from "./build.mjs";
-import { checkLinux, installPlan } from "./linux-setup.mjs";
+import { checkLinux, installPlan, localVncDisplay } from "./linux-setup.mjs";
 import { portable, verifyInputs } from "./portable.mjs";
 import {
   computerEnv,
@@ -213,10 +223,129 @@ test("Linux diagnostics ship without repository dependencies and can run before 
   assert.deepEqual(result, checkLinux(root, env, true));
   assert.equal(result.driver, "missing");
   assert.equal(result.browser, true);
+  assert.equal(result.browserStatus, "cannot-start");
   assert.equal(result.ready, false);
   assert.equal(result.git, false);
   assert.ok(result.missing.includes("xvfb-run"));
   assert.equal(existsSync(join(root, ".ramulus-host-preview")), false);
+});
+
+test("a local VNC number only restores an accessible same-user session", { skip: !process.getuid }, () => {
+  const env = { VNC_DISPLAY: "51" };
+  const valid = {
+    stat: (path) => {
+      assert.equal(path, "/tmp/.X11-unix/X51");
+      return { isSocket: () => true, uid: process.getuid() };
+    },
+    check: (display) => display === ":51",
+  };
+  assert.equal(localVncDisplay(env, valid), ":51");
+  assert.equal(localVncDisplay({ VNC_DISPLAY: ":51" }, valid), ":51");
+  for (const override of [
+    { DISPLAY: "localhost:10.0" },
+    { DISPLAY: ":0" },
+    { WAYLAND_DISPLAY: "wayland-0" },
+    { RAMULUS_COMPUTER_AUTOSTART: "0" },
+    { SSH_CONNECTION: "remote" },
+    { VNC_DISPLAY: "host:51" },
+    { VNC_DISPLAY: "../51" },
+  ])
+    assert.equal(localVncDisplay({ ...env, ...override }, valid), null);
+  assert.equal(localVncDisplay(env, { ...valid, check: () => false }), null);
+  assert.equal(localVncDisplay(env, { ...valid, stat: () => ({ isSocket: () => false }) }), null);
+  assert.equal(
+    localVncDisplay(env, { ...valid, stat: () => ({ isSocket: () => true, uid: process.getuid() + 1 }) }),
+    null,
+  );
+});
+
+test("a stalled local VNC probe reconnects once, but an access denial does not", {
+  skip: process.platform !== "linux",
+}, (t) => {
+  const root = fixture(t);
+  const env = { PATH: root, VNC_DISPLAY: "51", RECORD: join(root, "attempts") };
+  const stat = () => ({ isSocket: () => true, uid: process.getuid() });
+  writeFileSync(
+    join(root, "xdpyinfo"),
+    `#!/bin/sh
+echo probe >> "$RECORD"
+if [ -n "$DENIED" ]; then exit 1; fi
+if [ ! -f "$RECORD.retry" ]; then
+  : > "$RECORD.retry"
+  exec /bin/sleep 8
+fi
+exit 0\n`,
+    { mode: 0o700 },
+  );
+  assert.equal(localVncDisplay(env, { stat }), ":51");
+  assert.equal(readFileSync(env.RECORD, "utf8"), "probe\nprobe\n");
+  assert.equal(localVncDisplay({ ...env, DENIED: "1" }, { stat }), null);
+  assert.equal(readFileSync(env.RECORD, "utf8"), "probe\nprobe\nprobe\n");
+});
+
+test("Linux setup distinguishes X11 overlay requirements from desktop access", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const root = fixture(t);
+  const driver = join(root, "driver");
+  writeFileSync(driver, "#!/bin/sh\necho ramulus-computer 1.0.0\n", { mode: 0o700 });
+  const env = { PATH: root, RAMULUS_COMPUTER_BIN: driver, DISPLAY: ":51.0" };
+  const check = (extensions, version) => {
+    writeFileSync(
+      join(root, "xdpyinfo"),
+      `#!/bin/sh
+test "$1 $2 $3 $4" = "-display :51.0 -ext SHAPE" || exit 1
+echo "number of extensions: 2"
+echo "${extensions}"
+echo "SHAPE version ${version} opcode: 128, base event: 64"\n`,
+      { mode: 0o700 },
+    );
+    return checkLinux(root, env, false);
+  };
+  const vnc = check("    SHAPE\n    XTEST", "1.0");
+  assert.equal(vnc.localDesktop, true);
+  assert.deepEqual(vnc.x11OverlayMissing, ["RandR", "SHAPE 1.1"]);
+  assert.deepEqual(check("    RANDR\n    SHAPE", "1.1").x11OverlayMissing, []);
+  assert.deepEqual(check("    RANDR\n    SHAPE", "1.0").x11OverlayMissing, ["SHAPE 1.1"]);
+  const forwarded = checkLinux(root, { ...env, DISPLAY: "localhost:10.0" }, false);
+  assert.equal(forwarded.localDesktop, false);
+  assert.equal(forwarded.x11OverlayMissing, null);
+});
+
+test("explicit Browser checks require a rendered page and clean up the disposable profile", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const root = fixture(t);
+  for (const tool of ["git", "Xvfb", "xvfb-run", "xauth", "dbus-run-session", "openbox", "xterm"]) {
+    writeFileSync(join(root, tool), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  }
+  const driver = join(root, "driver");
+  writeFileSync(driver, "#!/bin/sh\necho ramulus-computer 1.0.0\n", { mode: 0o700 });
+  const browser = join(root, "browser");
+  const env = { PATH: root, RAMULUS_COMPUTER_BIN: driver, RAMULUS_BROWSER_BIN: browser };
+  writeFileSync(browser, "#!/bin/sh\necho Chromium\nexit 0\n", { mode: 0o700 });
+  assert.equal(checkLinux(root, env, false).browserStatus, "found");
+  const failed = checkLinux(root, env, true);
+  assert.equal(failed.browserStatus, "cannot-start");
+  assert.equal(failed.ready, false);
+  assert.equal(failed.packages.includes("chromium"), false);
+  writeFileSync(
+    browser,
+    `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --user-data-dir=*) echo "\${arg#*=}" > "$RAMULUS_BROWSER_BIN.profile" ;;
+    --no-sandbox) exit 1 ;;
+    data:*) echo "\${arg#*,}" ;;
+  esac
+done\n`,
+  );
+  const ready = checkLinux(root, env, true);
+  assert.equal(ready.browserStatus, "ready");
+  assert.equal(ready.ready, true);
+  const profile = readFileSync(`${browser}.profile`, "utf8").trim();
+  assert.match(profile, /ramulus-browser-check-/);
+  assert.equal(existsSync(profile), false);
 });
 
 test("standalone profiles are separate from Ramulus homes and workspaces, private, and persistent", (t) => {
@@ -415,12 +544,18 @@ test("Linux Computer starts only for a local graphical session with a working ex
   mkdirSync(join(root, "bin"));
   writeFileSync(driver, "#!/bin/sh\n", { mode: 0o755 });
   assert.equal(starts(display), "1");
+  assert.deepEqual(config({ ...display, PATH: "" }), {
+    RAMULUS_COMPUTER_BIN: driver,
+    RAMULUS_COMPUTER_AUTOSTART: "1",
+  });
+  assert.equal(config({ ...display, ...overrides }).RAMULUS_COMPUTER_BIN, process.execPath);
   assert.equal(starts({ DISPLAY: "unix:1.0", SSH_CONNECTION: "remote" }), "1");
   assert.equal(starts({ DISPLAY: "localhost:10.0" }), "0");
   assert.equal(starts({ DISPLAY: " " }), "0");
   assert.equal(starts({ RAMULUS_COMPUTER_AUTOSTART: "1" }), "0");
   assert.equal(starts({ ...display, RAMULUS_COMPUTER_AUTOSTART: "0" }), "0");
   assert.equal(starts({ ...display, RAMULUS_COMPUTER_BIN: "relative" }), "0");
+  assert.equal(config({ ...display, RAMULUS_COMPUTER_BIN: "relative" }).RAMULUS_COMPUTER_BIN, undefined);
   assert.equal(starts({ ...display, RAMULUS_COMPUTER_BIN: root }), "0");
   assert.equal(config({ RAMULUS_BROWSER_BIN: "relative" }).RAMULUS_BROWSER_BIN, undefined);
   const pendingBrowser = join(root, "not-installed-yet");
@@ -429,6 +564,7 @@ test("Linux Computer starts only for a local graphical session with a working ex
   assert.equal(starts(wayland), "0");
   assert.equal(starts({ ...display, ...wayland }), "1");
   assert.deepEqual(config({ ...wayland, RAMULUS_COMPUTER_ENABLE_WAYLAND: "1" }), {
+    RAMULUS_COMPUTER_BIN: driver,
     RAMULUS_COMPUTER_ENABLE_WAYLAND: "1",
     RAMULUS_COMPUTER_AUTOSTART: "1",
   });

@@ -3,13 +3,16 @@
 // behind a remote HTTP round-trip, and automatically routes dictation to the best available Host
 // (Local Host -> Owning Workspace/Companion Host -> Any connected live Host with an installed STT engine).
 import type { HostClient, HostSourceSummary, HostStore } from "@ramulus/client";
-import type { LocalSttModelStatus, LocalVoiceStatus, VoiceSttProvider } from "@ramulus/core";
+import type { CloudSttPresetId, LocalSttModelStatus, LocalVoiceStatus, VoiceSttProvider } from "@ramulus/core";
 
 import { peekVoiceStatus, readVoiceStatus } from "./voice-status.ts";
 
 export { invalidateCachedVoiceStatus, notifyVoiceStatusUpdated } from "./voice-status.ts";
 
 const VOICE_STATUS_TTL_MS = 20_000;
+// An expired local preference is only a hint to buffer microphone input on
+// an explicit tap. Never use it to choose a transcription destination.
+const LOCAL_CAPTURE_HINT_MS = 5 * 60_000;
 
 export function peekCachedVoiceStatus(client: HostClient | null | undefined): LocalVoiceStatus | null {
   return client ? (peekVoiceStatus(client, VOICE_STATUS_TTL_MS)?.status ?? null) : null;
@@ -30,6 +33,10 @@ export interface HostSttReadiness {
   engineReady: boolean;
   engineInstalling: boolean;
   activeModel: LocalSttModelStatus | null;
+  cloudReady: boolean;
+  cloudPreset: CloudSttPresetId | null;
+  cloudModel: string | null;
+  usesCloud: boolean;
   provider: VoiceSttProvider;
   language: string;
 }
@@ -42,6 +49,10 @@ export function inspectHostSttReadiness(status: LocalVoiceStatus | null | undefi
       engineReady: false,
       engineInstalling: false,
       activeModel: null,
+      cloudReady: false,
+      cloudPreset: null,
+      cloudModel: null,
+      usesCloud: false,
       provider: "auto",
       language: "auto",
     };
@@ -54,13 +65,30 @@ export function inspectHostSttReadiness(status: LocalVoiceStatus | null | undefi
         ? status.sherpaAvailable || status.sherpaRuntime.installed
         : status.whisperCliAvailable),
   );
+  const localReady = Boolean(activeModel && engineReady);
+  const cloudReady = Boolean(status.cloudStt?.ready);
+  const provider = status.config.sttProvider;
+  const canFallbackLocal = status.config.cloudStt?.fallbackToLocal !== false;
+  const usesCloud = (provider === "cloud_api" && cloudReady) || (provider === "auto" && !activeModel && cloudReady);
+  const ready =
+    provider === "os_dictation"
+      ? false
+      : provider === "cloud_api"
+        ? cloudReady || (canFallbackLocal && localReady)
+        : provider === "local_model"
+          ? localReady
+          : localReady || usesCloud;
   return {
-    ready: Boolean(activeModel && engineReady),
+    ready,
     hasInstalledModel: Boolean(activeModel),
     engineReady,
     engineInstalling: Boolean(status.sherpaRuntime.installing),
     activeModel,
-    provider: status.config.sttProvider,
+    cloudReady,
+    cloudPreset: status.cloudStt?.effectivePreset ?? null,
+    cloudModel: status.cloudStt?.effectiveModel ?? null,
+    usesCloud,
+    provider,
     language: status.config.language,
   };
 }
@@ -109,7 +137,8 @@ export function resolveVoiceHostCandidates(input: {
 
   if (hostKey && dir) {
     const src = sources.find((s) => s.key === hostKey);
-    const client = dir.clientForHost?.(hostKey) ?? hostStore.client;
+    const client = dir.clientForHost?.(hostKey) ?? (src?.local ? hostStore.client : undefined);
+    if (!client) return { candidates: [], primary: null };
     const pinned: VoiceHostCandidate = {
       key: hostKey,
       label: sourceDisplayLabel(src, src?.local ? "Local" : "Host"),
@@ -172,6 +201,7 @@ export type ResolvedVoicePlan =
       candidate: VoiceHostCandidate;
       status: LocalVoiceStatus;
       readiness: HostSttReadiness;
+      borrowed?: boolean;
     }
   | {
       kind: "os_dictation";
@@ -181,7 +211,7 @@ export type ResolvedVoicePlan =
     }
   | {
       kind: "unavailable";
-      reason: "no_model" | "no_engine" | "host_offline";
+      reason: "no_model" | "no_engine" | "host_offline" | "cloud_not_configured" | "browser_unavailable";
       primary: VoiceHostCandidate | null;
       status: LocalVoiceStatus | null;
       readiness: HostSttReadiness;
@@ -202,8 +232,22 @@ function selectVoicePlanFromStatuses(input: {
   const primaryStatus = primary ? (statuses.get(primary.key) ?? null) : null;
   const primaryReadiness = inspectHostSttReadiness(primaryStatus);
 
+  // Do not infer permission to use a different service from a failed
+  // preference lookup (the owner may have opted into offline-only).
+  if (primary && !primaryStatus)
+    return { kind: "unavailable", reason: "host_offline", primary, status: null, readiness: primaryReadiness };
+
   // Honor explicit "os_dictation" preference when browser dictation is available on this platform.
-  if (primaryReadiness.provider === "os_dictation" && hasBrowserSpeech) {
+  if (primaryReadiness.provider === "os_dictation" && !hasBrowserSpeech) {
+    return {
+      kind: "unavailable",
+      reason: "browser_unavailable",
+      primary,
+      status: primaryStatus,
+      readiness: primaryReadiness,
+    };
+  }
+  if (primaryReadiness.provider === "os_dictation") {
     return {
       kind: "os_dictation",
       language: primaryReadiness.language,
@@ -212,22 +256,28 @@ function selectVoicePlanFromStatuses(input: {
     };
   }
 
-  // 1. Pick the highest-priority live Host with a fully ready STT model + engine.
-  if (primaryReadiness.provider !== "os_dictation") {
-    for (const candidate of candidates) {
-      if (typeof candidate.client.transcribeVoiceAudio !== "function") continue;
-      if (!statuses.has(candidate.key)) return { kind: "pending", key: candidate.key };
-      const st = statuses.get(candidate.key) ?? null;
-      if (!st) continue;
-      const readiness = inspectHostSttReadiness(st);
-      if (readiness.ready) {
-        return { kind: "host_model", candidate, status: st, readiness };
-      }
+  // Explicit choices belong to the configured Host. A different Host can
+  // have different credentials, provider preferences and privacy settings.
+  const eligible =
+    primaryReadiness.provider === "auto"
+      ? candidates
+      : candidates.filter((candidate) => candidate.key === primary?.key);
+
+  // 1. Only automatic routing may borrow an offline recognizer.
+  for (const candidate of eligible) {
+    if (typeof candidate.client.transcribeVoiceAudio !== "function") continue;
+    if (!statuses.has(candidate.key)) return { kind: "pending", key: candidate.key };
+    const st = statuses.get(candidate.key) ?? null;
+    if (!st) continue;
+    const readiness = inspectHostSttReadiness(st);
+    if (candidate.key !== primary?.key && (readiness.usesCloud || readiness.provider === "cloud_api")) continue;
+    if (readiness.ready) {
+      return { kind: "host_model", candidate, status: st, readiness, borrowed: candidate.key !== primary?.key };
     }
   }
 
   // 2. If `auto` mode and browser dictation exists on this platform, allow browser dictation fallback.
-  if (primaryReadiness.provider !== "local_model" && hasBrowserSpeech) {
+  if (primaryStatus && primaryReadiness.provider === "auto" && hasBrowserSpeech) {
     return {
       kind: "os_dictation",
       language: primaryReadiness.language,
@@ -237,19 +287,28 @@ function selectVoicePlanFromStatuses(input: {
   }
 
   // 3. Otherwise diagnose the exact blocker so the user gets a truthful, actionable recovery step.
+  if (primaryReadiness.provider === "cloud_api" && primaryStatus) {
+    return {
+      kind: "unavailable",
+      reason: "cloud_not_configured",
+      primary,
+      status: primaryStatus,
+      readiness: primaryReadiness,
+    };
+  }
   let modelMissingEngine: {
     candidate: VoiceHostCandidate;
     status: LocalVoiceStatus;
     readiness: HostSttReadiness;
   } | null = null;
   let anyStatus = false;
-  for (const candidate of candidates) {
+  for (const candidate of eligible) {
     if (!statuses.has(candidate.key)) return { kind: "pending", key: candidate.key };
     const st = statuses.get(candidate.key) ?? null;
     if (!st) continue;
     anyStatus = true;
     const readiness = inspectHostSttReadiness(st);
-    if (readiness.hasInstalledModel && !readiness.engineReady) {
+    if (!readiness.usesCloud && readiness.hasInstalledModel && !readiness.engineReady) {
       modelMissingEngine ??= { candidate, status: st, readiness };
     }
   }
@@ -301,6 +360,16 @@ export function peekVoiceDictationPlan(input: {
   return plan.kind === "pending" ? null : plan;
 }
 
+export function peekLocalCaptureHint(input: Parameters<typeof peekVoiceDictationPlan>[0]) {
+  const { primary } = resolveVoiceHostCandidates(input);
+  if (!primary?.local || !primary.online || !primary.client.transcribeVoiceAudio) return null;
+  const status = peekVoiceStatus(primary.client, LOCAL_CAPTURE_HINT_MS)?.status;
+  if (!status || (status.config.sttProvider !== "local_model" && status.config.sttProvider !== "auto")) return null;
+  const readiness = inspectHostSttReadiness(status);
+  if (!readiness.ready || readiness.usesCloud) return null;
+  return { kind: "host_model" as const, candidate: primary, status, readiness };
+}
+
 /** Probe in parallel, awaiting only the preferences and higher-priority candidates needed for selection. */
 export async function resolveVoiceDictationPlan(input: {
   hostStore: HostStore;
@@ -309,16 +378,23 @@ export async function resolveVoiceDictationPlan(input: {
   hostKey?: string | undefined;
   hasBrowserSpeech: boolean;
   force?: boolean;
+  background?: boolean;
 }): Promise<ResolvedVoicePlan> {
   const { candidates, primary } = resolveVoiceHostCandidates(input);
   const options = input.force !== undefined ? { force: input.force } : undefined;
   const probes = new Map<string, Promise<LocalVoiceStatus | null>>();
-  for (const candidate of candidates) {
+  const probe = (candidate: VoiceHostCandidate) => {
+    if (probes.has(candidate.key)) return;
     // A backup may still be running after we return, including when a client throws synchronously.
     probes.set(
       candidate.key,
       primeHostVoiceStatus(candidate.client, options).catch(() => null),
     );
+  };
+  for (const candidate of candidates) {
+    // Opening an editor should not wake every connected Host. On an actual
+    // click keep parallel probes so a cold fallback never waits in series.
+    if (!input.background || candidate.local || candidate.key === primary?.key) probe(candidate);
   }
   const statuses = new Map<string, LocalVoiceStatus | null>();
   for (;;) {
@@ -329,19 +405,7 @@ export async function resolveVoiceDictationPlan(input: {
       hasBrowserSpeech: input.hasBrowserSpeech,
     });
     if (plan.kind !== "pending") return plan;
+    if (!probes.has(plan.key)) candidates.forEach(probe);
     statuses.set(plan.key, (await probes.get(plan.key)) ?? null);
-  }
-}
-
-/** Pre-warms voice status caches for active candidate Hosts in the background without blocking UI. */
-export function prewarmVoiceHosts(input: {
-  hostStore: HostStore;
-  workspaceId?: string | undefined;
-  hostId?: string | undefined;
-  hostKey?: string | undefined;
-}): void {
-  const { candidates } = resolveVoiceHostCandidates(input);
-  for (const cand of candidates) {
-    void primeHostVoiceStatus(cand.client);
   }
 }

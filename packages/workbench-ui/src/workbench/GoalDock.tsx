@@ -396,7 +396,7 @@ export function GoalDock({
   const executing = agentState === "running" && !disabled;
   const waiting = useGoalWaiting(goal, agentState, !disabled);
   const paused = goal.status === "paused";
-  const mark = completed ? "check" : waiting ? "clock" : paused ? "pause" : "goal";
+  const mark = completed ? "check" : waiting ? "clock" : "goal";
   const statusLabel = t(waiting ? "goal.waiting" : goalStatusLabelKey(goal.status));
   const statusHint = paused || waiting || completed ? statusLabel : undefined;
   const liveSeconds = useLiveGoalSeconds(goal, active && executing);
@@ -446,25 +446,19 @@ export function GoalDock({
             {formatCompactDuration(liveSeconds)}
           </span>
           <div className="goal-icon-acts">
-            {canClear ? (
+            {completed ? <GoalCopyButton objective={goal.objective} /> : null}
+            {onOpenEditor ? (
               <button
                 type="button"
-                className="goal-icon-btn"
-                data-goal-action="clear"
-                disabled={disabled || busy}
-                aria-busy={pending === "clear" || undefined}
-                aria-label={t("goal.clearAction")}
-                data-tip={t("goal.clearAction")}
-                onClick={() => void run({ kind: "clear" })}
+                className="goal-icon-btn goal-expand-btn"
+                data-goal-action="expand"
+                aria-label={expandLabel}
+                data-tip={expandLabel}
+                onClick={onOpenEditor}
               >
-                {showProgress && pending === "clear" ? (
-                  <span className="spin" aria-hidden="true" />
-                ) : (
-                  <Icon name="trash" cls="sm" />
-                )}
+                <Icon name="fullscreen" cls="sm" />
               </button>
             ) : null}
-            {completed ? <GoalCopyButton objective={goal.objective} /> : null}
             {canToggle ? (
               <button
                 type="button"
@@ -483,16 +477,22 @@ export function GoalDock({
                 )}
               </button>
             ) : null}
-            {onOpenEditor ? (
+            {canClear ? (
               <button
                 type="button"
-                className="goal-icon-btn goal-expand-btn"
-                data-goal-action="expand"
-                aria-label={expandLabel}
-                data-tip={expandLabel}
-                onClick={onOpenEditor}
+                className="goal-icon-btn"
+                data-goal-action="clear"
+                disabled={disabled || busy}
+                aria-busy={pending === "clear" || undefined}
+                aria-label={t("goal.clearAction")}
+                data-tip={t("goal.clearAction")}
+                onClick={() => void run({ kind: "clear" })}
               >
-                <Icon name="fullscreen" cls="sm" />
+                {showProgress && pending === "clear" ? (
+                  <span className="spin" aria-hidden="true" />
+                ) : (
+                  <Icon name="x" cls="sm" />
+                )}
               </button>
             ) : null}
           </div>

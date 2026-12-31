@@ -180,8 +180,6 @@ async function mountWithOwnedSessionsAndWorktrees() {
     expect(screen.getAllByText(baseAgent.title).length).toBeGreaterThan(0);
   });
   const owner = document.querySelector(`.sb-wb-tree [data-node="a:${baseAgent.id}"]`)!;
-  expect(owner.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(owner.querySelector(".row-chev")!);
   expect(owner.getAttribute("aria-expanded")).toBe("true");
 
   return {

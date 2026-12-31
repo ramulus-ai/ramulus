@@ -321,7 +321,8 @@ describe("Web/H5 zero-install Remote Relay shell", () => {
     const pane = (tab: string) => ({ focus: "p", root: { kind: "pane", id: "p", tabs: [tab], act: 0 } });
     const groups = {
       "companion@one": pane("companion-talk:one"),
-      "companion@two": pane("companion-talk:two"),
+      // The old creation race could save the default Companion's Talk tab in the new scope.
+      "companion@two": pane("companion-talk:one"),
       "workbench@w": pane("file:w:notes"),
       workbench: pane("agent:old"),
     };

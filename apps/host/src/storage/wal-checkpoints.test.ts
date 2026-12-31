@@ -1,7 +1,9 @@
+import { once } from "node:events";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { expect, it, vi } from "vitest";
 import { openDb } from "./db.ts";
@@ -74,6 +76,32 @@ it("checks WAL in the background and retries when a reader releases its snapshot
   }
 });
 
+it("survives a short exclusive lock while opening the checkpoint connection", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ramulus-wal-reopen-"));
+  const file = join(dir, "host.db");
+  const writer = new Database(file);
+  writer.pragma("locking_mode = EXCLUSIVE");
+  writer.pragma("journal_mode = WAL");
+  writer.exec("CREATE TABLE reopen(id INTEGER)");
+  const worker = new Worker(new URL("./wal-checkpoint-worker.ts", import.meta.url), { workerData: file });
+  try {
+    const ready = once(worker, "message");
+    void ready.catch(() => {});
+    await once(worker, "online");
+    // A delayed shutdown can hold the exclusive lock past the old 500 ms timeout.
+    await sleep(1_000);
+    writer.close();
+    await expect(ready).resolves.toEqual(["ready"]);
+    const closed = once(worker, "exit");
+    worker.postMessage("close");
+    await expect(closed).resolves.toEqual([0]);
+  } finally {
+    await worker.terminate();
+    if (writer.open) writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it.each(["brief", "persistent"] as const)("handles a %s lock while opening the WAL worker", async (lock) => {
   const dir = mkdtempSync(join(tmpdir(), "ramulus-wal-start-"));
   const file = join(dir, "host.db");
@@ -90,7 +118,7 @@ it.each(["brief", "persistent"] as const)("handles a %s lock while opening the W
     writer.pragma("wal_autocheckpoint = 321");
     worker = startWalCheckpoints(writer, file, failures);
     if (lock === "brief") {
-      await delay(100);
+      await sleep(100);
       owner.close();
       await expect.poll(() => worker?.active || failures.mock.calls.length > 0, { timeout: 5_000 }).toBe(true);
       expect(failures).not.toHaveBeenCalled();

@@ -26,30 +26,44 @@ export function canNestedScrollConsumeY(target: EventTarget | null, scroller: HT
   return false;
 }
 
+// Allow a little movement during a tap, and accumulate slow swipes across events.
+const SWIPE_SLOP_PX = 6;
+
 /** Observe vertical swipes without intercepting native scrolling or text selection. */
 export function observeThreadTouch(
   scroller: HTMLElement,
   options: { dismissKeyboard: () => boolean; onUp?: () => void; onDown?: () => void },
 ) {
   let start: Touch | undefined;
-  let last: Touch | undefined;
+  let lastY = 0;
   let dismissed = false;
   const begin = (event: TouchEvent) => {
-    start = last = event.touches.length === 1 ? event.touches[0] : undefined;
+    start = event.touches.length === 1 ? event.touches[0] : undefined;
+    lastY = start?.clientY ?? 0;
     dismissed = false;
   };
   const move = (event: TouchEvent) => {
     const touch = event.touches[0];
-    if (!touch || !last || !start || event.touches.length !== 1) return;
-    const dy = touch.clientY - last.clientY;
-    const dx = touch.clientX - last.clientX;
-    last = touch;
-    if (Math.abs(dy) < Math.abs(dx) || canNestedScrollConsumeY(event.target, scroller, -dy)) return;
-    if (dy > 2) options.onUp?.();
-    else if (dy < -2) options.onDown?.();
-
+    if (event.touches.length !== 1) start = undefined;
+    if (!touch || !start) return;
     const distance = touch.clientY - start.clientY;
-    if (dismissed || distance <= 28 || distance <= Math.abs(touch.clientX - start.clientX) * 1.3) return;
+    const dx = Math.abs(touch.clientX - start.clientX);
+    const dy = touch.clientY - lastY;
+    // A sideways pan inside a code block can have a few vertical-only samples.
+    // Use the full gesture for its axis and recent travel for reversals.
+    if (Math.abs(distance) < dx) {
+      lastY = touch.clientY;
+      return;
+    }
+    const swipe = Math.abs(dy) >= SWIPE_SLOP_PX;
+    const dismiss = !dismissed && dy > 0 && distance > 28 && distance > dx * 1.3;
+    if (swipe) lastY = touch.clientY;
+    if ((!swipe && !dismiss) || canNestedScrollConsumeY(event.target, scroller, -dy)) return;
+    if (swipe) {
+      if (dy > 0) options.onUp?.();
+      else options.onDown?.();
+    }
+    if (!dismiss) return;
     if (!getKeyboardState().open || !options.dismissKeyboard() || globalThis.getSelection?.()?.toString().trim())
       return;
     const field = document.activeElement;

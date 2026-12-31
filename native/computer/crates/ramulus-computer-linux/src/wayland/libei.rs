@@ -547,7 +547,6 @@ fn open_eis_context() -> anyhow::Result<(reis::ei::Context, PortalKeepAlive)> {
         remote_desktop::{ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions},
         CreateSessionOptions, PersistMode,
     };
-    use ashpd::enumflags2::BitFlags;
     use std::os::unix::net::UnixStream;
 
     // A multi-threaded runtime (1 worker) so the zbus connection backing the
@@ -572,7 +571,7 @@ fn open_eis_context() -> anyhow::Result<(reis::ei::Context, PortalKeepAlive)> {
             .map_err(|e| anyhow::anyhow!("portal create_session failed: {e}"))?;
 
         let mut select_opts = SelectDevicesOptions::default()
-            .set_devices(BitFlags::<DeviceType>::from(DeviceType::Keyboard) | DeviceType::Pointer)
+            .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
         if let Some(tok) = RestoreToken::RemoteDesktopInput.read() {
             select_opts = select_opts.set_restore_token(Some(tok.as_str()));
@@ -593,8 +592,8 @@ fn open_eis_context() -> anyhow::Result<(reis::ei::Context, PortalKeepAlive)> {
             .map_err(|e| anyhow::anyhow!("portal start response error (user denied?): {e}"))?;
 
         // Best-effort persist of the restore_token. Without this, every
-        // process restart re-prompts the user for consent — with it, ashpd
-        // 0.13's explicitly-revoked mode and the stored token together
+        // process restart re-prompts the user for consent. The portal's
+        // explicitly-revoked mode and the stored token together
         // skip the dialog for the lifetime of the persistence grant
         // until the user explicitly revokes the grant in desktop settings.
         if let Some(tok) = started.restore_token() {

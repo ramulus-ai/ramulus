@@ -80,6 +80,16 @@ it.each([
   expect(runtime.buildExecEnv(binary)[key]?.startsWith(lib)).toBe(true);
 });
 
+it("opens the official Sherpa asset when a selected mirror is unreachable", async () => {
+  const { runtime, fetchFn } = runtimeFixture("linux");
+  fetchFn.mockRejectedValueOnce(new Error("offline"));
+  expect(await runtime.ensureInstalled("cn_mirror")).toMatchObject({ version: SHERPA_ONNX_VERSION, installing: false });
+  expect(fetchFn.mock.calls.map(([url]) => url)).toEqual([
+    expect.stringContaining("gh-proxy.com"),
+    expect.stringMatching(/^https:\/\/github.com\//),
+  ]);
+});
+
 it("requires verified version parity and a managed binary for a bridge without libraries", () => {
   const { runtime, binary, lib, meta, addon } = runtimeFixture("linux");
   const bridge = { ...addon, hasBundledLibs: false };

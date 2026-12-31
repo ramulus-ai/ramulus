@@ -11,13 +11,16 @@ import {
   type ExecutorBindingTarget,
   type ExecutorInfo,
   effectiveAccountBinding,
+  getProviderCatalogEntry,
   type HostCredential,
   previewAccountPool,
+  quotaHeadroom,
   unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
 import { formatUserError } from "../../errors.ts";
 import type { T } from "../../i18n.tsx";
+import { safeEndpoint } from "../../settings/accounts/account-center.ts";
 import { accountStatus, exclusionLabel, quotaResetTime, quotaSummary } from "../../settings/accounts/account-quotas.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
@@ -94,6 +97,32 @@ interface ChoiceContext {
   conversation?: Pick<Agent, "poolLease" | "accountTransfer"> | null | undefined;
 }
 
+const magpieOrigin = safeEndpoint(getProviderCatalogEntry("magpie")?.defaultBaseUrl);
+
+function accountRisk(t: T, account: AccountSummary | null | undefined) {
+  if (!account) return null;
+  if (
+    account.authKind === "custom_gateway" ||
+    account.provider === "magpie" ||
+    (magpieOrigin && safeEndpoint(account.endpoint) === magpieOrigin)
+  ) {
+    return t("accountChoice.gateway");
+  }
+  return account.authKind === "api_key" ? t("accountChoice.cost") : null;
+}
+
+function accountNotice(t: T, account: AccountSummary | null | undefined, model?: string | null) {
+  if (!account) return null;
+  const { exhausted, remaining } = quotaHeadroom(account.rateLimits, Date.now(), model);
+  const limit =
+    exhausted && remaining === 0
+      ? t("accountChoice.exhausted")
+      : exhausted || account.status === "rate_limited"
+        ? t("accounts.statusRateLimited")
+        : null;
+  return [accountRisk(t, account), limit].filter(Boolean).join(" · ") || null;
+}
+
 export function choiceQuota(t: T, locale: string, account: AccountSummary | null | undefined, model?: string | null) {
   const quota = quotaSummary(t, locale, account?.rateLimits, model);
   return [
@@ -103,6 +132,26 @@ export function choiceQuota(t: T, locale: string, account: AccountSummary | null
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+export function draftProfileOption(t: T, locale: string, profile: AgentProfile, model?: string | null) {
+  if (profile.loginUnconfirmed) return { summary: t("accounts.profileUnconfirmed"), available: false };
+  const account = profile.lastAccountSummary;
+  if (!account) return { summary: t("accounts.vaultUnverified"), available: true };
+  const status = accountStatus(account, profile);
+  const organization = account.orgOrWorkspace;
+  const identity = account.email ?? account.displayName;
+  const issue =
+    status === "expired" ? t("accounts.statusExpired") : status === "invalid" ? t("newAgent.authCredInvalid") : null;
+  const summary = [
+    organization && !profile.name.split(" · ").includes(organization) && organization,
+    identity !== profile.name && identity,
+    !issue && accountRisk(t, account),
+    issue ?? choiceQuota(t, locale, account, model),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return { summary, available: !issue };
 }
 
 export function memberDetails(t: T, member: AccountPoolMember, context: ChoiceContext) {
@@ -191,6 +240,8 @@ export function poolOption(t: T, locale: string, pool: AccountPool, context: Cho
   const pending = context.conversation?.accountTransfer;
   const { label, credential, account } = memberDetails(t, candidate.member, context);
   const backup = plan.backup;
+  const paidBackup =
+    !credential && backup?.eligible.some((item) => item.billing === "metered") ? t("accountChoice.cost") : null;
   const summary = [
     pending && plan.sticky
       ? t("accountChoice.pendingHandoff", { name: label })
@@ -204,7 +255,7 @@ export function poolOption(t: T, locale: string, pool: AccountPool, context: Cho
         ? t(pending ? "accountChoice.confirmNextSwitch" : "accountChoice.needsConsent")
         : t("accountChoice.noBackup"),
     (!pool.autoSwitchOnRateLimit || !backup?.eligible.length) && t("accountChoice.endsOnLimit"),
-    !credential && backup?.eligible.some((item) => item.billing === "metered") && t("accountChoice.cost"),
+    paidBackup,
     plan.sticky &&
       credential &&
       !pending &&
@@ -215,7 +266,8 @@ export function poolOption(t: T, locale: string, pool: AccountPool, context: Cho
   ]
     .filter(Boolean)
     .join(" · ");
-  return { summary, available: true };
+  const notice = credential ? credentialRisk(t, credential) : (accountRisk(t, account) ?? paidBackup);
+  return { summary, available: true, notice };
 }
 
 export function accountRulePreview(
@@ -228,10 +280,14 @@ export function accountRulePreview(
 ) {
   if (target?.kind === "account_pool") {
     const pool = pools.find((entry) => entry.id === target.poolId);
-    const option = pool
-      ? poolOption(t, locale, pool, context)
-      : { summary: t("accountChoice.reselect"), available: false };
-    return { summary: [scope, option.summary].filter(Boolean).join(" · "), available: option.available };
+    const option = pool && poolOption(t, locale, pool, context);
+    const detail = option?.summary ?? t("accountChoice.reselect");
+    return {
+      summary: [scope, detail].filter(Boolean).join(" · "),
+      available: option?.available ?? false,
+      name: pool?.name,
+      notice: option?.available ? option.notice : detail,
+    };
   }
   const profile =
     target?.kind === "isolated_profile" ? context.profiles.find((entry) => entry.id === target.profileId) : null;
@@ -254,7 +310,12 @@ export function accountRulePreview(
   ]
     .filter(Boolean)
     .join(" · ");
-  return { summary, available: true };
+  const notice = credential
+    ? credentialRisk(t, credential)
+    : profile && !profile.lastAccountSummary
+      ? t("accounts.vaultUnverified")
+      : accountNotice(t, profile?.lastAccountSummary ?? native, context.model);
+  return { summary, available: true, name: profile?.name ?? credential?.label, notice };
 }
 
 export function nativeTarget(account: AccountSummary): Extract<AgentAuthOverride, { kind: "native_account" }> {

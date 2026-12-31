@@ -43,6 +43,7 @@ mod move_cursor;
 mod page;
 mod pixel_route;
 pub(crate) mod px_frame;
+pub use px_frame::with_live_window_pixels;
 mod set_config;
 mod zoom;
 
@@ -54,6 +55,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
+
+/// Whether the kernel has `pid`. `EPERM` still proves the process exists.
+fn process_exists(pid: i32) -> bool {
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
 
 fn native_window_id(window_id: Option<u64>) -> Result<Option<u32>, ramulus_computer_core::protocol::ToolResult> {
     window_id
@@ -948,7 +955,7 @@ impl FocusPoint {
 /// type_text or Cmd+V. Otherwise prefer non-destructive AX focus; the
 /// foreground rung falls back to a real pixel click when needed.
 /// Reuses ClickTool's exact coordinate translation and delivery mode.
-/// `Ok(())` on success; `Err(ToolResult)` short-circuits the caller.
+/// `Ok(false)` when the point's element already held the focus, `Ok(true)` when a focus action ran; `Err(ToolResult)` short-circuits the caller.
 #[allow(clippy::too_many_arguments)]
 async fn focus_by_pixel(
     state: &Arc<ToolState>,
@@ -959,7 +966,7 @@ async fn focus_by_pixel(
     session: Option<String>,
     session_id: Option<String>,
     mutation_lease: Option<&BackgroundMutationLease>,
-) -> Result<(), ramulus_computer_core::protocol::ToolResult> {
+) -> Result<bool, ramulus_computer_core::protocol::ToolResult> {
     use ramulus_computer_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
     use ramulus_computer_core::tool::Tool;
     let (x, y) = point.resolve(&state.snapshots, pid, window_id, session_id.as_deref())?;
@@ -987,7 +994,7 @@ async fn focus_by_pixel(
     // enclosing AXGroup that rejects AXFocused, so the fallback click moved
     // the caret and dropped the selection (#4125).
     if focused_element_holds_point(pid, window_id, x, y, true).await {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(ref s) = session {
         click_args["session"] = serde_json::json!(s);
@@ -1012,7 +1019,7 @@ async fn focus_by_pixel(
         // success alone, which is exactly what the ladder forbids. Confirm the
         // focus actually moved before claiming this rung worked.
         if await_pixel_focus(pid, window_id, x, y).await || !foreground {
-            return Ok(());
+            return Ok(true);
         }
     } else if !foreground {
         return Err(ramulus_computer_core::protocol::ToolResult::error(format!(
@@ -1032,7 +1039,7 @@ async fn focus_by_pixel(
     }
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
-    Ok(())
+    Ok(true)
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its

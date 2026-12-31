@@ -97,6 +97,8 @@ pub(super) struct FixtureState {
     semantic_html_style: String,
     semantic_full_dom_fails: bool,
     semantic_full_dom_times_out: bool,
+    semantic_dom_unresponsive: bool,
+    semantic_size_then_timeout: bool,
     semantic_truncated_dom: bool,
     screenshot_data: String,
     viewport_css_width: f64,
@@ -149,6 +151,9 @@ pub(super) struct FixtureState {
     dom_click_throws: bool,
     /// A trusted `mouseReleased` changes the target's semantic readback.
     trusted_click_changes_readback: bool,
+    click_mutates_page: bool,
+    click_changes_url: bool,
+    click_watch: Option<Value>,
     dom_click_readback_available: bool,
     /// `DOM.resolveNode` answers a CDP error.
     resolve_node_fails: bool,
@@ -206,6 +211,8 @@ impl Default for FixtureState {
             semantic_html_style: String::new(),
             semantic_full_dom_fails: false,
             semantic_full_dom_times_out: false,
+            semantic_dom_unresponsive: false,
+            semantic_size_then_timeout: false,
             semantic_truncated_dom: false,
             screenshot_data:
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZJrAAAAAASUVORK5CYII=".into(),
@@ -226,6 +233,9 @@ impl Default for FixtureState {
             dom_click_page_mutations: 0,
             dom_click_throws: false,
             trusted_click_changes_readback: false,
+            click_mutates_page: false,
+            click_changes_url: false,
+            click_watch: None,
             dom_click_readback_available: true,
             resolve_node_fails: false,
             dom_click_stall_after: None,
@@ -683,7 +693,11 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             })),
             "DOM.getDocument" if is_tab => {
                 let depth = call.params["depth"].as_i64().unwrap_or(-1);
-                if st.semantic_full_dom_times_out && (depth == -1 || depth > 8) {
+                if st.semantic_dom_unresponsive || (st.semantic_size_then_timeout && depth != -1) {
+                    MockReply::err(-32000, "CDP DOM.getDocument timed out after 20s")
+                } else if st.semantic_size_then_timeout {
+                    MockReply::err(-32000, "Object reference chain is too long")
+                } else if st.semantic_full_dom_times_out && (depth == -1 || depth > 8) {
                     MockReply::err(-32000, "CDP DOM.getDocument timed out after 20s")
                 } else if st.semantic_full_dom_fails && (depth == -1 || depth > 8) {
                     MockReply::err(-32000, "Object reference chain is too long")
@@ -988,8 +1002,16 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     .as_str()
                     .unwrap()
                     .contains("activeElement"));
+                let key = &call.params["arguments"][0]["value"];
+                let baseline = call.params["arguments"][1]["value"].as_u64().unwrap() > 0;
+                if baseline {
+                    st.click_watch = Some(key.clone());
+                }
+                let watched = !baseline && st.click_watch.as_ref() == Some(key);
                 let value = json!({
-                    "innerText": format!("counter={}", st.dom_click_generation)
+                    "state": { "innerText": format!("counter={}", st.dom_click_generation) },
+                    "mutated": watched && st.click_mutates_page,
+                    "href": if !baseline && st.click_changes_url { "#next" } else { "#start" },
                 });
                 let mut reply = MockReply::ok(json!({ "result": { "value": value } }));
                 reply.delay = st.dom_click_readback_delay;
@@ -1009,7 +1031,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             "Runtime.callFunctionOn"
                 if call.params["functionDeclaration"]
                     .as_str()
-                    .is_some_and(|script| script.contains("field.value.includes(text)")) =>
+                    .is_some_and(|script| script.contains("plain(content).includes(plain(text))")) =>
             {
                 let result = st.typing_reads.pop_front().unwrap_or(Value::Null);
                 MockReply::ok(json!({"result": {"value": result}}))
@@ -3680,10 +3702,75 @@ async fn semantic_snapshot_uses_bounded_dom_fallback_only_for_known_size_failure
     let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
     assert_eq!(snap["status"], "ok", "{snap}");
     assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
-    let document_calls = recorded_calls(&f, "DOM.getDocument");
-    assert!(document_calls.iter().any(|(_, params)| params["depth"] == -1));
-    assert!(document_calls.iter().any(|(_, params)| params["depth"] == 256));
-    assert!(document_calls.iter().any(|(_, params)| params["depth"] == 8));
+    assert_eq!(
+        document_depths(&f),
+        vec![-1, 256, 128, 64, 32, 16, 8],
+        "size refusals step down until a read fits"
+    );
+}
+
+/// Outbound DOM.getDocument depths per CDP session, in request order. An
+/// out-of-process iframe is read on its own session after the tab's document.
+fn document_depths_by_session(f: &Fixture) -> Vec<(Option<String>, Vec<i64>)> {
+    let mut sessions: Vec<(Option<String>, Vec<i64>)> = Vec::new();
+    for (session, params) in recorded_calls(f, "DOM.getDocument") {
+        let depth = params["depth"].as_i64().unwrap_or(-1);
+        match sessions.iter_mut().find(|(known, _)| *known == session) {
+            Some((_, depths)) => depths.push(depth),
+            None => sessions.push((session, vec![depth])),
+        }
+    }
+    sessions
+}
+
+/// The tab's own document requests: the first session to call DOM.getDocument.
+fn document_depths(f: &Fixture) -> Vec<i64> {
+    document_depths_by_session(f)
+        .into_iter()
+        .next()
+        .map(|(_, depths)| depths)
+        .unwrap_or_default()
+}
+
+/// Each document read makes the full-depth request first and, when a read
+/// times out, at most one more.
+fn assert_at_most_two_document_requests(f: &Fixture) {
+    let sessions = document_depths_by_session(f);
+    assert!(!sessions.is_empty());
+    for (session, depths) in sessions {
+        assert_eq!(depths.first(), Some(&-1), "{session:?}: {depths:?}");
+        assert!(
+            depths.len() <= 2,
+            "{session:?} issued {} DOM.getDocument requests: {depths:?}",
+            depths.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn semantic_snapshot_stops_after_one_fallback_when_the_page_never_answers() {
+    let f = fixture_with(|st| st.semantic_dom_unresponsive = true).await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
+    assert_eq!(snap["status"], "refused", "{snap}");
+    assert!(
+        snap["refusal"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("fallback failed") && message.contains("timed out")),
+        "{snap}"
+    );
+    assert_at_most_two_document_requests(&f);
+    assert_eq!(document_depths(&f).len(), 2, "the one fallback must still be attempted");
+}
+
+#[tokio::test]
+async fn semantic_snapshot_stops_when_the_fallback_after_a_size_error_times_out() {
+    let f = fixture_with(|st| st.semantic_size_then_timeout = true).await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
+    assert_eq!(snap["status"], "refused", "{snap}");
+    assert_at_most_two_document_requests(&f);
+    assert_eq!(document_depths(&f), vec![-1, 256]);
 }
 
 #[tokio::test]
@@ -3697,12 +3784,8 @@ async fn semantic_snapshot_uses_bounded_dom_fallback_for_full_tree_timeout() {
     let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
     assert_eq!(snap["status"], "ok", "{snap}");
     assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
-    let document_calls = recorded_calls(&f, "DOM.getDocument");
-    assert!(document_calls.iter().any(|(_, params)| params["depth"] == -1));
-    assert!(document_calls.iter().any(|(_, params)| params["depth"] == 8));
-    assert!(document_calls
-        .iter()
-        .all(|(_, params)| { params["depth"] == -1 || params["depth"].as_i64().is_some_and(|depth| depth <= 8) }));
+    assert_at_most_two_document_requests(&f);
+    assert_eq!(document_depths(&f).len(), 2, "a timeout takes one bounded fallback");
 }
 
 #[tokio::test]
@@ -4603,6 +4686,46 @@ async fn dom_event_click_remains_unverifiable_when_only_focus_changes() {
 }
 
 #[tokio::test]
+async fn click_readback_stops_at_the_first_page_mutation_and_confirms_only_the_target() {
+    for (route, target_changes, url_only, effect) in [
+        ("dom_event", false, false, "unverifiable"),
+        ("dom_event", true, false, "confirmed"),
+        ("trusted", false, false, "unverifiable"),
+        ("trusted", true, false, "confirmed"),
+        ("trusted", false, true, "unverifiable"),
+    ] {
+        let f = fixture_with(|state| {
+            state.click_mutates_page = !url_only;
+            state.click_changes_url = url_only;
+            state.dom_click_changes_readback = route == "dom_event" && target_changes;
+            state.trusted_click_changes_readback = route == "trusted" && target_changes;
+        })
+        .await;
+        let (target, tab) = bind(&f).await;
+        let snap = snapshot(&f, &target, &tab).await;
+        let main_ref = ref_of(&snap, "main", "main-btn");
+        let result = BrowserClickTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "ref": main_ref,
+                "input_route": route, "session": SESSION,
+            }))
+            .await;
+        let public = public_action_result(&result);
+        assert_eq!(public["effect"], effect, "{route}: {public}");
+        assert_eq!(public["evidence"][0]["kind"], "value_readback", "{route}: {public}");
+        let reads = recorded_calls(&f, "Runtime.callFunctionOn")
+            .into_iter()
+            .filter(|(_, params)| {
+                params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|declaration| declaration.contains("ariaPressed"))
+            })
+            .count();
+        assert_eq!(reads, 2, "{route}: the baseline and one post-click read");
+    }
+}
+
+#[tokio::test]
 async fn dom_event_click_confirms_when_its_handlers_change_the_page() {
     // A button that reveals fields elsewhere keeps its own state, so only the
     // page mutations its handlers caused can confirm the click (#5253).
@@ -4954,6 +5077,39 @@ async fn typing_into_composed_shadow_input_uses_the_tab_session() {
 }
 
 #[tokio::test]
+async fn typing_skips_baseline_readback_when_replace_selection_refuses() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let snap = snapshot(&f, &target, &tab).await;
+    let input = ref_of(&snap, "main", "Shadow Input");
+
+    let result = BrowserTypeTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id": target, "tab_id": tab, "ref": input,
+            "text": "hi", "replace": true, "session": SESSION
+        }))
+        .await;
+    let s = structured(&result);
+    assert_eq!(s["status"], "refused", "{s}");
+    assert_eq!(s["refusal"]["code"], "browser_action_unavailable", "{s}");
+    assert!(recorded_calls(&f, "Input.insertText").is_empty());
+    let readbacks = recorded_calls(&f, "Runtime.callFunctionOn")
+        .into_iter()
+        .filter(|(_, params)| {
+            params["functionDeclaration"]
+                .as_str()
+                .is_some_and(|d| d.contains("plain(content).includes(plain(text))"))
+        })
+        .count();
+    assert_eq!(readbacks, 0);
+    let focus_emulation = recorded_calls(&f, "Emulation.setFocusEmulationEnabled");
+    assert_eq!(
+        focus_emulation.last().map(|(_, p)| p["enabled"].clone()),
+        Some(json!(false))
+    );
+}
+
+#[tokio::test]
 async fn typing_confirms_only_a_newly_observed_value_without_echoing_it() {
     for (text, reads, effect, expected_reads) in [
         ("typed-value", vec![json!(false), json!(true)], "confirmed", 2),
@@ -4981,7 +5137,7 @@ async fn typing_confirms_only_a_newly_observed_value_without_echoing_it() {
             .filter(|(_, params)| {
                 params["functionDeclaration"]
                     .as_str()
-                    .is_some_and(|script| script.contains("field.value.includes(text)"))
+                    .is_some_and(|script| script.contains("plain(content).includes(plain(text))"))
             })
             .count();
         assert_eq!(count, expected_reads);

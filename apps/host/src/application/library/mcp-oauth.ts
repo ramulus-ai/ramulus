@@ -40,6 +40,20 @@ interface PendingAuthFlow {
   server: Server;
 }
 
+/** Bind exactly one OAuth result to the pending request. Ambiguous callbacks
+ * must leave the real sign-in available for a subsequent valid redirect. */
+function parseCallback(params: URLSearchParams, expectedState: string) {
+  const states = params.getAll("state");
+  if (states.length !== 1 || states[0] !== expectedState) return null;
+  const codes = params.getAll("code");
+  const errors = params.getAll("error");
+  if (codes.length + errors.length !== 1) return null;
+  const code = codes[0];
+  if (code && !/[\s\p{Cc}]/u.test(code)) return { kind: "code", code } as const;
+  if (!errors[0]?.trim()) return null;
+  return { kind: "error", denied: errors[0] === "access_denied" } as const;
+}
+
 interface StoredOAuthRecord {
   serverUrl?: string;
   rotation?: string;
@@ -1031,21 +1045,27 @@ export class McpOAuthService {
           res.writeHead(410).end();
           return;
         }
-        const reqUrl = new URL(req.url ?? "/", redirectUri);
-        if (reqUrl.pathname !== "/callback") {
+        if (req.method !== "GET") {
+          res.writeHead(405, { Allow: "GET" }).end();
+          return;
+        }
+        const reqUrl = URL.parse(req.url ?? "/", redirectUri);
+        if (!reqUrl || reqUrl.origin !== new URL(redirectUri).origin || reqUrl.pathname !== "/callback") {
           res.writeHead(404).end("Not found");
           return;
         }
-        const gotState = reqUrl.searchParams.get("state");
-        const code = reqUrl.searchParams.get("code");
-        const error = reqUrl.searchParams.get("error");
-
-        if (gotState !== state) {
-          res.writeHead(400).end("Invalid state");
+        const result = parseCallback(reqUrl.searchParams, flow.state);
+        if (!result) {
+          res.writeHead(400).end("Invalid state or code");
           return;
         }
-        if (error) {
-          const errMsg = error === "access_denied" ? "access_denied" : "authorization_failed";
+        if (flow.expiresAt <= this.#now()) {
+          finish("expired");
+          res.writeHead(410).end();
+          return;
+        }
+        if (result.kind === "error") {
+          const errMsg = result.denied ? "access_denied" : "authorization_failed";
           res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" }).end(
             renderOAuthCallbackHtml({
               locale,
@@ -1055,19 +1075,15 @@ export class McpOAuthService {
               detail: errMsg,
             }),
           );
-          finish(error === "access_denied" ? "cancelled" : "failed");
+          finish(result.denied ? "cancelled" : "failed");
           this.#emitAuthUpdate({ entryId: entry.id, name: entry.resource.name, status: "error", error: errMsg });
-          return;
-        }
-        if (!code) {
-          res.writeHead(400).end("Invalid state or code");
           return;
         }
         outcome.state = "exchanging";
 
         const tokenBody = new URLSearchParams({
           grant_type: "authorization_code",
-          code,
+          code: result.code,
           redirect_uri: redirectUri,
           client_id: clientId,
           code_verifier: codeVerifier,

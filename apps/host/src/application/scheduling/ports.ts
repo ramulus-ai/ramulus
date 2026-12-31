@@ -54,6 +54,7 @@ export interface TurnScheduling {
   recoveryStatus(turn: Turn): Turn["status"];
   continueAfterTurn(agentId: string, itemId: string, workspaceId: string, executor: string): void;
   canContinueFollowUp?(itemId: string, workspaceId: string): boolean;
+  rememberFollowUp?(itemId: string, authorityId: string | null): void;
   forgetFollowUp?(itemId: string): void;
   reconcileUnknownTurn?(turnId: string, status: "completed" | "interrupted", reason: string): string | null;
 }

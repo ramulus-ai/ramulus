@@ -81,9 +81,32 @@ fn arrival_cancel(key: &CursorKey) {
 
 // ── Global overlay state ──────────────────────────────────────────────────
 
-static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
+// Bind the timing to the command itself, never to a mutable cursor setting.
+// A later command or another session cannot inherit a Live move's timing.
+#[derive(Debug)]
+struct CursorSender(std::sync::mpsc::SyncSender<QueuedCommand>);
+
+struct QueuedCommand {
+    msg: OverlayMsg,
+    arrival_limit: Option<Duration>,
+}
+
+impl CursorSender {
+    fn try_send(&self, msg: OverlayMsg) -> Result<(), ()> {
+        let arrival_limit = match &msg {
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                cmd: OverlayCommand::MoveTo { .. },
+                ..
+            }) => ramulus_computer_core::step_pacing::live_glide_limit(),
+            _ => None,
+        };
+        self.0.try_send(QueuedCommand { msg, arrival_limit }).map_err(|_| ())
+    }
+}
+
+static CMD_TX: OnceLock<CursorSender> = OnceLock::new();
 // Single-consumer slot; receiver is moved into run_on_main_thread().
-static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
+static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<QueuedCommand>>> = Mutex::new(None);
 static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
 static OVERLAY_WINDOW_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static DISPLAY_LAYOUT: Mutex<Option<super::display_layout::DisplayLayout>> = Mutex::new(None);
@@ -525,6 +548,40 @@ fn showable_pin(
     candidates.into_iter().find(|(_, pin)| pin.is_none_or(&live))
 }
 
+fn apply_queued(map: &mut RenderMap, queued: QueuedCommand) -> Option<CursorKey> {
+    let key = apply_msg(map, queued.msg)?;
+    if let Some(limit) = queued.arrival_limit {
+        if let Some(cursor) = map.cursors.get_mut(&key) {
+            limit_arrival(&mut cursor.core, limit);
+        }
+    }
+    Some(key)
+}
+
+// Keep every planned position, heading, effect and the actual arrival
+// signal. Compress only the travel time, leaving post-arrival easing intact.
+fn limit_arrival(core: &mut RenderStateCore, limit: Duration) {
+    let Some(path) = &mut core.trajectory else { return };
+    let arrival = path.arrival_t;
+    let end = limit.as_secs_f64();
+    if arrival <= end || !arrival.is_finite() {
+        return;
+    }
+    let retime = |t: f64| {
+        if t < arrival {
+            t * (end / arrival)
+        } else {
+            end + (t - arrival)
+        }
+    };
+    for sample in &mut path.samples {
+        sample.t = retime(sample.t);
+    }
+    path.snap_t = path.snap_t.map(retime);
+    path.arrival_t = end;
+    core.release_t = end;
+}
+
 fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
     let outcome = map.apply_msg(msg);
     if let MsgOutcome::Removed { key, .. } = &outcome {
@@ -539,7 +596,7 @@ pub fn init(cfg: CursorConfig) {
     INITIALIZED.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel(4096);
         CMD_TX
-            .set(tx)
+            .set(CursorSender(tx))
             .expect("cursor overlay sender is initialized exactly once");
         *CMD_RX_CELL.lock().unwrap() = Some(rx);
         *ARRIVAL_TX.lock().unwrap() = Some(HashMap::new());
@@ -1219,7 +1276,7 @@ unsafe fn rebuild_surfaces(
     surfaces
 }
 
-unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
+unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<QueuedCommand>) {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
@@ -1256,7 +1313,7 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 fn render_loop(
     mut surfaces: Vec<DisplaySurface>,
     mut layout: super::display_layout::DisplayLayout,
-    rx: std::sync::mpsc::Receiver<OverlayMsg>,
+    rx: std::sync::mpsc::Receiver<QueuedCommand>,
 ) {
     let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
     let hover_poll_ms = Duration::from_millis(80);
@@ -1354,13 +1411,13 @@ fn render_loop(
                     let mut had_msg = false;
                     if let Some(msg) = first_msg {
                         had_msg = true;
-                        if let Some(k) = apply_msg(map, msg) {
+                        if let Some(k) = apply_queued(map, msg) {
                             last_key = Some(k);
                         }
                     }
                     while let Ok(msg) = rx.try_recv() {
                         had_msg = true;
-                        if let Some(k) = apply_msg(map, msg) {
+                        if let Some(k) = apply_queued(map, msg) {
                             last_key = Some(k);
                         }
                     }
@@ -2113,6 +2170,48 @@ mod tests {
         let frame = Some(ScreenFrame::new(0.0, 0.0, 100.0, 100.0));
         assert!(map.seed_start_if_unplaced(key, 60.0, 60.0, frame));
         map.cursors.get_mut(key).unwrap()
+    }
+
+    #[test]
+    fn live_glide_retimes_only_its_own_path_and_fires_on_arrival() {
+        use ramulus_computer_core::step_pacing::{live_window, LiveGlide};
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let tx = CursorSender(tx);
+        let mut map = empty_map();
+        let send = |key: &str| {
+            tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.to_owned(),
+                cmd: OverlayCommand::MoveTo {
+                    x: 900.0,
+                    y: 600.0,
+                    end_heading_radians: std::f64::consts::FRAC_PI_4,
+                    target: None,
+                },
+            }))
+            .unwrap();
+        };
+        let rt = runtime();
+        for key in ["point", "click", "ordinary"] {
+            placed(&mut map, key);
+        }
+        rt.block_on(live_window(LiveGlide::Point, async { send("point") }));
+        rt.block_on(live_window(LiveGlide::Feedback, async { send("click") }));
+        send("ordinary");
+        for _ in 0..3 {
+            apply_queued(&mut map, rx.try_recv().unwrap());
+        }
+        assert!(map.cursors["ordinary"].core.release_t > 0.2);
+        for (key, expected) in [("point", 0.1), ("click", 0.048)] {
+            let core = &mut map.cursors.get_mut(key).unwrap().core;
+            let path = core.trajectory.as_ref().unwrap();
+            assert_eq!(path.arrival_t, expected);
+            assert!(path.samples.windows(2).all(|w| w[0].t <= w[1].t));
+            let at = path.sample_at(expected);
+            assert!((at.x - 900.0).hypot(at.y - 600.0) <= 1.01);
+            assert!(!core.tick_motion(expected - 0.001));
+            assert!(core.tick_motion(0.002));
+            assert!(!core.tick_motion(0.01));
+        }
     }
 
     #[test]

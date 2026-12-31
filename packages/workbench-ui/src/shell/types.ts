@@ -37,6 +37,8 @@ export interface TabsDef {
   /** Tabs whose body lays out as a column (conversations, drafts, viewers, terminals). */
   bodyFlex?: (key: string) => boolean;
   newTabItems?: (api: ShellApi, paneId: string) => MenuItem[];
+  /** Resolve sidebar drops only after a valid pane has accepted the gesture. */
+  resolveDropKey?: (api: ShellApi, key: string) => string | null;
   /** Workspace a key belongs to; opening it switches the Workspace's window group. */
   wsOf?: (key: string, host: HostState, ui: UiState) => string | null;
   /**

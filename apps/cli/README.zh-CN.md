@@ -6,6 +6,8 @@
 
 用 `ramulus settings list --search 壁纸` 查找设置，用 `ramulus settings targets --json` 列出在线窗口，再以 `ramulus settings describe appearance.backdrop --target <id>` 查询可选背景。窗口断线后原 ID 失效。工作台 Agent 的 `current` 指发起本轮对话的窗口。直接由 CLI 创建的对话没有隐式窗口。请使用均支持 `settings-v1` 的 Host 和工作台。
 
+可按工具名称或别名搜索设置目录。例如，`ramulus settings list --search ripgrep` 可定位到 `system.rg`。运行 `ramulus settings doctor` 可查看 rg 和 jq 的状态。能从设置安装哪些工具取决于所选 Host。
+
 ```sh
 ramulus settings get appearance.mode appearance.backdrop browser.defaultZoom --target <id> --json
 ramulus settings set appearance.mode=dark appearance.backdrop=botanical appearance.glass.dark=65 --target <id> --dry-run --json
@@ -25,6 +27,12 @@ ramulus schema settings manage --json
 
 ```sh
 ramulus library show <entryId> --json
+ramulus library target <entryId> --workspace <workspaceId> --executor codex --pin 0 --if-revision 3 --dry-run
+ramulus schema library target-batch --json
+ramulus library target-batch --input '{"entries":[{"entryId":"lib-a","revision":3}],"workspaceId":"w-demo","executor":"codex","enabled":true}' --dry-run
+ramulus library assign <entryId> --workspace <workspaceId> --input '[{"executor":"codex","enabled":true}]' --if-revision 3 --dry-run
+ramulus library remove <entryId> --if-revision 3 --dry-run
+ramulus library storage --json
 ramulus library update <entryId> --input ./patch.json --if-revision <revision> --dry-run
 ramulus library revisions <entryId>
 ramulus library restore <entryId> --revision <old> --if-revision <current> --dry-run
@@ -36,6 +44,10 @@ ramulus agent resolve --workspace <workspaceId> --executor codex
 ramulus agent workspace-defaults --workspace <workspaceId> --profile reviewer --dry-run
 ramulus executors models codex
 ```
+
+先核对预览中的 ID、修订和作用域。确认后去掉 `--dry-run`，用唯一的 `--command-id` 提交。按名删除要求名称唯一，带 `--if-revision` 时必须用 ID。批量分配和删除每批最多 200 项。结果不确定时先查 `receipt get <commandId> --json`，重试沿用原请求和命令 ID。回执已过期时先核对现状。
+
+普通启用保留已固定的修订。`--pin 0` 显式跟随最新版，工作区的 `--inherit` 恢复全局默认。使用相同版本的 Host 和 CLI 以确保这些语义以及 `pause` 和 `resume` 的可选修订校验。会话内用 `library effective --workspace current --compare-agent current --json` 核对已采用的修订。只有本机操作者能查 `library storage`。历史以外的快照可能仍用于恢复。
 
 原窗口未返回读取或预览结果时，CLI 会报告 `workbench_unavailable`（退出码 4）。重新连接原窗口后再次核对当前值。若提交变更后丢失确认（退出码 6），重试前先用 `receipt get <commandId> --json` 查询原命令。联合计划需要逐步核对。
 
@@ -313,7 +325,9 @@ ramulus agent delegate --help --full
 
 用 `ramulus commands agent --json` 查询当前版本支持哪些视图。在已绑定的会话中，`ramulus agent delegate "检查本次改动" --permission-mode read-only --wait` 可继承工作区和父 Agent。没有父 Agent 时需指定 `--executor`。套件要求角色时加上 `--profile`，并确认当前版本支持内联等待。脚本可用 `--output-version 1` 覆盖进程级摘要偏好。支持的列表可用 `-q` 取得 ID，接入管道前请核对范围。
 
-在绑定 Agent 的会话中，异步执行 `agent delegate` 或 `assignment apply` 会请求在报告到达时唤醒父 Agent。使用 `--no-wake` 可只保留报告卡片，使用 `--wait` 可在当前轮次等待结果，不另起一轮。事后执行 `assignment wait` 只观察任务，不改变之前的选择。旧版 Host 可能忽略唤醒请求，依赖自动跟进前请检查任务状态。
+在绑定 Agent 的会话中，异步执行 `agent delegate` 或 `assignment apply` 会请求跟进报告和本地阻塞性问题。使用 `--no-wake` 可只保留卡片，使用 `--wait` 可在当前轮次等待结果，不另起一轮。事后执行 `assignment wait` 不改变之前的选择。父 Agent 忙碌时，进度报告排队，最终报告、阻塞通知和问题优先通过原生引导送入当前轮。
+
+使用 `agent send` 给自己委派的工作 Agent 发消息时，省略模式会优先尝试引导正在运行的轮次。选择 `--mode queue` 可等到下一轮，选择 `--mode steer` 可要求在运行中直接引导。给自己和其他普通目标发消息仍默认排队。旧版 Host 可能忽略这些偏好。`agent reply` 会记录答案并尝试送达本地工作 Agent。`followUpId` 标识已保存的队列项。送达状态不明时，先用 `agent queue list <agentId>` 和 `agent read <agentId>` 核对，再决定是否重发。
 
 同一 Host 上的 `agent create`、`agent delegate` 省略 `--permission-mode`，或 `assignment apply` 节点同时省略 `permissionMode` 和 `permission` 时，由 Host 按目标工作区的设置决定权限。稳妥确认、日常顺畅、全开畅行预设对应的初始模式分别为 `ask`、`auto`、`full`。显式 `auto` 仍然有效。发起者权限上限、只读角色、Host 策略和原生能力依然生效。隐式完全访问尚需确认时，回退到 `ask` 或受支持的更低权限。跨 Host 委派沿用受上限约束的 `auto` 回退。
 
@@ -342,6 +356,10 @@ Ramulus CLI 通过 Client SDK 执行全部 Host 操作。
 若本机 Host 使用自定义端口，请将 `RAMULUS_HOST_URL` 设为对应的回环 HTTP 或 HTTPS 源地址；将 `RAMULUS_HOME`（默认为 `~/.ramulus`）设为与 Host 一致的主目录，以便 CLI 读取本机令牌。
 
 Nightly 版本使用独立的 `ramulus-nightly` 命令、`~/.ramulus-nightly` 产品主目录、该主目录下独立的 `spaces/` 目录和回环 `24784` 端口。从 Host 和 CLI 启动时，将 `RAMULUS_HOME` 设为同一产品主目录，以共用本机令牌和服务状态。安装后的 Computer 命令为 `ramulus-computer-nightly`，打包的可执行文件仍叫 `ramulus-computer`。Stable 与 Beta 继续使用 `ramulus` 和 `4317`，并安装 `ramulus-computer`。
+
+## 云端听写
+
+运行 `ramulus voice status` 查看所选的服务商。在操作员模式下，`ramulus voice cloud test` 使用 Host 密钥库中保存的密钥，向已配置的服务商发送 400 毫秒的静音。可用 `--preset` 为本次测试选择已配置的服务。连接成功后，仍需单独使用语音验证转写效果。
 
 ## 语音词表
 
@@ -388,6 +406,8 @@ Desktop 与操作者 CLI 共用本机 Host 服务持有的已配对连接记录�
 
 Linux 下的后台输入取决于目标应用支持的输入通道；当终端模拟器拒绝后台 GUI 输入时，请改用 `ramulus terminal` 执行 shell 命令。
 
+标准模式下，绑定的 Agent 可在实时操作会话中运行 `ramulus computer live plan <sessionId> --input <file|-> --json`，一次提交 [1 至 8 步](../../builtins/skills/ramulus-computer-live/references/cli-reference.md#standard-live-act-plans)。请提供当前的 `liveRunId`、唯一的 `planId`、`observedFrameSeq` 和 `expectedGeometryEpoch`。也可直接传入 JSON。继续前请检查 `data.results`、`data.stopped` 和 `data.verificationPending`。退出码为 6 时，保留原计划并检查共享目标。实时输入没有可供 `receipt get` 查询的持久化命令 ID。切勿重放结果不确定的步骤。
+
 ## 录屏
 
 在 macOS 上，先通过 `ramulus computer status --json` 确认 `data.capabilities.targetedRecording`。从 `ramulus computer targets --json` 中选取准确的 ID，或使用已有会话。主屏为 `primary`，其他已连接的屏幕为 `display:<id>`，窗口为 `window:<id>`。
@@ -417,6 +437,18 @@ Agent 软件及账号/保险库命令适用于 `--host local`（通过回环 `Ra
 在 `pnpm ramulus agents login <executor> --method magpie_gateway` 中使用 `kilo`、`factory-droid` 或 `minimax-code`。默认连接所选 Host 上的 `http://127.0.0.1:3425/v1`，可用 `--base-url` 指定其他回环服务。使用这种方式时，`--secret-stdin` 对 Kilo 传入网关密钥，对 Droid 传入 Factory 账号密钥。Droid 和 MiniMax 要求本地网关无需密钥。运行 `pnpm ramulus agents refresh <executor>` 重新加载目录。网关保存后仍可能需要通过 `droid` 登录。执行 `pnpm ramulus agents logout <executor> magpie` 可断开默认网关，保留原生登录和保险库凭据。
 
 ## 所见即所得原生能力库管理
+
+以下复核操作使用本机操作者 CLI，命令均以 `ramulus library` 开头。
+
+| 任务 | 复核与应用 |
+| --- | --- |
+| 技能来源 | 先用 `skill probe <source> --json` 检查。执行 `skill install <source>` 时用 `--review <versions>` 传入选中的复核版本。更新时先运行 `skill update <id> --dry-run --json`，再执行 `skill update <id> --if-revision <n> --review <version>`。 |
+| 完整技能修订 | 用 `revisions <id> --json` 核对文件是否齐全。执行 `skill export-revision <id> --revision <n> --out <已有目录的绝对路径>`，在该目录下新建 `<name>-rev-<n>` 子目录。分享前请检查脚本和附件。 |
+| 项目冲突 | 用 `sync diff <problemId> --json` 比较可展示的技能文本。用 `sync resolve <problemId> --action keep_mine` 移除有冲突的工作区分配。使用 `use_ramulus` 或 `take_edits` 前先核对备份和目标。 |
+| 项目迁移 | 先运行 `project apply <workspaceId> --file <bundle.json> --dry-run`，将 `--dry-run` 换成 `--plan <version>` 后再次运行。如需替换清单内的分配，两次都加 `--replace`。替换及旧版 v1 输入都需要复核版本。 |
+| 插件 | 先运行 `plugin import <source> --workspace <id> --agents claude --dry-run --json`，用 `--names` 传入候选名称，用 `--review` 传入对应版本。后续启停、更新和移除先用 `--dry-run` 复核，再用 `--if-version` 应用。 |
+| 原生命令 | 用 `command scan --workspace <id> --json` 检查，再用 `command import --workspace <id> --if-version <version>` 保存一份暂停的副本。 |
+| 指令集 | 用 `instruction-set compose --input <file> --dry-run` 预览按顺序排列的 JSON 数组，再对同一输入使用 `--if-version <version>`。 |
 
 本机操作者可以用 `library skill write <entryId> --path <relative> --file <path|-> --dry-run` 或 `library skill delete-file <entryId> --path <relative> --dry-run` 预览文件编辑。核对当前 `hash` 后，将 `--dry-run` 换成 `--hash <hash>` 以覆盖或删除。新建文件时省略这两个选项。冲突后需重新预览。缺少复核接口的旧版 Host 无法执行这些命令。技能、角色配置和套件导入使用与校验相同的包快照。
 

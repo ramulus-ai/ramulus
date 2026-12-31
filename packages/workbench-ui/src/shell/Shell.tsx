@@ -376,12 +376,12 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const leftFromPeekRef = useRef(false);
   const rightFromPeekRef = useRef(false);
   const stageRef = useRef<HTMLElement>(null);
+  // Workbench tabs restore their own reading position before paint. Sliding
+  // that viewport on every switch looks like an extra scroll after restore.
   useSelectionReveal(
     stageRef,
-    !seats.compact && (destId === "workbench" || destId === "companion") ? key : null,
-    destId === "companion"
-      ? '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .companion-talk-stage > .companion-stream-host'
-      : '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .conv > .scroll-stage',
+    !seats.compact && destId === "companion" ? key : null,
+    '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .companion-talk-stage > .companion-stream-host',
   );
   const hdLeftRowRef = useRef<HTMLDivElement>(null);
   const hdRightInRef = useRef<HTMLDivElement>(null);
@@ -2816,7 +2816,13 @@ const RightHead = memo(function RightHead({
 
   return (
     <>
-      <div ref={trackRef} role="toolbar" className="rtab-track" aria-label={t("shell.rightSidebar")}>
+      <div
+        ref={trackRef}
+        role="toolbar"
+        className="rtab-track"
+        data-inspector={dest.id}
+        aria-label={t("shell.rightSidebar")}
+      >
         <span ref={thumbRef} className="rtab-thumb" aria-hidden="true" />
         {right.tabs.map((x) => (
           <RightTabButton
@@ -2862,8 +2868,9 @@ function RightTabButton({
       data-act="rtab"
       data-has-count={count > 0 ? "true" : undefined}
       aria-pressed={pressed}
-      data-tip={t(tab.title)}
+      data-tip={count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title)}
       aria-label={t(tab.title)}
+      aria-description={count && dest.id === "companion" ? String(count) : undefined}
       onPointerEnter={() => tab.preload?.()}
       onFocus={() => tab.preload?.()}
       onClick={onClick}

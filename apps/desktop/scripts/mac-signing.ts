@@ -377,7 +377,7 @@ export function signMacAppBundle(appPath: string, options: SignMacAppBundleOptio
     signedTargets.push(permissionGuideBin);
   }
 
-  // 2. Staged managed runtime Mach-O binaries (uv, uvx, rg; skips #! shell shims).
+  // 2. Staged managed runtime Mach-O binaries (uv, uvx, rg, jq). Skip shell shims.
   for (const binPath of findMachOBinaries(join(resourcesDir, "runtimes", "bin"))) {
     signTarget(execRun, binPath, resolved.identity, hardenedRuntime ? { hardenedRuntime: true } : {});
     signedTargets.push(binPath);

@@ -11,7 +11,7 @@ import { I18nProvider } from "../../i18n.tsx";
 import { resetCloudAccountStateForTest, setCloudDirectoryHostsSnapshot } from "../../model/use-cloud-account.ts";
 import { type WorkbenchPlatform, webPlatform } from "../../platform.ts";
 import { createShellApi, type ShellApi } from "../../shell/api.ts";
-import { ShellContext } from "../../shell/context.ts";
+import { ShellContext, TabVisibilityContext } from "../../shell/context.ts";
 import { buildDeviceEnvironment, DeviceEnvironmentContext } from "../../shell/environment.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
@@ -29,6 +29,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   sessionStorage.removeItem("ramulus.cloud.pendingDeviceCode");
+  sessionStorage.removeItem("ramulus.cloud.authError");
   saveStoredCloudSession(null);
   resetCloudAccountStateForTest();
   vi.restoreAllMocks();
@@ -130,6 +131,27 @@ function Harness({
 }
 
 describe("RamulusAccountCard", () => {
+  it("consumes a callback failure only once the account panel is visible", async () => {
+    const key = "ramulus.cloud.authError";
+    sessionStorage.setItem(key, "oauth_session_expired");
+    const hidden = render(
+      <Harness>
+        <TabVisibilityContext.Provider value={true}>
+          <RamulusAccountCard />
+        </TabVisibilityContext.Provider>
+      </Harness>,
+    );
+    expect(sessionStorage.getItem(key)).toBe("oauth_session_expired");
+    hidden.unmount();
+    render(
+      <Harness>
+        <RamulusAccountCard />
+      </Harness>,
+    );
+    expect(await screen.findByText(translate(testI18n, "auth.expiredTitle"))).toBeTruthy();
+    expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
   it("shows an empty directory only after the first successful response", async () => {
     saveStoredCloudSession(makeSession());
     let finish!: (value: Response) => void;

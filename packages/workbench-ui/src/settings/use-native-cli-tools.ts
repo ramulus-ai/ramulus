@@ -1,5 +1,6 @@
 import { HostRequestError } from "@ramulus/client";
-import type { NativeCliReport } from "@ramulus/core";
+import type { NativeCliReport, NativeResult } from "@ramulus/core";
+import { useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useShell } from "../shell/context.ts";
@@ -38,7 +39,7 @@ export function useNativeCliTools(hostKey: string) {
         throw error;
       }
     },
-    { staleTimeMs: 30_000, gcTimeMs: 120_000, tags: ["library:skills"] },
+    { staleTimeMs: 30_000, gcTimeMs: 120_000, tags: ["library:skills", `nativeCli:${key}`] },
   );
   const reason =
     !online || !client
@@ -50,7 +51,21 @@ export function useNativeCliTools(hostKey: string) {
           : typeof resource.data === "string"
             ? resource.data
             : null;
-  const tools = !reason && resource.data && typeof resource.data !== "string" ? resource.data.tools : [];
+  const report = !reason && resource.data && typeof resource.data !== "string" ? resource.data : null;
+  // Project verified items into both the navigation badge and the list while
+  // the batch runs. A single inventory read reconciles the final PATH/SDK state.
+  const [progress, setProgress] = useState<NativeResult>();
+  const active = report?.installation;
+  const items =
+    progress && progress.instance === report?.instance && (!active || active.commandId === progress.commandId)
+      ? progress.items
+      : active?.items;
+  const tools = (report?.tools ?? []).map((tool) =>
+    tool.status === "missing" &&
+    items?.some((item) => item.id === tool.id && (item.state === "ok" || item.state === "present"))
+      ? { ...tool, status: "found" as const }
+      : tool,
+  );
   const setupIds = new Set(
     tools.filter((tool) => tool.status === "missing" || tool.status === "sdk").map((tool) => tool.id),
   );
@@ -61,7 +76,8 @@ export function useNativeCliTools(hostKey: string) {
     setupIds,
     attention: setupIds.size,
     operations: client?.nativeDevices,
-    report: !reason && resource.data && typeof resource.data !== "string" ? resource.data : null,
+    report,
+    setProgress,
     cacheKey,
     reason,
     canRefresh: Boolean(online && client?.getNativeCliTools),

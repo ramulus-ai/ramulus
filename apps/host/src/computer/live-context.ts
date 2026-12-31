@@ -19,6 +19,9 @@ const roles = new Map([
   ["combobox", "combo"],
 ]);
 
+// A missed read is distinct from missing controls or lost authorization.
+export class LiveControlReadTimeout extends Error {}
+
 export interface LiveControl {
   role: string;
   center: [number, number];
@@ -28,25 +31,70 @@ export interface LiveControl {
   enabled?: boolean;
 }
 
-export function visibleLiveControls(rows: unknown[], bounds: ComputerTarget["bounds"]): LiveControl[] {
+// Button bounds never enter the model projection or its fingerprint.
+const extents = new WeakMap<LiveControl, [number, number]>();
+
+export function buttonCenter(items: LiveControl[], name: string, bounds: ComputerTarget["bounds"]) {
+  const matches = items.filter((item) => item.name === name);
+  const button = matches[0];
+  if (matches.length !== 1 || !button || button.role !== "button" || button.enabled !== true) return;
+  const extent = extents.get(button);
+  if (!extent) return;
+  const [nx, ny] = button.center;
+  // Allow only rounding near the center, well inside this control. Reject
+  // covering controls even if their labels differ.
+  const dx = Math.min(extent[0] / 2, 4 / bounds.width, 0.015);
+  const dy = Math.min(extent[1] / 2, 4 / bounds.height, 0.015);
+  for (const item of items) {
+    if (item === button) continue;
+    const box = extents.get(item);
+    if (!box || (Math.abs(item.center[0] - nx) <= box[0] + dx && Math.abs(item.center[1] - ny) <= box[1] + dy)) return;
+  }
+  return { nx, ny, dx, dy };
+}
+
+// An ordered traversal needs the whole button set, including unnamed
+// and disabled content buttons. Keep window chrome and completeness local.
+// Slicing, ranking down to twelve controls or copying the sample loses this proof.
+const contentButtons = new WeakMap<LiveControl[], Set<LiveControl>>();
+
+export function completeButtons(items: LiveControl[]) {
+  return contentButtons.get(items);
+}
+
+// The same projected centers can hide a changed hit area, a new title-bar
+// role or a truncated sample. Keep this stricter comparison inside the Host.
+export function controlSampleFingerprint(items: LiveControl[]) {
+  const buttons = completeButtons(items);
+  return createHash("sha256")
+    .update(JSON.stringify(items.map((item) => [item, extents.get(item), buttons?.has(item)])))
+    .digest("base64url");
+}
+
+export function visibleLiveControls(
+  rows: unknown[],
+  bounds: ComputerTarget["bounds"],
+  truncated = false,
+): LiveControl[] {
+  const buttons = new Set<LiveControl>();
   const controls: LiveControl[] = [];
+  let expected = 0;
   const { x, y, width, height } = bounds;
   if (width <= 0 || height <= 0) return [];
   for (const row of rows.slice(0, 160)) {
     if (!row || typeof row !== "object") continue;
     const r = row as Record<string, unknown>;
-    if (
-      r.isPassword ||
-      r.is_password ||
-      r.hidden ||
-      r.offscreen ||
-      r.visible === false ||
-      typeof r.role !== "string" ||
-      (typeof r.subrole === "string" && /secure|password/i.test(r.subrole))
-    )
-      continue;
+    if (r.hidden || r.offscreen || r.visible === false || typeof r.role !== "string") continue;
     const role = roles.get(r.role.toLowerCase().replace(/^ax/, ""));
     if (!role) continue;
+    const contentButton =
+      role === "button" &&
+      !(typeof r.subrole === "string" && /^AX(?:Close|Minimize|Zoom|FullScreen)Button$/u.test(r.subrole));
+    // A visible button dropped during redaction or geometry validation
+    // invalidates the "all buttons" hint even if the rest form a grid.
+    if (contentButton) expected++;
+    if (r.isPassword || r.is_password || (typeof r.subrole === "string" && /secure|password/i.test(r.subrole)))
+      continue;
     const box = r.frame && typeof r.frame === "object" ? (r.frame as Record<string, unknown>) : undefined;
     const rect = box ? [box.x, box.y, box.w ?? box.width, box.h ?? box.height] : [r.nx, r.ny, r.nw, r.nh];
     if (!rect.every(Number.isFinite)) continue;
@@ -68,8 +116,11 @@ export function visibleLiveControls(rows: unknown[], bounds: ComputerTarget["bou
     if (r.focused === true) control.focused = true;
     if (typeof r.selected === "boolean") control.selected = r.selected;
     if (typeof r.enabled === "boolean") control.enabled = r.enabled;
+    extents.set(control, [nw / 2, nh / 2]);
+    if (contentButton) buttons.add(control);
     controls.push(control);
   }
+  if (!truncated && rows.length < 160 && buttons.size === expected) contentButtons.set(controls, buttons);
   const rank = (item: LiveControl) => (item.focused ? 0 : item.selected ? 1 : item.enabled === false ? 3 : 2);
   return controls.sort((a, b) => rank(a) - rank(b));
 }

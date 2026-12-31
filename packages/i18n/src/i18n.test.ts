@@ -77,4 +77,25 @@ describe("Companion v2.0 i18n parity and ICU messages", () => {
     expect(translate(zh, "peers.testOkActive", { ms: 12, active: 2 })).toContain("12ms");
     expect(translate(en, "peers.testOkActive", { ms: 12, active: 2 })).toContain("12ms");
   });
+
+  it("localizes DashScope realtime capability and sample-rate notes", () => {
+    const zh = createI18n("zh-CN");
+    const en = createI18n("en");
+    expect(
+      translate(zh, "voice.cloud.modelNote.qwenAsr", {
+        regions: translate(zh, "voice.cloud.modelRegion.beijingSingapore"),
+      }),
+    ).toContain("8 / 16 kHz");
+    expect(
+      translate(zh, "voice.cloud.modelNote.runTask8k", { regions: translate(zh, "voice.cloud.modelRegion.beijing") }),
+    ).toContain("8 kHz");
+    expect(
+      translate(en, "voice.cloud.modelNote.runTask16k", {
+        regions: translate(en, "voice.cloud.modelRegion.beijingSingapore"),
+      }),
+    ).toContain("live captions enabled");
+    expect(catalogs["zh-CN"]["voice.cloud.modelRegion.beijingSingapore"]).not.toBe(
+      catalogs.en["voice.cloud.modelRegion.beijingSingapore"],
+    );
+  });
 });

@@ -57,7 +57,7 @@ export function orderProjectWorkspaces(projectWorkspaces: readonly Workspace[]):
 /** Picks the best workspace when switching to a Project (current if already inside, else primary available, else first available). */
 export function pickDefaultWorkspaceForProject(
   ordered: readonly OrderedWorkspaceItem[],
-  currentWorkspaceId: string,
+  currentWorkspaceId: string | null,
 ): Workspace | null {
   const current = ordered.find((x) => x.workspace.id === currentWorkspaceId && !x.workspace.unavailable);
   if (current) return current.workspace;

@@ -53,6 +53,8 @@ const CHUNK_KEY_INFO: &[u8] = b"cua-driver/history-profile/v1/chunk-key";
 const SESSION_ID_KEY_INFO: &[u8] = b"cua-driver/history-profile/v1/session-id-key";
 const CHUNK_ROTATION_INTERVAL: Duration = Duration::from_secs(55 * 60);
 const WRITER_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+const LEASE_RETRY_WINDOW: Duration = Duration::from_millis(200);
+const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 const ROOT_MARKER_NAME: &str = ".cua-history-root-v1";
 const ROOT_MARKER_CONTENT: &[u8] = b"cua-history-root-v1\n";
 
@@ -1153,7 +1155,7 @@ impl HistoryManager {
         let key = key
             .as_ref()
             .ok_or_else(|| HistoryError::new(HistoryHealthCategory::KeyUnavailable))?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_slice())
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key.as_slice())
             .map_err(|_| HistoryError::new(HistoryHealthCategory::KeyCorrupt))?;
         mac.update(value.as_bytes());
         Ok(hex_128(&mac.finalize().into_bytes()[..16]))
@@ -1519,7 +1521,13 @@ impl WriterLease {
     fn acquire(root: &Path) -> Result<Self, HistoryError> {
         prepare_history_root(root)?;
         let file = secure_open_lock_file(&root.join("writer.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|_| HistoryError::new(HistoryHealthCategory::WriterStopped))?;
+        let deadline = Instant::now() + LEASE_RETRY_WINDOW;
+        while fs2::FileExt::try_lock_exclusive(&file).is_err() {
+            if Instant::now() >= deadline {
+                return Err(HistoryError::new(HistoryHealthCategory::WriterStopped));
+            }
+            thread::sleep(LEASE_RETRY_INTERVAL);
+        }
         Ok(Self { _file: file })
     }
 }
@@ -2689,7 +2697,15 @@ mod tests {
     fn legacy_nonce_prefix_array_remains_authenticated_as_original_aad() {
         let temp = tempfile::tempdir().unwrap();
         let keys = Arc::new(MemoryKeyProvider::default());
+        keys.keys
+            .lock()
+            .unwrap()
+            .insert("test.history.v1".into(), vec![0x42; 32]);
         let manager = HistoryManager::new(config(temp.path()), keys.clone(), None);
+        assert_eq!(
+            manager.session_id("session-v1").unwrap(),
+            "a5d593eb12ff0d6bebddcd55db6d4ea0"
+        );
         let key = keys.load_or_create("test").unwrap();
         let header = ChunkHeader(
             HISTORY_PROFILE_VERSION,
@@ -2704,8 +2720,11 @@ mod tests {
         let mut event = manager.control_event(HistoryControlOperation::Enable);
         event.data.sequence = 1;
         let plaintext = serde_json::to_vec(&event).unwrap();
-        let chunk_key = derive_chunk_key(&key.bytes, &header).unwrap();
-        let cipher_key = Key::try_from(chunk_key.as_slice()).unwrap();
+        // Keep the v1 writer independent of the reader's current HKDF implementation.
+        let cipher_key = Key::from([
+            0x00, 0xa6, 0x44, 0xdf, 0x46, 0x69, 0xe2, 0xe3, 0xff, 0x12, 0xa2, 0xff, 0xfb, 0x48, 0x5b, 0xf6, 0x31, 0xe5,
+            0xf8, 0xfb, 0xa3, 0xe7, 0x41, 0x14, 0xee, 0x6e, 0x12, 0xde, 0x81, 0x45, 0xe9, 0x8c,
+        ]);
         let cipher = ChaCha20Poly1305::new(&cipher_key);
         let mut nonce = [0_u8; 12];
         nonce[..4].copy_from_slice(header.6.as_bytes());
@@ -2954,6 +2973,33 @@ mod tests {
         second.enable().unwrap();
         second.disable().unwrap();
         assert_eq!(history_chunk_paths(temp.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_lease_held_briefly_by_another_descriptor_is_acquired_once_released() {
+        let temp = tempfile::tempdir().unwrap();
+        prepare_history_root(temp.path()).unwrap();
+        let holder = secure_open_lock_file(&temp.path().join("writer.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&holder).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(holder);
+        });
+        assert!(WriterLease::acquire(temp.path()).is_ok());
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn a_lease_held_past_the_retry_window_is_refused_as_writer_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        prepare_history_root(temp.path()).unwrap();
+        let holder = secure_open_lock_file(&temp.path().join("writer.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&holder).unwrap();
+        let started = Instant::now();
+        let error = WriterLease::acquire(temp.path()).err().unwrap();
+        assert_eq!(error.category, HistoryHealthCategory::WriterStopped);
+        assert!(started.elapsed() >= LEASE_RETRY_WINDOW);
+        drop(holder);
     }
 
     #[test]

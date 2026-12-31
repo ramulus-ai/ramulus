@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import { indexAgents, orderWorkspacesAsFamilies, sortProjects, workspacesOf } from "../../model/tree.ts";
 import { applySyncedPrefs, defaultPrefs, extractSyncedPrefs, sanitizeSidebarOrderPrefs } from "../../state/ui-store.ts";
 import {
+  hasCustomSidebarOrder,
   mergeSubsetOrder,
   moveIdInList,
   nudgeIdInList,
   nudgeWorkspaceFamily,
   promoteIdInOrder,
   reorderWorkspaceFamilies,
+  resetSidebarOrder,
   resolveEffectiveDropSide,
   resolveWorkspaceDrop,
   workspaceMoveFlags,
@@ -234,6 +236,32 @@ describe("tree custom order integration & preference sync", () => {
     // Switching back to recent ignores manual order cleanly
     const recent = indexAgents([a1, a2, a3, aNew], "recent", manualOrders);
     expect(recent.roots.get("w-1")?.map((a) => a.id)).toEqual(["a-new", "a1", "a2", "a3"]);
+  });
+
+  it("keeps subagent ranks separate across views, resets and Host preference sync", () => {
+    const parentId = "other~parent";
+    const children = ["other~first", "other~second"];
+    const agents = [
+      makeAgent({ id: parentId, title: "Parent" }),
+      ...children.map((id) => makeAgent({ id, title: id, parentId })),
+    ];
+    const reversed = [...children].reverse();
+    const order = {
+      projects: [],
+      workspaces: {},
+      agents: { [`a:${parentId}`]: children, [`t:${parentId}`]: reversed },
+    };
+    const scope = { hostPrefix: "other" };
+    const doc = extractSyncedPrefs({ ...defaultPrefs(), sidebarOrder: order }, 5000, scope);
+    const restored = applySyncedPrefs(defaultPrefs(), doc, scope).sidebarOrder;
+    expect(restored).toEqual(order);
+    for (const view of ["threads", "worktrees"] as const) {
+      const idx = indexAgents(agents, "manual", restored.agents, undefined, undefined, undefined, view);
+      expect(idx.kids.get(parentId)?.map((a) => a.id)).toEqual(view === "threads" ? reversed : children);
+      const reset = resetSidebarOrder(restored, view);
+      expect(hasCustomSidebarOrder(reset, view)).toBe(false);
+      expect(hasCustomSidebarOrder(reset, view === "threads" ? "worktrees" : "threads")).toBe(true);
+    }
   });
 
   it("sanitizes and syncs sidebarOrder through portable Host preferences", () => {

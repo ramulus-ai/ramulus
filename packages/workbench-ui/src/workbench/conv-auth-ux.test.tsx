@@ -10,7 +10,13 @@ import { webPlatform } from "../platform.ts";
 import { quotaResetTime, quotaSummary } from "../settings/accounts/account-quotas.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { Workbench } from "../Workbench.tsx";
-import { accountMenuItems, choiceLabel, switchSharedLogin } from "./model/account-choice.ts";
+import {
+  accountMenuItems,
+  accountRulePreview,
+  choiceLabel,
+  draftProfileOption,
+  switchSharedLogin,
+} from "./model/account-choice.ts";
 import {
   applyAgentAuthOverride,
   buildAgentAuthMenuItems,
@@ -480,6 +486,62 @@ describe("Conversation billing and account assignments", () => {
     const menu = () => buildAgentAuthMenuItems(api, agent, resolve());
     return { api, agent, binding, command, confirm, credential, lease, menu, pool, profile, resolve };
   }
+
+  it("shows a short notice only for an actual limit on the chosen model or a possible charge", async () => {
+    const { api, pool, profile, credential } = await setup();
+    const account = profile.lastAccountSummary!;
+    account.rateLimits = {
+      windows: [
+        { id: "pro", label: "Pro", usedPercent: 100, modelIds: ["pro"], resetsAt: null },
+        { id: "base", label: "Base", usedPercent: 99.7, modelIds: ["base"], resetsAt: null },
+      ],
+      ordinaryUsageAllowed: true,
+      spendControlReached: false,
+      updatedAt: Date.now(),
+    };
+    const context = {
+      profiles: [profile],
+      credentials: [credential],
+      workspace: api.host.getState().workspaces[0]!,
+      native: null,
+    };
+    const preview = (target: ExecutorBinding["target"], model = "base") =>
+      accountRulePreview(api.t, "zh-CN", null, target, [pool], { ...context, model });
+    const fixed = { kind: "isolated_profile" as const, profileId: profile.id };
+    expect(preview(fixed).notice).toBeNull();
+    expect(preview(fixed, "pro").notice).toBe(api.t("accountChoice.exhausted"));
+    expect(preview({ kind: "host_credential", credentialId: credential.id }).notice).toBe(api.t("accountChoice.cost"));
+    expect(preview({ kind: "account_pool", poolId: pool.id }, "pro").notice).toBe(api.t("accountChoice.cost"));
+    account.status = "rate_limited";
+    expect(preview(fixed).notice).toBe(api.t("accounts.statusRateLimited"));
+  });
+
+  it("keeps billing and verification risks visible without flagging an unknown quota", async () => {
+    const { api, profile } = await setup();
+    const target = { kind: "isolated_profile" as const, profileId: profile.id };
+    const preview = (lastAccountSummary: AgentProfile["lastAccountSummary"]) =>
+      accountRulePreview(api.t, "zh-CN", null, target, [], {
+        profiles: [{ ...profile, lastAccountSummary }],
+        credentials: [],
+        workspace: api.host.getState().workspaces[0]!,
+        native: null,
+        model: null,
+      });
+    const account = { ...profile.lastAccountSummary!, rateLimits: null };
+    const unconfirmed = draftProfileOption(api.t, "zh-CN", { ...profile, loginUnconfirmed: true });
+    expect(unconfirmed).toEqual({ summary: api.t("accounts.profileUnconfirmed"), available: false });
+    expect(draftProfileOption(api.t, "zh-CN", { ...profile, lastAccountSummary: null })).toEqual({
+      summary: api.t("accounts.vaultUnverified"),
+      available: true,
+    });
+    expect(preview(null).notice).toBe(api.t("accounts.vaultUnverified"));
+    expect(preview(account).notice).toBeNull();
+    expect(preview({ ...account, authKind: "api_key" }).notice).toBe(api.t("accountChoice.cost"));
+    expect(preview({ ...account, authKind: "custom_gateway" }).notice).toBe(api.t("accountChoice.gateway"));
+    expect(preview({ ...account, authKind: "api_key", provider: "magpie" }).notice).toBe(
+      api.t("accountChoice.gateway"),
+    );
+  });
 
   it("requires review of a changed inherited destination until consent or a return to the previous identity", async () => {
     const { agent, api, binding, command, confirm, credential, menu, profile, resolve } = await setup();

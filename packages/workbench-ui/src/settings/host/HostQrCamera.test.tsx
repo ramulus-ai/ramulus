@@ -80,7 +80,14 @@ it("mounts a cancellable preview during permission, binds on grant without an an
   const grant = deferred<typeof stream>();
   getUserMedia.mockReturnValueOnce(grant.promise);
   tap("Scan");
-  expect(getUserMedia).toHaveBeenCalledWith({ video: { facingMode: { ideal: "environment" } }, audio: false });
+  expect(getUserMedia).toHaveBeenCalledWith({
+    video: {
+      facingMode: { ideal: "environment" },
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+    },
+    audio: false,
+  });
   expect(screen.getByRole("status").textContent).toContain("Opening camera");
   const preview = video();
   await tick(15000);
@@ -266,4 +273,16 @@ it("uses the browser camera when the native scanner is unavailable", async () =>
   await tick(0);
   expect(getUserMedia).toHaveBeenCalledOnce();
   expect(video().srcObject).toBe(stream);
+});
+
+it("shows recovery guidance after five seconds without a result", async () => {
+  const { decode } = setup();
+  await act(async () => {
+    tap("Scan");
+  });
+  firstFrame();
+  expect(screen.queryByText(/Still looking/)).toBeNull();
+  await tick(5_000);
+  expect(screen.getByText(/Still looking/)).toBeTruthy();
+  expect(decode).toHaveBeenCalled();
 });

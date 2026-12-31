@@ -5,10 +5,12 @@ import {
   type StudioPointingHand,
   type StudioTake,
   type StudioTimeline,
+  studioClickFrames,
   studioCursorMotion,
   studioCursorShapes,
   studioCursorSize,
   studioEffectPointer,
+  studioFrameIndex,
   studioHandFrame,
   studioPointerLimit,
   studioPointerSampler,
@@ -19,6 +21,7 @@ import {
 import { useEffect, useId, useMemo, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { useShell } from "../shell/context.ts";
+import { coverBounds } from "./screen-paint.ts";
 
 // A take, including all its cuts, owns one scoped events download. Never
 // refetch for playback, an inspector edit or a seek within this take.
@@ -108,10 +111,10 @@ export function PointerPreview({
   time: number;
   screenWidth: number;
   zoom: number;
-  lens?: { x: number; y: number; size: number };
+  lens?: { x: number; y: number; size: number; masks?: StudioClip["masks"] };
 }) {
   const { width, height } = take;
-  const frame = Math.floor(((time - clip.startMs) * timeline.fps) / (1000 * clip.rate));
+  const frame = studioFrameIndex((time - clip.startMs) / clip.rate, timeline.fps);
   const filterId = useId();
   const point = take.cursorEmbedded === false ? sample(frame) : undefined;
   const style = timeline.cursorStyle ?? "classic";
@@ -124,8 +127,15 @@ export function PointerPreview({
   const native = hand && pointingHand ? studioHandFrame(pointingHand, base) : undefined;
   const now = frame / timeline.fps;
   const effect = timeline.clickEffect;
-  const clicks = effect && effect !== "none" ? track.clicks.slice(0, studioRipple.limit) : [];
-  const press = effect === "ripple" && timeline.motion !== "instant" ? studioPressScale(clicks, clip, now) : 1;
+  const clicks = studioClickFrames(track, clip, timeline, frame, 1);
+  const press =
+    effect === "ripple" && timeline.motion !== "instant"
+      ? studioPressScale(
+          clicks.map(({ click }) => click),
+          clip,
+          now,
+        )
+      : 1;
   const size = Math.max(2, 2 * Math.round((base * press) / (2 * zoom)));
   const blur = point ? (Math.min(base * 0.24, point.blur) * size) / base : 0;
   const direction = blur && point ? point.direction : 0;
@@ -142,13 +152,22 @@ export function PointerPreview({
     .join(" ");
   const ringSize = Math.max(12, 2 * Math.floor(Math.min(width, height) * 0.03));
   const view = lens ? [lens.x, lens.y, lens.size, lens.size] : [0, 0, width, height];
+  // The magnified pointer sits over the protected canvas. Keep even a
+  // ripple from an earlier frame beneath the current covers.
+  const covers = lens?.masks
+    ?.map((mask) => {
+      if (mask.kind !== "cover") return "";
+      const { left, top, right, bottom } = coverBounds(mask, width, height);
+      return `M${left} ${top}H${right}V${bottom}H${left}Z`;
+    })
+    .join("");
   return (
     <svg className="vse-pointer-track" viewBox={view.join(" ")} preserveAspectRatio="none" aria-hidden="true">
-      {clicks.map((click) => {
-        const age = now - (click.ms - clip.startMs) / clip.rate / 1000;
-        if (age < 0 || age > 0.4) return null;
+      {clicks.map(({ click, age }) => {
         const ripple = effect === "ripple";
-        const diameter = ripple ? 2 * Math.floor((ringSize * (1.3 - 0.95 * (1 - age / 0.4) ** 2)) / 2) : ringSize;
+        const diameter = ripple
+          ? 2 * Math.floor((ringSize * (1.3 - 0.95 * (1 - age / studioRipple.seconds) ** 2)) / 2)
+          : ringSize;
         return (
           <circle
             key={`${click.ms}-${click.x}-${click.y}`}
@@ -159,7 +178,7 @@ export function PointerPreview({
             strokeWidth={diameter * 0.035}
             fill="#ffc156"
             fillOpacity={48 / 255}
-            opacity={ripple ? Math.min(1, (0.4 - age) / 0.32) : 1}
+            opacity={ripple ? Math.min(1, (studioRipple.seconds - age) / studioRipple.fadeSeconds) : 1}
           />
         );
       })}
@@ -220,6 +239,7 @@ export function PointerPreview({
           </g>
         </>
       ) : null}
+      {covers ? <path d={covers} fill="black" /> : null}
     </svg>
   );
 }

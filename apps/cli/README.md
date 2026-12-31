@@ -6,6 +6,8 @@
 
 Run `ramulus settings list --search wallpaper` for discovery, `ramulus settings targets --json` for connected windows and `ramulus settings describe appearance.backdrop --target <id>` for available choices. A window ID expires on disconnect. A Workbench Agent uses `current` for its originating turn. A CLI-created turn has no implicit window. Use a matching Host and Workbench with the `settings-v1` feature.
 
+Search the settings directory for a utility or one of its aliases. For example, `ramulus settings list --search ripgrep` locates `system.rg`. Use `ramulus settings doctor` to check rg and jq. The selected Host determines which tools can be installed from Settings.
+
 ```sh
 ramulus settings get appearance.mode appearance.backdrop browser.defaultZoom --target <id> --json
 ramulus settings set appearance.mode=dark appearance.backdrop=botanical appearance.glass.dark=65 --target <id> --dry-run --json
@@ -36,6 +38,12 @@ Use `settings manage` with typed JSON to select a preset, manage personal themes
 
 ```sh
 ramulus library show <entryId> --json
+ramulus library target <entryId> --workspace <workspaceId> --executor codex --pin 0 --if-revision 3 --dry-run
+ramulus schema library target-batch --json
+ramulus library target-batch --input '{"entries":[{"entryId":"lib-a","revision":3}],"workspaceId":"w-demo","executor":"codex","enabled":true}' --dry-run
+ramulus library assign <entryId> --workspace <workspaceId> --input '[{"executor":"codex","enabled":true}]' --if-revision 3 --dry-run
+ramulus library remove <entryId> --if-revision 3 --dry-run
+ramulus library storage --json
 ramulus library update <entryId> --input ./patch.json --if-revision <revision> --dry-run
 ramulus library revisions <entryId>
 ramulus library restore <entryId> --revision <old> --if-revision <current> --dry-run
@@ -47,6 +55,10 @@ ramulus agent resolve --workspace <workspaceId> --executor codex
 ramulus agent workspace-defaults --workspace <workspaceId> --profile reviewer --dry-run
 ramulus executors models codex
 ```
+
+Review IDs, revisions and scope. Commit the same input without `--dry-run` and supply a unique `--command-id`. Removal by name requires a unique match. Use an ID with `--if-revision`. Assignment and removal batches accept up to 200 entries. After an uncertain result, check `receipt get <commandId> --json` and retry only with the original request and ID. Reconcile current state if the receipt has expired.
+
+Ordinary enable preserves pins. Use `--pin 0` to follow the latest revision and workspace `--inherit` to restore the global default. Use matching Host and CLI versions for these semantics and optional revision checks on `pause` and `resume`. In an Agent session compare the adopted revision with `library effective --workspace current --compare-agent current --json`. Only the local operator can inspect `library storage`. Archives outside current history can still support recovery.
 
 If the original window loses a read or preview, the CLI reports `workbench_unavailable` (exit 4). Reconnect that window and review the values again. If a submitted change loses its acknowledgement (exit 6), use `receipt get <commandId> --json` to check the original command before retrying. For a combined plan, check each step separately.
 
@@ -313,7 +325,9 @@ Use `ramulus worktree link <workspaceId> --agent <agentId>` to associate a sessi
 
 Use `ramulus commands agent --json` to check available views. In a bound session, `ramulus agent delegate "Review the changes" --permission-mode read-only --wait` inherits the workspace and parent. Pass `--executor` when there is no parent. If a Suite requires a role, include `--profile`. Inline waiting requires a version that advertises it. For scripts, `--output-version 1` overrides a process-wide summary preference. Use `-q` for IDs on supported lists. Check the scope before using those IDs in a pipeline.
 
-In a bound Agent session, asynchronous `agent delegate` and `assignment apply` request a parent turn when reports arrive. Use `--no-wake` for a report card only, or `--wait` to read results inline without requesting another turn. A later `assignment wait` observes the task and leaves the original choice unchanged. Older Hosts may ignore the request. Check the assignment before relying on automatic follow-up.
+In a bound Agent session, asynchronous `agent delegate` and `assignment apply` request follow-up on reports and local blocking questions. Use `--no-wake` for cards only, or `--wait` to read results inline without requesting another turn. A later `assignment wait` leaves that choice unchanged. For a busy parent, progress stays queued while final reports, blockers and questions prefer native steering.
+
+When you send to your own worker, `agent send` without a mode prefers native steering while the worker is running. Use `--mode queue` to wait for the next turn or `--mode steer` to require steering during a turn. Self sends and ordinary sends default to the queue. Older Hosts may ignore these preferences. `agent reply` records the answer and tries to reach the local worker. A `followUpId` identifies the saved entry. Check `agent queue list <agentId>` and `agent read <agentId>` before resending anything with uncertain delivery.
 
 For same-Host launches, omit `--permission-mode` on `agent create` or `agent delegate`, or omit both `permissionMode` and `permission` on an `assignment apply` node, to use the target workspace’s saved defaults. The Cautious, Smooth daily and Full autopilot presets start at `ask`, `auto` and `full` respectively. Explicit `auto` remains a choice. Caller limits, read-only roles, Host policy and native support still apply. An outstanding Full access confirmation reduces an implicit request to `ask` or a supported lower mode. Cross-Host delegation retains its capped `auto` fallback.
 
@@ -342,6 +356,10 @@ The Ramulus CLI uses the Client SDK for Host operations.
 For the local Host, set `RAMULUS_HOST_URL` to its loopback HTTP or HTTPS origin when using a custom port. Set `RAMULUS_HOME` (`~/.ramulus` by default) to the same home as the Host so the CLI can read its local token.
 
 Nightly builds use the separate `ramulus-nightly` command, the `~/.ramulus-nightly` product home, its own `spaces/` directory and loopback port `24784`. Set `RAMULUS_HOME` to the same product home when invoking the Host and CLI so they share the local token and service state. The installed Computer command is `ramulus-computer-nightly`; its bundled executable remains `ramulus-computer`. Stable and Beta continue to use `ramulus` and `4317` and install `ramulus-computer`.
+
+## Cloud dictation
+
+Run `ramulus voice status` to check the selected provider. In operator mode, `ramulus voice cloud test` sends 400 ms of silence to the configured provider using the key in the Host vault. Use `--preset` to choose a configured service for this probe. A successful connection still requires a separate check with speech to confirm transcription.
 
 ## Voice vocabulary
 
@@ -388,6 +406,8 @@ Operators and paired devices with `computer.control` acquire control for one tar
 
 Linux background input depends on the target application's supported input route. Use `ramulus terminal` for shell commands when a terminal emulator refuses background GUI input.
 
+In Standard Live Act, the bound Agent can run `ramulus computer live plan <sessionId> --input <file|-> --json` with [one to eight steps](../../builtins/skills/ramulus-computer-live/references/cli-reference.md#standard-live-act-plans). Supply the current `liveRunId`, a unique `planId`, `observedFrameSeq` and `expectedGeometryEpoch`. Inline JSON is also supported. Inspect `data.results`, `data.stopped` and `data.verificationPending` before continuing. On exit 6, keep the original plan and check the shared target. Live input has no durable command ID for `receipt get`. Never replay uncertain steps.
+
 ## Screen recording
 
 On macOS, check `ramulus computer status --json` for `data.capabilities.targetedRecording`. Choose the exact ID from `ramulus computer targets --json` or use an existing session. Targets include `primary`, `display:<id>` for another connected display, and `window:<id>`.
@@ -417,6 +437,18 @@ With `--json`, vault and executor software commands return structured results. P
 Use `pnpm ramulus agents login <executor> --method magpie_gateway` with `kilo`, `factory-droid` or `minimax-code`. The default is `http://127.0.0.1:3425/v1` on the selected Host. Override it with `--base-url` for another loopback listener. With this method, `--secret-stdin` supplies a gateway key for Kilo or the Factory account key for Droid. Droid and MiniMax require a keyless local gateway. Run `pnpm ramulus agents refresh <executor>` to reload the catalog. A saved gateway can still require `droid` sign-in. Use `pnpm ramulus agents logout <executor> magpie` to disconnect the default gateway and retain both the native login and the Vault entry.
 
 ## WYSIWYG Native Library management
+
+Use the local operator CLI for the following reviews. Each command starts with `ramulus library`.
+
+| Task | Review and apply |
+| --- | --- |
+| Skill source | Inspect `skill probe <source> --json`. For `skill install <source>`, pass the selected review versions with `--review <versions>`. Use `skill update <id> --dry-run --json` before `skill update <id> --if-revision <n> --review <version>`. |
+| Complete Skill revision | Check `revisions <id> --json` for available files. Use `skill export-revision <id> --revision <n> --out <existing-absolute-folder>` to create a new `<name>-rev-<n>` subdirectory. Inspect scripts and attachments before sharing. |
+| Project conflict | Use `sync diff <problemId> --json` for eligible Skill text. Use `sync resolve <problemId> --action keep_mine` to remove the conflicting workspace assignments. Review backups and targets before using `use_ramulus` or `take_edits`. |
+| Project transfer | Run `project apply <workspaceId> --file <bundle.json> --dry-run`. Repeat with `--plan <version>` in place of `--dry-run`. Include `--replace` in both calls to replace listed assignments. Replacement and legacy v1 inputs require the reviewed version. |
+| Plugin | Inspect `plugin import <source> --workspace <id> --agents claude --dry-run --json`. Supply candidate names with `--names` and the corresponding versions with `--review`. Review lifecycle changes with `--dry-run`, then use `--if-version`. |
+| Native command | Inspect `command scan --workspace <id> --json`. Run `command import --workspace <id> --if-version <version>` to save a paused copy. |
+| Instruction sets | Preview the ordered JSON array with `instruction-set compose --input <file> --dry-run`. Apply the same input with `--if-version <version>`. |
 
 Operators can preview a file edit with `library skill write <entryId> --path <relative> --file <path|-> --dry-run` or `library skill delete-file <entryId> --path <relative> --dry-run`. Review the current `hash`, then replace `--dry-run` with `--hash <hash>` to overwrite or delete. Omit both options to create a missing file. A conflict requires a fresh review. Older Hosts without the review endpoint cannot apply these commands. Skill, Profile and Suite imports check the same package snapshot as validation.
 

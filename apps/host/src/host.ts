@@ -1,3 +1,4 @@
+import { materializePinnedSkill, skillHistory } from "./application/library/skill-history.ts";
 // Host composition: storage, vault, profiles, auth sessions, executors, built-in engine, runtime, terminals and access.
 
 import { existsSync, mkdirSync } from "node:fs";
@@ -26,6 +27,7 @@ import {
   HostConnections,
   type HostRoute,
   type Item,
+  instructionSetOrder,
   isAllBuiltinSkillsEnabled,
   isBlockingQuestion,
   type LibraryMcp,
@@ -35,6 +37,7 @@ import {
   PLUGIN_HOME,
   resolveLibraryTarget,
   type Snapshot,
+  type SnapshotGroup,
   sortByExecutorOrder,
   type Workspace,
   type WorkspaceTree,
@@ -74,7 +77,6 @@ import { repairCodexSubagents } from "./application/agents/codex-subagent-repair
 import { collectWorkspaceEnvContext } from "./application/agents/env-context.ts";
 import { Executors } from "./application/agents/executors.ts";
 import { OrchestrationService } from "./application/agents/orchestration.ts";
-import { delegationMessage } from "./application/agents/parent-wake.ts";
 import { AgentRuntime, type RuntimeOptions } from "./application/agents/runtime.ts";
 import { SlashCommandCatalogService } from "./application/agents/slash-commands.ts";
 import { type CompanionHostService, createCompanionHostModule } from "./application/companion/index.ts";
@@ -106,7 +108,7 @@ import { WorktreeDiscoveryService } from "./application/worktree-discovery.ts";
 import { Auth, loadToken } from "./auth.ts";
 import { BrowserCoordinator } from "./browser/coordinator.ts";
 import type { BrowserDriver } from "./browser/driver.ts";
-import { ComputerCoordinator } from "./computer/coordinator.ts";
+import { ComputerCoordinator, type ComputerCoordinatorOptions } from "./computer/coordinator.ts";
 import { PersistentIpcClient } from "./computer/ipc-client.ts";
 import { MediaBroker } from "./computer/media-broker.ts";
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from "./config.ts";
@@ -143,10 +145,11 @@ import {
   countPendingAgents,
   type MigrationProgressEvent,
   openDb,
-  repairFtsIndexIfCorrupt,
+  prepareFtsRepair,
   runFtsAndVacuumMaintenance,
 } from "./storage/db.ts";
 import { DocumentExtractor } from "./storage/document-extractor.ts";
+import { historyIndexHint, probeFtsIndexes } from "./storage/fts-integrity.ts";
 import { GenuiStore } from "./storage/genui.ts";
 import { pruneAgedPreMigrationBackups } from "./storage/migrations.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
@@ -258,7 +261,6 @@ export interface HostInstance {
   usage: UsageAnalyticsService;
   dataPortability: DataPortabilityService;
   onLibraryChanged: () => void;
-  onLibrarySkillSaved: (entryId: string) => void;
   onLibrarySkillRemoved: (entry: import("@ramulus/core").LibraryEntry, putBack: boolean) => void;
   worktrees: WorktreeService;
   gitClones: GitCloneTracker;
@@ -326,6 +328,7 @@ export interface HostInstance {
       archivedLimit?: number;
       deferHeavy?: boolean;
       onlyDeferred?: "operator" | "scoped";
+      groups?: readonly SnapshotGroup[] | "setup";
       notificationsLimit?: number;
     },
   ): Snapshot;
@@ -391,12 +394,15 @@ export interface HostOptions extends PrivatePluginAdapters {
     | readonly ComputerExtension[]
     | ((deps: { ipcClient: PersistentIpcClient }) => readonly ComputerExtension[]);
   computerIpc?: PersistentIpcClient;
+  /** Optional adapter factory for isolated Live transport checks. */
+  computerLiveAdapterFactory?: ComputerCoordinatorOptions["liveAdapterFactory"];
   /** Optional resolved control socket path for the native `ramulus-computer` daemon. */
   computerSocketPath?: string | null;
   /** Optional resolved media socket path for the native `ramulus-computer` daemon. */
   computerMediaSocketPath?: string | null;
   /** Optional callback to start/ensure the local `ramulus-computer` daemon on demand. */
   ensureComputerDaemon?: (signal?: AbortSignal) => Promise<boolean>;
+  isComputerDaemonStarting?: () => boolean;
   /** Optional custom Browser drivers for deterministic tests. */
   browserDrivers?: {
     desktopBridge?: BrowserDriver | null;
@@ -839,8 +845,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       ...options.runtimeManagerOptions,
     });
   const getRuntimeEnv = () => runtimeManager.resolveEnv(env);
+  const vault = new SecretVault(config.dataDir, hostId, repo, env);
   const voice = new LocalVoiceManager({
     repo,
+    vault,
     modelsDir: join(config.modelsDir, "stt"),
     getEnv: getRuntimeEnv,
     ...(options.voiceFetch ? { fetchFn: options.voiceFetch } : {}),
@@ -883,7 +891,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const toolOutputs = new ToolOutputStore(config.dataDir);
   const token = loadToken(config.dataDir);
   const auth = new Auth(token, db, identity.identity);
-  const vault = new SecretVault(config.dataDir, hostId, repo, env);
   const authResolver = new AuthResolver(repo, vault);
   const runtimeEnv = getRuntimeEnv();
   const distribution = config.distribution ?? resolveRamulusDistribution(runtimeEnv);
@@ -1158,6 +1165,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const getLocalHostBaseUrl = () =>
     boundPort > 0 ? `http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${boundPort}` : null;
   const skillStore = new SkillStoreService(config.dataDir);
+  repo.skillHistory = skillHistory(skillStore);
   const gitClones = new GitCloneTracker({
     emit: (ev) => repo.delta(ev),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
@@ -1215,16 +1223,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         nativeSync.scheduleSync("library_command");
       }
     });
-  };
-  const onLibrarySkillSaved = (entryId: string) => {
-    const saved = repo.libraryEntry(entryId);
-    if (saved && saved.resource.kind === "skill") {
-      try {
-        skillStore.syncFromResource(saved.resource);
-      } catch {
-        // non-fatal disk sync
-      }
-    }
   };
   const onLibrarySkillRemoved = (entry: import("@ramulus/core").LibraryEntry, putBack: boolean) => {
     void nativeSync.putBackSkillOnRemove(entry, putBack).catch(() => undefined);
@@ -1290,6 +1288,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const agentAccess = new AgentAccessService({
     repo,
     hostId,
+    dataEpoch,
     hostName: config.hostName,
     hostOrigin,
     agentSocketPath: () => agentSocketPath,
@@ -1637,9 +1636,30 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const computer = new ComputerCoordinator({
     repo,
     ipc: computerIpc,
+    liveAdapterFactory: options.computerLiveAdapterFactory,
     isAgentWorkspaceVisible: (principal, workspaceId) => agentAccess.workspaceVisible(principal, workspaceId),
+    canContinueLiveAction: (prior) => {
+      const current = agentAccess.principalForAgent(prior.agentId);
+      return (
+        !!current &&
+        current.permissionMode === prior.permissionMode &&
+        current.workspaceId === prior.workspaceId &&
+        current.rootAgentId === prior.rootAgentId &&
+        agentAccess.canActComputer(current)
+      );
+    },
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     ...(options.ensureComputerDaemon ? { ensureDaemon: options.ensureComputerDaemon } : {}),
+    ...(options.isComputerDaemonStarting ? { isDaemonStarting: options.isComputerDaemonStarting } : {}),
+    ...(process.platform === "linux" && env.RAMULUS_COMPUTER_AUTOSTART === "0"
+      ? {
+          startupBlocker:
+            /^(?:unix)?:\d+(?:\.\d+)?$/.test(env.DISPLAY ?? "") ||
+            (env.RAMULUS_COMPUTER_ENABLE_WAYLAND === "1" && env.WAYLAND_DISPLAY?.trim())
+              ? "disabled"
+              : "no-display",
+        }
+      : {}),
     probeFallback: async (signal, opts) => {
       const ext = extensions.computer();
       if (!ext) {
@@ -2128,6 +2148,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   });
   let orchestrationRef: OrchestrationService | null = null;
   const peers = new PeerHostManager({
+    relayStandby: env.RAMULUS_RELAY_STANDBY === "1",
+    responsiveDuplex: env.RAMULUS_RELAY_UPLOAD_PACING === "1",
     traversal: { endpoint: env.RAMULUS_RELAY_PEER_UDP_ENDPOINT, policy: () => remoteAccess.natTraversalSignal },
     repo,
     executors,
@@ -2157,9 +2179,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         companion.onRemoteCompanionDelegationEvent(peerHostId, delegation),
       );
     },
-    onRemoteCompanionCatalogChanged: (peerHostId) => {
-      companion.onPeerOnline(peerHostId);
-    },
+    onRemoteCompanionCatalogChanged: (peerHostId) => companion.onRemoteCompanionCatalogChanged(peerHostId),
+    onPeerOnline: (peerHostId) => companion.onPeerOnline(peerHostId),
     ...(options.peerRouteFetch ? { routeFetch: options.peerRouteFetch } : {}),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
@@ -2174,27 +2195,20 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.pushFetch ? { fetchImpl: options.pushFetch } : {}),
   });
   const orchestration = new OrchestrationService({
-    wakeParent: (agentId, updates, active) => {
-      const authority = `agent:${agentId}`;
-      if (active) {
-        const { itemId, updated } = runtime.enqueueDelegationUpdates(agentId, updates);
-        if (!updated) scheduler.rememberFollowUp(itemId, authority);
-      } else {
-        scheduler.admitInteractive(
-          {
-            type: "agent.send",
-            commandId: newId("c"),
-            agentId,
-            mode: "queue",
-            text: delegationMessage(updates),
-            mentions: [],
-          },
-          authority,
-          null,
-          { origin: "orchestration" },
-        );
-      }
-    },
+    admitMessage: (agentId, text, authorityId, origin) =>
+      scheduler.admitInteractive(
+        {
+          type: "agent.send",
+          commandId: newId("c"),
+          agentId,
+          mode: "queue",
+          text,
+          mentions: [],
+        },
+        authorityId,
+        null,
+        origin ? { origin } : undefined,
+      ),
     wakeCompanion: (companionId, promptText) => {
       companion.dispatcher.enqueueMainTurn({ companionId, promptText, sourceKind: "internal_wake", priority: "P2" });
     },
@@ -2249,21 +2263,20 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     }
   });
 
+  const hasInteractiveWork = () => runtime.hasInteractiveWork() || companion.dispatcher.getCapacityCounts().active > 0;
   const historyIndexer = new ConversationSearchIndexer({
     db,
     repo,
+    hasInteractiveWork,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
-    repairFts: () => {
-      const primary = repairFtsIndexIfCorrupt(db, "conv_fts");
-      const aux = repairFtsIndexIfCorrupt(db, "conv_fts_aux");
-      const needsReindex = Boolean(primary.needsReindex || aux.needsReindex);
-      const status = primary.status !== "ok" ? primary.status : aux.status !== "ok" ? aux.status : "ok";
-      const error = [primary.error, aux.error].filter(Boolean).join("; ") || undefined;
-      return { status, needsReindex, ...(error ? { error } : {}) };
+    fts: {
+      hint: () => historyIndexHint(db),
+      probe: async (signal) => prepareFtsRepair(db, await probeFtsIndexes(dbPath, signal)),
     },
     onIndexHealth(event) {
       if (event.code === "fts_repaired") {
         health.resolve("fts", "conv_fts_error");
+        health.resolve("fts", "conv_fts_repair_failed");
         health.record({
           subsystem: "fts",
           code: "conv_fts_repaired",
@@ -2343,6 +2356,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
           computerReady: computer.capacityTags().length > 0,
         }),
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         resolveRevision: (entryId, rev) => repo.libraryEntryRevision(entryId, rev),
         ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
         builtinSkillsPolicy: settings.builtinSkills,
@@ -2365,7 +2379,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         if (!target.enabled) continue;
         const { resource } = resolveEntryResource(repo, entry, target);
         if (resource.kind !== "instruction" || !resource.linkedFile) continue;
-        if ((resource.setId ?? "default") !== settings.activeInstructionSetId) continue;
+        if (!instructionSetOrder(settings, agent.executor).includes(resource)) continue;
         const liveText = resolveInstructionText(resource).trim();
         const storedText = resource.text.trim();
         if (!liveText || liveText === storedText) continue;
@@ -2377,12 +2391,26 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         resolvedAdoption = { ...adoption, instructions: nextInstructions };
       }
 
-      const deduped = profileId
+      const prepared = profileId
         ? resolvedAdoption
         : nativeSync.deduplicateLaunchAdoption(agent.executor, agent.workspaceId, resolvedAdoption, {
             settings,
             entries: libraryEntries,
           }).adoption;
+      const skillDirectories: Record<string, string> = Object.create(null);
+      for (const [id, rev] of Object.entries(prepared.entryRevisions ?? {})) {
+        const saved = repo.libraryEntryRevision(id, rev);
+        if (
+          saved?.kind !== "skill" ||
+          !prepared.skills.some((s) => s.name === saved.name && s.text === saved.text && s.source !== "builtin")
+        )
+          continue;
+        if (repo.skillRevision(id, rev))
+          skillDirectories[saved.name] = materializePinnedSkill(skillStore, repo, id, rev);
+        else if (saved.assetFiles?.length || saved.hasCode)
+          throw new Error("Complete Skill files unavailable for the adopted revision");
+      }
+      const deduped = Object.keys(skillDirectories).length ? { ...prepared, skillDirectories } : prepared;
       if (deduped.servers.length === 0) return deduped;
 
       const byName = new Map(
@@ -2725,7 +2753,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   health.runIsolated("startup", "companion_recover", () => companion.recover());
   health.runIsolated("startup", "companion_stage3", () => companion.startStage3());
   health.runIsolated("startup", "data_portability_scheduler", () => dataPortability.startScheduler());
-  health.runIsolated("startup", "runtime_recover", () => runtime.recover());
+  let wasCleanShutdown = false;
+  health.runIsolated("startup", "runtime_recover", () => {
+    wasCleanShutdown = runtime.recover().wasCleanShutdown;
+  });
   health.runIsolated("startup", "native_plugin_delivery", () => nativeSync.recoverPluginDeliveries());
   health.runIsolated("startup", "codex_subagent_repair", () => repairCodexSubagents(repo));
   health.runIsolated("startup", "orchestration_recover", () => orchestration.recover());
@@ -2754,42 +2785,17 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       }
     }
   });
-  health.runIsolated("startup", "history_post_migration_reindex", () =>
-    historyIndexer.scheduleBackgroundReindexIfNeeded(),
-  );
+  health.runIsolated("startup", "history_maintenance", () => historyIndexer.startMaintenance(wasCleanShutdown));
   const pruneToolOutputs = () => {
     void toolOutputs
       .pruneScheduledOutputs()
       .catch((error: unknown) => console.error("[host] tool output cleanup failed:", error));
   };
-  // Stagger startup maintenance (fast FTS5 integrity checks, retention pruning, orphan GC) across separate
-  // event-loop ticks so startup never causes a multi-hundred-millisecond synchronous freeze.
+  // Keep retention and orphan cleanup independent of the background FTS scan.
   let startupGcTimer: ReturnType<typeof setTimeout> | null = null;
-  let convNeedsReindex = false;
   const startupSteps: Array<() => void> = [
-    ...(["conv_fts", "conv_fts_aux"] as const).map((ftsTable) => () => {
-      health.runIsolated("maintenance", `startup_fts_check_${ftsTable}`, () => {
-        const res = repairFtsIndexIfCorrupt(db, ftsTable, { fast: true });
-        if (res.status !== "ok") {
-          health.record({
-            subsystem: "fts",
-            code: `${ftsTable}_auto_repaired`,
-            severity: "warn",
-            repaired: true,
-            detail: `${ftsTable} ${res.status} on startup${res.error ? ` (${res.error})` : ""}`,
-          });
-        }
-        if (res.needsReindex && (ftsTable === "conv_fts" || ftsTable === "conv_fts_aux")) {
-          convNeedsReindex = true;
-        }
-      });
-    }),
     () => {
-      if (convNeedsReindex) {
-        void historyIndexer
-          .reindexAll()
-          .catch((error: unknown) => console.error("[host] startup conv_fts reindex failed:", error));
-      }
+      void historyIndexer.checkIntegrity("maintenance");
     },
     () => {
       health.runIsolated("maintenance", "startup_prune", () => {
@@ -2908,8 +2914,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       () => {
         health.runIsolated("maintenance", "fts_and_vacuum", () => {
-          runFtsAndVacuumMaintenance(db);
+          if (!hasInteractiveWork() && !historyIndexer.isReindexing()) runFtsAndVacuumMaintenance(db);
         });
+        void historyIndexer.checkIntegrity("maintenance");
       },
       () => {
         if (!walCheckpoints?.active) {
@@ -3076,12 +3083,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     getWatcher: () => workspaceWatcher.getDiagnostics(),
     getMemoryPressure: () => probeMemoryPressure().catch(() => null),
   });
-  eventLoopMonitor.start(
-    () =>
-      resourceTelemetry.isSampling ||
-      runtime.hasInteractiveWork() ||
-      companion.dispatcher.getCapacityCounts().active > 0,
-  );
+  eventLoopMonitor.start(() => resourceTelemetry.isSampling || hasInteractiveWork());
 
   return {
     config,
@@ -3137,7 +3139,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     usage,
     dataPortability,
     onLibraryChanged,
-    onLibrarySkillSaved,
     onLibrarySkillRemoved,
     worktrees,
     gitClones,
@@ -3215,6 +3216,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         archivedLimit?: number;
         deferHeavy?: boolean;
         onlyDeferred?: "operator" | "scoped";
+        groups?: readonly SnapshotGroup[] | "setup";
         notificationsLimit?: number;
       },
     ) {
@@ -3223,29 +3225,38 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       const archivedLimit = Math.max(0, Math.min(200, Math.trunc(options?.archivedLimit ?? 200)));
       const deferHeavy = options?.deferHeavy === true;
       const onlyDeferred = !deferHeavy && !!options?.onlyDeferred;
+      const groups = onlyDeferred ? options?.groups : undefined;
+      const included = (group: SnapshotGroup) => !groups || (groups !== "setup" && groups.includes(group));
+      const activity = included("activity");
+      const accounts = !deferHeavy && included("accounts");
       const notificationsLimit = options?.notificationsLimit;
       return db.transaction(() => {
         const projects = repo.projects();
         const workspaces = repo.workspaces();
-        const library = deferHeavy
+        // Credential usage references require the Library even if its body is omitted on the wire.
+        const library =
+          deferHeavy || (!included("library") && !accounts)
+            ? []
+            : health.safeSlice(
+                "library",
+                () => repo.library(),
+                () => [],
+              );
+        const assignments = !activity
           ? []
           : health.safeSlice(
-              "library",
-              () => repo.library(),
+              "assignments",
+              () => repo.snapshotAssignments(hostId, dataEpoch),
               () => [],
             );
-        const assignments = health.safeSlice(
-          "assignments",
-          () => repo.snapshotAssignments(hostId, dataEpoch),
-          () => [],
-        );
-        const reports = deferHeavy
-          ? []
-          : health.safeSlice(
-              "reports",
-              () => (reportProjection === "all" ? repo.reports() : repo.snapshotReports(assignments)),
-              () => [],
-            );
+        const reports =
+          deferHeavy || !activity
+            ? []
+            : health.safeSlice(
+                "reports",
+                () => (reportProjection === "all" ? repo.reports() : repo.snapshotReports(assignments)),
+                () => [],
+              );
         // The only deferred consumers of the Agent list are the assignment and
         // report visibility predicates. Preserve all related IDs in the same read.
         const scopedIds = new Set<string>();
@@ -3259,7 +3270,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         const agentSlice = onlyDeferred
           ? { agents: repo.activeAgentsById(scopedIds) }
           : repo.snapshotAgents(archivedLimit);
-        const executorBindings = deferHeavy
+        const executorBindings = !accounts
           ? []
           : health.safeSlice(
               "executorBindings",
@@ -3290,13 +3301,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         return {
           seq: repo.lastSeq(),
           host,
-          executors: onlyDeferred
-            ? []
-            : health.safeSlice(
-                "executors",
-                () => executors.list(),
-                () => [],
-              ),
+          executors:
+            onlyDeferred && groups !== "setup"
+              ? []
+              : health.safeSlice(
+                  "executors",
+                  () => executors.list(),
+                  () => [],
+                ),
           projects,
           workspaces,
           ...agentSlice,
@@ -3315,13 +3327,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => scheduler.schedules(),
                 () => [],
               ),
-          runs: deferHeavy
-            ? []
-            : health.safeSlice(
-                "runs",
-                () => scheduler.recentRuns(),
-                () => [],
-              ),
+          runs:
+            deferHeavy || !activity
+              ? []
+              : health.safeSlice(
+                  "runs",
+                  () => scheduler.recentRuns(),
+                  () => [],
+                ),
           ...companionSlice,
           assignments,
           reportProjection,
@@ -3375,14 +3388,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => repo.computerSettings(),
                 () => DEFAULT_COMPUTER_SETTINGS,
               ),
-          vaultCredentials: deferHeavy
+          vaultCredentials: !accounts
             ? []
             : health.safeSlice(
                 "vaultCredentials",
                 () => vault.list({ projects, workspaces, library, executorBindings }),
                 () => [],
               ),
-          agentProfiles: deferHeavy
+          agentProfiles: !accounts
             ? []
             : health.safeSlice(
                 "agentProfiles",
@@ -3390,40 +3403,43 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => [],
               ),
           executorBindings,
-          accountPools: deferHeavy
+          accountPools: !accounts
             ? []
             : health.safeSlice(
                 "accountPools",
                 () => accountPools.list(),
                 () => [],
               ),
-          specs: deferHeavy
+          specs:
+            deferHeavy || !activity
+              ? []
+              : health.safeSlice(
+                  "specs",
+                  () => repo.specs(),
+                  () => [],
+                ),
+          notifications: !activity
             ? []
             : health.safeSlice(
-                "specs",
-                () => repo.specs(),
+                "notifications",
+                () => {
+                  if (deferHeavy && notificationsLimit !== undefined && notificationsLimit > 0) {
+                    const unread = notifications.list({ unreadOnly: true, limit: notificationsLimit }).notifications;
+                    if (unread.length >= notificationsLimit) return unread.slice(0, notificationsLimit);
+                    const recent = notifications.list({ limit: notificationsLimit }).notifications;
+                    const seen = new Set(unread.map((n) => n.id));
+                    const merged = [...unread];
+                    for (const item of recent) {
+                      if (seen.has(item.id)) continue;
+                      merged.push(item);
+                      if (merged.length >= notificationsLimit) break;
+                    }
+                    return merged;
+                  }
+                  return notifications.list({ limit: 150 }).notifications;
+                },
                 () => [],
               ),
-          notifications: health.safeSlice(
-            "notifications",
-            () => {
-              if (deferHeavy && notificationsLimit !== undefined && notificationsLimit > 0) {
-                const unread = notifications.list({ unreadOnly: true, limit: notificationsLimit }).notifications;
-                if (unread.length >= notificationsLimit) return unread.slice(0, notificationsLimit);
-                const recent = notifications.list({ limit: notificationsLimit }).notifications;
-                const seen = new Set(unread.map((n) => n.id));
-                const merged = [...unread];
-                for (const item of recent) {
-                  if (seen.has(item.id)) continue;
-                  merged.push(item);
-                  if (merged.length >= notificationsLimit) break;
-                }
-                return merged;
-              }
-              return notifications.list({ limit: 150 }).notifications;
-            },
-            () => [],
-          ),
           userPreferences: onlyDeferred
             ? null
             : health.safeSlice(

@@ -31,7 +31,9 @@ Check once per eight-hour window starting at **03:23, 11:23 and 19:23 SGT**. Git
 
 Each scheduled run can trigger packaging after a full pass. [PR checks](../../../scripts/ci/plan.mjs) follow the affected packages. Every [push to `main`](../../../.github/workflows/ci.yml) already runs workspace tests, three client builds and integration smoke tests. The full Nightly matrix adds cold-cache type checks and tests, production H5 pairing, Windows and macOS runtime and migration checks, and native mobile checks. Continue dependency audits even on days without a new commit.
 
-An unchanged verified revision normally needs only the audits. If the build history confirms that the scheduled regression never triggered packaging, the next slot runs a full regression again. Existing builds keep their own recovery path. An unavailable history is insufficient evidence to repeat a delivery.
+An unchanged verified revision normally needs only the audits. After setup, Nightly runs the Cargo audit even if the npm audit fails. Either failure blocks the gate. The Cargo summary lists the fix versions reported by OSV for each affected crate. Check compatibility with the workspace before choosing a version.
+
+If the build history confirms that the scheduled regression never triggered packaging, the next slot runs a full regression again. Existing builds keep their own recovery path. An unavailable history is insufficient evidence to repeat a delivery.
 
 For scheduled full runs the gate records `Record independent Nightly iOS verification`. The [Nightly iOS workflow](../../../.github/workflows/nightly-ios.yml) checks the same source SHA and mobile bundle in parallel with packaging. Before requesting a Simulator runner, an automatic check gives the matching Apple silicon Desktop job up to four minutes to acquire a runner. It proceeds immediately on assignment, a terminal result or an unavailable queue. Manual checks skip this wait. The workflow has read-only access and no signing credentials. No iOS package ships through Nightly. A Simulator failure remains visible in its own workflow. A manual regression still needs the inline iOS checks to qualify for packaging.
 

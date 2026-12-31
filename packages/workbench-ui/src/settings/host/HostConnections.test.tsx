@@ -37,6 +37,7 @@ afterEach(() => {
   cleanup();
   resetCloudAccountStateForTest();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 const testI18n = createI18n("en");

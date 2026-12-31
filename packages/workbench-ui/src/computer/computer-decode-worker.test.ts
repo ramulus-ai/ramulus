@@ -126,7 +126,8 @@ it("isolates resets and presents on-time frames immediately while coalescing bur
     expect(drawImage).toHaveBeenCalledExactlyOnceWith(current, 0, 0, 4, 4);
     expect(posted).toEqual([expect.objectContaining({ type: "presented", frameSeq: 3, generation: 2 })]);
 
-    let now = performance.now() + 100;
+    // Keep simulated millisecond deltas exact even across a floating-point precision boundary.
+    let now = Math.ceil(performance.now()) + 100;
     let paint: FrameRequestCallback | undefined;
     vi.stubGlobal("performance", { now: () => now });
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {

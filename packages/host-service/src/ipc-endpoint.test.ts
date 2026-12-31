@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveAgentHolderPaths } from "./agent-relay-protocol.ts";
 import {
   IpcEndpointOccupiedError,
   listenAtomicIpcServer,
@@ -10,6 +11,7 @@ import {
   reclaimDeadUnixSocket,
   resolveCanonicalIpcEndpoint,
 } from "./ipc-endpoint.ts";
+import { resolvePtyHolderPaths } from "./pty-holder-protocol.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -36,6 +38,39 @@ function connectEcho(endpointPath: string, payload: string): Promise<string> {
 }
 
 describe("resolveCanonicalIpcEndpoint", () => {
+  it.skipIf(process.platform === "win32")("keeps both holder sockets reachable under Linux PRoot", async () => {
+    const root = mkdtempSync("/tmp/rh-");
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    cleanups.push(() => {
+      vi.unstubAllEnvs();
+    });
+    const service = join(root, "a".repeat(52 - root.length), "host-service");
+    const options = { platform: "linux" as const, tmpRoot: root };
+    vi.stubEnv("PROOT_LOADER", undefined);
+    vi.stubEnv("PROOT_TMP_DIR", undefined);
+    expect(resolvePtyHolderPaths(service, options).endpoint.path).toBe(join(service, "holder", "pty-holder.sock"));
+    vi.stubEnv("PROOT_LOADER", "/usr/lib/proot/loader");
+    vi.stubEnv("PROOT_TMP_DIR", "/tmp/proot");
+    for (const resolvePaths of [resolvePtyHolderPaths, resolveAgentHolderPaths]) {
+      const { endpoint, keyPath } = resolvePaths(service, options);
+      expect(endpoint.path).toMatch(/\/ramulus-ipc-\d+\/(?:rpty|ragh)-[0-9a-f]{12}\.sock$/);
+      expect(keyPath.startsWith(join(service, "holder"))).toBe(true);
+      expect(resolvePaths(service, options).endpoint.path).toBe(endpoint.path);
+      expect(resolvePaths(`${service}-other`, options).endpoint.path).not.toBe(endpoint.path);
+      expect(resolvePaths(service, { ...options, platform: "darwin" }).endpoint.path).toContain(service);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const server = createServer((socket) => socket.end("connected\n"));
+        const handle = await listenAtomicIpcServer({ endpointPath: endpoint.path, server });
+        try {
+          expect(statSync(endpoint.path).mode & 0o777).toBe(0o600);
+          expect(await connectEcho(endpoint.path, "")).toBe("connected");
+        } finally {
+          await handle.close();
+        }
+      }
+    }
+  });
+
   it("uses deterministic per-user per-home Named Pipes on Windows", () => {
     const a = resolveCanonicalIpcEndpoint({
       dir: "C:\\Users\\Alice\\.ramulus\\host-service\\holder",

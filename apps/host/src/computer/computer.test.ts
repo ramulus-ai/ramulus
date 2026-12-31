@@ -33,7 +33,7 @@ import { executeCommand } from "../application/commands.ts";
 import type { HostConfig } from "../config.ts";
 import { createHost, type HostInstance } from "../host.ts";
 import { attachServerUpgrade, createApp } from "../server.ts";
-import { encodeControlRpcFrame, PersistentIpcClient } from "./ipc-client.ts";
+import { encodeControlRpcFrame, IpcCallTimeout, PersistentIpcClient } from "./ipc-client.ts";
 import { ComputerLoopTelemetryStore } from "./telemetry.ts";
 
 const cleanup: (() => Promise<void> | void)[] = [];
@@ -383,7 +383,12 @@ async function startFakeDaemon(
 
 async function startHostServer(
   daemon: Awaited<ReturnType<typeof startFakeDaemon>>,
-  options: { dir?: string; adapter?: ReturnType<typeof createFakeAdapter> } = {},
+  options: {
+    dir?: string;
+    adapter?: ReturnType<typeof createFakeAdapter>;
+    env?: NodeJS.ProcessEnv;
+    isComputerDaemonStarting?: () => boolean;
+  } = {},
 ) {
   const home = options.dir ?? mkdtempSync(join(tmpdir(), "ramulus-cua-host-"));
   if (!options.dir) cleanup.push(() => rmSync(home, { recursive: true, force: true }));
@@ -403,6 +408,8 @@ async function startHostServer(
   });
   await ipc.connect();
   const host = createHost(config, {
+    ...(options.env ? { env: options.env } : {}),
+    ...(options.isComputerDaemonStarting ? { isComputerDaemonStarting: options.isComputerDaemonStarting } : {}),
     adapters: options.adapter ? [options.adapter] : [],
     probeOnStart: false,
     computerIpc: ipc,
@@ -528,6 +535,11 @@ describe("PersistentIpcClient", () => {
     ac.abort(new Error("user_aborted"));
     await expect(pending).rejects.toThrow("user_aborted");
     await vi.waitFor(() => expect(daemon.rpcCalls.some((c) => c.method === "$/cancel")).toBe(true));
+
+    const read = ipc.agentTool({ name: "get_window_state", args: {} }, undefined, 25);
+    await expect(read).rejects.toBeInstanceOf(IpcCallTimeout);
+    await expect(read).rejects.toThrow("Control RPC 'agent.tool' timed out after 25ms");
+    await vi.waitFor(() => expect(daemon.rpcCalls.filter((c) => c.method === "$/cancel")).toHaveLength(2));
 
     // Media Binary Pipe receives 32B RMC2 frames
     const receivedFrames: { seq: number; payload: Uint8Array }[] = [];
@@ -2630,6 +2642,91 @@ describe("ComputerCoordinator, MediaBroker & HTTP/WS/WebRTC", () => {
     const record = (await accepted.json()) as { path: string };
     expect(statSync(record.path).mode & 0o777).toBe(0o600);
     rmSync(record.path, { force: true });
+  });
+
+  it("refreshes Linux overlay availability without disconnecting desktop capture", async () => {
+    let liveAnnotations = false;
+    const daemon = await startFakeDaemon({
+      onRpc: async (method) =>
+        method === "daemon.hello"
+          ? {
+              version: "0.2.0",
+              protocolVersion: 2,
+              platform: "linux",
+              arch: "arm64",
+              encoders: ["lossless"],
+              capabilities: { pointerShape: true, backgroundInput: true, liveAnnotations },
+            }
+          : undefined,
+    });
+    const h = await startHostServer(daemon);
+    const status = async (fresh = false) => {
+      const response = await fetch(`${h.origin}/api/computer/status${fresh ? "?fresh=1" : ""}`, {
+        headers: { authorization: `Bearer ${h.host.token}` },
+      });
+      return response.json();
+    };
+    const expected = (available: boolean) => ({
+      ready: true,
+      connected: true,
+      capabilities: { liveAnnotations: available },
+    });
+    expect(await status()).toMatchObject(expected(false));
+    liveAnnotations = true;
+    expect(await status(true)).toMatchObject(expected(true));
+    expect(await status()).toMatchObject(expected(true));
+    liveAnnotations = false;
+    expect(await status(true)).toMatchObject(expected(false));
+    expect(daemon.rpcCalls.filter((call) => call.method === "daemon.hello")).toHaveLength(3);
+  });
+
+  it("reports a pending driver without advertising disconnected capabilities", async () => {
+    const daemon = await startFakeDaemon();
+    let starting = true;
+    const h = await startHostServer(daemon, {
+      env: { RAMULUS_COMPUTER_AUTOSTART: "1" },
+      isComputerDaemonStarting: () => starting,
+    });
+    const read = async () =>
+      (
+        await fetch(`${h.origin}/api/computer/status?fresh=1`, {
+          headers: { authorization: `Bearer ${h.host.token}` },
+        })
+      ).json();
+    expect(await read()).not.toHaveProperty("starting");
+    await daemon.close();
+    await vi.waitFor(() => expect(h.host.computerIpc.isConnected()).toBe(false));
+    expect(await read()).toMatchObject({
+      starting: true,
+      connected: false,
+      ready: false,
+      status: "unavailable",
+      capabilities: { pointerShape: false, backgroundInput: false },
+    });
+    starting = false;
+    expect(await read()).not.toHaveProperty("starting");
+  });
+
+  it.skipIf(process.platform !== "linux").each([
+    [":1", "disabled"],
+    ["localhost:10.0", "no-display"],
+    ["", "no-display"],
+  ])("reports the Linux launch blocker for DISPLAY=%s only while disconnected", async (display, startupBlocker) => {
+    const daemon = await startFakeDaemon();
+    const h = await startHostServer(daemon, { env: { DISPLAY: display, RAMULUS_COMPUTER_AUTOSTART: "0" } });
+    const headers = { authorization: `Bearer ${h.host.token}`, "content-type": "application/json" };
+    const live = await fetch(`${h.origin}/api/computer/status`, { headers });
+    expect(await live.json()).not.toHaveProperty("startupBlocker");
+    await daemon.close();
+    await vi.waitFor(() => expect(h.host.computerIpc.isConnected()).toBe(false));
+    const retry = await fetch(`${h.origin}/api/computer/reconnect`, { method: "POST", headers, body: "{}" });
+    expect(await retry.json()).toMatchObject({
+      ready: false,
+      connected: false,
+      status: "unavailable",
+      startupBlocker,
+      message: expect.stringMatching(startupBlocker === "disabled" ? /disabled/ : /desktop session/),
+    });
   });
 
   it("maps disconnected daemon errors in /targets to 503 and recovers cleanly via POST /reconnect", async () => {

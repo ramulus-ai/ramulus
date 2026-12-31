@@ -375,6 +375,19 @@ describe("Desktop Browser Live Bridge", () => {
     }
   });
 
+  it("redacts internal exceptions while retaining the detached-session recovery signal", async () => {
+    const guest = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new Error("private driver details");
+      })
+      .mockReturnValue(null);
+    activeBridge = await startDesktopBrowserBridge({ getBoundGuest: guest });
+    const snapshot = () => postBridge(activeBridge!, "/session/snapshot", { sessionId: "br-private" });
+    expect(await (await snapshot()).json()).toEqual({ error: "Browser operation failed" });
+    expect(await (await snapshot()).json()).toEqual({ error: "Browser session is not attached" });
+  });
+
   it("initializes about:blank before Emulation.setEmulatedMedia on fresh offscreen BrowserWindow with appearance=light", async () => {
     activeBridge = await startDesktopBrowserBridge({ getBoundGuest: () => null });
 

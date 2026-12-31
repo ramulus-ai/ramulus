@@ -394,7 +394,7 @@ export async function buildLocalHostDiagnostics(params: BuildDiagnosticsParams):
     Boolean(status.operation && !status.operation.settled);
 
   let occupant: LocalHostPortOccupant | null = null;
-  if (shouldProbePort && status.connection !== "connected") {
+  if (shouldProbePort && status.connection !== "connected" && observation.kind !== "connected") {
     occupant = await inspectPortOccupant(port, config.home, observation);
   }
 
@@ -406,7 +406,18 @@ export async function buildLocalHostDiagnostics(params: BuildDiagnosticsParams):
   } else if (status.operation && !status.operation.settled) {
     issue = "unresolved_operation";
   } else if (status.state === "unconfirmed") {
-    if (occupant) {
+    // The supervisor's HTTP check can time out while its child still holds the
+    // listener. Only the independent IPC watchdog can establish a sustained hang.
+    if (observation.kind === "connected") {
+      // The follow-up check authenticated the listener during this status read.
+      issue = "none";
+    } else if (
+      observation.kind === "unconfirmed" &&
+      observation.reason === "unreachable_timeout" &&
+      (!occupant || occupant.sameHome || occupant.pid === status.instance?.pid)
+    ) {
+      issue = "unresponsive";
+    } else if (occupant) {
       if (occupant.sameHome) {
         issue = "stale_lock";
       } else if (occupant.isRamulusHost) {
@@ -452,12 +463,7 @@ export async function buildLocalHostDiagnostics(params: BuildDiagnosticsParams):
     if (!portPinnedByEnv && suggestedPort !== null) {
       recoveryOptions.push({ strategy: "switch_port", recommended: true, port: suggestedPort });
     }
-  } else if (
-    issue === "cleanup_failed" ||
-    issue === "stale_lock" ||
-    issue === "unresolved_operation" ||
-    issue === "unresponsive"
-  ) {
+  } else if (issue === "cleanup_failed" || issue === "stale_lock" || issue === "unresolved_operation") {
     recoveryOptions.push({
       strategy: "reset_and_start",
       recommended: true,

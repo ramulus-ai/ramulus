@@ -1,8 +1,76 @@
 // Pure triggers/<slug>.yaml parser/serializer, plaintext secret guard, structured filter predicate,
 // and whitelist field extractor (browser-safe; zero node:* imports).
-import { CompanionTriggerRule, type CompanionTriggerRuleInput } from "@ramulus/core";
+import { CompanionTriggerRule, type CompanionTriggerRuleInput, type HostEvent } from "@ramulus/core";
 import { scanMemorySecrets } from "./memory.ts";
 import { sanitizeCompanionSlug, utf8ByteLength } from "./workspace-files.ts";
+
+/** Persisted wizard names are semantic subscriptions, distinct from raw Host event names. */
+export const COMPANION_EVENT_PRESETS = [
+  "agent.failed",
+  "agent.completed",
+  "agent.needs_approval",
+  "approval.requested",
+  "schedule.missed",
+  "worktree.conflict",
+] as const;
+
+/** New Workbench alerts opt in to these identifiers only. Existing rules keep their exact allowlist. */
+export const COMPANION_ALERT_EVENTS = ["agent.failed", "agent.needs_approval", "worktree.conflict"] as const;
+export const COMPANION_ALERT_FIELDS = [
+  "eventType",
+  "notification.id",
+  "notification.agentId",
+  "item.id",
+  "item.agentId",
+  "operation.id",
+  "operation.workspaceId",
+  "run.id",
+  "run.scheduleId",
+] as const;
+
+type EventPreset = (typeof COMPANION_EVENT_PRESETS)[number];
+
+/** Stable occurrence IDs deduplicate repeated writes of the same state, including across restarts. */
+export function companionEventPreset(event: HostEvent): { name: EventPreset; occurrence: string } | null {
+  switch (event.type) {
+    case "notification.upserted": {
+      const n = event.notification;
+      if (n.readAt !== null || n.dismissedAt !== null) break;
+      if (n.kind === "agent.failed" || n.kind === "agent.completed" || n.kind === "agent.approval") {
+        return {
+          name: n.kind === "agent.approval" ? "agent.needs_approval" : n.kind,
+          occurrence: n.id,
+        };
+      }
+      break;
+    }
+    case "item.upserted": {
+      const item = event.item;
+      if (item.kind === "permission_request" && item.status === "pending") {
+        return { name: "approval.requested", occurrence: item.id };
+      }
+      break;
+    }
+    case "run.upserted":
+      if (event.run.status === "skipped" && event.run.missedThroughAt !== null) {
+        return { name: "schedule.missed", occurrence: event.run.id };
+      }
+      break;
+    case "worktreeOp.upserted": {
+      const op = event.operation;
+      // WorktreeOperation stores the Git adapter's message, not the error code.
+      if (
+        op.status === "failed" &&
+        ((op.kind === "sync" && op.error?.startsWith("Sync conflict:")) ||
+          (op.kind === "merge" && op.error?.startsWith("Merge failed and was aborted:")))
+      ) {
+        return { name: "worktree.conflict", occurrence: op.id };
+      }
+      break;
+    }
+  }
+  return null;
+}
 
 const ALLOWED_CREDENTIAL_REF_KEYS = new Set(["secretCredentialId", "outboundWebhookCredentialId", "credentialId"]);
 

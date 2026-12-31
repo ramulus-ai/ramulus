@@ -26,7 +26,7 @@ import {
 import { formatList } from "@ramulus/i18n/runtime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../../errors.ts";
-import { useHostTree } from "../../host.tsx";
+import { useEnsureExecutorSetup, useHostTree } from "../../host.tsx";
 import { type T, useLocale, useT } from "../../i18n.tsx";
 import { ExecLogo, Icon, ProviderLogo } from "../../icons.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
@@ -353,6 +353,7 @@ export function AccountsPage({
   const bindings = hostState.executorBindings ?? [];
   const accountPools = hostState.accountPools ?? [];
   const connected = !unavailableHost && (activeSource ? activeSource.connection === "live" : defaultConnected);
+  useEnsureExecutorSetup(effectiveKey, connected);
   const hostKind = activeSource ? (activeSource.local ? "local" : "remote") : defaultHostKind;
   const local = activeSource?.local ?? (effectiveKey === "local" && hostKind === "local");
   const targetClient = api.host.directory?.clientForHost?.(effectiveKey) ?? api.host.client;

@@ -7,7 +7,6 @@ abstract class DistributionActivity extends BridgeActivity {
 
   final void prepareDistribution() {
     if ("com.android.vending".equals(getPackageManager().getInstallerPackageName(getPackageName()))) return;
-    registerPlugin(RamulusApkUpdatePlugin.class);
     frontend = FrontendPatches.forInstallation(this);
     if (frontend != null) {
       registerPlugin(RamulusFrontendPlugin.class);

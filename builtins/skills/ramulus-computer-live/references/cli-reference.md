@@ -30,6 +30,37 @@ All live commands run via `ramulus computer` (`@ramulus/client` -> Host API) und
    - `ramulus computer move <target> --nx 0.5 --ny 0.5 --observed-frame-seq 142 --expected-geometry-epoch 4 --json`
    - `ramulus computer act <target> --token <tok> --op click --observed-frame-seq 142 --expected-geometry-epoch 4 --observe-after ax_diff --json`
 
+## Standard Live Act plans
+
+Only the Agent bound to the current Standard Live Act share can submit a plan. Use the session ID from the active task, the `liveRunId` from its instruction or `live loop-status`, and both anchors from its latest protected frame. Use a new `planId` for each distinct plan. Supply inline JSON, a file or `-` for stdin. For example, when the user asks to open a visible **Preview** tab, replace the sample IDs, anchors and labels with the observed values.
+
+```sh
+"$RAMULUS_CLI_BIN" computer live plan "$sessionId" --input - --json <<'JSON'
+{
+  "liveRunId": "run-1",
+  "planId": "preview-1",
+  "observedFrameSeq": 142,
+  "expectedGeometryEpoch": 4,
+  "steps": [
+    {"kind":"click_control","role":"tab","name":"Preview"},
+    {"kind":"wait_control","role":"tab","name":"Preview","selected":true,"timeoutMs":1500}
+  ]
+}
+JSON
+```
+
+Choose 1–8 ordered steps. Include only the fields for the selected kind.
+
+| `kind` | Fields |
+| --- | --- |
+| `pointer_move`, `click` | Normalized `nx`, `ny` from 0 to 1. Use coordinates only while that view remains valid. |
+| `wheel` | `nx`, `ny` and both `dx`, `dy` from −600 to 600. |
+| `click_control`, `wait_control` | Exact visible `role` and `name` from the protected window controls. A wait can also specify `selected` and `timeoutMs` from 1 to 5000. |
+| `text` | Single-line `text` up to 256 characters for a verified safe field. |
+| `key_press` | `key` chosen from `Tab`, `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown`. |
+
+Read `data.completedSteps`, the ordered `data.results` and any `data.stopped` reason. A `matched` wait confirms its specific condition. Verify `sent` input and any `verificationPending` effects on the shared target. Reconcile human edits or corrections before planning unfinished work. On exit 6 keep the original request and inspect the target. Plan IDs are scoped to a run and have no durable `receipt get` entry. Never replay uncertain steps or split a rejected plan into unchecked actions.
+
 ## Live Settings Defaults (`ComputerSettings.live`)
 - `enabled`: `false` (human opt-in) · `defaultSubMode`: `"guide"` · `clickPacing`: `"instant"` (`"confirm"` shows `confirm_ring`)
 - `globalEmergencyShortcut`: `"CommandOrControl+Shift+."` · `doubleEscEmergencyStop`: `true` · `physicalPreemptThresholdPx`: `16`

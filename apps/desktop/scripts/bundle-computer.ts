@@ -23,7 +23,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { DESKTOP_HOST_PROTOCOL } from "@ramulus/host-service";
-import { distributionNotices, toolVersions } from "../../../scripts/distribution-notices.mjs";
+import { distributionNotices, matchesToolVersion, toolVersions } from "../../../scripts/distribution-notices.mjs";
 import { PLUGIN_PREVIEW_ID, PLUGIN_PREVIEW_NAME } from "../src/main/distribution.ts";
 import { buildMacPermissionGuide } from "./build-permission-guide.ts";
 import {
@@ -505,7 +505,7 @@ export function stageManagedRuntimes(
   rmSync(runtimesRoot, { recursive: true, force: true });
   mkdirSync(binDir, { recursive: true });
 
-  const requiredIds = ["uv", "rg"] as const;
+  const requiredIds = Object.keys(toolVersions);
   const runtimes: Record<string, StagedRuntimeEntry> = {};
   const missing: string[] = [];
 
@@ -519,7 +519,7 @@ export function stageManagedRuntimes(
       allowScriptBinaries,
       probeVersion: shouldProbeVersion,
     });
-    if (!found || (shouldProbeVersion && found.version?.split(/\s+/)[1] !== toolVersions[id])) {
+    if (!found || (shouldProbeVersion && !matchesToolVersion(id, found.version))) {
       missing.push(id);
       continue;
     }
@@ -561,7 +561,7 @@ export function stageManagedRuntimes(
     }
 
     const version = shouldProbeVersion ? probeRuntimeVersion(dest, platform) : null;
-    if (shouldProbeVersion && !version) {
+    if (shouldProbeVersion && !matchesToolVersion(id, version)) {
       throw new Error(`[bundle-computer] staged runtime "${id}" at ${dest} failed post-copy --version check`);
     }
 

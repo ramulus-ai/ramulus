@@ -222,6 +222,12 @@ it("unpins only a single known plugin target that can follow latest, using its c
     entryId: "host~review",
     revision: 4,
     target: { workspaceId: "host~one", executor: "codex" },
+    inherit: true,
+  });
+  expect(unavailablePluginPin(active, [{ ...entry, targets: [pin] }])).toEqual({
+    entryId: "host~review",
+    revision: 4,
+    target: { workspaceId: "host~one", executor: "codex", pinnedRevision: 0 },
   });
   for (const other of [
     { ...active, affectedExecutors: ["codex", "opencode"] },
@@ -244,7 +250,7 @@ it("unpins only a single known plugin target that can follow latest, using its c
   expect(unavailablePluginPin({ ...active, workspaceId: undefined, executor: "codex" }, [pinned])).toEqual({
     entryId: "host~review",
     revision: 4,
-    target: global,
+    target: { ...global, pinnedRevision: 0 },
   });
   expect(unavailablePluginPin({ ...active, workspaceId: undefined }, [pinned])).toBeUndefined();
 });

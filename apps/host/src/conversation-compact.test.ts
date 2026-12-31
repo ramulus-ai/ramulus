@@ -157,6 +157,17 @@ describe("Compact conversation projection, incremental delta sync, on-demand hyd
     const compactText = await compactRes.text();
     expect(compactText.length).toBeLessThan(4_000);
     const compactBody = JSON.parse(compactText) as Conversation;
+    const budgeted = await app.request(`/api/agents/${agentId}/conversation?compact=1&afterTurn=0&maxBytes=8192`, {
+      headers,
+    });
+    const page = (await budgeted.json()) as Conversation;
+    expect(page.turns).toEqual(compactBody.turns);
+    expect(page.hasNewer).toBe(false);
+    // The unpaged SQL read has no ordering guarantee. Match full items by ID
+    // and check the budgeted page's turn order independently.
+    const byId = (a: Item, b: Item) => a.id.localeCompare(b.id);
+    expect(page.items.toSorted(byId)).toEqual(compactBody.items.toSorted(byId));
+    expect(page.items.map((item) => item.turnId)).toEqual(page.turns.map((turn) => turn.id));
     const compactItem = compactBody.items.find((it) => it.id === editItem.id)!;
     expect(compactItem).toBeTruthy();
     expect(compactItem.kind).toBe("tool_call");
@@ -205,6 +216,84 @@ describe("Compact conversation projection, incremental delta sync, on-demand hyd
     // 4. Missing item returns 404.
     const missingRes = await app.request(`/api/agents/${agentId}/items/does-not-exist`, { headers });
     expect(missingRes.status).toBe(404);
+  });
+
+  it("stops reading oversized neighbors and preserves the live anchor, page cursors and pending queue", async () => {
+    const h = setup();
+    const { agentId } = await seedWorkspaceAndAgent(h);
+    const labels: string[] = [];
+    const app = createApp(h.host, {
+      hangWatchdog: {
+        withBlockingCall(label, run) {
+          labels.push(label);
+          return run();
+        },
+      },
+    });
+    const read = async (query: string) => {
+      const response = await app.request(`/api/agents/${agentId}/conversation?compact=1&${query}`, {
+        headers: { authorization: `Bearer ${h.host.token}` },
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as Conversation;
+    };
+    const message = (index: number, text: string): Item => ({
+      id: `message-${index}`,
+      agentId,
+      turnId: `turn-${index}`,
+      order: 1,
+      createdAt: 1,
+      kind: "agent_message",
+      text,
+      streaming: false,
+    });
+    h.host.repo.write(() => {
+      for (const index of [2, 3, 4]) {
+        const id = `turn-${index}`;
+        h.host.repo.saveTurn({ id, agentId, index, status: "completed", startedAt: 1, endedAt: 2, message: null });
+        h.host.repo.saveItem(message(index, index === 2 ? "字".repeat(2_000) : "stored"));
+      }
+      h.host.repo.saveItem({ ...message(2, "skip"), id: "extra", order: 2 });
+      h.host.repo.saveItem({
+        id: "pending",
+        agentId,
+        turnId: "turn-2",
+        order: 3,
+        createdAt: 1,
+        kind: "follow_up",
+        text: "queued",
+        mentions: [],
+        position: 0,
+        revision: 0,
+        status: "pending",
+        afterTurnId: null,
+        admittedTurnId: null,
+      });
+    });
+    vi.spyOn(h.host, "runtimeLiveItems").mockReturnValue([message(3, "live")]);
+    const visited: string[] = [];
+    const iterate = h.host.repo.iterateTurnItems.bind(h.host.repo);
+    vi.spyOn(h.host.repo, "iterateTurnItems").mockImplementation(function* (id, turnId) {
+      for (const item of iterate(id, turnId)) {
+        visited.push(item.id);
+        yield item;
+      }
+    });
+
+    const page = await read("aroundTurn=3&maxBytes=4096");
+    expect(labels).toEqual(["host.conversation.compactPage"]);
+    expect(visited).toEqual(["message-3", "message-2", "message-4"]);
+    expect(page).toMatchObject({ oldestTurnIndex: 3, newestTurnIndex: 4, hasMore: true, hasNewer: false });
+    expect(page.items).toMatchObject([{ text: "live" }, { id: "message-4" }, { id: "pending" }]);
+
+    visited.length = 0;
+    const history = await read("beforeTurn=4&maxBytes=1");
+    expect(visited).toEqual(["message-3"]);
+    expect(history).toMatchObject({ oldestTurnIndex: 3, newestTurnIndex: 3, hasMore: true, hasNewer: true });
+    expect(history.items).toMatchObject([{ text: "live" }]);
+    const forward = await read("afterTurn=1&maxBytes=1");
+    expect(forward.items.map((item) => item.id)).toEqual(["message-2", "extra", "pending"]);
+    expect(forward.hasNewer).toBe(true);
   });
 
   it("supports true ?sinceSeq=&incremental=1 delta sync including item removals and unchanged fast path", async () => {

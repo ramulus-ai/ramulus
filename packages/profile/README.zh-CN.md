@@ -55,6 +55,8 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 
 ## 引导优先采纳、L0 团队摘要与 `ramulus-env`
 
+采纳指令时，按顺序使用当前执行器适用的指令集。未配置组合时沿用原先的活动集合。构造启动数据时保留已选资源的修订。文件路径由 Host 在采纳之后解析，可迁移角色中不写入本机路径。
+
 `resolveAgentAdoption()` 根据 `GuidanceScenario` 和内存中的 `RamulusEnvContext` 生成 L0 环境引导。`buildL0Bootstrap()` 的预算为 350 个估算 token，Companion 主会话为 700 个。 支持原生发现的执行器逐项展示启用的通用 Skill。模型按任务直接读取完整指南和引用，`ramulus-env` 提供备用索引。每项简短描述都会占用上下文。用户 Library 的同名 Skill 优先，可选的 `ramulus-skills` 路由独立运行。
 
 会话启用通用内置 Skill 后，工作台 Agent 及其编排派出的子任务会收到统一的读取指引。Suite 映射出的原生子 Agent 也会在运行时角色指令中收到这份指引。使用 Ramulus 命令前，可从 `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` 读取对应指南，或使用原生加载工具。无法确定名称或读取失败时，可查阅 `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"`。即使适配器逐个传入文件，没有为每项 Skill 提供顶层目录，这条路径也有效。

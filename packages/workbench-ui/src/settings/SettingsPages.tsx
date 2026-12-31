@@ -123,7 +123,9 @@ export function SettingsPage({
   target?: string | undefined;
   onConsumeTarget?: () => void;
 }) {
-  useEffect(() => onReady(page), [onReady, page]);
+  useEffect(() => {
+    if (page !== "system") onReady(page);
+  }, [onReady, page]);
   const hostScope = useHostTree((s) => {
     const source = s.hostSources?.find((row) => row.key === hostKey) ?? s.hostSources?.[0];
     return source?.reference ?? source?.key ?? hostKey;
@@ -179,7 +181,7 @@ export function SettingsPage({
     case "nativeCli":
       return <NativeCliPage key={nativeCli.cacheKey} state={nativeCli} setHostKey={setHostKey} target={target} />;
     case "system":
-      return <SystemDoctorPage hostKey={hostKey} setHostKey={setHostKey} onNavigate={onNavigate} />;
+      return <SystemDoctorPage onReady={onReady} hostKey={hostKey} setHostKey={setHostKey} onNavigate={onNavigate} />;
     case "about":
       return <AboutPage onNavigate={onNavigate} />;
   }

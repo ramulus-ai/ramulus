@@ -68,7 +68,7 @@ function NewSpec({ sidebar, onOpen }: { sidebar?: boolean; onOpen?: (() => void)
 }
 
 export function SpecTop({ onPick }: { onPick?: (() => void) | undefined } = {}) {
-  useEnsureDeferredSnapshot();
+  useEnsureDeferredSnapshot(true, "activity");
   const t = useT();
   const overlays = useOverlays();
   const specs = useHostTree((s) => s.specs ?? EMPTY_SPECS);
@@ -132,7 +132,7 @@ export function SpecTop({ onPick }: { onPick?: (() => void) | undefined } = {}) 
 
 export function SpecBody({ onPick }: { onPick?: (() => void) | undefined } = {}) {
   const tier = useFormTier();
-  useEnsureDeferredSnapshot();
+  useEnsureDeferredSnapshot(true, "activity");
   const api = useShell();
   const t = useT();
   const hostStore = useHostStore();
@@ -313,7 +313,7 @@ function MobileSpecList({ onPick }: { onPick?: () => void }) {
 }
 
 export function SpecStage() {
-  useEnsureDeferredSnapshot();
+  useEnsureDeferredSnapshot(true, "activity");
   const api = useShell();
   const tier = useFormTier();
   const t = useT();

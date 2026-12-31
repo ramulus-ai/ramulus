@@ -484,6 +484,40 @@
   flex: 1 1 160px;
 }
 
+.host-cam-slow-hint {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--secondary);
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  animation: host-cam-hint-in var(--motion-sheet) var(--ease-standard) both;
+}
+
+.host-cam-slow-hint > .i {
+  flex: 0 0 auto;
+  color: var(--brand-accent);
+  margin-top: 2px;
+}
+
+@keyframes host-cam-hint-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .host-cam-slow-hint {
+    animation: none;
+  }
+}
+
 /* ── Network & Tailscale Connection Guide (.host-net-guide) ───────────────── */
 
 .host-net-guide.is-card {
@@ -2325,13 +2359,22 @@
 
 .host-invite-qr {
   align-self: center;
-  width: min(232px, 100%);
+  width: min(272px, 100%);
   padding: 12px;
   border-radius: var(--radius-control);
   background: color-mix(in oklab, var(--text) 2.5%, var(--surface));
   color: var(--text);
   border: 1px solid var(--border);
   box-shadow: none;
+}
+
+.host-invite-qr .remote-qr-frame {
+  max-width: 100%;
+}
+
+.host-invite-qr .remote-qr-frame .qr-svg {
+  width: min(240px, 100%);
+  height: auto;
 }
 
 .host-invite-qr .qr-caption {

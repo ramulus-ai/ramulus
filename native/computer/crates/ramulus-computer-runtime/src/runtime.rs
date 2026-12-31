@@ -690,6 +690,7 @@ mod tests {
 
     #[test]
     fn every_registered_tool_schema_matches_the_dispatch_argument_check() {
+        let _runtime_test = TEST_RUNTIME_LOCK.blocking_lock();
         let registry = build_registry(&RuntimeOptions::embedded(false));
         // These schemas declare `additionalProperties: true`.
         let open = [
@@ -709,6 +710,23 @@ mod tests {
         ];
         let violations = registry.input_conformance_violations(&open);
         assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ending_a_session_without_browser_grants_releases_idle_registry_hooks_immediately() {
+        use ramulus_computer_core::session::{fire_session_end, session_end_hook_count};
+
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        let baseline = session_end_hook_count();
+        let mut options = RuntimeOptions::embedded(false);
+        options.prepare_desktop_environment = false;
+        let registries = [build_registry(&options), build_registry(&options)];
+        assert!(session_end_hook_count() > baseline);
+        assert!(fire_session_end("idle-registry-hooks"));
+        // Do not yield. Dropping the registries must not depend on a cleanup
+        // task getting a turn when neither browser has a socket to release.
+        drop(registries);
+        assert_eq!(session_end_hook_count(), baseline);
     }
 
     #[tokio::test]

@@ -354,11 +354,15 @@ export function redactGitUrlCredentials(raw: string): string {
 }
 
 function safeRepoBasename(raw: string | undefined): string {
-  const cleaned = (raw ?? "")
+  const segment = (raw ?? "")
     .trim()
     .replace(/\.git$/i, "")
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+    .replace(/[^A-Za-z0-9._-]+/g, "-");
+  let start = 0;
+  let end = segment.length;
+  while (segment[start] === "-") start++;
+  while (end > start && segment[end - 1] === "-") end--;
+  const cleaned = segment.slice(start, end);
   if (!cleaned || cleaned === "." || cleaned === "..") return "repo";
   return cleaned;
 }
@@ -531,11 +535,13 @@ export function normalizeGitCloneInput(raw: string): NormalizedGitCloneInput {
     };
   }
 
-  const strippedQuery = /^https?:\/\//i.test(trimmed) ? trimmed.replace(/[?#].*$/, "") : trimmed;
-  const lastSeg = strippedQuery
-    .replace(/[\\/]+$/, "")
-    .split(/[/:\\]/)
-    .pop();
+  const query = /^https?:\/\//i.test(trimmed) ? trimmed.search(/[?#]/) : -1;
+  const strippedQuery = query < 0 ? trimmed : trimmed.slice(0, query);
+  let end = strippedQuery.length;
+  while (end > 0 && (strippedQuery[end - 1] === "/" || strippedQuery[end - 1] === "\\")) end--;
+  let segmentStart = end;
+  while (segmentStart > 0 && !"/:\\".includes(strippedQuery.charAt(segmentStart - 1))) segmentStart--;
+  const lastSeg = strippedQuery.slice(segmentStart, end);
   return {
     url: strippedQuery,
     displayUrl: redactGitUrlCredentials(strippedQuery),

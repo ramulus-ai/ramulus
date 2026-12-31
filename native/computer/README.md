@@ -1,8 +1,48 @@
-# Ramulus Computer (`native/computer/`)
-
 [简体中文](README.zh-CN.md)
 
+# Ramulus Computer (`native/computer/`)
+
 Cross-platform native desktop observation and background input daemon for Ramulus, licensed under the **MIT License**.
+
+## Relay bridge compatibility
+
+Each native device session has at most 8 MiB and 4,096 frames queued before encryption. Exceeding either limit retires that session. Discard its queued writes before handing new traffic to a reused session ID. An IPC loss closes bridge connections and blocks dispatch until configuration is acknowledged again. During recovery the registration outcome can be unknown. Avoid a parallel registration with the same identity.
+
+Each native registration groups authenticated sessions by their Noise peer key. A single WebSocket writer selects plaintext with control priority, a burst limit of eight interactive or media records, and a 32 KiB bulk quantum per key. It charges encoded Mux bytes including the header. The HTTP bridge can hold at most eight concurrent bulk reads and 512 KiB in bulk body reservations. Each bulk stream holds one slice at a time, from reservation until dequeue or cancellation. The limits exclude HTTP headers, socket buffers, and the record being encrypted or written.
+
+The writer maintains one send deadline for bulk data. Only consumed bytes confirmed by ordinary Mux credits count toward `deliveredBulkBytes`. It samples elapsed time at complete grant boundaries, uses the registration's ping RTT, and forgets the estimate after 1.2 seconds without feedback. A bounded startup allowance renews even when no single stream has earned its first grant. Control and interactive records can run while bulk waits. A stream ending or resetting releases its outstanding flight. Uncredited tails are excluded from the delivery counter.
+
+The optional `egress` field of `media.relay.status` reports registration-local counters and live gauges on demand. Tier arrays run from control to bulk. Dequeued bytes measure admission to encryption. Delivery and application acknowledgement require separate client evidence. Reconnection starts a fresh set of counters. Notifications omit these counters.
+
+The optional single-region Rust Relay requires the `relayMuxBridgeAuth` and `relayMuxProbe` IPC capabilities and a per-start secret for the Host loopback HTTP bridge. The bridge removes transport headers before dispatch. Host device checks still apply. The Rust registration supports Noise XX. Older daemons, multiple regions, registration scheduling trials and configured peer services stay on the Node path at startup. Keep `RAMULUS_RUST_RELAY_MUX` unset for the default Node implementation.
+
+The Host requests an active edge check with `media.relay.probe`. Concurrent checks share one ping and the earliest deadline. Only a pong on the same registration confirms connectivity. During reconnect backoff the check wakes the retry and reports no acknowledgement.
+
+## Android emulator video on macOS
+
+The Host can start a short-lived encoder child independently of the desktop daemon. It derives a read-only shared memory name from the verified emulator port, checks ownership and geometry, and waits for a new publication. Closing stdin ends the session. This path needs no desktop screen capture or Accessibility access.
+
+The emulator writes pixels, then a frame number, then a timestamp. The reader waits for both fields to change and requires a nonzero timestamp. The frame number can wrap or skip values. Rechecking the pair after conversion catches a changed header. A single shared buffer still allows the producer to start overwriting pixels before either field changes.
+
+Once the emulator publishes a new frame, the child requests latency-sensitive scheduling from macOS for the lifetime of the stream. It uses the same activity options as Studio recording and allows idle system sleep. It makes no scheduling request while probing a missing or stale mapping.
+
+The child writes the 16-byte video header and H.264 payload together using vectored I/O on the binary pipe. It resumes partial writes at the first unsent byte. The Host still accepts split or batched packets and header-only heartbeats.
+
+The capture thread uses Accelerate to convert shared BGRA pixels into pooled Core Video NV12 buffers with video-range BT.709 color. If converter or pool creation fails, or filling a buffer fails, it falls back to pooled BGRA. Both paths recheck the publication stamp before sending an independent buffer to VideoToolbox for low-delay H.264 encoding. Only the emulator preview requests encoding speed over quality. Desktop capture retains its quality preference. The private pipe carries the original capture time.
+
+The reader predicts a 60 Hz update only when both publication and observation intervals are 13–20 ms. It counts conversion time toward an initial wait to 11 ms after detection, then checks more often near the expected update. From 14.5 to 18 ms it requests 200 µs sleeps. A late frame may be overwritten almost immediately, so the reader checks every 180 µs from 20 to 34 ms. Startup and irregular updates use the regular polling path until both clocks agree again.
+
+After 80 ms of inactivity the reader backs off to 5 ms waits. Keyframe requests and closing the control pipe wake the capture thread during longer waits. The pending flag keeps a request alive if the submission queue is full. These intervals are scheduling requests. Actual wake times depend on system load.
+
+A separate thread submits frames to VideoToolbox. The submission queue holds up to 12 pictures and the output queue holds up to 24 packets. Before converting pixels, capture reserves one slot in each queue. The output reservation follows the picture through the asynchronous encoder callback, so a full pipe cannot discard the final encoded reference when motion stops. The submission thread asks VideoToolbox to finish the first picture and requested keyframes immediately, so a static screen can appear without another input. It also drains pending pictures before an idle heartbeat and at shutdown. Ordinary motion frames remain asynchronous. Heartbeats use the same capacity. Skipping a duplicate or detecting a changed publication releases the reservation.
+
+For local diagnostics, set `RAMULUS_DEVICE_VIDEO_TRACE_NATIVE` to a private CSV path unique to the stream. A separate worker publishes atomic snapshots every 256 events or 500 ms and flushes the tail on shutdown. Capture, encoder and packet threads enqueue events without waiting for the filesystem. Check the whole file for rows with `kind=0` before filtering by capture time. Their `value` counts dropped timing events, which invalidate the trace. These rows have no capture timestamp. Leave tracing disabled during normal playback.
+
+If either queue is full, the reader leaves the stamp and any keyframe request pending. When capacity returns it samples the current publication. Intermediate pictures can be overwritten while the consumer is stalled.
+
+The submission thread retains one pooled buffer per stream. Before encoding a regular frame, it compares all visible bytes with the previous submission, including BGRA rows or both NV12 planes. Identical pictures keep the stream alive with periodic heartbeats. Keyframe requests always pass through, as do frames that cannot be compared. Encoded references remain intact.
+
+Between publications, a keyframe request reuses the retained picture with the latest accepted capture time. Only the encoder presentation timestamp advances for a repeat. A pending request takes priority over a heartbeat and stays pending until a picture and a queue slot are available.
 
 ## Standalone endpoints
 
@@ -12,9 +52,19 @@ Cross-platform native desktop observation and background input daemon for Ramulu
 
 The native CDP adapter compares `semantic_v2` layout bounds with the viewport in CSS pixels. It derives the scale from the document and CSS content widths when both are available. Snapshot selection counts include nodes without actionable references.
 
-`browser_type` uses the field's native selection to replace email and number values. For readable text controls it checks whether the requested text was absent before delivery and present afterward. The action record includes the result without the field value. Submission, pre-existing text, sanitized values and unavailable readback leave the effect unverifiable. Inspect the field before retrying a suspected no-op.
+`browser_type` uses native selection to replace email and number values. It checks readable fields after focus and selection succeed. Only text absent before delivery and present afterward confirms a write. Click and typing checks skip password field values. The action record includes the result without the field value. Submission, pre-existing text, sanitized values and unavailable readback leave the effect unverifiable. Inspect the field before retrying a suspected no-op.
+
+Click readback stops when the page changes. A truncated browser window title can identify a target only when the match is unique. A timeout stops retries at shallower DOM depths during a semantic snapshot.
+
+## Native windows and input
+
+- macOS reports a text field's placeholder, help and value separately. Writing `0012` to a text field preserves leading zeros. A background pixel click that resolves to an actionable Accessibility element guards the original focus and reports windows opened during the action. Check the filename before retrying an unconfirmed Finder rename.
+- Windows checks whether the pointer can reach the requested window position. Background typing checks the ownership of the addressed control. If UI Automation cannot read a value needed for editing, the driver declines the write. Multiline readback accepts Windows line endings.
+- Linux falls back to the AT-SPI role number when the role name is missing, skips defunct controls and keeps password masks out of field content. A timed-out menu command may have taken effect. Check for a dialog before retrying. X11 background clicks on text fields and grid cells use the pointer route or report it unavailable. An AT-SPI action alone can leave keyboard focus on the previous control. Wayland virtual pointers use the active mode of the target output.
 
 ## Agent cursors
+
+On X11, the cursor and live annotations need RandR and an input-transparent SHAPE window. When the overlay cannot start, the daemon reports `liveAnnotations: false` and declines annotation requests. Desktop capture and input remain independent. A fresh Computer status check updates this capability without restarting the driver.
 
 The Host sends optional `cursor.configure` notifications before input on the same control connection. Task cursors use the minimal badge by default, keeping the name hidden while moving and revealing it on hover. A detailed badge can still show action context, and the label can be explicitly hidden. Each session has its own badge mode, idle timeout, halo, rotation and float settings. A null presentation or disconnect removes the overlay. Display metadata never replaces the session key. Older daemons ignore this notification.
 
@@ -39,6 +89,14 @@ The Host sends optional `cursor.configure` notifications before input on the sam
 Model image pulls mask pixels before scaling and encoding on a blocking worker. Only the validated anchor is kept for target checks. The viewer retains its own stream cache. With a window stream, `lookupUs` includes conversion and checks for a recent protected frame. `acquireUs` covers any additional capture. The development profile optimizes the image crate to keep the same Lanczos filter and encoding parameters in debug builds.
 
 On macOS, Live JPEG requests can downscale interleaved RGBA pixels with Accelerate after the mask check. Images with newly masked pixels, PNG output and native scaling failures use the portable resizer. The requested bounds and JPEG quality stay the same. Resampling can change individual pixels and encoded bytes.
+
+The ordered IPC queue keeps the frame sequence and expected geometry for Agent input carrying an explicit `observeAfter.mode` of `none` and a protected frame. These actions stay in session order and cannot be coalesced with viewer moves. The driver checks the anchor before input and skips the extra capture when the Host owns the observation. On macOS the driver shortens the cursor animation for these window actions. The planned time to arrival is capped at 48 ms for click and wheel feedback and 100 ms for pointing. Each command carries its own timing. The path, post-arrival motion and other sessions keep their original settings. An explicit move still waits for arrival. Frame scheduling and background event delivery can take longer. The existing batch wait applies only to feedback. `RAMULUS_COMPUTER_BATCH_PACING=full` keeps the original timing and waits.
+
+When a background macOS Live point reaches an accessibility target, the driver waits for the synchronous `AXShowAlternateUI` result and preserves restoration on the next move. For a non-Chromium target it leaves subsequent observation to the Host, saving an extra subtree comparison and up to 150 ms of repaint waiting. A sent action does not establish that controls appeared. Chromium still needs the comparison to select the browser fallback. Direct calls, batches outside Live and full pacing keep their original inspection.
+
+For these frame-anchored clicks, wheel gestures and moves, the macOS adapter can carry the exact window bounds and scale used to convert normalized coordinates through one native tool invocation. This requires the expected owner and window size, the registry's native-pixel marker and the Live dispatch scope. Before translating those pixels back into screen points, the tool re-reads the owner, window ID, screen origin, size and scale. A change stops the input. This avoids a second screenshot just to measure scale. Standalone screenshot coordinates still require capture validation. The background delivery checks, focus protection and subsequent visual observation remain in effect.
+
+For single-window screenshots on macOS, the ScreenCaptureKit and SkyLight capture calls each have a separate worker slot and a three-second timeout. A stalled call keeps only its own slot until it returns. The caller discards late results. SkyLight rechecks window identity after copying the pixels. These limits apply to each native backend separately and do not cover the optional shell fallback.
 
 On macOS, ScreenCaptureKit startup and teardown run on dedicated threads. Up to four native starts may be pending independently of screenshot capture. The caller waits at most five seconds for startup. A timed-out worker holds its slot until it exits. A late stream is discarded and stopped. Stream closure reports success only when the source confirms shutdown.
 
@@ -110,6 +168,10 @@ For opt-in Live Co-Presence (`mode: "live"`), the native daemon enforces safety,
 - **AI Vision Tap, Stale-Frame Fence & H.264 SEI (`ai_vision.rs`, `sei.rs`, `ax_prune.rs`):** `AiVisionSubscriber` buffers the latest 2 post-blackout frames (gated by damage, `max_fps`, `max_edge`, and `heartbeat_ms`) with monotonic `FrameAnchor`s; `DisplayFrameFence` rejects outdated anchors with structured `StaleFrameNack`; `ramulus-media-rtc/src/sei.rs` embeds 25-byte `SeiFrameAnchor` payloads into H.264 `user_data_unregistered` SEI NAL units (UUIDv5 `4abd1049-99e9-5d8c-a341-6546d2927bcb`); and `ax_prune.rs` computes compact pruned AX trees and `AxTreeDiff`s.
 
 A daemon advertising `scopedVisionFrames` can reuse a complete protected PNG or JPEG refresh. On macOS it can also copy the current window sample before video compression. It checks the owner, geometry, privacy generation and 180 ms age limit. If reuse is unavailable it captures the selected target on demand. Explicit post-action observations request a fresh image. Partial regions and compressed video deltas never serve as model images.
+
+For fresh `ai.vision.frame` window captures with a verified owner and a session ID, the daemon may keep one protected base64 JPEG up to 1 MiB for one second. After applying masks and resizing each new capture, it checks the full SHA-256 digest of the pixel buffer, dimensions, session, target, process, display, geometry, privacy generation, size limit and quality. A match saves only the encoding step. Each sample retains its own timestamp and sequence. Privacy updates clear the entry. The driver reports `reusedJpeg` in the raw capture metrics.
+
+In development builds the JPEG writer is compiled in `ramulus-computer-core`, where the image helpers instantiate it. The development profile optimizes that crate as well as the image library. Compare `encodeUs` on changed pixels separately from cache hits. The quality setting and release profile are unchanged.
 
 The macOS targeted recorder advertises `protectedRecording`. It applies the capture policy before retaining or encoding each video sample and discards deferred buffers after policy changes.
 

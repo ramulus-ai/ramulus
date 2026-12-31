@@ -73,6 +73,7 @@ describe("connectTerminalSession", () => {
         issueTicket: async () => ({
           ticket: "secret-ticket-token-1234567890",
           expiresAt: Date.now() + 30_000,
+          rawReplayCursors: true,
           wsPath: "/api/terminals/term-1/ws",
           writable: true,
         }),
@@ -151,6 +152,7 @@ describe("connectTerminalSession", () => {
         issueTicket: async () => ({
           ticket: "ticket-fallback-1234567890123456",
           expiresAt: Date.now() + 30_000,
+          rawReplayCursors: true,
           wsPath: "/api/terminals/term-2/ws",
         }),
         sseStream: async function* (_id, _sig, opts) {
@@ -174,6 +176,75 @@ describe("connectTerminalSession", () => {
     await conn.sendInput("x");
     expect(httpInput).toHaveBeenCalledWith("term-2", "x");
     conn.close();
+  });
+
+  it("uses one SSE replay event with the raw final cursor on legacy Hosts", async () => {
+    MockSocket.instances = [];
+    const onData = vi.fn();
+    const onExit = vi.fn();
+    const first = "a".repeat(32_768);
+    const events = [
+      { type: "data" as const, data: `${first}KEEPTAIL`, cursor: 32_780 },
+      { type: "exit" as const, exitCode: 0 },
+    ];
+    const sseStream = vi.fn(async function* () {
+      yield* events;
+    });
+    const conn = connectTerminalSession(
+      "legacy",
+      { onData, onExit },
+      {
+        getBaseUrl: () => "http://127.0.0.1:12345",
+        issueTicket: async () => ({ ticket: "fixture", expiresAt: Date.now() + 30_000, wsPath: "/ws" }),
+        sseStream,
+        httpInput: vi.fn(async () => {}),
+        httpResize: vi.fn(async () => {}),
+      },
+      { WebSocketImpl: MockSocket as unknown as typeof WebSocket },
+    );
+    try {
+      await vi.waitFor(() => expect(onExit).toHaveBeenCalledWith(0));
+      expect(MockSocket.instances).toHaveLength(0);
+      expect(sseStream).toHaveBeenCalledTimes(1);
+      expect(onData).toHaveBeenCalledExactlyOnceWith(`${first}KEEPTAIL`, 32_780);
+    } finally {
+      conn.close();
+    }
+  });
+
+  it("retires an exhausted stream before a route change in onClose can reopen it", async () => {
+    let rebind: () => void = () => {};
+    let lifetime: AbortSignal | undefined;
+    const httpInput = vi.fn(async () => {});
+    const onClose = vi.fn(() => rebind());
+    const sseStream = vi.fn(async function* () {
+      yield { type: "data" as const, data: "last", cursor: 4 };
+    });
+    const conn = connectTerminalSession(
+      "term-eof",
+      { onData: () => {}, onExit: () => {}, onClose },
+      {
+        getBaseUrl: () => "http://127.0.0.1:4317",
+        getRouteKind: () => "relay",
+        onRouteChange(listener, signal) {
+          rebind = listener;
+          lifetime = signal;
+        },
+        issueTicket: vi.fn(),
+        sseStream,
+        httpInput,
+        httpResize: vi.fn(),
+      },
+    );
+    try {
+      await vi.waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+      expect(lifetime?.aborted).toBe(true);
+      expect(sseStream).toHaveBeenCalledOnce();
+      await expect(conn.sendInput("after EOF")).rejects.toThrow("closed");
+      expect(httpInput).not.toHaveBeenCalled();
+    } finally {
+      conn.close();
+    }
   });
 
   it("propagates terminal 404 not_found immediately without falling back to SSE", async () => {

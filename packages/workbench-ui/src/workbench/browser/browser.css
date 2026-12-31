@@ -3483,6 +3483,7 @@
 
 .wbb-remote-stage {
   position: relative;
+  container-type: size;
   min-width: 0;
   flex: 1;
   min-height: 0;
@@ -3613,6 +3614,9 @@
   pointer-events: auto;
 }
 
+.wbb-remote-voice-wrap + .wbb-remote-ime {
+  display: none;
+}
 .wbb-remote-ime {
   position: absolute;
   left: 50%;

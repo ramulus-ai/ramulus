@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { NativeInstallPlan, NativeResult } from "./native-devices.ts";
+import { NativeInstallPlan, NativeResult, NativeUtility } from "./native-devices.ts";
 
 // Only these IDs can be referenced by Skills. Executables, flags and download
 // destinations are product-owned and never come from Skill text.
@@ -7,13 +7,19 @@ export const NativeCliId = z.enum(["gh", "android", "adb", "emulator", "simctl",
 export type NativeCliId = z.infer<typeof NativeCliId>;
 export const NativeCliDeclarations = z.array(NativeCliId).max(NativeCliId.options.length);
 
+// Keep Skill metadata readable by older clients. The extra tools are opt-in
+// inventory entries only, never arbitrary commands from a Skill.
+export const NativeToolId = z.enum([...NativeCliId.options, ...NativeUtility.options]);
+export type NativeToolId = z.infer<typeof NativeToolId>;
+
 export const NativeCliReport = z.object({
+  batchInstall: z.literal(true).optional(),
   instance: z.string().optional(),
   plans: z.array(NativeInstallPlan).optional(),
   installation: NativeResult.optional(),
   tools: z.array(
     z.object({
-      id: NativeCliId,
+      id: NativeToolId,
       status: z.enum(["found", "sdk", "missing", "unsupported", "unknown"]),
       skills: z.array(z.string().max(64)),
     }),

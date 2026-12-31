@@ -18,6 +18,8 @@
 - [Threads and Worktrees](product/thread-worktree-views.md) — switch views on phones, tablets and desktops
 - [Video Studio](../site/en/guides/video-studio.md) — record a demo, edit and protect the picture, mix audio and verify a local export
 
+- [Simulator experience and management roadmap](product/mobile-devices-roadmap.md) — baseline, delivery order and verification record
+
 ## Architecture
 
 - [Layering](architecture/layering.md) — layer responsibilities and dependency direction

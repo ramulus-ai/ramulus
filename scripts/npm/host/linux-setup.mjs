@@ -1,12 +1,144 @@
-// Bundled into the Linux Host. Never load the Host or open a profile here.
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+// Bundled into the Linux Host. Never load the Host or open an existing profile here.
+import { spawn, spawnSync } from "node:child_process";
+import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import { findHeadlessBrowserExecutable, isExecutable } from "../../../apps/host/src/browser/executable.ts";
+import {
+  findHeadlessBrowserExecutable,
+  firefoxEnv,
+  isExecutable,
+  linuxFirefoxFallback,
+} from "../../../apps/host/src/browser/executable.ts";
+
+const firefoxHelper = join(import.meta.dirname, "linux-browser.mjs");
+
+export function startLinuxBrowser(home, env, register, chromium = findHeadlessBrowserExecutable(env)) {
+  const firefox = linuxFirefoxFallback(env, null);
+  if (!firefox) return;
+  let pending;
+  const start = () => {
+    pending ??= new Promise((resolve) => {
+      const child = spawn(process.execPath, [firefoxHelper, "--serve", firefox, home, String(process.pid)], {
+        env: firefoxEnv(env),
+        stdio: ["ignore", "ignore", "inherit", "ipc"],
+      });
+      const timeout = setTimeout(() => {
+        child.kill("SIGTERM");
+        resolve(false);
+      }, 32_000);
+      const finish = (ok) => {
+        clearTimeout(timeout);
+        resolve(ok);
+      };
+      child.once("message", (msg) => finish(msg === "ready"));
+      child.once("exit", () => finish(false));
+      child.once("error", () => finish(false));
+      child.unref();
+    }).finally(() => {
+      pending = undefined;
+    });
+    return pending;
+  };
+  register?.(start);
+  if (linuxFirefoxFallback(env, chromium)) void start();
+}
+
+function checkFirefoxLaunch(executable, env) {
+  return (
+    spawnSync(process.execPath, [firefoxHelper, "--check", executable], {
+      env: firefoxEnv(env),
+      timeout: 32_000,
+      stdio: "ignore",
+    }).status === 0
+  );
+}
 
 const desktopTools = ["Xvfb", "xvfb-run", "xauth", "dbus-run-session", "openbox", "xterm"];
 const wlrootsTools = ["wtype", "grim"];
 const desktopPackages = ["xvfb", "xauth", "dbus-daemon", "openbox", "xterm", "xfonts-base", "at-spi2-core"];
+
+function probeX11(display, env) {
+  if (!/^(?:unix)?:\d+(?:\.\d+)?$/.test(display ?? "")) return null;
+  const query = (timeout) =>
+    spawnSync("xdpyinfo", ["-display", display, "-ext", "SHAPE"], {
+      env: { ...env, LC_ALL: "C" },
+      encoding: "utf8",
+      timeout,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+  // Reopen a stalled local VNC connection once. Never retry an authorization failure.
+  const first = query(2000);
+  const info = first.error?.code === "ETIMEDOUT" ? query(8000) : first;
+  if (info.status !== 0 || info.error) return null;
+  if (!/^number of extensions:/m.test(info.stdout)) return { x11OverlayMissing: null };
+  // An accessible desktop can still be missing the extensions needed for a click-through overlay.
+  const missing = [];
+  if (!/^[ \t]+RANDR[ \t]*$/m.test(info.stdout)) missing.push("RandR");
+  const shape = /^SHAPE version (\d+)\.(\d+)/m.exec(info.stdout);
+  const oldShape = shape && (Number(shape[1]) < 1 || (Number(shape[1]) === 1 && Number(shape[2]) < 1));
+  if (!/^[ \t]+SHAPE[ \t]*$/m.test(info.stdout) || oldShape) missing.push("SHAPE 1.1");
+  return { x11OverlayMissing: missing.length || shape ? missing : null };
+}
+
+// A local VNC session can pass its display number without exporting DISPLAY.
+// Only follow that explicit hint, never enumerate other sessions or borrow their credentials.
+function localVncCandidate(env, stat) {
+  if (
+    env.DISPLAY ||
+    env.WAYLAND_DISPLAY ||
+    env.SSH_CONNECTION ||
+    env.SSH_TTY ||
+    env.SSH_CLIENT ||
+    env.RAMULUS_COMPUTER_AUTOSTART === "0" ||
+    !/^:?(?:0|[1-9]\d{0,4})$/.test(env.VNC_DISPLAY ?? "")
+  )
+    return null;
+  const number = env.VNC_DISPLAY.replace(/^:/, "");
+  try {
+    const socket = stat(`/tmp/.X11-unix/X${number}`);
+    if (!socket.isSocket() || socket.uid !== process.getuid()) return null;
+    return `:${number}`;
+  } catch {
+    return null;
+  }
+}
+
+export function localVncDisplay(env, { stat = lstatSync, check = probeX11 } = {}) {
+  const display = localVncCandidate(env, stat);
+  return display && check(display, env) ? display : null;
+}
+
+function checkHeadlessLaunch(binary, env) {
+  let profile;
+  try {
+    profile = mkdtempSync(join(tmpdir(), "ramulus-browser-check-"));
+    const probe = spawnSync(
+      binary,
+      [
+        "--headless=new",
+        `--user-data-dir=${profile}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--dump-dom",
+        "data:text/html,<title>ramulus-browser-check</title>",
+      ],
+      { env, timeout: 12000, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 65536 },
+    );
+    return probe.status === 0 && probe.stdout.includes("<title>ramulus-browser-check</title>");
+  } catch {
+    return false;
+  } finally {
+    if (profile) {
+      try {
+        rmSync(profile, { recursive: true, force: true, maxRetries: 2 });
+      } catch {
+        // A lingering child can still own files. Preserve the diagnostic result, including --json.
+      }
+    }
+  }
+}
 
 function distribution() {
   try {
@@ -44,8 +176,26 @@ export function checkLinux(root, env, withBrowser, wlroots = false) {
       ? "ready"
       : "cannot-start";
   const missing = (wlroots ? wlrootsTools : desktopTools).filter((tool) => !has(tool));
-  const browser =
-    findHeadlessBrowserExecutable(env.RAMULUS_BROWSER_BIN && !isAbsolute(env.RAMULUS_BROWSER_BIN) ? {} : env) !== null;
+  const chromium = findHeadlessBrowserExecutable(
+    env.RAMULUS_BROWSER_BIN && !isAbsolute(env.RAMULUS_BROWSER_BIN) ? {} : env,
+  );
+  let firefox = linuxFirefoxFallback(env, chromium);
+  const executable = firefox ?? chromium;
+  let browserStatus = !executable
+    ? "missing"
+    : !withBrowser
+      ? "found"
+      : (firefox ? checkFirefoxLaunch(firefox, env) : checkHeadlessLaunch(executable, env))
+        ? "ready"
+        : "cannot-start";
+  if (chromium && !firefox && browserStatus === "cannot-start") {
+    const fallback = linuxFirefoxFallback(env, null);
+    if (fallback && checkFirefoxLaunch(fallback, env)) {
+      firefox = fallback;
+      browserStatus = "ready";
+    }
+  }
+  const x11 = driver === "ready" ? probeX11(env.DISPLAY || localVncCandidate(env, lstatSync), env) : null;
   const git = has("git");
   const state = {
     distro: distribution(),
@@ -53,7 +203,11 @@ export function checkLinux(root, env, withBrowser, wlroots = false) {
     git,
     driver,
     missing,
-    browser,
+    browser: executable !== null,
+    browserEngine: firefox ? "firefox" : chromium ? "chromium" : null,
+    browserStatus,
+    localDesktop: x11 !== null,
+    x11OverlayMissing: env.WAYLAND_DISPLAY ? null : (x11?.x11OverlayMissing ?? null),
     ffmpeg: has("ffmpeg"),
     chineseFonts:
       has("fc-list") &&
@@ -63,7 +217,7 @@ export function checkLinux(root, env, withBrowser, wlroots = false) {
   };
   return {
     ...state,
-    ready: git && driver === "ready" && !missing.length && (!withBrowser || browser),
+    ready: git && driver === "ready" && !missing.length && (!withBrowser || browserStatus === "ready"),
     packages: installPlan(state, withBrowser),
   };
 }
@@ -82,17 +236,31 @@ function report(state, t) {
     state.library ?? "",
   );
   console.log(
-    state.target === "wlroots" ? t("wlroots tools", "wlroots 工具") : t("Desktop tools", "桌面工具"),
+    state.target === "wlroots" ? t("wlroots tools", "wlroots 工具") : t("Virtual desktop tools", "虚拟桌面工具"),
     state.missing.length ? `${t("missing", "缺少")} ${state.missing.join(", ")}` : mark(true),
   );
-  console.log("Browser", mark(state.browser), "· ffmpeg", mark(state.ffmpeg), t("(optional)", "（可选）"));
+  if (state.localDesktop) console.log(t("Local X11 desktop available.", "本地 X11 桌面可用。"));
+  if (state.x11OverlayMissing?.length)
+    console.log(
+      t("The cursor overlay and live annotations also require", "光标浮层和实时标注还需要"),
+      state.x11OverlayMissing.join(", "),
+    );
+  console.log(
+    state.browserEngine ? `Browser (${state.browserEngine})` : "Browser",
+    state.browserStatus === "cannot-start"
+      ? t("headless launch failed", "无头启动失败")
+      : state.browserStatus === "ready"
+        ? t("headless launch verified", "无头启动验证通过")
+        : mark(state.browser),
+  );
+  console.log("ffmpeg", mark(state.ffmpeg), t("(optional)", "（可选）"));
   console.log(t("Chinese fonts", "中文字体"), mark(state.chineseFonts));
   if (state.packages.length) console.log("apt-get install --no-install-recommends", ...state.packages);
   if (!state.browser && !state.packages.includes("chromium")) {
     console.log(
       t(
-        "For Browser, install Chrome or Chromium or set RAMULUS_BROWSER_BIN to an absolute executable path.",
-        "如需 Browser，请安装 Chrome 或 Chromium，或将 RAMULUS_BROWSER_BIN 设为可执行文件的绝对路径。",
+        "For Browser, install Chromium or Firefox. Set RAMULUS_BROWSER_BIN for Chromium or RAMULUS_FIREFOX_BIN for Firefox.",
+        "如需 Browser，请安装 Chromium 或 Firefox。可用 RAMULUS_BROWSER_BIN 指定 Chromium，或用 RAMULUS_FIREFOX_BIN 指定 Firefox。",
       ),
     );
   }

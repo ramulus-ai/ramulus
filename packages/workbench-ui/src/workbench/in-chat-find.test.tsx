@@ -12,7 +12,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { createRef, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useHistoryUi } from "../destinations/history/store.ts";
-import { createFixtureClient } from "../fixtures/index.ts";
+import { createFixtureClient, FIXTURE_SHOWCASE_AGENT } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
@@ -406,6 +406,18 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
       expect(stackTool).toBeTruthy();
       expect(stackTool?.getAttribute("data-find-hit")).toBe("active");
       expect(stackTool?.textContent).toContain("stack-needle-output");
+
+      // A turn selected from the navigator must clear the floating header
+      // immediately when the virtualizer mounts its estimated row.
+      scrollIntoViewSpy.mockClear();
+      expect(container.querySelector('[data-find-entry="u-12"]')).toBeNull();
+      act(() => {
+        expect(threadRef.current?.scrollToEntry("u-12", { align: "start" })).toBe(true);
+      });
+      act(() => {
+        while (rafQueue.length) rafQueue.shift()?.(performance.now());
+      });
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: "start", behavior: "auto" });
     } finally {
       if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetHeight);
       store.stop();
@@ -786,6 +798,32 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       },
     };
   }
+
+  it("removes the turn navigator and its open preview in both phone orientations", async () => {
+    const harness = mountConversationWithClient((base) => base, { agentId: FIXTURE_SHOWCASE_AGENT });
+    const resize = (width: number, height: number) => {
+      vi.stubGlobal("innerWidth", width);
+      vi.stubGlobal("innerHeight", height);
+      fireEvent.resize(window);
+    };
+    try {
+      resize(820, 1180);
+      const { container } = await harness.mount();
+      const handle = await screen.findByRole("button", { name: "Conversation navigation" });
+      fireEvent.click(handle);
+      expect(container.querySelector(".turn-preview")).toBeTruthy();
+      resize(390, 844);
+      expect(container.querySelector(".turn-nav")).toBeNull();
+      resize(844, 390);
+      expect(container.querySelector(".turn-nav")).toBeNull();
+      resize(820, 1180);
+      expect(container.querySelector(".turn-handle")?.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
+      fireEvent.resize(window);
+    }
+  });
 
   it("pins a native transcript selection exactly once until cleared or unmounted", async () => {
     const harness = mountConversationWithClient((base) => base);

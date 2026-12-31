@@ -26,6 +26,12 @@ import {
 
 describe("@ramulus/core unified identifiers, sessions, URIs, and envelopes", () => {
   it("handles multi-Host scoping and optical shortening", () => {
+    const incomplete = "%5b".repeat(20_000);
+    expect(splitHostScope(incomplete).rawId).toBe(incomplete);
+    expect(splitHostScope("%255B%2522host%2522%255D%7Eitem")).toMatchObject({
+      rawId: "item",
+      sourceKey: "%5B%22host%22%5D",
+    });
     const scoped = scopeIdentifier("tablet", "a-k6jpms0ccypm");
     expect(scoped).toBe("tablet~a-k6jpms0ccypm");
     expect(splitHostScope(scoped)).toEqual({

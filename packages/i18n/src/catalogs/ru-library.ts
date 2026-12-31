@@ -1,5 +1,22 @@
 // Library assignment and native asset messages.
 export const libraryMessages = {
+  "library.organize.matches":
+    "{count, plural, one {# совпадение} few {# совпадения} many {# совпадений} other {# совпадения}}",
+  "library.organize.updateTargets":
+    "{count, plural, =0 {Нет назначений} one {# назначение} few {# назначения} many {# назначений} other {# назначения}}",
+  "library.organize.workspaceOnly":
+    "Только в {count, plural, one {# рабочем пространстве} few {# рабочих пространствах} many {# рабочих пространствах} other {# рабочего пространства}}",
+  "library.organize.diffOmitted":
+    "Без предпросмотра текста: {count, plural, one {# файл} few {# файла} many {# файлов} other {# файла}}",
+  "library.history.files": "В архиве: {count, plural, one {# файл} few {# файла} many {# файлов} other {# файла}}",
+  "library.transfer.apply":
+    "Применить {count, plural, one {# изменение} few {# изменения} many {# изменений} other {# изменения}}",
+  "library.inspect.clear":
+    "{count, plural, one {Проверен # текстовый файл} few {Проверено # текстовых файла} many {Проверено # текстовых файлов} other {Проверено # текстового файла}} · Предупреждений нет",
+  "library.component.commands": "{count, plural, one {# команда} few {# команды} many {# команд} other {# команды}}",
+  "library.router.calls":
+    "{count, plural, one {Зарегистрирован # вызов} few {Зарегистрировано # вызова} many {Зарегистрировано # вызовов} other {Зарегистрировано # вызова}}",
+  "library.instr.targets": "{count, plural, one {# агент} few {# агента} many {# агентов} other {# агента}}",
   "library.reader.back": "К ресурсу",
   "library.reader.original": "К назначенной версии",
   "library.reader.unavailable": "Эта версия или ресурс недоступны. Вернитесь и проверьте текущий выбор.",

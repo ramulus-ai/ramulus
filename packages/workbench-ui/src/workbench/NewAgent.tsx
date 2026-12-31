@@ -29,7 +29,7 @@ import { openConnectionPopover } from "../host/ConnectionControls.tsx";
 import { useHostLabels } from "../host/display-names.ts";
 import { buildConnectionGuidance, useConnectionOverview } from "../host/use-connection-state.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
-import { runCommand, useHostStore, useHostTree } from "../host.tsx";
+import { runCommand, useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { BrandEmblem, ExecLogo, Icon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
@@ -83,6 +83,7 @@ import {
   choiceQuota,
   credentialSummary,
   defaultScopeLabel,
+  draftProfileOption,
   matchesNativeTarget,
   nativeAccountLabel,
   nativeTarget,
@@ -343,6 +344,7 @@ export function NewAgentDraft({
     }));
   };
   const [dispatchScope, setDispatchScope] = useState<{ workspaceId: string; peerIds: string[] } | null>(null);
+  useEnsureDeferredSnapshot(!hidden && !!ws, "library", "accounts");
   const library = useHostTree((s) => s.library);
   const librarySettings = useHostTree((s) => s.librarySettings);
   const globalBuiltinSkills = useMemo(
@@ -1041,7 +1043,7 @@ export function NewAgentDraft({
     nativeAccounts: activeExec?.auth?.accounts,
   };
   const defaultOption = missingBinding
-    ? { summary: defaultScope, available: false }
+    ? { summary: defaultScope, available: false, name: undefined, notice: null }
     : accountRulePreview(t, locale, defaultScope, effBinding?.target, matchingPools, accountContext);
   const selection =
     activeOverride && selectedLabel
@@ -1050,14 +1052,12 @@ export function NewAgentDraft({
   const invalidAccount = staleChoice || !selection.available;
   const ruleLabel = authOverride ? selectedLabel : inherited;
   const showRule = ruleLabel && (!staleChoice || !selection.available);
-  const accountSummary =
-    !openingPrompt && (showRule || (invalidAccount && hasInput)) ? (
-      <div className="new-account-summary" role="status">
-        <Icon name="key" cls="xs" />
-        <span>
-          {showRule && <strong>{ruleLabel}</strong>}
-          {showRule ? selection.summary : t("accountChoice.drift")}
-        </span>
+  const notice = showRule ? selection.notice : invalidAccount && hasInput ? t("accountChoice.drift") : null;
+  const accountNotice =
+    !openingPrompt && notice ? (
+      <div className="new-account-notice" role="status">
+        <Icon name="info" cls="xs" />
+        <span>{notice}</span>
       </div>
     ) : null;
 
@@ -1089,12 +1089,14 @@ export function NewAgentDraft({
               ? t("accountChoice.reselect")
               : (inherited ?? (shared ? nativeAccountLabel(shared) : t("newAgent.authEffectiveNative")));
             const accountLabel = authOverride ? (selectedLabel ?? t("accountChoice.reselect")) : defaultDetail;
+            const shortName = showRule ? selection.name : null;
             authChip = (
               <button
                 type="button"
                 ref={accountMenuButton}
                 className={`new-orch-aux is-account${activeOverride ? " is-active" : ""}`}
                 aria-label={`${t("newAgent.authShort")} · ${accountLabel}`}
+                aria-haspopup="menu"
                 disabled={!!pending || !!waitingRunId}
                 onClick={(event) =>
                   api.overlays.menu(
@@ -1169,21 +1171,11 @@ export function NewAgentDraft({
                       }),
                       ...(matchingProfiles.length ? [{ sep: true as const }] : []),
                       ...matchingProfiles.map((p) => {
-                        const sub = p.lastAccountSummary?.email ?? p.lastAccountSummary?.displayName ?? null;
-                        const status = accountStatus(p.lastAccountSummary, p);
+                        const option = draftProfileOption(t, locale, p, prefs.model);
                         return {
                           label: t("newAgent.authOverrideProfile", { name: p.name }),
-                          sub: [
-                            t("accountChoice.fixed"),
-                            status === "expired" && t("accounts.statusExpired"),
-                            status === "invalid" && t("newAgent.authCredInvalid"),
-                            p.lastAccountSummary?.orgOrWorkspace,
-                            sub,
-                            choiceQuota(t, locale, p.lastAccountSummary, prefs.model),
-                          ]
-                            .filter(Boolean)
-                            .join(" · "),
-                          disabled: !activeExec?.accountRoutingVersion || status === "expired" || status === "invalid",
+                          sub: [t("accountChoice.fixed"), option.summary].join(" · "),
+                          disabled: !activeExec?.accountRoutingVersion || !option.available,
                           checked:
                             !invalidAccount &&
                             activeOverride?.target.kind === "isolated_profile" &&
@@ -1228,9 +1220,9 @@ export function NewAgentDraft({
                   )
                 }
               >
-                <Icon name="key" cls="xs" />
-                {authOverride ? (
-                  <span>{accountLabel}</span>
+                <Icon name={shortName && effectiveTarget?.kind === "account_pool" ? "bolt" : "key"} cls="xs" />
+                {shortName || authOverride ? (
+                  <span className="tray-account-name">{shortName || accountLabel}</span>
                 ) : (
                   <>
                     <span className="tray-lbl-full">{defaultDetail}</span>
@@ -1802,7 +1794,7 @@ export function NewAgentDraft({
             </div>
           )}
         </div>
-        {accountSummary}
+        {accountNotice}
         {composerEl}
       </div>
     );
@@ -1820,7 +1812,7 @@ export function NewAgentDraft({
         ) : (
           welcome
         )}
-        {accountSummary}
+        {accountNotice}
         {composerEl}
         {openingPrompt ? null : (
           <div className="new-composer-tray">

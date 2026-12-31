@@ -2,7 +2,12 @@ import { useCallback, useEffectEvent, useLayoutEffect, useRef, useState } from "
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import type { WorkbenchDeviceAdapter } from "../../platform.ts";
-import { canUseBrowserCameraQrScanner, decodeQrFromVideoFrame } from "../../ui/qr-decode.ts";
+import {
+  canUseBrowserCameraQrScanner,
+  decodeQrFromVideoFrame,
+  releaseQrScannerResources,
+  requestQrCameraStream,
+} from "../../ui/qr-decode.ts";
 
 type CameraError = "denied" | "nativeDenied" | "failed";
 type CameraState = "native" | "opening" | MediaStream | CameraError | null;
@@ -27,6 +32,7 @@ export function useHostQrCamera({
   const stop = useCallback((error: CameraError | null = null) => {
     request.current?.abort();
     request.current = null;
+    releaseQrScannerResources();
     setState(error);
   }, []);
 
@@ -77,10 +83,7 @@ export function useHostQrCamera({
     }
     setState("opening");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
+      const stream = await requestQrCameraStream();
       const release = () => {
         for (const track of stream.getTracks()) track.stop();
       };
@@ -103,9 +106,17 @@ export function HostQrCameraViewfinder({ camera: { state, start, stop, onScan } 
   const boxRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [preview, setPreview] = useState<"starting" | "playing" | "blocked">("starting");
+  const [slowScan, setSlowScan] = useState(false);
   const resume = useRef<(() => void) | null>(null);
   const scanned = useEffectEvent(onScan);
   const stream = typeof state === "object" ? state : null;
+
+  useLayoutEffect(() => {
+    setSlowScan(false);
+    if (!stream) return;
+    const timer = window.setTimeout(() => setSlowScan(true), 5_000);
+    return () => window.clearTimeout(timer);
+  }, [stream]);
 
   useLayoutEffect(() => {
     const box = boxRef.current;
@@ -152,14 +163,19 @@ export function HostQrCameraViewfinder({ camera: { state, start, stop, onScan } 
       nextFrame = undefined;
       if (!hasFrame()) return;
       decoding = true;
-      const value = await decodeQrFromVideoFrame(video);
-      decoding = false;
-      if (!hasFrame()) return;
-      if (value) {
-        stop();
-        scanned(value);
-      } else {
-        nextFrame = window.setTimeout(decode, 280);
+      try {
+        const value = await decodeQrFromVideoFrame(video);
+        if (!hasFrame()) return;
+        if (value) {
+          stop();
+          scanned(value);
+        } else {
+          nextFrame = window.setTimeout(decode, 340);
+        }
+      } catch {
+        if (hasFrame()) nextFrame = window.setTimeout(decode, 340);
+      } finally {
+        decoding = false;
       }
     };
     const checkFrame = () => {
@@ -276,6 +292,12 @@ export function HostQrCameraViewfinder({ camera: { state, start, stop, onScan } 
         </div>
       )}
       {!error && <span className="help">{t("host.pair.cameraScanHint")}</span>}
+      {!error && slowScan ? (
+        <p className="host-cam-slow-hint" role="status" aria-live="polite">
+          <Icon name="info" cls="xs" />
+          <span>{t("host.pair.cameraSlowHint")}</span>
+        </p>
+      ) : null}
     </section>
   );
 }

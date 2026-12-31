@@ -30,6 +30,9 @@ impl PlatformMainHooks for Platform {
         if let Some(code) = ramulus_computer_macos::apps::launch_helper::run_launch_helper_if_requested() {
             return Some(code);
         }
+        if let Some(code) = ramulus_computer_macos::stream_source::emulator::run_if_requested() {
+            return Some(code);
+        }
         if let Some(code) = ramulus_computer_macos::permissions::gate::run_permission_probe_if_requested() {
             return Some(code);
         }

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { getRequestListener } from "@hono/node-server";
 import { createFakeAdapter } from "@ramulus/agents";
 import { CustomAcpRoutes, deviceProofPayload, type HostInvitation } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { profileLaunchConfig } from "./agents/profiles.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createApp } from "./server.ts";
@@ -325,11 +325,22 @@ describe("Host Custom ACP Agents & Official ACP Registry", () => {
       ],
     };
 
+    // Two registry IDs that normalize to the same custom ID must not share a download directory.
+    mockRegistry.agents.push({ ...mockRegistry.agents[1]!, id: "demo_registry_agent" });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let transfers = 0;
     const fetchMock: typeof fetch = async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (offline) throw new Error("network offline");
       if (url.endsWith("registry.json")) return new Response(JSON.stringify(mockRegistry), { status: 200 });
-      if (url.endsWith("demo-acp.tar.gz")) return new Response(archiveBytes, { status: 200 });
+      if (url.endsWith("demo-acp.tar.gz")) {
+        transfers++;
+        await gate;
+        return new Response(archiveBytes, { status: 200 });
+      }
       return new Response("not found", { status: 404 });
     };
 
@@ -355,15 +366,39 @@ describe("Host Custom ACP Agents & Official ACP Registry", () => {
     const catStale = (await resStale.json()) as { source: string; warning: string | null; agents: unknown[] };
     expect(catStale.source).toBe("stale_cache");
     expect(catStale.warning).toBeTruthy();
-    expect(catStale.agents).toHaveLength(2);
+    expect(catStale.agents).toHaveLength(3);
 
     // 3. Install verified binary from ACP Registry
     offline = false;
-    const installRes = await fetch(origin + CustomAcpRoutes.registryInstall, {
+    expect(cat1.agents.find((a) => a.id === "demo-registry-agent")).toMatchObject({
+      installableChannels: expect.arrayContaining(["binary"]),
+    });
+    const reviewed = { registryId: "demo-registry-agent", channel: "binary", ifMissingAtVersion: "1.2.3" } as const;
+    await expect(
+      host.customAgents.installFromRegistry({ ...reviewed, ifMissingAtVersion: "1.2.2" }),
+    ).rejects.toMatchObject({ code: "registry_changed" });
+    const first = fetch(origin + CustomAcpRoutes.registryInstall, {
       method: "POST",
       headers,
-      body: JSON.stringify({ registryId: "demo-registry-agent", channel: "binary" }),
+      body: JSON.stringify(reviewed),
     });
+    let second: ReturnType<typeof host.customAgents.installFromRegistry>;
+    try {
+      await vi.waitFor(() => expect(transfers).toBe(1), { timeout: 5000 });
+      await expect(host.customAgents.installFromRegistry(reviewed)).rejects.toMatchObject({
+        code: "already_installing",
+      });
+      const other = { ...reviewed, registryId: "demo_registry_agent" };
+      await expect(
+        host.customAgents.installFromRegistry({ ...other, customId: "demo-registry-agent" }),
+      ).rejects.toMatchObject({ code: "already_installing" });
+      second = host.customAgents.installFromRegistry(other);
+      await vi.waitFor(() => expect(transfers).toBe(2), { timeout: 5000 });
+    } finally {
+      release();
+    }
+    const [installRes, otherResult] = await Promise.all([first, second]);
+    expect(otherResult.agent.id).toBe("demo-registry-agent-2");
     expect(installRes.status).toBe(201);
     const installed = (await installRes.json()) as {
       agent: { id: string; registryId: string; distribution: { kind: string } };
@@ -371,6 +406,7 @@ describe("Host Custom ACP Agents & Official ACP Registry", () => {
     expect(installed.agent.id).toBe("demo-registry-agent");
     expect(installed.agent.registryId).toBe("demo-registry-agent");
     expect(installed.agent.distribution.kind).toBe("binary");
+    await expect(host.customAgents.installFromRegistry(reviewed)).rejects.toMatchObject({ code: "registry_changed" });
     expect(host.executors.info("demo-registry-agent")?.manifest?.registryId).toBe("demo-registry-agent");
   });
 

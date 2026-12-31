@@ -1,4 +1,4 @@
-import { CommandOutcomeUnknownError, createHostStore, type HostClient } from "@ramulus/client";
+import { CommandOutcomeUnknownError, createHostStore, type HostClient, HostRequestError } from "@ramulus/client";
 import type { Receipt } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -42,6 +42,25 @@ it("exchanges a one-time pairing code once under StrictMode", async () => {
   );
   await waitFor(() => expect(onDone).toHaveBeenCalledOnce());
   expect(pair).toHaveBeenCalledExactlyOnceWith("one-time-code");
+  fixture.dispose();
+});
+
+it("localizes a rejected pairing link without exchanging the one-time code again", async () => {
+  const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+  const pair = vi.fn().mockRejectedValue(new HostRequestError(401, "invalid_pair_code", "expired"));
+  const client = { ...fixture, pair };
+  const onDone = vi.fn();
+  const route = (locale: "en" | "zh-CN") => (
+    <I18nProvider i18n={createI18n(locale)}>
+      <PairRoute client={client} code="expired-code" onDone={onDone} />
+    </I18nProvider>
+  );
+  const view = render(route("en"));
+  expect((await screen.findByRole("alert")).textContent).toContain("Pairing code is invalid or expired");
+  view.rerender(route("zh-CN"));
+  expect(screen.getByRole("alert").textContent).toContain("配对码无效或已过期");
+  expect(pair).toHaveBeenCalledOnce();
+  expect(onDone).not.toHaveBeenCalled();
   fixture.dispose();
 });
 
@@ -221,7 +240,7 @@ describe("<Workbench> with the fixture client", () => {
     await selectWorktrees();
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
-      fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
+      fireEvent.click(await screen.findByRole("button", { name: `新建 Agent ${formatChordText("⌘T")}` }));
       fireEvent.click(await screen.findByRole("button", { name: "历史对话" }));
 
       // Opens fast Ramulus Workspace History dialog without spawning external CLI native-session discovery!

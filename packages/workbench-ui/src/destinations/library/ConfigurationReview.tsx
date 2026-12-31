@@ -1,11 +1,18 @@
 import { newCommandId } from "@ramulus/client";
-import type { InstructionSetPreview, LibraryEntry, NativeSyncStatus, ProjectMcpPreview } from "@ramulus/core";
+import type {
+  InstructionComposition,
+  InstructionSetPreview,
+  LibraryEntry,
+  NativeSyncStatus,
+  ProjectMcpPreview,
+} from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { ExecLogo, Icon } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
+import { Disclosure } from "../../ui/Disclosure.tsx";
 import { useDialogDismiss } from "../../ui/overlays.tsx";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { entryChunks } from "./bulk.ts";
@@ -238,7 +245,17 @@ const effectLabels = {
   withdrawn: "library.config.withdrawn",
 } as const;
 
-export function SetReview({ setId, close }: { setId: string; close: () => void }) {
+export function SetReview({
+  setId,
+  close,
+  composition,
+  back,
+}: {
+  setId: string;
+  close: () => void;
+  composition?: InstructionComposition;
+  back?: () => void;
+}) {
   const host = useHostStore(),
     t = useT();
   const settings = useLibrarySettings();
@@ -256,9 +273,9 @@ export function SetReview({ setId, close }: { setId: string; close: () => void }
   const load = useCallback(
     (signal: AbortSignal) => {
       if (!host.client.libraryInstructionSetPreview) throw Error("No preview");
-      return host.client.libraryInstructionSetPreview(setId, signal);
+      return host.client.libraryInstructionSetPreview(setId, signal, composition);
     },
-    [host.client, setId],
+    [host.client, setId, composition],
   );
   const { data, error, reload } = useReview(
     load,
@@ -282,6 +299,7 @@ export function SetReview({ setId, close }: { setId: string; close: () => void }
       commandId: newCommandId(),
       setId,
       version: preview.version,
+      ...(composition ? { composition } : {}),
     });
     if (ok) finish(preview);
     else setInvalid(true);
@@ -323,7 +341,12 @@ export function SetReview({ setId, close }: { setId: string; close: () => void }
           <>
             <div className="lib-config-file">
               <strong>
-                {name(preview.from)} → {name(preview.to)}
+                {composition
+                  ? [
+                      name(preview.from),
+                      ...composition.filter((s) => s.id !== setId && s.executors.length).map((s) => name(s.id)),
+                    ].join(" + ")
+                  : `${name(preview.from)} → ${name(preview.to)}`}
               </strong>
               <span>{t("library.preview.scopeAll")}</span>
             </div>
@@ -346,6 +369,22 @@ export function SetReview({ setId, close }: { setId: string; close: () => void }
                     </span>
                   </div>
                   {row.file ? <code>{row.file}</code> : null}
+                  {composition ? (
+                    row.afterText === undefined ? (
+                      <p>{t("library.instr.noText")}</p>
+                    ) : (
+                      <Disclosure variant="section" summary={t("library.instr.reviewText")}>
+                        {row.beforeText && row.beforeText !== row.afterText ? (
+                          <>
+                            <span>{t("library.instr.before")}</span>
+                            <pre dir="auto">{row.beforeText}</pre>
+                          </>
+                        ) : null}
+                        <span>{t("library.instr.after")}</span>
+                        <pre dir="auto">{row.afterText || "—"}</pre>
+                      </Disclosure>
+                    )
+                  ) : null}
                   {row.addenda?.length ? (
                     <span>
                       {t("library.instr.addenda")} · {row.addenda.join(" · ")}
@@ -386,8 +425,13 @@ export function SetReview({ setId, close }: { setId: string; close: () => void }
             {t("right.refresh")}
           </button>
         ) : null}
-        <button type="button" className="btn" disabled={mutation.busy || unresolved} onClick={close}>
-          {t(applied ? "common.close" : "common.cancel")}
+        <button
+          type="button"
+          className="btn"
+          disabled={mutation.busy || unresolved}
+          onClick={applied ? close : (back ?? close)}
+        >
+          {t(applied ? "common.close" : back ? "wizard.back" : "common.cancel")}
         </button>
         {!applied ? (
           stale && !mutation.problem?.unresolved ? (

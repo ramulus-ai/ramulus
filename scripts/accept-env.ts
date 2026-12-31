@@ -6,7 +6,7 @@
 // Acceptance environments deliberately run outside the shared verification-slot coordinator.
 
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { cleanupIsolatedComputerSockets, resolveIsolatedComputerSocketPaths } from "./accept-computer-sockets.ts";
 
 type AcceptMode = "dev-h5" | "prod-h5" | "host-only" | "desktop" | "multi-host";
 type SeedMode = "empty" | "workspace" | "git-worktree";
@@ -570,28 +571,6 @@ function buildInnerHostEnv(opts: {
   return env;
 }
 
-function resolveIsolatedComputerSocketPaths(desktopDir: string): { socketPath: string; mediaSocketPath: string } {
-  if (process.platform === "win32") {
-    const hash = createHash("sha256").update(desktopDir).digest("hex").slice(0, 12);
-    return {
-      socketPath: `\\\\.\\pipe\\ramulus-computer-${hash}`,
-      mediaSocketPath: `\\\\.\\pipe\\ramulus-computer-media-${hash}`,
-    };
-  }
-  const directControl = join(desktopDir, "computer.sock");
-  const directMedia = join(desktopDir, "computer-media.sock");
-  if (Buffer.byteLength(directMedia, "utf8") <= 96) {
-    return { socketPath: directControl, mediaSocketPath: directMedia };
-  }
-  // macOS sockaddr_un.sun_path limit is 104 bytes; use `/tmp` (independent of TMPDIR)
-  // to match daemon-manager.ts & desktop/computer.ts across up and restart-host.
-  const hash = createHash("sha256").update(desktopDir).digest("hex").slice(0, 12);
-  return {
-    socketPath: join("/tmp", `rc-${hash}.sock`),
-    mediaSocketPath: join("/tmp", `rc-${hash}-m.sock`),
-  };
-}
-
 function buildInnerCliEnv(target: { homeDir: string; hostUrl: string; tmpDir: string }): NodeJS.ProcessEnv {
   const env = stripOuterRamulusEnv(process.env);
   env.RAMULUS_HOME = target.homeDir;
@@ -974,6 +953,9 @@ async function teardownState(state: AcceptEnvState, keepArtifacts: boolean): Pro
     stopProcessGroup(state.relay?.pid ?? state.pids.relay),
     stopProcessGroup(state.pids.watchdog, 1_000),
   ]);
+  if (state.computer === "isolated" && state.homeDir === join(state.rootDir, "home")) {
+    await cleanupIsolatedComputerSockets(state.homeDir, state.createdAt);
+  }
   if (!keepArtifacts) {
     rmSync(state.rootDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     return;

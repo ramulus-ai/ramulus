@@ -143,6 +143,8 @@ export interface CloudSignInMethodsProps {
   showLegal?: boolean | undefined;
   /** Open Email OTP form immediately on mount. */
   initialEmailOpen?: boolean | undefined;
+  /** The caller already offered all methods and the user chose email. */
+  emailOnly?: boolean | undefined;
   /** Optional injected CloudClient for deterministic unit tests. */
   cloudClient?: CloudClient | undefined;
   /** Optional pre-discovered providers; fetched lazily when omitted. */
@@ -157,6 +159,7 @@ export function CloudSignInMethods({
   compact = false,
   showLegal,
   initialEmailOpen = false,
+  emailOnly = false,
   cloudClient: injectedClient,
   providers: initialProviders,
   onSignedIn,
@@ -171,7 +174,7 @@ export function CloudSignInMethods({
   const hasHostBindingApi = !isRemoteOnly && typeof api.host.client.bindCloudAccount === "function";
 
   const [providers, setProviders] = useState<CloudProvidersDiscovery | null>(initialProviders ?? null);
-  const [showEmailForm, setShowEmailForm] = useState(initialEmailOpen);
+  const [showEmailForm, setShowEmailForm] = useState(emailOnly || initialEmailOpen);
   const [emailInput, setEmailInput] = useState("");
   const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
   const [otpEmail, setOtpEmail] = useState("");
@@ -303,14 +306,10 @@ export function CloudSignInMethods({
     }
   };
 
-  return (
-    <div className={`rm-signin-block${compact ? " is-compact" : ""}`}>
-      {error ? (
-        <div className="rm-acct-alert" role="alert">
-          {error}
-        </div>
-      ) : null}
-
+  function renderProviderChoices() {
+    // If the Host can't send codes, keep the other methods available.
+    if (emailOnly && emailEnabled) return null;
+    return (
       <div className="rm-acct-providers">
         <button
           type="button"
@@ -342,9 +341,9 @@ export function CloudSignInMethods({
 
         <button
           type="button"
-          className={`rm-acct-provider-btn ${showEmailForm ? "is-active" : ""} ${!emailEnabled ? "has-tag" : ""}`}
+          className={`rm-acct-provider-btn ${showEmailForm && emailEnabled ? "is-active" : ""} ${!emailEnabled ? "has-tag" : ""}`}
           data-cloud-provider="email"
-          aria-expanded={showEmailForm}
+          aria-expanded={showEmailForm && emailEnabled}
           disabled={!emailEnabled || busyProvider !== null || otpBusy}
           onClick={() => {
             setShowEmailForm((prev) => !prev);
@@ -358,9 +357,21 @@ export function CloudSignInMethods({
           {!emailEnabled ? <span className="rm-acct-provider-tag">{t("cloudAccount.notConfigured")}</span> : null}
         </button>
       </div>
+    );
+  }
+
+  return (
+    <div className={`rm-signin-block${compact ? " is-compact" : ""}`}>
+      {error ? (
+        <div className="rm-acct-alert" role="alert">
+          {error}
+        </div>
+      ) : null}
+
+      {renderProviderChoices()}
 
       {showEmailForm && emailEnabled ? (
-        <div className="rm-acct-email-panel">
+        <div className={emailOnly ? "rm-signin-email" : "rm-acct-email-panel"}>
           {!otpChallengeId ? (
             <form className="rm-acct-form-row" onSubmit={(e) => void handleSendOtp(e)}>
               <input
@@ -761,17 +772,18 @@ function openPostBindReachabilityDialog(api: ShellApi, setup: ReachabilitySetup)
   });
 }
 
+type CloudSignInDialogOptions = Pick<CloudSignInMethodsProps, "initialEmailOpen" | "emailOnly"> & {
+  onSignedIn?: ((session: CloudSessionTokens) => void) | undefined;
+  onPaired?: ((hostId: string) => void) | undefined;
+};
+
 function CloudSignInDialogBody({
   close,
   initialEmailOpen,
+  emailOnly,
   onSignedIn,
   onPaired,
-}: {
-  close: () => void;
-  initialEmailOpen?: boolean | undefined;
-  onSignedIn?: ((session: CloudSessionTokens) => void) | undefined;
-  onPaired?: ((hostId: string) => void) | undefined;
-}) {
+}: CloudSignInDialogOptions & { close: () => void }) {
   const api = useShell();
   const env = useDeviceEnvironment();
   const t = useT();
@@ -914,24 +926,30 @@ function CloudSignInDialogBody({
   return (
     <div className="wiz-form">
       <WizardStep stepKey="signin">
-        <WizardHead title={t("cloudAccount.signInDialogTitle")} sub={t("cloudAccount.signInDialogSub")} />
-        <div className="rm-signin-perks">
-          <span className="rm-signin-perk">
-            <Icon name="bolt" cls="xs" />
-            <span>{t("cloudAccount.perkZeroQr")}</span>
-          </span>
-          <span className="rm-signin-perk">
-            <Icon name="shield" cls="xs" />
-            <span>{t("cloudAccount.perkE2eeSync")}</span>
-          </span>
-          <span className="rm-signin-perk">
-            <Icon name="bell" cls="xs" />
-            <span>{t("cloudAccount.perkPushShare")}</span>
-          </span>
-        </div>
+        <WizardHead
+          title={t(emailOnly ? "cloudAccount.continueEmail" : "cloudAccount.signInDialogTitle")}
+          sub={t("cloudAccount.signInDialogSub")}
+        />
+        {emailOnly ? null : (
+          <div className="rm-signin-perks">
+            <span className="rm-signin-perk">
+              <Icon name="bolt" cls="xs" />
+              <span>{t("cloudAccount.perkZeroQr")}</span>
+            </span>
+            <span className="rm-signin-perk">
+              <Icon name="shield" cls="xs" />
+              <span>{t("cloudAccount.perkE2eeSync")}</span>
+            </span>
+            <span className="rm-signin-perk">
+              <Icon name="bell" cls="xs" />
+              <span>{t("cloudAccount.perkPushShare")}</span>
+            </span>
+          </div>
+        )}
         <CloudSignInMethods
           showLegal={false}
           initialEmailOpen={initialEmailOpen}
+          emailOnly={emailOnly}
           onSignedIn={handleSignedIn}
           onOAuthStarted={() => {
             if (api.platform.kind !== "web") close();
@@ -970,26 +988,9 @@ function CloudSignInDialogBody({
  * Opens a calm, optional 1-click Ramulus Account sign-in modal right in place.
  * Users can sign in immediately with GitHub, Google, or Email OTP, or dismiss to stay 100% local.
  */
-export function openCloudSignInDialog(
-  api: ShellApi,
-  options: {
-    initialEmailOpen?: boolean | undefined;
-    onSignedIn?: ((session: CloudSessionTokens) => void) | undefined;
-    onPaired?: ((hostId: string) => void) | undefined;
-  } = {},
-): void {
-  api.overlays.dialog(
-    (close) => (
-      <CloudSignInDialogBody
-        close={close}
-        initialEmailOpen={options.initialEmailOpen}
-        onSignedIn={options.onSignedIn}
-        onPaired={options.onPaired}
-      />
-    ),
-    {
-      title: `${api.t("cloudAccount.title")} · ${api.t("cloudAccount.optionalBadge")}`,
-      cls: "wiz",
-    },
-  );
+export function openCloudSignInDialog(api: ShellApi, options: CloudSignInDialogOptions = {}): void {
+  api.overlays.dialog((close) => <CloudSignInDialogBody {...options} close={close} />, {
+    title: `${api.t("cloudAccount.title")} · ${api.t("cloudAccount.optionalBadge")}`,
+    cls: "wiz",
+  });
 }

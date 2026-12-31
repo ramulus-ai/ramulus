@@ -35,12 +35,24 @@ import {
   recordPermissionChoice,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { type DragEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type ComponentPropsWithRef,
+  type DragEvent,
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useShallow } from "zustand/react/shallow";
 import { hostCanControlComputer } from "../computer/host-helpers.ts";
 import { liveEntryLabel, liveSessionsForEntry } from "../computer/live-entry.ts";
 import { formatUserError } from "../errors.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
-import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
+import { useEnsureDeferredSnapshot, useHostTree, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { FileIcon, Icon, type IconName } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
@@ -169,13 +181,13 @@ import { useMediaPicker } from "./rich/use-media-picker.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
 import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
+import { useComposerDictation } from "./use-composer-dictation.ts";
 import { type LinkedControlState, type TriggerCandidate, useComposerTriggers } from "./use-composer-triggers.ts";
 import { useDraftSubmission } from "./use-draft-submission.ts";
 import { useEffortShortcut } from "./use-effort-shortcut.ts";
 import { useActiveExecutorCatalog, useExecutorInventory } from "./use-executor-catalog.ts";
 import { useNow } from "./use-now.ts";
 import { useSlashCommands } from "./use-slash-commands.ts";
-import { useVoiceDictation } from "./use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "./VoiceDictationBar.tsx";
 
 const ComposerOrchChip = deferredSurface(
@@ -550,6 +562,46 @@ function AutoResumeBar({
 }
 
 import { windowStorageKey } from "../windows.ts";
+
+// Plain edits still reach draft persistence and the editor synchronously. Only
+// invalidate the toolbar when a control, command or visible preview needs it.
+function draftControls(text: string, preview: boolean) {
+  return {
+    empty: !text,
+    hasText: /\S/.test(text),
+    hasReference: text.includes("ramulus://"),
+    canExpand: text.length > 260 || text.split("\n", 4).length === 4,
+    detail: preview || /^\s*\//.test(text) ? text : "",
+  };
+}
+
+interface DraftTarget {
+  target: string;
+  prefixLength: number;
+}
+
+function useEditorText(target: string, prefixLength: number) {
+  return useUi((s) => (s.drafts[target] ?? "").slice(prefixLength));
+}
+
+// The expanded mode bar owns the live character count. Typing in write mode
+// should not re-render the rest of the composer to update that count.
+function DraftModeBar({
+  target,
+  prefixLength,
+  ...props
+}: Omit<ComponentPropsWithRef<typeof ComposerModeBar>, "text"> & DraftTarget) {
+  return <ComposerModeBar {...props} text={useEditorText(target, prefixLength)} />;
+}
+
+function DraftEditor({
+  target,
+  prefixLength,
+  ...props
+}: Omit<ComponentPropsWithRef<typeof ComposerEditor>, "value"> & DraftTarget) {
+  return <ComposerEditor {...props} value={useEditorText(target, prefixLength)} />;
+}
+
 export const Composer = memo(function Composer(p: ComposerProps) {
   const api = useShell();
   const windowId = api.platform.desktop?.windows?.identity.id;
@@ -567,7 +619,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     (env.formFactor === "tablet" || env.os === "ipados");
   const expandKbd = useShortcutChord("expand-composer");
   const isTouchOrMobile = env.formFactor !== "desktop" || env.input.primaryPointer === "coarse";
-  const draft = useUi((s) => s.drafts[p.target] ?? "");
   const draftTokens = useUi((s) => s.draftTokens[p.target] ?? EMPTY_TOKENS);
   const materials = useUi((s) => s.draftMaterials[p.target] ?? EMPTY_MATERIALS);
   useDraftMaterialPulseVersion();
@@ -609,12 +660,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     };
   }, [p.workspaceId, trackOpenFiles]);
   const openFilePathsKey = useUi(selectOpenFilePaths);
-  const liveExecutors = useHostTree((s) =>
-    hidden ? null : (api.host.executorsForWorkspace?.(p.workspaceId) ?? s.executors),
-  );
-  const lastExecutorsRef = useRef<readonly ExecutorInfo[]>([]);
-  if (liveExecutors !== null) lastExecutorsRef.current = liveExecutors;
-  const executors = liveExecutors ?? lastExecutorsRef.current;
+  const executors = useVisibleHostTree((s) => api.host.executorsForWorkspace?.(p.workspaceId) ?? s.executors);
   const execId = p.fixedExecutor ?? p.current?.executor ?? prefs.executor;
   const exec = executors.find((e) => e.id === execId);
   const gates = composerGates(exec, { running: p.running, accountProfile: p.accountProfile });
@@ -683,6 +729,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const [leadingCmd, setLeadingCmd] = useState<LeadingCommandState | null>(null);
   const [editorExpanded, setEditorExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
+  const controls = useUi(useShallow((s: UiState) => draftControls(s.drafts[p.target] ?? "", previewMode)));
+  const detail = controls.detail;
   const [dragOverKind, setDragOverKind] = useState<null | "files" | "mention">(null);
   const touchDropLabel = useTouchDragSession((drag) => (drag?.overComposerTarget === p.target ? drag.dropLabel : null));
   const dragDepthRef = useRef(0);
@@ -718,12 +766,12 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   }, [p.target, ui]);
 
   useEffect(() => {
-    if (!draft) {
+    if (controls.empty) {
       editorTokensRef.current = [];
       setLeadingCmd(null);
       setPreviewMode(false);
     }
-  }, [draft]);
+  }, [controls.empty]);
 
   useEffect(() => {
     if (!editorExpanded && previewMode) setPreviewMode(false);
@@ -751,53 +799,27 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const atOpen = !hidden && trigger?.kind === "@";
   const hashOrAtOpen = !hidden && (trigger?.kind === "@" || trigger?.kind === "#");
 
-  const liveAllAgents = useHostTree((s) => (atOpen ? s.agents : null));
-  const lastAllAgentsRef = useRef<readonly Agent[]>([]);
-  if (liveAllAgents !== null) lastAllAgentsRef.current = liveAllAgents;
-  const allAgents = atOpen ? (liveAllAgents ?? lastAllAgentsRef.current) : EMPTY_AGENTS;
-
-  const liveAllExecutors = useHostTree((s) => (atOpen ? s.executors : null));
-  const lastAllExecutorsRef = useRef<readonly ExecutorInfo[]>([]);
-  if (liveAllExecutors !== null) lastAllExecutorsRef.current = liveAllExecutors;
-  const allExecutors = atOpen ? (liveAllExecutors ?? lastAllExecutorsRef.current) : executors;
-
-  const liveAllWorkspaces = useHostTree((s) => (atOpen ? s.workspaces : null));
-  const lastAllWorkspacesRef = useRef<readonly Workspace[]>([]);
-  if (liveAllWorkspaces !== null) lastAllWorkspacesRef.current = liveAllWorkspaces;
-  const allWorkspaces = atOpen ? (liveAllWorkspaces ?? lastAllWorkspacesRef.current) : EMPTY_WORKSPACES;
-
-  const liveCurrentWs = useHostTree((s) =>
-    hidden || !p.workspaceId ? null : (s.workspaces.find((w) => w.id === p.workspaceId) ?? null),
+  // A kept-alive composer should not wake up on every Host notification
+  // for a closed picker. Reopening reads the current lists in the same render.
+  const allAgents = useHostTree(atOpen ? (s) => s.agents : null) ?? EMPTY_AGENTS;
+  const allExecutors = useHostTree(atOpen ? (s) => s.executors : null) ?? executors;
+  const allWorkspaces = useHostTree(atOpen ? (s) => s.workspaces : null) ?? EMPTY_WORKSPACES;
+  const currentWsObj = useVisibleHostTree((s) =>
+    p.workspaceId ? s.workspaces.find((w) => w.id === p.workspaceId) : undefined,
   );
-  const lastCurrentWsRef = useRef<Workspace | null>(null);
-  if (!hidden) lastCurrentWsRef.current = liveCurrentWs;
-  const currentWsObj = liveCurrentWs ?? lastCurrentWsRef.current ?? undefined;
+  const allTerminals = useHostTree(atOpen ? (s) => s.terminals : null);
+  const allBrowserSessions = useHostTree(atOpen ? (s) => s.browserSessions : null);
+  const allComputerSessions = useHostTree(atOpen ? (s) => s.computerSessions : null);
+  const liveCount =
+    useHostTree(
+      !hidden && p.agentId
+        ? (s) => liveSessionsForEntry(s.computerSessions, { workspaceId: p.workspaceId, agentId: p.agentId }).length
+        : null,
+    ) ?? 0;
 
-  const allTerminals = useHostTree((s) => (atOpen ? s.terminals : undefined));
-  const allBrowserSessions = useHostTree((s) => (atOpen ? s.browserSessions : undefined));
-  const allComputerSessions = useHostTree((s) => (atOpen ? s.computerSessions : undefined));
-  const liveCount = useHostTree((s) =>
-    hidden || !p.agentId
-      ? 0
-      : liveSessionsForEntry(s.computerSessions, { workspaceId: p.workspaceId, agentId: p.agentId }).length,
-  );
-
-  const liveGitChangedFiles = useHostTree((s) =>
-    hashOrAtOpen
-      ? p.workspaceId
-        ? (s.changesByWorkspace[p.workspaceId]?.data?.files ?? EMPTY_CHANGES)
-        : EMPTY_CHANGES
-      : null,
-  );
-  const lastGitChangedRef = useRef(EMPTY_CHANGES);
-  if (liveGitChangedFiles !== null) lastGitChangedRef.current = liveGitChangedFiles;
-  const gitChangedFiles = hashOrAtOpen ? (liveGitChangedFiles ?? lastGitChangedRef.current) : EMPTY_CHANGES;
-
-  const changesLoadedForWs = useHostTree((s) => {
-    if (!hashOrAtOpen) return false;
-    const changes = p.workspaceId ? s.changesByWorkspace[p.workspaceId] : undefined;
-    return !!changes && (changes.data !== null || changes.pending);
-  });
+  const changes = useHostTree(hashOrAtOpen && p.workspaceId ? (s) => s.changesByWorkspace[p.workspaceId] : null);
+  const gitChangedFiles = changes?.data?.files ?? EMPTY_CHANGES;
+  const changesLoadedForWs = !!changes && (changes.data !== null || changes.pending);
   useEffect(() => {
     if (hashOrAtOpen && p.workspaceId && !changesLoadedForWs) {
       void api.host.loadWorkspaceChanges?.(p.workspaceId);
@@ -809,7 +831,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     execId ?? undefined,
     p.agentId,
     exec,
-    !hidden && (trigger?.kind === "/" || /^\s*\//.test(draft)),
+    !hidden && (trigger?.kind === "/" || /^\s*\//.test(detail)),
   );
   useExecutorInventory(
     !hidden && (!!p.newDraft || exec?.readiness.status === "needs-login" || exec?.readiness.status === "not-installed"),
@@ -820,7 +842,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const catalog = useActiveExecutorCatalog(exec, !hidden, {
     hydrate: true,
   });
-  useEnsureDeferredSnapshot(!hidden && (trigger?.kind === "/" || /^\s*\//.test(draft)));
+  useEnsureDeferredSnapshot(!hidden && (trigger?.kind === "/" || /^\s*\//.test(detail)), "library");
 
   // Boost open file tabs and Git changed files in @ completion.
   const openFilePaths = useMemo(
@@ -894,15 +916,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const compactExpandStateRef = useRef<{
     visuallyCompact: boolean;
     restingCapsule: boolean;
-    editorText: string;
   }>({
     visuallyCompact: false,
     restingCapsule: false,
-    editorText: "",
   });
   const foldedCaretLock = useFoldedDraftCaretLock({
     isRestingCapsule: () => compactExpandStateRef.current.restingCapsule,
-    getText: () => compactExpandStateRef.current.editorText,
+    getText: () => ui.getState().drafts[p.target] ?? "",
     focusEnd: () => editorRef.current?.focus(),
   });
   const handleCompactExpand = useCallback(() => {
@@ -912,8 +932,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     foldedCaretLock.onExpand();
   }, [foldedCaretLock]);
   const { box, compact, expanded } = useCompactComposer(
-    !hidden && !isTabletWeb && (!p.newDraft || openingConversation) && materials.length === 0,
-    { onExpand: handleCompactExpand },
+    !hidden && (!p.newDraft || openingConversation) && materials.length === 0,
+    { compactOnNarrow: !isTabletWeb, forceExpanded: editorExpanded, onExpand: handleCompactExpand },
   );
   const captureExpandMotion = useExpandedSurfaceMotion(box, editorExpanded);
   const toggleEditorExpanded = useCallback(() => {
@@ -939,7 +959,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const how = busySendMode(busyPref, exec);
   const altHow = how === "steer" ? "queue" : gates.steer.enabled ? "steer" : null;
 
-  const goalDraft = matchGoalDraft(draft, slash.commands);
+  const goalDraft = matchGoalDraft(detail, slash.commands);
   // A picked goal keeps the exact wire prefix in the persisted draft. Only the
   // objective is editable. Hand-typed commands retain the normal slash UI.
   const marker = draftTokens[0];
@@ -948,17 +968,19 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     marker?.kind === "command" &&
     marker.ref === goalDraft.command.name &&
     marker.invokeText === `/${marker.ref}` &&
-    draft.startsWith(`${marker.invokeText} `)
+    detail.startsWith(`${marker.invokeText} `)
       ? marker
       : null;
-  const editorText = goalMode ? draft.slice(goalMode.ref.length + 2) : draft;
+  const prefixLength = goalMode ? goalMode.ref.length + 2 : 0;
+  const editorText = detail.slice(prefixLength);
   const editorMentions = useMemo(() => (goalMode ? draftTokens.slice(1) : draftTokens), [draftTokens, goalMode]);
-  const enterGoal = (command: SlashCommand, objective: string) => {
-    if (draft !== (api.ui.getState().drafts[p.target] ?? "")) return;
+  const enterGoal = (command: SlashCommand, objective?: string) => {
+    const current = api.ui.getState().drafts[p.target] ?? "";
+    if (objective !== undefined && detail !== current) return;
     const invokeText = `/${command.name}`;
     setLeadingCmd(null);
     setTrigger(null);
-    setDraft(`${invokeText} ${objective}`, [
+    setDraft(`${invokeText} ${objective ?? current}`, [
       { kind: "command", ref: command.name, label: command.name, invokeText },
       ...editorMentions,
     ]);
@@ -970,8 +992,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     editorRef.current?.focus();
   };
   const resolvedLeading = useMemo(
-    () => resolveLeadingSlashInvocation(draft, goalMode ? null : leadingCmd, slash.commands),
-    [draft, goalMode, leadingCmd, slash.commands],
+    () => resolveLeadingSlashInvocation(detail, goalMode ? null : leadingCmd, slash.commands),
+    [detail, goalMode, leadingCmd, slash.commands],
   );
   const armedCommand = resolvedLeading?.command ?? null;
   const nativeGoal = p.nativeGoal?.nativeId === p.nativeId ? p.nativeGoal : null;
@@ -1005,7 +1027,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       ? Boolean(m.error)
       : (m.kind === "image" || m.kind === "file") && m.status === "error" && !m.blobKey,
   );
-  const hasSendablePayload = draft.trim().length > 0 || materials.some((m) => m.kind !== "context_bundle");
+  const hasSendablePayload = controls.hasText || materials.some((m) => m.kind !== "context_bundle");
   const preparing = !submission.live && !hardBlocked && armedCommand?.execution !== "ui_control";
   // Keep empty composers stable during recovery. The original send or stop
   // control stays disabled until the Host is live again.
@@ -1051,7 +1073,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     };
   }, [p.target, ui, updateMaterials]);
 
-  const LOCAL_HASH_DEDUPE_MIN_BYTES = 4 * 1024 * 1024;
   type UploadMaterial = Extract<DraftMaterial, { kind: "image" | "file" | "capture" }>;
   const uploadMaterial = useCallback(
     async (mat: UploadMaterial, picked?: File) => {
@@ -1178,12 +1199,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         }
         if (!connected()) return;
         let ref: AttachmentRef | null = null;
-        // The Host deduplicates on POST. Avoid the extra serial probe on small local media.
-        if (
-          mat.kind === "image" &&
-          (!isLocal || processed.size > LOCAL_HASH_DEDUPE_MIN_BYTES) &&
-          api.host.client.checkAttachmentByHash
-        ) {
+        // POST verifies and deduplicates the bytes. Only probe first to avoid a remote transfer.
+        if (mat.kind === "image" && !isLocal && api.host.client.checkAttachmentByHash) {
           ref = await api.host.client.checkAttachmentByHash(p.workspaceId, processed.sha256, signal).catch(() => null);
         }
         if (!active() || !connected()) return;
@@ -1304,6 +1321,23 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       uploadMaterial,
     ],
   );
+
+  // Keep WebKit's native pickers mounted. Reusing their elements avoids
+  // React rewriting input attributes on every draft or tab update.
+  const attachmentInputs = useMemo(() => {
+    const onChange = (event: ChangeEvent<HTMLInputElement>) => {
+      const picked = finalizeFileInputSelection(event.currentTarget);
+      if (picked.length) ingestFiles(picked);
+    };
+    const picker = { type: "file", className: "rm-file-input", tabIndex: -1, "aria-hidden": true, onChange };
+    return (
+      <>
+        <input {...picker} ref={cameraInputRef} accept="image/*" capture="environment" />
+        <input {...picker} ref={imgInputRef} accept="image/*" multiple />
+        <input {...picker} ref={fileInputRef} multiple />
+      </>
+    );
+  }, [ingestFiles]);
 
   const pickMedia = useMediaPicker({
     target: p.target,
@@ -1571,28 +1605,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   };
 
   // ── Shared Multi-Host Voice Dictation (Host offline Sherpa/Whisper STT + Web fallback) ──
-  const appendDictatedText = useCallback(
-    (incoming: string) => {
-      const trimmed = incoming.trim();
-      if (!trimmed) return;
-      const cur = ui.getState().drafts[p.target] ?? "";
-      const spacer = cur.length > 0 && !/\s$/.test(cur) ? " " : "";
-      if (editorRef.current) {
-        editorRef.current.focus();
-        editorRef.current.insertText(`${spacer}${trimmed}`);
-      } else {
-        setDraft(`${cur}${spacer}${trimmed}`);
-      }
-    },
-    [p.target, setDraft, ui],
-  );
-
-  const voiceDictation = useVoiceDictation({
+  const voiceDictation = useComposerDictation(editorRef, {
     targetKey: p.target,
     workspaceId: p.workspaceId,
-    disabled: hardBlocked,
+    disabled: hardBlocked || hidden,
     prewarm: !hidden,
-    onCommitText: appendDictatedText,
   });
 
   const [launchingLive, setLaunchingLive] = useState(false);
@@ -1691,17 +1708,18 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 
   // ── Send flow (routes Host actions & linked UI controls, or submits text + mentions + attachments) ──
   const send = async (override?: "queue" | "steer") => {
+    if (voiceDictation.phase === "listening") {
+      voiceDictation.finish();
+      return;
+    }
+    if (voiceDictation.phase !== "idle" || voiceDictation.justFinished()) return;
+
     if (preparing) {
       if (hasSendablePayload) setAttemptedTarget(p.target);
       return;
     }
     if (!canSend || !execId || preparingTarget.current) return;
-    if (voiceDictation.phase === "listening") {
-      voiceDictation.finish();
-      return;
-    }
-    if (voiceDictation.phase === "starting" || voiceDictation.phase === "transcribing") return;
-
+    const draft = ui.getState().drafts[p.target] ?? "";
     const trimmedSlash = draft.trim();
     // Native command-only runtimes accept different stop verbs. Staging never sends
     // anything. Confirm at submit time, including keyboard and pasted commands.
@@ -2149,7 +2167,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       return;
     }
     if (!goalMode && trigger.atStart && cand.slashCommand && isGoalCommand(cand.slashCommand)) {
-      enterGoal(cand.slashCommand, draft.slice(trigger.to - 1).trimStart());
+      enterGoal(cand.slashCommand, detail.slice(trigger.to - 1).trimStart());
       return;
     }
     if (cand.slashCommand?.uiControl === "context") {
@@ -2492,20 +2510,19 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const hasBlockedBanner = Boolean(
     p.blocked || showReadiness || (submission.pending && !sending) || submission.error || configureError,
   );
-  const hasReference = editorText.includes("ramulus://");
   const visuallyCompact =
     compact &&
     !goalMode &&
-    !hasReference &&
+    !controls.hasReference &&
     voiceDictation.phase === "idle" &&
+    !voiceDictation.undo &&
     !hasBlockedBanner &&
     materials.length === 0;
   compactExpandStateRef.current = {
     visuallyCompact,
     restingCapsule: visuallyCompact && !expanded && !hardBlocked,
-    editorText,
   };
-  const showExpandToggle = editorExpanded || draft.split("\n").length >= 4 || draft.length > 260;
+  const showExpandToggle = editorExpanded || controls.canExpand;
   const primaryKbd = sendKeyPref === "mod-enter" ? "⌘↵" : "↵";
   const altKbd = sendKeyPref === "mod-enter" ? "⇧⌘↵" : "⌘↵";
   const sendLabel = preparing
@@ -2628,7 +2645,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             readOnly={perm === "read-only"}
             hasSession={!!p.agentId}
             stage={(arg) => {
-              if (api.ui.getState().drafts[p.target] !== draft) return;
+              if (api.ui.getState().drafts[p.target] !== detail) return;
               // Leave goal mode in one controlled update. An imperative editor
               // transaction would re-apply the previous mode's command prefix.
               setDraft(`/${goalDraft.command.name} ${arg}`, []);
@@ -2654,10 +2671,12 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           data-armed-command={armedCommand ? armedCommand.name : undefined}
           data-goal-mode={goalMode ? "true" : undefined}
           data-start={p.startLabel ? "label" : undefined}
-          data-compact={compact && !goalMode && voiceDictation.phase === "idle" ? "auto" : "off"}
-          data-expanded={compact && (expanded || hasReference) ? "true" : undefined}
+          data-compact={
+            compact && !goalMode && voiceDictation.phase === "idle" && !voiceDictation.undo ? "auto" : "off"
+          }
+          data-expanded={compact && (expanded || controls.hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
-          data-has-draft={draft.trim().length > 0 ? "true" : undefined}
+          data-has-draft={controls.hasText ? "true" : undefined}
           data-has-materials={imageMaterials.length > 0 || chipMaterials.length > 0 ? "true" : undefined}
           data-has-blocked={hasBlockedBanner ? "true" : undefined}
           style={{ position: "relative" }}
@@ -2702,45 +2721,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           }}
         >
           {compact ? <span className="composer-surface" aria-hidden="true" /> : null}
-          {/* Visually-hidden native file pickers for camera, image & file attachments (WebKit PWA-safe) */}
-          <input
-            ref={cameraInputRef}
-            type="file"
-            accept="image/*"
-            capture="environment"
-            className="rm-file-input"
-            tabIndex={-1}
-            aria-hidden="true"
-            onChange={(e) => {
-              const picked = finalizeFileInputSelection(e.currentTarget);
-              if (picked.length) ingestFiles(picked);
-            }}
-          />
-          <input
-            ref={imgInputRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="rm-file-input"
-            tabIndex={-1}
-            aria-hidden="true"
-            onChange={(e) => {
-              const picked = finalizeFileInputSelection(e.currentTarget);
-              if (picked.length) ingestFiles(picked);
-            }}
-          />
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="rm-file-input"
-            tabIndex={-1}
-            aria-hidden="true"
-            onChange={(e) => {
-              const picked = finalizeFileInputSelection(e.currentTarget);
-              if (picked.length) ingestFiles(picked);
-            }}
-          />
+          {attachmentInputs}
 
           {/* Full-surface drag-and-drop veil */}
           {dragOver ? (
@@ -2982,13 +2963,15 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                                             });
                                             return;
                                           }
-                                          const esc =
+                                          const turnId = current.sourceTurnId;
+                                          const turnEl =
                                             typeof CSS !== "undefined" && typeof CSS.escape === "function"
-                                              ? CSS.escape(current.sourceTurnId)
-                                              : current.sourceTurnId.replace(/"/g, '\\"');
-                                          const turnEl = hostConvEl?.querySelector<HTMLElement>(
-                                            `[data-msg-turn-id="${esc}"]`,
-                                          );
+                                              ? hostConvEl?.querySelector<HTMLElement>(
+                                                  `[data-msg-turn-id="${CSS.escape(turnId)}"]`,
+                                                )
+                                              : Array.from(
+                                                  hostConvEl?.querySelectorAll<HTMLElement>("[data-msg-turn-id]") ?? [],
+                                                ).find((el) => el.dataset.msgTurnId === turnId);
                                           turnEl?.scrollIntoView({ behavior: "smooth", block: "center" });
                                         }
                                       : undefined
@@ -3068,8 +3051,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 
           {/* Expanded mode Write / Preview bar + Quick Format strip */}
           {editorExpanded ? (
-            <ComposerModeBar
-              text={editorText}
+            <DraftModeBar
+              target={p.target}
+              prefixLength={prefixLength}
               previewMode={previewMode}
               onChangeMode={(nextPreview) => {
                 setPreviewMode(nextPreview);
@@ -3079,7 +3063,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             />
           ) : null}
 
-          {editorExpanded && previewMode ? (
+          {editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
             <div className="composer-preview-pane composer-pane-in">
               <UserMessageContent
                 text={[
@@ -3100,14 +3084,21 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           ) : null}
 
           {/* Single-layer @tiptap/core rich-token editor (kept mounted as direct child of .composer for compact grid) */}
-          <ComposerEditor
+          <DraftEditor
+            target={p.target}
+            prefixLength={prefixLength}
             ref={editorRef}
             selectionTarget={api.platform.desktop?.windows ? p.target : undefined}
             workspaceId={p.workspaceId}
-            value={editorText}
             tokens={editorMentions}
-            className={editorExpanded && previewMode ? "is-hidden" : undefined}
-            placeholder={goalMode && !hardBlocked ? t("goal.placeholder") : placeholder}
+            className={editorExpanded && previewMode && voiceDictation.phase === "idle" ? "is-hidden" : undefined}
+            placeholder={
+              voiceDictation.phase !== "idle"
+                ? voiceDictation.placeholder
+                : goalMode && !hardBlocked
+                  ? t("goal.placeholder")
+                  : placeholder
+            }
             ariaLabel={t("composer.input")}
             disabled={hardBlocked}
             expanded={editorExpanded}
@@ -3159,7 +3150,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             }}
             onKeyDown={(e) => {
               const shortcut = resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] });
-              if (shortcut === "cycle-effort") return effortShortcut.handle(e);
+              if (effortShortcut.handle(e, shortcut)) return true;
               if (shortcut === "expand-composer") {
                 e.preventDefault();
                 toggleEditorExpanded();
@@ -3242,6 +3233,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               // Configurable Enter vs ⌘Enter send (virtual keyboards always insert newline on Enter)
               if (e.key === "Enter") {
                 if (isVirtualKb) return false;
+                if (e.repeat && voiceDictation.undo) {
+                  e.preventDefault();
+                  return true;
+                }
                 const mod = e.metaKey || e.ctrlKey;
                 if (sendKeyPref === "mod-enter") {
                   if (!mod) return false; // Enter inserts newline in mod-enter mode
@@ -3329,7 +3324,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                     : undefined
                 }
                 materialCount={materials.length}
-                savedDraft={!draft && !materials.length ? p.savedDraft : undefined}
+                savedDraft={controls.empty && !materials.length ? p.savedDraft : undefined}
                 builtinSkills={hardBlocked || !submission.live ? undefined : p.builtinSkills}
                 touchSplit={isTouchOrMobile}
                 virtualKb={isVirtualKb}
@@ -3369,14 +3364,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 goal={
                   exec &&
                   !goalMode &&
-                  !/^\s*\//.test(draft) &&
+                  !/^\s*\//.test(detail) &&
                   !hardBlocked &&
                   (exec.capabilities.goals || exec.capabilities.slashCommands)
                     ? {
                         exec,
                         workspaceId: p.workspaceId,
                         agentId: p.agentId,
-                        select: (command) => enterGoal(command, draft),
+                        select: (command) => enterGoal(command),
                       }
                     : undefined
                 }
@@ -3577,6 +3572,39 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 {...(p.onCompact ? { onCompact: p.onCompact } : {})}
               />
             );
+            const stopButton = p.running ? (
+              <button
+                type="button"
+                className="stopb"
+                data-stopping={stopping ? "true" : undefined}
+                disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
+                data-tip={
+                  stopping
+                    ? t("composer.stopping")
+                    : preparing
+                      ? t("composer.preparing")
+                      : gates.stop.enabled
+                        ? t("composer.stop")
+                        : t(gates.stop.reason ?? "composer.stop.unsupported")
+                }
+                aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
+                onClick={() => {
+                  if (stopping || !p.onStop) return;
+                  triggerHaptic(api.platform, api.ui, "light");
+                  setStopping(true);
+                  void Promise.resolve(p.onStop()).then(
+                    (ok) => {
+                      if (ok === false && mountedRef.current) setStopping(false);
+                    },
+                    () => {
+                      if (mountedRef.current) setStopping(false);
+                    },
+                  );
+                }}
+              >
+                {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
+              </button>
+            ) : null;
             const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
             const runningPrimarySend = (
               <button
@@ -3595,8 +3623,12 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             );
             return (
               <>
-                <VoiceDictationBar voice={voiceDictation} compact={isMobile} />
-                <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
+                <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
+                <div
+                  className="cbar"
+                  hidden={voiceDictation.phase !== "idle"}
+                  data-mobile={isMobile ? "true" : undefined}
+                >
                   <div className="l">
                     {attachNode}
                     {isMobile ? (
@@ -3678,37 +3710,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                             runningPrimarySend
                           )
                         ) : null}
-                        <button
-                          type="button"
-                          className="stopb"
-                          data-stopping={stopping ? "true" : undefined}
-                          disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
-                          data-tip={
-                            stopping
-                              ? t("composer.stopping")
-                              : preparing
-                                ? t("composer.preparing")
-                                : gates.stop.enabled
-                                  ? t("composer.stop")
-                                  : t(gates.stop.reason ?? "composer.stop.unsupported")
-                          }
-                          aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-                          onClick={() => {
-                            if (stopping || !p.onStop) return;
-                            triggerHaptic(api.platform, api.ui, "light");
-                            setStopping(true);
-                            void Promise.resolve(p.onStop()).then(
-                              (ok) => {
-                                if (ok === false && mountedRef.current) setStopping(false);
-                              },
-                              () => {
-                                if (mountedRef.current) setStopping(false);
-                              },
-                            );
-                          }}
-                        >
-                          {stopping ? <span className="spin" /> : <Icon name="stop" cls="sm" />}
-                        </button>
+                        {stopButton}
                       </>
                     ) : (
                       <button

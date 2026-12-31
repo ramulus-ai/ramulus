@@ -152,7 +152,9 @@ export function recognizerFor(
       .slice(0, VOICE_ASR_HOTWORDS_MAX)
       .map((entry) => entry.term)
       .join(",");
-    modelConfig = { qwen3Asr: options };
+    const limits = { maxTotalLen: 2048, maxNewTokens: 512 };
+    args.push(`--qwen3-asr-max-total-len=${limits.maxTotalLen}`, `--qwen3-asr-max-new-tokens=${limits.maxNewTokens}`);
+    modelConfig = { qwen3Asr: { ...options, ...limits } };
   } else if (activeSpec.modelKind === "whisper") {
     const encoder =
       findInDir(modelPath, (n) => n.endsWith("encoder.int8.onnx")) ??

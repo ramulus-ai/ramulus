@@ -452,11 +452,18 @@ async function prepare({ root, env, t }) {
         "未找到 FFmpeg，浏览器视频将使用备用传输方式。",
       ),
     );
-  if (!state.browser)
+  if (state.browserStatus === "cannot-start")
     console.error(
       t(
-        "Browser needs Chrome or Chromium. Install it and run cli browser status.",
-        "Browser 需要 Chrome 或 Chromium。安装后请运行 cli browser status。",
+        "Browser could not load a test page. Check browser dependencies and sandbox support, then run setup --browser.",
+        "浏览器无法加载测试页。请检查浏览器的依赖和沙箱支持，然后运行 setup --browser。",
+      ),
+    );
+  else if (!state.browser)
+    console.error(
+      t(
+        "Install Chromium or Firefox, run setup --browser and restart the standalone Host.",
+        "请安装 Chromium 或 Firefox，运行 setup --browser 后重启独立 Host。",
       ),
     );
   return desktop;

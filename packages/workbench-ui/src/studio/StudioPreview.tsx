@@ -595,7 +595,9 @@ export function StudioPreview({
               }}
             >
               <canvas ref={lens} width={420} height={420} />
-              {pointerProps ? <PointerPreview {...pointerProps} lens={loupe.crop} /> : null}
+              {pointerProps ? (
+                <PointerPreview {...pointerProps} lens={{ ...loupe.crop, masks: current?.masks }} />
+              ) : null}
             </div>
           ) : null}
           {onCrop ? (

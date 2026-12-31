@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { NativeCliId, type NativeCliReport, type SkillPackage } from "@ramulus/core";
+import { NativeCliId, type NativeCliReport, NativeToolId, type SkillPackage } from "@ramulus/core";
 import { nativeBinary } from "./native-tools.ts";
 import { verifyAxe } from "./simulator-input.ts";
 
@@ -38,6 +38,7 @@ export async function inspectNativeCli(
   env: NodeJS.ProcessEnv,
   skills: readonly Pick<SkillPackage, "name" | "nativeTools">[],
   platform: NodeJS.Platform = process.platform,
+  extended = false,
 ): Promise<NativeCliReport> {
   const apple = platform === "darwin" ? await appleTools(env) : null;
   const axe = apple && nativeBinary("axe", env, platform);
@@ -49,16 +50,16 @@ export async function inspectNativeCli(
           () => "found" as const,
           () => "unknown" as const,
         );
-  function inspect(id: NativeCliId): Status {
+  function inspect(id: NativeToolId): Status {
     if (id === "axe") return axeStatus;
     if (id === "simctl" || id === "devicectl") return apple?.[id] ?? "unsupported";
     return nativeBinary(id, env, platform)?.status ?? "missing";
   }
   return {
-    tools: NativeCliId.options.map((id) => ({
+    tools: (extended ? NativeToolId : NativeCliId).options.map((id) => ({
       id,
       status: inspect(id),
-      skills: skills.filter((s) => s.nativeTools?.includes(id)).map((s) => s.name),
+      skills: skills.filter((s) => s.nativeTools?.some((tool) => tool === id)).map((s) => s.name),
     })),
   };
 }

@@ -56,6 +56,7 @@ esac`,
         join(root, "emulator"),
         `#!/bin/sh
 if [ "$1" = "-list-avds" ]; then echo TestPhone; exit; fi
+echo "$*" >> "$HOME/launches"
 [ "$1 $2" = "-avd TestPhone" ] && echo "ready" > "$HOME/state"`,
         { mode: 0o755 },
       );
@@ -83,7 +84,11 @@ case "$*" in
 esac`,
         { mode: 0o755 },
       );
-      expect(await controlDevice(env, { kind: "start", id: "avd:TestPhone" })).toBe("ok");
+      const id = "avd:TestPhone";
+      const erase = { kind: "erase", id, confirmName: "TestPhone" } as const;
+      expect(await controlDevice(env, { ...erase, confirmName: "TestTablet" })).toBe("unavailable");
+      expect(await controlDevice(env, { kind: "start", id })).toBe("ok");
+      expect(await controlDevice(env, erase)).toBe("unavailable");
       expect(await controlDevice(env, { kind: "stop", id: "android:6:emulator-5554" })).toBe("ok");
       expect(readFileSync(join(root, "state"), "utf8").trim()).toBe("stopped");
       expect(
@@ -98,8 +103,17 @@ esac`,
           expect.objectContaining({ name: "TestTablet", state: "ready", androidApi: 36 }),
         ]),
       );
+      expect(await controlDevice(env, { kind: "coldBoot", id })).toBe("ok");
+      writeFileSync(join(root, "state"), "stopped");
+      expect(await controlDevice(env, erase)).toBe("ok");
+      const launches = readFileSync(join(root, "launches"), "utf8").trim().split("\n");
+      expect(launches).toHaveLength(3);
+      expect(launches[0]).not.toMatch(/no-snapshot-load|wipe-data/);
+      expect(launches[1]).toContain("-no-snapshot-load");
+      expect(launches[1]).not.toContain("-wipe-data");
+      expect(launches[2]).toContain("-no-snapshot-load -wipe-data");
     },
-    12000,
+    25000,
   );
 
   it.runIf(process.platform !== "win32")(

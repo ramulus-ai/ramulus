@@ -1,7 +1,6 @@
 import type { CompanionPublicMessage } from "@ramulus/core";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { companionCopyItems } from "../model/entity-copy.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { useUpdateAttention } from "../shell/UpdateNotice.tsx";
@@ -12,6 +11,7 @@ import { stripMarkdownForSpeech } from "../workbench/rich-copy.ts";
 import { CompanionActivityLabel, turnActivityItems } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { type CompanionTalkCapsuleProps, talkMenuItems } from "./CompanionTalkCapsule.tsx";
+import { companionCopyMenu, companionPageItems } from "./companion-menu.ts";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { resolveCompanionDisplayStatus } from "./display-status.ts";
 import { type useCompanionVoice, usePatReaction } from "./use-companion.ts";
@@ -50,7 +50,8 @@ export function MobileCompanionHeader({
   );
 
   function openActions(anchor: HTMLElement) {
-    const items: MenuItem[] = phase ? [...turnActivityItems(api, phase), { sep: true }] : [];
+    const items: MenuItem[] = [...companionPageItems(api, companionId), { sep: true }];
+    if (phase) items.push(...turnActivityItems(api, phase), { sep: true });
     const tabs = api.dests.companion.tabs;
     const tabKey = api.activeKey();
     const count = panes(api.group(api.ui.getState()).root).reduce((total, pane) => total + pane.tabs.length, 0);
@@ -65,7 +66,7 @@ export function MobileCompanionHeader({
       });
     }
     items.push(...talkMenuItems(api, companionId, onSearch));
-    items.push({ sep: true }, ...companionCopyItems(api, companion), { sep: true });
+    items.push({ sep: true });
     const last = messages.findLast((msg) => msg.role === "companion" && msg.text.trim());
     if (voice.speakingMessageId) {
       items.push({ label: t("companion.voice.stop"), icon: "stop", run: voice.stopSpeaking });
@@ -80,6 +81,7 @@ export function MobileCompanionHeader({
         });
     }
     items.push({ label: t("set.voice"), icon: "mic", run: () => api.openSettings("voice") });
+    items.push(companionCopyMenu(api, companion));
     api.overlays.menu(anchor, items, { align: "center", side: "bottom" });
   }
 
@@ -117,7 +119,7 @@ export function MobileCompanionHeader({
             followWork
             state={pose}
             motion="hero"
-            size={86}
+            size={80}
             patted={patted}
             patTier={patTier}
             squished={squished}

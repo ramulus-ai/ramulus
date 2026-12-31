@@ -55,6 +55,23 @@ pub struct ResidualPatch {
     pub uploaded: Vec<u8>,
 }
 
+impl ResidualPatch {
+    fn valid(&self) -> bool {
+        let expected = self.width.saturating_mul(self.height).saturating_mul(4);
+        self.under.len() == expected && self.uploaded.len() == expected
+    }
+
+    fn backdrop_at(&self, x: usize, y: usize) -> Option<&[u8]> {
+        let x = offset(self.x.checked_neg()?, x, self.width)?;
+        let y = offset(self.y.checked_neg()?, y, self.height)?;
+        if !self.valid() {
+            return None;
+        }
+        let start = (y * self.width + x) * 4;
+        Some(&self.under[start..start + 3])
+    }
+}
+
 /// What the overlay owner reported after hiding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HiddenOverlay {
@@ -175,10 +192,10 @@ pub static CAPTURE_HOLD: CaptureHold = CaptureHold::new();
 /// root, `width * height * 4`) with the desktop recorded under them.
 ///
 /// A patch only speaks for pixels it actually painted (`uploaded != under`).
-/// For those, the newest patch decides: if the captured pixel still equals
-/// what that patch uploaded, the window below never repainted and the pixel is
-/// replaced with `under`; otherwise the window repainted and the capture is
-/// the truth. Pixels a patch did not paint fall through to older patches.
+/// The newest paint must match the capture exactly. A match can still be
+/// ambiguous when the application repainted its original background in a
+/// colour the cursor also uses. Keep the live pixel if an earlier backdrop
+/// at that position corroborates it. Unpainted pixels fall through.
 ///
 /// Returns how many pixels were replaced.
 pub fn scrub_residual_overlay(rgba: &mut [u8], width: usize, height: usize, patches: &[ResidualPatch]) -> usize {
@@ -187,9 +204,8 @@ pub fn scrub_residual_overlay(rgba: &mut [u8], width: usize, height: usize, patc
     }
     let mut decided = vec![false; width * height];
     let mut replaced = 0;
-    for patch in patches {
-        let expected = patch.width.saturating_mul(patch.height).saturating_mul(4);
-        if patch.under.len() != expected || patch.uploaded.len() != expected {
+    for (i, patch) in patches.iter().enumerate() {
+        if !patch.valid() {
             continue;
         }
         for row in 0..patch.height {
@@ -215,6 +231,12 @@ pub fn scrub_residual_overlay(rgba: &mut [u8], width: usize, height: usize, patc
                 let captured = &rgba[target..target + 3];
                 // BGRX patch vs RGBA capture.
                 if captured[0] == uploaded[2] && captured[1] == uploaded[1] && captured[2] == uploaded[0] {
+                    if patches[i + 1..]
+                        .iter()
+                        .any(|old| old.backdrop_at(x, y) == Some(uploaded))
+                    {
+                        continue;
+                    }
                     rgba[target] = under[2];
                     rgba[target + 1] = under[1];
                     rgba[target + 2] = under[0];
@@ -411,6 +433,31 @@ mod tests {
         let mut capture = rgba(&[REPAINTED, CURSOR]);
         assert_eq!(scrub_residual_overlay(&mut capture, 2, 1, &[newest, older]), 1);
         assert_eq!(capture, rgba(&[REPAINTED, DESK]));
+    }
+
+    #[test]
+    fn an_earlier_backdrop_distinguishes_a_repaint_from_nearby_residue() {
+        // The cursor colour also occurs in the application. After the
+        // expose only the first pixel is back to the original backdrop.
+        let older = ResidualPatch {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            under: bgrx(&[CURSOR, DESK]),
+            uploaded: bgrx(&[REPAINTED, REPAINTED]),
+        };
+        let recent = ResidualPatch {
+            x: -1,
+            y: 0,
+            width: 3,
+            height: 1,
+            under: bgrx(&[DESK, REPAINTED, DESK]),
+            uploaded: bgrx(&[DESK, CURSOR, CURSOR]),
+        };
+        let mut capture = rgba(&[CURSOR, CURSOR]);
+        assert_eq!(scrub_residual_overlay(&mut capture, 2, 1, &[recent, older]), 1);
+        assert_eq!(capture, rgba(&[CURSOR, DESK]));
     }
 
     #[test]

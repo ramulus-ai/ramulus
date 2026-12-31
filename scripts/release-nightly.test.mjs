@@ -160,6 +160,26 @@ test("Nightly propagation retries cannot bypass a long server backoff", async ()
   assert.equal(reads, 1);
 });
 
+test("Nightly serves a retry message for unavailable invite pages", async () => {
+  const env = { NIGHTLY_STORE: { get: async () => null } };
+  const invite = new URL("/invite", hostedNightlyOrigin);
+  const response = await webWorker.fetch(new Request(invite), env);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("retry-after"), "60");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.match(await response.text(), /try again/i);
+
+  const head = await webWorker.fetch(new Request(invite, { method: "HEAD" }), env);
+  assert.equal(head.status, 503);
+  assert.equal(head.headers.get("content-type"), response.headers.get("content-type"));
+  assert.equal(head.body, null);
+  const asset = await webWorker.fetch(new Request(new URL("/sw.js", hostedNightlyOrigin)), env);
+  assert.equal(asset.status, 503);
+  assert.equal(asset.body, null);
+});
+
 test("Nightly shares a verified pointer for hosted Web, downloads and rollback", async (t) => {
   const { build, root, store, get, bucket } = await fixture(t);
   const { RAMULUS_URLS } = await import("../packages/core/src/official-urls.ts");

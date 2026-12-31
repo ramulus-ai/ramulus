@@ -189,9 +189,6 @@ describe("Direct Computer Tool (#T7 — computer_action)", () => {
       },
     );
 
-    // Give background non-blocking telemetry a brief tick to arrive at mock server.
-    await new Promise((r) => setTimeout(r, 30));
-
     expect(r1.isError).toBe(false);
     expect(r2.isError).toBe(false);
     expect(mock.requests).toHaveLength(2);
@@ -217,12 +214,6 @@ describe("Direct Computer Tool (#T7 — computer_action)", () => {
       action: { kind: "text", text: "hello ramulus", observedFrameSeq: 12, expectedGeometryEpoch: 3 },
     });
 
-    // Keep-alive reuses sockets across the 4 total requests (2 actions + 2 non-blocking telemetry posts).
-    const totalRequests = mock.requests.length + mock.telemetryRequests.length;
-    expect(totalRequests).toBeGreaterThanOrEqual(4);
-    expect(mock.socketConnectionCount()).toBeLessThan(totalRequests);
-
-    // Telemetry posted non-blockingly to ComputerRoutes.sessionTelemetry(sessionId)
     expect(observedTelemetry).toHaveLength(2);
     expect(ComputerLoopTelemetryEntry.safeParse(observedTelemetry[0]).success).toBe(true);
     expect(observedTelemetry[0]).toMatchObject({
@@ -234,9 +225,18 @@ describe("Direct Computer Tool (#T7 — computer_action)", () => {
       blackoutUs: 450,
       encodeUs: 1900,
     });
-    expect(mock.telemetryRequests.length).toBeGreaterThanOrEqual(2);
-    expect(mock.telemetryRequests[0]?.url).toBe(ComputerRoutes.sessionTelemetry(sessionId));
-    expect(mock.telemetryRequests[0]?.authorization).toBe(`Ramulus-Agent ${token}`);
+
+    // The actions return before their telemetry POSTs finish. Either POST can reach the Host first.
+    await expect.poll(() => mock.telemetryRequests, { timeout: 2_000 }).toHaveLength(2);
+    for (const request of mock.telemetryRequests) {
+      expect(request.method).toBe("POST");
+      expect(request.url).toBe(ComputerRoutes.sessionTelemetry(sessionId));
+      expect(request.authorization).toBe(`Ramulus-Agent ${token}`);
+    }
+    expect(mock.telemetryRequests.map((request) => request.body)).toEqual(expect.arrayContaining(observedTelemetry));
+
+    // At least one socket was reused across the two actions and two telemetry requests.
+    expect(mock.socketConnectionCount()).toBeLessThan(mock.requests.length + mock.telemetryRequests.length);
   });
 
   it("attaches observeAfter masked 1024px frame as inline EngineImagePart in the same tool_result (zero second read_image turn)", async () => {

@@ -194,6 +194,7 @@ interface CompanionStore extends UnitOfWork {
   saveCompanionDefaults(defaults: HostCompanionDefaults): void;
   getKv?<T = unknown>(key: string): T | null;
   setKv?(key: string, value: unknown, now?: number): void;
+  deleteKv?(key: string): void;
   companions(): CompanionInstanceConfig[];
   companion(companionId: string): CompanionInstanceConfig | null;
   companionBySlug(slug: string): CompanionInstanceConfig | null;
@@ -371,6 +372,8 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   library(): LibraryEntry[];
   libraryEntry(id: string): LibraryEntry | null;
   saveLibraryEntry(entry: LibraryEntry): void;
+  afterRollback?(effect: () => void): void;
+  skillRevision?(entryId: string, revision: number): SkillRevision | null;
   deleteLibraryEntry(id: string): void;
   libraryEntryRevision(entryId: string, revision: number): LibraryResource | null;
   saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource): void;
@@ -399,6 +402,9 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   assignmentsByCoordination(coordinationId: string): Assignment[];
   assignment(id: string): Assignment | null;
   assignmentCompanionOrigin(assignment: Assignment): { companionId: string; turnId: string } | null;
+  assignmentOrigins(
+    assignments: ReadonlyMap<string, Assignment>,
+  ): ReadonlyMap<string, { companionId: string; turnId: string } | null>;
   saveAssignment(assignment: Assignment): void;
   reports(): AgentReport[];
   reportsByCoordination(coordinationId: string): AgentReport[];
@@ -494,6 +500,7 @@ export type WorkspaceDetails = (
 ) => Pick<Workspace, "unavailable" | "branch" | "primary" | "worktree" | "git">;
 
 export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRecords {
+  crossQuestion(id: string): CrossAgentQuestion | null;
   agentsToRecover(): Agent[];
   libraryAdoption(agentId: string): LibraryAdoption | null;
   saveLibraryAdoption?(agentId: string, library: LibraryAdoption): void;
@@ -546,3 +553,10 @@ export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRec
 export interface ExecutorEventStore extends UnitOfWork {
   executorsChanged(event: Omit<Extract<HostEvent, { type: "executors.updated" }>, "seq">): void;
 }
+
+/** Private archive descriptor. Never expose the original source or Host paths through revision lists. */
+export type SkillRevision = {
+  digest: string;
+  count: number;
+  origin?: LibraryEntry["origin"];
+};

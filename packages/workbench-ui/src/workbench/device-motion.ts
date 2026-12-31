@@ -8,7 +8,7 @@ export function imageTransform({ x, y }: Point, scale: number) {
 
 function bounds(node: HTMLElement) {
   const { left, top, width, height } = node.getBoundingClientRect();
-  return { x: left + width / 2, y: top + height / 2, width };
+  return { x: left + width / 2, y: top + height / 2, width, height };
 }
 
 // Keep the popover above pane clipping until the fitted screen has landed.
@@ -35,7 +35,7 @@ export function returnToPane(shell: HTMLElement, resize: () => void) {
   resize();
   queueMicrotask(() => {
     if (released) return;
-    const running = shell.querySelector(".device-canvas img")?.getAnimations?.() ?? [];
+    const running = shell.querySelector(".device-canvas :is(img,canvas)")?.getAnimations?.() ?? [];
     void Promise.allSettled(running.map((animation) => animation.finished)).then(release);
   });
   return release;
@@ -43,7 +43,7 @@ export function returnToPane(shell: HTMLElement, resize: () => void) {
 
 // Read the current presentation before cancelling a previous transition. A rapid
 // reversal then starts exactly where the screen and controls were last drawn.
-export function captureDeviceMotion(image: HTMLImageElement | null, zoomButton: HTMLButtonElement | null) {
+export function captureDeviceMotion(image: HTMLElement | null, zoomButton: HTMLButtonElement | null) {
   const rail = zoomButton?.parentElement;
   if (!image?.animate || !zoomButton || !rail?.animate || prefersReducedMotion()) return;
   const from = bounds(image);
@@ -61,7 +61,19 @@ export function captureDeviceMotion(image: HTMLImageElement | null, zoomButton: 
     };
     const origin = { x: view.x + from.x - to.x, y: view.y + from.y - to.y };
     const animations: Animation[] = [];
-    if (from.width !== to.width || from.x !== to.x || from.y !== to.y) {
+    if (from.width > from.height !== to.width > to.height) {
+      // A rotated frame already contains the new pixels. Avoid stretching it
+      // to the previous orientation while the controls settle into place.
+      animations.push(
+        image.animate(
+          [
+            { opacity: 0.7, scale: "0.98" },
+            { opacity: 1, scale: "1" },
+          ],
+          options,
+        ),
+      );
+    } else if (from.width !== to.width || from.x !== to.x || from.y !== to.y) {
       animations.push(
         image.animate(
           [

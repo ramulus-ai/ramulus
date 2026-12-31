@@ -10,7 +10,7 @@ import {
   CompanionAvatarFrameMode,
   CompanionAvatarMotionStyle,
   CompanionCustomAvatarKind,
-  type CompanionDelegation,
+  CompanionDelegation,
   CompanionLayeredSvgPivots,
   CompanionRoutes,
   CompanionSpriteSheetSpec,
@@ -188,22 +188,33 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
     }
   });
 
-  app.post(CompanionRoutes.companionRelayDelegations, async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
-    if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
+  function requireRelayAccess(c: Context) {
+    const grant = helpers.grantOf(c);
+    if (
+      helpers.agentPrincipalOf(c) ||
+      helpers.companionPrincipalOf(c) ||
+      (grant && !grant.capabilities.includes("operate"))
+    ) {
+      return fail(c, 403, "forbidden", "Companion relay requires operator access");
     }
+    return requireCompanionReadAccess(c, helpers);
+  }
+
+  app.post(CompanionRoutes.companionRelayDelegations, async (c) => {
+    const denied = requireRelayAccess(c);
+    if (denied) return denied;
     try {
       if (companionService.stage23?.relayCreateDelegation) {
         const body = (await c.req.json().catch(() => null)) as {
           delegation?: CompanionDelegation;
           attachments?: RelayAttachmentInput[];
         } | null;
-        if (!body?.delegation) return fail(c, 400, "invalid_input", "Missing delegation payload");
+        const parsed = CompanionDelegation.safeParse(body?.delegation);
+        if (!body || !parsed.success) return fail(c, 400, "invalid_input", "Invalid delegation payload");
         return c.json(
           await companionService.stage23.relayCreateDelegation({
-            delegation: body.delegation,
+            delegation: parsed.data,
+            authorityId: helpers.grantOf(c)?.id ?? null,
             ...(body.attachments ? { attachments: body.attachments } : {}),
           }),
         );
@@ -215,11 +226,8 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.get("/api/companions/relay/delegations/:delegationId", (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
+    const denied = requireRelayAccess(c);
     if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
     try {
       if (companionService.stage23?.relayGetDelegation) {
         return c.json(companionService.stage23.relayGetDelegation(c.req.param("delegationId")));
@@ -231,14 +239,16 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.post("/api/companions/relay/delegations/:delegationId/cancel", async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
+    const denied = requireRelayAccess(c);
     if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
     try {
       if (companionService.stage23?.relayCancelDelegation) {
-        return c.json(await companionService.stage23.relayCancelDelegation(c.req.param("delegationId")));
+        return c.json(
+          await companionService.stage23.relayCancelDelegation(
+            c.req.param("delegationId"),
+            helpers.grantOf(c)?.id ?? null,
+          ),
+        );
       }
       return fail(c, 501, "not_implemented", "Peer Host Companion delegation relay is enabled in Stage 3 (M2A)");
     } catch (err) {
@@ -247,11 +257,8 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.post("/api/companions/relay/delegations/:delegationId/reply", async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
+    const denied = requireRelayAccess(c);
     if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
     try {
       if (companionService.stage23?.relayReplyDelegation) {
         const body = (await c.req.json().catch(() => null)) as { text?: unknown } | null;
@@ -267,11 +274,8 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.post("/api/companions/relay/delegations/:delegationId/attachments", async (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
+    const denied = requireRelayAccess(c);
     if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
     try {
       if (companionService.stage23?.relayUploadAttachment) {
         const body = (await c.req.json().catch(() => null)) as RelayAttachmentInput | null;
@@ -287,11 +291,8 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
   });
 
   app.get("/api/companions/relay/delegations/:delegationId/artifacts/:name", (c) => {
-    const denied = requireCompanionReadAccess(c, helpers);
+    const denied = requireRelayAccess(c);
     if (denied) return denied;
-    if (helpers.companionPrincipalOf(c)) {
-      return fail(c, 403, "forbidden", "Companion tokens cannot invoke Host-to-Host relay endpoints");
-    }
     try {
       if (companionService.stage23?.relayGetArtifact) {
         const name = c.req.param("name");

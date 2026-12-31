@@ -36,6 +36,7 @@ import {
   type CompanionTriggerRun,
   type CompanionTurn,
   type CompanionWorkerSession,
+  type ComposioOAuthInput,
   type CompositeProject,
   type ComputerSession,
   type ConversationSearchResponse,
@@ -110,6 +111,7 @@ import {
 } from "@ramulus/core";
 import type { BrowserClient } from "./browser-client.ts";
 import type { ComputerClient } from "./computer-client.ts";
+import { projectRows } from "./conversation-rows.ts";
 import {
   aggregateHistoryFacets,
   aggregateHistoryStatus,
@@ -251,7 +253,7 @@ export interface HostDirectory {
   retryDirect?(key: string): Promise<void>;
   /** Marks which Host keys currently have visible foreground tabs; idle sibling Hosts pause DirectPath punches after 60s. */
   setActiveHostKeys?(keys: readonly string[]): void;
-  /** Hints which Host key should occupy slot #0 during cold-boot/resume staggering (e.g. saved active tab's Host). */
+  /** Prefer the Host key or the exact scoped source of a saved tab on startup and resume. */
   setPriorityHostKey?(key: string | null): void;
   setAlias(key: string, alias: string | null): Promise<void>;
   /** Auto-heals stale LAN/Tailscale/Relay routes for already-paired Hosts whose Ed25519 identity matches the Cloud Host Directory. */
@@ -428,35 +430,10 @@ function scopeCompanionConversation(
   previous?: CompanionConversationState,
   projected?: CompanionConversationState,
 ): CompanionConversationState {
-  if (projected && previous?.messages === value.messages) return { ...value, messages: projected.messages };
-
-  const previousMessages = previous?.messages;
-  const projectedMessages = projected?.messages;
-  if (previous && projected && previousMessages && projectedMessages) {
-    if (previousMessages.length === value.messages.length) {
-      let changedAt = value.messages.length - 1;
-      while (changedAt >= 0 && previousMessages[changedAt] === value.messages[changedAt]) changedAt--;
-      if (changedAt < 0) return { ...value, messages: projectedMessages };
-      const messages = projectedMessages.slice();
-      for (let i = changedAt; i < value.messages.length; i++) {
-        const message = value.messages[i];
-        if (message) messages[i] = scopeCompanionValue(message, scopeId);
-      }
-      return { ...value, messages };
-    }
-
-    // Only patch an appended tail when the prior tail remains in place. A prepend or
-    // reorder must rebuild because positional identity is no longer aligned.
-    if (
-      previousMessages.length + 1 === value.messages.length &&
-      previousMessages.at(-1) === value.messages[previousMessages.length - 1]
-    ) {
-      const message = value.messages.at(-1);
-      if (message) return { ...value, messages: [...projectedMessages, scopeCompanionValue(message, scopeId)] };
-    }
-  }
-
-  return { ...value, messages: scopeCompanionList(value.messages, scopeId) };
+  const messages = projectRows(value.messages, previous?.messages, projected?.messages, (message) =>
+    scopeCompanionValue(message, scopeId),
+  );
+  return { ...value, messages };
 }
 
 function projectCompanionRecords<T extends object>(
@@ -602,6 +579,7 @@ const resourceKeys = new Set([
   "executor",
   "targetExecutor",
   "mainExecutor",
+  "workerExecutor",
   "matterExecutor",
   "entryId",
   "scheduleId",
@@ -700,6 +678,8 @@ function mapResourceFields(
         (key === "spec" ||
           key === "target" ||
           key === "patch" ||
+          key === "mainExec" ||
+          key === "workerExec" ||
           key === "behavior" ||
           key === "nativeRef" ||
           key === "carriedContext" ||
@@ -1018,9 +998,15 @@ export function createHostDirectoryStore(
     const drain = async () => {
       while (chosen.length > 0 && !disposed && !suspended && !options.signal?.aborted) {
         const primary = activePrimaryEntry();
+        const saved = priorityHostKey
+          ? chosen.findIndex(
+              (entry) =>
+                entry.key === priorityHostKey || sourceId(entry.store.getState(), entry.binding) === priorityHostKey,
+            )
+          : -1;
         const preferred =
-          (priorityHostKey ? chosen.findIndex((entry) => entry.key === priorityHostKey) : -1) >= 0
-            ? chosen.findIndex((entry) => entry.key === priorityHostKey)
+          saved >= 0
+            ? saved
             : chosen.findIndex((entry) => entry === primary || Boolean(lastObservedByEntry.get(entry)));
         const [entry] = chosen.splice(Math.max(0, preferred), 1);
         if (!entry?.enabled || entries.get(entry.key) !== entry) continue;
@@ -1377,6 +1363,50 @@ export function createHostDirectoryStore(
     }
   }
 
+  function scopeConversation(
+    conversation: ConversationState,
+    previous: ConversationState | undefined,
+    projected: ConversationState | undefined,
+    { source, turnCache, itemCache }: Pick<EntryProjection, "source" | "turnCache" | "itemCache">,
+  ): ConversationState {
+    if (projected && previous === conversation) return projected;
+    const id = (value: string) => scoped(source, value);
+    const projectTurn = (turn: Turn): Turn => {
+      const hit = turnCache.get(turn);
+      if (hit) return hit;
+      const next: Turn = {
+        ...turn,
+        agentId: id(turn.agentId),
+        ...(turn.executor ? { executor: id(turn.executor) } : {}),
+        ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
+        ...(turn.usage
+          ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
+          : {}),
+      };
+      turnCache.set(turn, next);
+      return next;
+    };
+
+    const projectItem = (item: Item): Item => {
+      const hit = itemCache.get(item);
+      if (hit) return hit;
+      const next = scopeItemWithSource(item, source);
+      itemCache.set(item, next);
+      return next;
+    };
+
+    const next = {
+      ...conversation,
+      turns:
+        previous?.turns === conversation.turns && projected ? projected.turns : conversation.turns.map(projectTurn),
+      items: projectRows(conversation.items, previous?.items, projected?.items, projectItem),
+    };
+    if (previous && projected && conversationLayout(previous) === conversationLayout(conversation)) {
+      retainConversationLayout(next, projected);
+    }
+    return next;
+  }
+
   function project(entry: Entry): HostState {
     const raw = entry.store.getState();
     const source = sourceId(raw, entry.binding);
@@ -1443,30 +1473,6 @@ export function createHostDirectoryStore(
       return next;
     };
 
-    const projectTurn = (turn: Turn): Turn => {
-      const hit = turnCache.get(turn);
-      if (hit) return hit;
-      const next: Turn = {
-        ...turn,
-        agentId: id(turn.agentId),
-        ...(turn.executor ? { executor: id(turn.executor) } : {}),
-        ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
-        ...(turn.usage
-          ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
-          : {}),
-      };
-      turnCache.set(turn, next);
-      return next;
-    };
-
-    const projectItem = (item: Item): Item => {
-      const hit = itemCache.get(item);
-      if (hit) return hit;
-      const next = scopeItemWithSource(item, source);
-      itemCache.set(item, next);
-      return next;
-    };
-
     const schedule = (row: Schedule): Schedule => ({
       ...row,
       id: id(row.id),
@@ -1481,26 +1487,6 @@ export function createHostDirectoryStore(
             : { ...row.target, executor: id(row.target.executor) },
     });
 
-    const projectItemsIncremental = (
-      items: readonly Item[],
-      priorRawItems: readonly Item[] | undefined,
-      priorProjItems: readonly Item[] | undefined,
-    ): Item[] => {
-      if (priorProjItems && priorRawItems === items) return priorProjItems as Item[];
-      if (priorProjItems && priorRawItems && priorRawItems.length === items.length) {
-        let changedAt = items.length - 1;
-        while (changedAt >= 0 && items[changedAt] === priorRawItems[changedAt]) changedAt--;
-        if (changedAt < 0) return priorProjItems as Item[];
-        const copy = priorProjItems.slice();
-        for (let i = changedAt; i < items.length; i++) {
-          const item = items[i];
-          if (item) copy[i] = projectItem(item);
-        }
-        return copy;
-      }
-      return items.map(projectItem);
-    };
-
     const projectedConversations: HostState["conversations"] =
       cached && old?.conversations === raw.conversations
         ? cached.conversations
@@ -1509,21 +1495,7 @@ export function createHostDirectoryStore(
               const scopedId = id(agentId);
               const priorProj = cached?.conversations[scopedId];
               const priorRaw = old?.conversations[agentId];
-              if (priorProj && priorRaw === conversation) {
-                return [scopedId, priorProj];
-              }
-              const projected = {
-                ...conversation,
-                turns:
-                  priorProj && priorRaw?.turns === conversation.turns
-                    ? priorProj.turns
-                    : conversation.turns.map(projectTurn),
-                items: projectItemsIncremental(conversation.items, priorRaw?.items, priorProj?.items),
-              };
-              if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
-                retainConversationLayout(projected, priorProj);
-              }
-              return [scopedId, projected];
+              return [scopedId, scopeConversation(conversation, priorRaw, priorProj, { source, itemCache, turnCache })];
             }),
           );
 
@@ -2418,7 +2390,13 @@ export function createHostDirectoryStore(
 
   function entryHasCompanionCap(entry: Entry): boolean {
     if (!entry.binding) return true;
-    return entry.binding.grant.capabilities.includes("operate");
+    const { grant } = entry.binding;
+    return (
+      !grant.revokedAt &&
+      grant.expiresAt > Date.now() &&
+      grant.capabilities.includes("read") &&
+      grant.capabilities.includes("operate")
+    );
   }
 
   function isEntryRelayAuthorized(entry: Entry): boolean {
@@ -2434,6 +2412,34 @@ export function createHostDirectoryStore(
       if (entryRealHostId(candidate) === hostId) return candidate;
     }
     return undefined;
+  }
+
+  function relayCurrent(source: Entry, target: Entry, d: CompanionDelegation): boolean {
+    if (
+      !running ||
+      disposed ||
+      entries.get(source.key) !== source ||
+      entries.get(target.key) !== target ||
+      !isEntryRelayAuthorized(source) ||
+      !isEntryRelayAuthorized(target) ||
+      entryRealHostId(source) !== d.fromCompanion.hostId ||
+      entryRealDataEpoch(source) !== d.fromCompanion.dataEpoch ||
+      entryRealHostId(target) !== d.toCompanion.hostId ||
+      entryRealDataEpoch(target) !== d.toCompanion.dataEpoch
+    )
+      return false;
+    const observed = sourceDelegations.get(d.delegationId);
+    const origin = observed?.delegation;
+    return (
+      observed?.entry === source &&
+      !!origin &&
+      origin.fromCompanion.hostId === d.fromCompanion.hostId &&
+      origin.fromCompanion.dataEpoch === d.fromCompanion.dataEpoch &&
+      origin.fromCompanion.companionId === d.fromCompanion.companionId &&
+      origin.toCompanion.hostId === d.toCompanion.hostId &&
+      origin.toCompanion.dataEpoch === d.toCompanion.dataEpoch &&
+      origin.toCompanion.companionId === d.toCompanion.companionId
+    );
   }
 
   function runRelayTask(opKey: string, fn: () => Promise<void>) {
@@ -2493,18 +2499,9 @@ export function createHostDirectoryStore(
     const src = sourceDelegations.get(delegationId);
     const tgt = targetDelegations.get(delegationId);
     if (!src || !tgt || src.entry === tgt.entry) return;
-    if (!isEntryRelayAuthorized(src.entry) || !isEntryRelayAuthorized(tgt.entry)) return;
+    if (!relayCurrent(src.entry, tgt.entry, tgt.delegation) || src.delegation.cancelRequested) return;
     const fromDel = src.delegation;
     const toDel = tgt.delegation;
-    const sourceHostId = entryRealHostId(src.entry);
-    const targetHostId = entryRealHostId(tgt.entry);
-    if (!sourceHostId || !targetHostId) return;
-    if (fromDel.fromCompanion.hostId !== sourceHostId || fromDel.toCompanion.hostId !== targetHostId) return;
-    if (toDel.fromCompanion.hostId !== sourceHostId || toDel.toCompanion.hostId !== targetHostId) return;
-    const sourceEpoch = entryRealDataEpoch(src.entry);
-    const targetEpoch = entryRealDataEpoch(tgt.entry);
-    if (sourceEpoch && fromDel.fromCompanion.dataEpoch && sourceEpoch !== fromDel.fromCompanion.dataEpoch) return;
-    if (targetEpoch && fromDel.toCompanion.dataEpoch && targetEpoch !== fromDel.toCompanion.dataEpoch) return;
 
     if (
       fromDel.status === "running" &&
@@ -2570,11 +2567,11 @@ export function createHostDirectoryStore(
     if (observerHostId === d.fromCompanion.hostId) {
       const targetEntry = findLiveEntryByHostId(d.toCompanion.hostId);
       if (!targetEntry || targetEntry === observerEntry) return;
-      if (!isEntryRelayAuthorized(observerEntry) || !isEntryRelayAuthorized(targetEntry)) return;
-      const targetEpoch = entryRealDataEpoch(targetEntry);
-      if (targetEpoch && d.toCompanion.dataEpoch && targetEpoch !== d.toCompanion.dataEpoch) return;
+      if (!relayCurrent(observerEntry, targetEntry, d)) return;
+      const current = sourceDelegations.get(d.delegationId)?.delegation;
+      if (current?.version !== d.version || current.cancelRequested !== d.cancelRequested) return;
 
-      if (d.status === "pending_delivery" && !relayedAcceptIds.has(d.delegationId)) {
+      if (d.status === "pending_delivery" && !d.cancelRequested && !relayedAcceptIds.has(d.delegationId)) {
         runRelayTask(`accept:${d.delegationId}`, async () => {
           const attachments: Array<{
             name: string;
@@ -2600,6 +2597,15 @@ export function createHostDirectoryStore(
               });
             }
           }
+          // Attachments can outlive the request or a grant. Never forward a stale snapshot.
+          const latest = sourceDelegations.get(d.delegationId)?.delegation;
+          if (
+            !relayCurrent(observerEntry, targetEntry, d) ||
+            latest?.status !== "pending_delivery" ||
+            latest.cancelRequested ||
+            latest.version !== d.version
+          )
+            return;
           const receipt = await targetEntry.store.client.command(
             "companion.delegate.relayAccept",
             {
@@ -2624,11 +2630,24 @@ export function createHostDirectoryStore(
         d.status !== "failed"
       ) {
         runRelayTask(`cancel:${d.delegationId}`, async () => {
-          const receipt = await targetEntry.store.client.command(
+          let receipt = await targetEntry.store.client.command(
             "companion.delegate.cancel",
             { companionId: d.toCompanion.companionId, delegationId: d.delegationId },
             `relay-cancel-${d.delegationId}`,
           );
+          // Older targets reject a cancel before acceptance. Their relayAccept
+          // already understands cancelled envelopes. Never retry an unknown outcome.
+          if (
+            receipt.status === "rejected" &&
+            receipt.error?.code === "not_found" &&
+            relayCurrent(observerEntry, targetEntry, d)
+          ) {
+            receipt = await targetEntry.store.client.command(
+              "companion.delegate.relayAccept",
+              { delegation: { ...d, status: "cancelled", attachments: [], resultArtifacts: [] } },
+              `relay-tombstone-${d.delegationId}`,
+            );
+          }
           if (receipt.status === "accepted") {
             relayedCancelIds.add(d.delegationId);
             trimRelaySet(relayedCancelIds);
@@ -2666,6 +2685,12 @@ export function createHostDirectoryStore(
       ) {
         const ver = d.version;
         runRelayTask(`result:${d.delegationId}:${ver}`, async () => {
+          if (!sourceDelegations.has(d.delegationId)) await fetchRelayDelegationsForEntry(sourceEntry);
+          if (
+            !relayCurrent(sourceEntry, observerEntry, d) ||
+            sourceDelegations.get(d.delegationId)?.delegation.cancelRequested
+          )
+            return;
           const resultArtifacts: Array<{
             name: string;
             mime: string;
@@ -2688,6 +2713,12 @@ export function createHostDirectoryStore(
               });
             }
           }
+          if (
+            !relayCurrent(sourceEntry, observerEntry, d) ||
+            sourceDelegations.get(d.delegationId)?.delegation.cancelRequested ||
+            targetDelegations.get(d.delegationId)?.delegation.version !== ver
+          )
+            return;
           const receipt = await sourceEntry.store.client.command(
             "companion.delegate.relayDeliverResult",
             {
@@ -2848,63 +2879,7 @@ export function createHostDirectoryStore(
           continue;
         }
         if (priorProj && priorRaw === conversation) continue;
-        const turns =
-          priorProj && priorRaw?.turns === conversation.turns
-            ? priorProj.turns
-            : conversation.turns.map((turn) => {
-                const hit = prev.turnCache.get(turn);
-                if (hit) return hit;
-                const nextTurn: Turn = {
-                  ...turn,
-                  agentId: id(turn.agentId),
-                  ...(turn.executor ? { executor: id(turn.executor) } : {}),
-                  ...(turn.autoResumeOfTurnId ? { autoResumeOfTurnId: id(turn.autoResumeOfTurnId) } : {}),
-                  ...(turn.usage
-                    ? { usage: { ...turn.usage, agentId: id(turn.usage.agentId), executor: id(turn.usage.executor) } }
-                    : {}),
-                };
-                prev.turnCache.set(turn, nextTurn);
-                return nextTurn;
-              });
-        let items: Item[];
-        if (priorProj && priorRaw?.items === conversation.items) {
-          items = priorProj.items;
-        } else if (priorProj && priorRaw && priorRaw.items.length === conversation.items.length) {
-          // Delta snapshots usually replace one tail item. Find the changed suffix
-          // from the end so a 50k-item conversation does not scan its whole prefix
-          // before projecting the single new object.
-          let changedAt = conversation.items.length - 1;
-          while (changedAt >= 0 && conversation.items[changedAt] === priorRaw.items[changedAt]) changedAt--;
-          if (changedAt < 0) {
-            items = priorProj.items;
-          } else {
-            const copy = priorProj.items.slice();
-            for (let i = changedAt; i < conversation.items.length; i++) {
-              const rawItem = conversation.items[i];
-              if (!rawItem) continue;
-              let hit = prev.itemCache.get(rawItem);
-              if (!hit) {
-                hit = scopeItemWithSource(rawItem, source);
-                prev.itemCache.set(rawItem, hit);
-              }
-              copy[i] = hit;
-            }
-            items = copy;
-          }
-        } else {
-          items = conversation.items.map((rawItem) => {
-            let hit = prev.itemCache.get(rawItem);
-            if (!hit) {
-              hit = scopeItemWithSource(rawItem, source);
-              prev.itemCache.set(rawItem, hit);
-            }
-            return hit;
-          });
-        }
-        const projectedConv: ConversationState = { ...conversation, turns, items };
-        if (priorProj && priorRaw && conversationLayout(priorRaw) === conversationLayout(conversation)) {
-          retainConversationLayout(projectedConv, priorProj);
-        }
+        const projectedConv = scopeConversation(conversation, priorRaw, priorProj, prev);
         if (!nextProjConvs) nextProjConvs = { ...prev.projected.conversations };
         nextProjConvs[scopedId] = projectedConv;
         if (!nextStateConvs) nextStateConvs = { ...state.conversations };
@@ -3176,7 +3151,7 @@ export function createHostDirectoryStore(
     const defaultColdKind = (): RouteKind =>
       binding.routes.length > 0 && binding.routes.every((r) => r.kind === "relay") ? "relay" : "lan";
     let remoteProfile: StreamProfile = detectStreamProfile(transport.path() ?? defaultColdKind(), null, null, {
-      loopback: false,
+      loopback: transport.isLoopback(),
     });
     const entry: Entry = {
       key,
@@ -3216,7 +3191,7 @@ export function createHostDirectoryStore(
             transport.client.observedRttMs(),
             remoteProfile,
             {
-              loopback: false,
+              loopback: transport.isLoopback(),
             },
           );
           return remoteProfile;
@@ -3385,6 +3360,21 @@ export function createHostDirectoryStore(
     return { entry: libraryOwner([id]), value: id };
   }
 
+  function composioConnection(input?: ComposioOAuthInput) {
+    const owner = input?.companionId?.includes("~") ? route(input.companionId) : null;
+    const target = owner?.entry ?? activePrimaryEntry();
+    if (!target || target.store.getState().connection !== "live")
+      throw new HostRequestError(503, "host_disconnected", "The selected Host is disconnected");
+    // Status and both connect endpoints require the local operator. Never send a key to a paired device
+    // route or substitute the primary Host for a Companion owned by another Host.
+    if (target.binding) throw new HostRequestError(403, "forbidden", "This operation requires the local operator");
+    const assignment = {
+      ...(owner && { companionId: owner.value }),
+      ...(input?.targets?.length && { targets: localTargets(target, input.targets) }),
+    };
+    return { target, assignment };
+  }
+
   function scopeLibraryItems<T extends { entryId: string }>(entry: Entry, items: T[]) {
     const source = sourceId(entry.store.getState(), entry.binding);
     return source ? items.map((item) => ({ ...item, entryId: scoped(source, item.entryId) })) : items;
@@ -3466,7 +3456,6 @@ export function createHostDirectoryStore(
         field === "executor"
       )
         return ref;
-      if ((field === "mainExecutor" || field === "matterExecutor") && !ref.includes("~")) return ref;
       if (!ref.includes("~")) return ref;
       const containerTargetHost =
         typeof container.targetHostId === "string"
@@ -3607,6 +3596,9 @@ export function createHostDirectoryStore(
       if (
         matched &&
         matched.transportMode === "client_relay" &&
+        !matched.cancelRequested &&
+        (matched.status === "needs_input" || matched.status === "running") &&
+        !sourceDelegations.get(matched.delegationId)?.delegation.cancelRequested &&
         entryRealHostId(entry) === matched.fromCompanion.hostId
       ) {
         const replyVersion =
@@ -3615,17 +3607,18 @@ export function createHostDirectoryStore(
           postReplyDelegation.version > (preReplyDelegation?.version ?? 0)
             ? postReplyDelegation.version
             : (preReplyDelegation?.version ?? matched.version) + 1;
-        sourceDelegations.set(matched.delegationId, {
-          entry,
-          delegation: {
-            ...matched,
-            status: "running",
-            version: replyVersion,
-            needsInputPrompt: replyInput.text,
-          },
+        recordObservedRelayDelegation(entry, {
+          ...matched,
+          status: "running",
+          version: replyVersion,
+          needsInputPrompt: replyInput.text,
         });
         const targetEntry = findLiveEntryByHostId(matched.toCompanion.hostId);
-        if (targetEntry && isEntryRelayAuthorized(entry) && isEntryRelayAuthorized(targetEntry)) {
+        if (
+          targetEntry &&
+          sourceDelegations.get(matched.delegationId)?.delegation.version === replyVersion &&
+          relayCurrent(entry, targetEntry, matched)
+        ) {
           dispatchRelayReply(
             matched.delegationId,
             targetEntry,
@@ -4565,6 +4558,11 @@ export function createHostDirectoryStore(
         const res = await target.sendLiveInstruction(rawId, input, signal);
         return src ? { ...res, sessionId: scoped(src, res.sessionId) } : res;
       },
+      async executeLivePlan(sessionId, request, signal) {
+        const { target, rawId } = unwrapForEntry(sessionId);
+        if (!target.executeLivePlan) throw new HostRequestError(501, "unsupported", "Live plans are unavailable.");
+        return target.executeLivePlan(rawId, request, signal);
+      },
       async stopLiveLoop(sessionId, signal) {
         const { target, rawId, src } = unwrapForEntry(sessionId);
         if (!target.stopLiveLoop) {
@@ -4923,6 +4921,11 @@ export function createHostDirectoryStore(
         throw new HostRequestError(501, "unsupported", "Live text is unavailable.");
       const res = await resolved.computer.sendLiveInstruction(resolved.sessionId, input, signal);
       return resolved.source ? { ...res, sessionId: scoped(resolved.source, res.sessionId) } : res;
+    },
+    async executeLivePlan(sessionId, request, signal) {
+      const { computer, sessionId: rawId } = resolveComputerSession(sessionId);
+      if (!computer.executeLivePlan) throw new HostRequestError(501, "unsupported", "Live plans are unavailable.");
+      return computer.executeLivePlan(rawId, request, signal);
     },
     async stopLiveLoop(sessionId, signal) {
       const resolved = resolveComputerSession(sessionId);
@@ -7073,6 +7076,18 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryNativeSyncRun(signal);
     },
+    async librarySkillRevisionExport(entryId, revision, parent, signal) {
+      const { entry: target, value } = routeLibraryEntry(entryId);
+      if (!target.store.client.librarySkillRevisionExport)
+        throw new HostRequestError(404, "export_unavailable", "Skill export unavailable");
+      return target.store.client.librarySkillRevisionExport(value, revision, parent, signal);
+    },
+    async libraryProjectSkillComparison(problemId, signal) {
+      const target = activePrimaryEntry();
+      if (!target?.store.client.libraryProjectSkillComparison)
+        throw new HostRequestError(404, "comparison_unavailable", "Project comparison unavailable");
+      return target.store.client.libraryProjectSkillComparison(problemId, signal);
+    },
     async libraryNativeSyncResolve(problemId, action, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -7229,12 +7244,20 @@ export function createHostDirectoryStore(
         signal,
       );
     },
-    async libraryInstructionSetPreview(setId, signal) {
+    async libraryCommandDiscovery(workspaceId, signal) {
+      const target = activePrimaryEntry();
+      const ws = workspaceId?.includes("~") ? resolve(workspaceId) : null;
+      if (!target?.store.client.libraryCommandDiscovery || (ws && ws.entry !== target))
+        throw new HostRequestError(404, "unsupported", "Command discovery unavailable");
+      assertConnected(target);
+      return target.store.client.libraryCommandDiscovery(ws?.value ?? workspaceId, signal);
+    },
+    async libraryInstructionSetPreview(setId, signal, composition) {
       const target = activePrimaryEntry();
       if (!target?.store.client.libraryInstructionSetPreview)
         throw new HostRequestError(404, "unsupported", "Instruction set preview unavailable");
       assertConnected(target);
-      return target.store.client.libraryInstructionSetPreview(setId, signal);
+      return target.store.client.libraryInstructionSetPreview(setId, signal, composition);
     },
     async libraryMcpCheck(entryIds, signal) {
       const target = entryIds?.length ? libraryOwner(entryIds) : activePrimaryEntry();
@@ -7259,34 +7282,27 @@ export function createHostDirectoryStore(
       return target.store.client.libraryMcpMarketPage(query, signal, options);
     },
     async libraryComposioStatus(options) {
-      const target = activePrimaryEntry();
+      const { companionId, ...request } = options ?? {};
+      const target = companionId == null ? activePrimaryEntry() : composioConnection({ companionId }).target;
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryComposioStatus) {
         throw new HostRequestError(404, "composio_unavailable", "Composio connectors are unavailable on this Host");
       }
-      return target.store.client.libraryComposioStatus(options);
+      return target.store.client.libraryComposioStatus(options && request);
     },
     async libraryComposioConnectOAuth(input, signal) {
-      const target = activePrimaryEntry();
-      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      const { target, assignment } = composioConnection(input);
       if (!target.store.client.libraryComposioConnectOAuth) {
         throw new HostRequestError(404, "composio_unavailable", "Composio OAuth is unavailable on this Host");
       }
-      return target.store.client.libraryComposioConnectOAuth(
-        input?.targets?.length ? { ...input, targets: localTargets(target, input.targets) } : input,
-        signal,
-      );
+      return target.store.client.libraryComposioConnectOAuth(input && { ...input, ...assignment }, signal);
     },
     async libraryComposioConnectApiKey(input, signal) {
-      const target = activePrimaryEntry();
-      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      const { target, assignment } = composioConnection(input);
       if (!target.store.client.libraryComposioConnectApiKey) {
         throw new HostRequestError(404, "composio_unavailable", "Composio API key setup is unavailable on this Host");
       }
-      return target.store.client.libraryComposioConnectApiKey(
-        input?.targets?.length ? { ...input, targets: localTargets(target, input.targets) } : input,
-        signal,
-      );
+      return target.store.client.libraryComposioConnectApiKey({ ...input, ...assignment }, signal);
     },
     async libraryComposioDisconnect(input, signal) {
       const target = activePrimaryEntry();
@@ -7297,20 +7313,22 @@ export function createHostDirectoryStore(
       return target.store.client.libraryComposioDisconnect(input, signal);
     },
     async libraryComposioAppConnect(input, signal) {
-      const target = activePrimaryEntry();
+      const { companionId, ...request } = input;
+      const target = companionId == null ? activePrimaryEntry() : composioConnection({ companionId }).target;
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryComposioAppConnect) {
         throw new HostRequestError(404, "composio_unavailable", "Composio app connect is unavailable on this Host");
       }
-      return target.store.client.libraryComposioAppConnect(input, signal);
+      return target.store.client.libraryComposioAppConnect(request, signal);
     },
     async libraryComposioAppRefresh(input, signal) {
-      const target = activePrimaryEntry();
+      const { companionId, ...request } = input ?? {};
+      const target = companionId == null ? activePrimaryEntry() : composioConnection({ companionId }).target;
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryComposioAppRefresh) {
         throw new HostRequestError(404, "composio_unavailable", "Composio refresh is unavailable on this Host");
       }
-      return target.store.client.libraryComposioAppRefresh(input, signal);
+      return target.store.client.libraryComposioAppRefresh(input && request, signal);
     },
     async libraryMcpRouterStatus(signal) {
       const target = activePrimaryEntry();
@@ -7414,7 +7432,9 @@ export function createHostDirectoryStore(
       if (!target.store.client.librarySkillsUpdate) {
         throw new HostRequestError(404, "skills_update_unavailable", "Skill updates are unavailable on this Host");
       }
-      return target.store.client.librarySkillsUpdate(value, opts);
+      const result = await target.store.client.librarySkillsUpdate(value, opts);
+      if (!result.entryId) return result;
+      return { ...result, ...scopeLibraryItems(target, [{ entryId: result.entryId }])[0] };
     },
     async librarySkillsRemoveGone(signal) {
       const target = activePrimaryEntry();
@@ -7463,6 +7483,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjects(signal);
     },
     async libraryProjectSync(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectSync)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectSync(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectSync) {
@@ -7471,6 +7497,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryProjectSync(workspaceId, signal);
     },
     async libraryProjectExport(workspaceId, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectExport)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectExport(scoped.value, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectExport) {
@@ -7478,7 +7510,20 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryProjectExport(workspaceId, signal);
     },
+    async libraryProjectReview(workspaceId, input, signal) {
+      const scoped = workspaceId.includes("~") ? resolve(workspaceId) : null;
+      const target = scoped?.entry ?? activePrimaryEntry();
+      if (!target?.store.client.libraryProjectReview)
+        throw new HostRequestError(404, "project_sync_unavailable", "Project review unavailable");
+      return target.store.client.libraryProjectReview(scoped?.value ?? workspaceId, input, signal);
+    },
     async libraryProjectApply(workspaceId, bundle, signal) {
+      if (workspaceId.includes("~")) {
+        const scoped = resolve(workspaceId);
+        if (!scoped.entry.store.client.libraryProjectApply)
+          throw new HostRequestError(404, "project_sync_unavailable", "Project unavailable");
+        return scoped.entry.store.client.libraryProjectApply(scoped.value, bundle, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryProjectApply) {
@@ -7545,6 +7590,12 @@ export function createHostDirectoryStore(
       return target.store.client.libraryPluginsProbe(source, options);
     },
     async libraryPluginsInstall(input, signal) {
+      if (input.workspaceId?.includes("~")) {
+        const scoped = resolve(input.workspaceId);
+        if (!scoped.entry.store.client.libraryPluginsInstall)
+          throw new HostRequestError(404, "plugins_unavailable", "Plugins unavailable");
+        return scoped.entry.store.client.libraryPluginsInstall({ ...input, workspaceId: scoped.value }, signal);
+      }
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
       if (!target.store.client.libraryPluginsInstall) {
@@ -8415,6 +8466,14 @@ export function createHostDirectoryStore(
       }
       return target.store.client.getVoiceStatus(signal);
     },
+    async discardVoicePreview(session, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.discardVoicePreview) {
+        throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
+      }
+      return target.store.client.discardVoicePreview(session, signal);
+    },
     async updateVoiceConfig(patch, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -8422,6 +8481,14 @@ export function createHostDirectoryStore(
         throw new HostRequestError(404, "voice_unavailable", "Voice is unavailable on this Host");
       }
       return target.store.client.updateVoiceConfig(patch, signal);
+    },
+    async testCloudStt(input, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.testCloudStt) {
+        throw new HostRequestError(404, "voice_unavailable", "Cloud STT testing is unavailable on this Host");
+      }
+      return target.store.client.testCloudStt(input, signal);
     },
     async installVoiceRuntime(mirror, signal, opts) {
       const target = activePrimaryEntry();
@@ -8752,9 +8819,9 @@ export function createHostDirectoryStore(
       const result = await entry.store.client.studioCamera(value, project, take, blob, offset, signal);
       return { ...result, projects: result.projects.map((p) => ({ ...p, workspaceId: id })) };
     },
-    async readFile(id, path, signal) {
+    async readFile(id, path, signal, opts) {
       const { entry, value } = route(id);
-      return entry.store.client.readFile(value, path, signal);
+      return entry.store.client.readFile(value, path, signal, opts);
     },
     async writeFile(id, path, text, writeOptions) {
       const { entry, value } = route(id);
@@ -9421,11 +9488,17 @@ export function createHostDirectoryStore(
         { tolerateErrors: true, ...(signal ? { signal } : {}) },
       );
     },
-    async ensureDeferredSnapshot(signal) {
+    async ensureExecutorSetup(hostKey, signal) {
+      const entry = entries.get(hostKey);
+      if (!entry) return;
+      assertConnected(entry);
+      await entry.store.ensureExecutorSetup?.(hostKey, signal);
+    },
+    async ensureDeferredSnapshot(signal, groups) {
       await forEachEnabledHost(
         async (entry) => {
           if (entry.store.getState().deferredSlicesHydrated !== false) return;
-          await entry.store.ensureDeferredSnapshot?.(signal);
+          await entry.store.ensureDeferredSnapshot?.(signal, groups);
         },
         { tolerateErrors: true, ...(signal ? { signal } : {}) },
       );

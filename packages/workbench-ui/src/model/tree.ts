@@ -1,6 +1,6 @@
 // Sidebar derivations: Project → Workspace → Agent → child Agent.
 import type { Agent, AgentState, Assignment, Host, Project, Workspace } from "@ramulus/core";
-import { type AgentSort, DEFAULT_AGENT_SORT, type StatusFilter } from "../state/ui-store.ts";
+import { type AgentSort, DEFAULT_AGENT_SORT, type StatusFilter, type WorkbenchView } from "../state/ui-store.ts";
 
 interface CrossKidEntry {
   agent: Agent;
@@ -109,7 +109,7 @@ function compareBuckets(a: Agent, b: Agent): number {
   return Number(a.archived) - Number(b.archived) || Number(b.pinned) - Number(a.pinned);
 }
 
-/** Both views read the same project order. Without one, preserve the existing manual order within each workspace. */
+/** Threads can rank top-level conversations across workspaces within one project. */
 export function projectRootComparator(
   sort: AgentSort,
   order: readonly string[] | undefined,
@@ -172,6 +172,10 @@ export function isTopLevelAgent(agent: Agent, byId: ReadonlyMap<string, Agent>):
   return !agent.parentId || !byId.has(agent.parentId);
 }
 
+export function subagentOrderKey(view: WorkbenchView, parentId: string) {
+  return `${view === "threads" ? "t" : "a"}:${parentId}`;
+}
+
 export function indexAgents(
   agents: readonly Agent[],
   sort: AgentSort = DEFAULT_AGENT_SORT,
@@ -179,6 +183,7 @@ export function indexAgents(
   recentUpdatedAt?: ReadonlyMap<string, number>,
   assignments?: readonly Assignment[],
   rootWorkspaces?: ReadonlyMap<string, string>,
+  view: WorkbenchView = "worktrees",
 ): AgentIndex {
   const byId = new Map(agents.map((a) => [a.id, a]));
   const kids = new Map<string, Agent[]>();
@@ -221,11 +226,11 @@ export function indexAgents(
   }
   const kidOrderOpts: CompareAgentsOptions = { createdDirection: "asc", unrankedPlacement: "end" };
   for (const [parentId, l] of kids.entries()) {
-    const rankMap = sort === "manual" ? buildRankMap(agentOrders?.[`a:${parentId}`]) : undefined;
+    const rankMap = sort === "manual" ? buildRankMap(agentOrders?.[subagentOrderKey(view, parentId)]) : undefined;
     l.sort((a, b) => compareAgents(a, b, sort, rankMap, recentUpdatedAt, kidOrderOpts));
   }
   for (const [wsId, l] of roots.entries()) {
-    const rankMap = sort === "manual" ? buildRankMap(agentOrders?.[`w:${wsId}`]) : undefined;
+    const rankMap = sort === "manual" && view === "worktrees" ? buildRankMap(agentOrders?.[`w:${wsId}`]) : undefined;
     l.sort((a, b) => compareAgents(a, b, sort, rankMap, recentUpdatedAt));
   }
   return { byId, kids, crossKids, roots, descendantAttentionCounts: new Map() };

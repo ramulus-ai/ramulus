@@ -31,6 +31,7 @@ import {
 import { type Entry, formatToolInput, type ToolCallItem } from "./model/entries.ts";
 import { resolveToolPathTarget } from "./model/file-navigation.ts";
 import { DIFF_RESOURCE_STALE_MS } from "./model/file-preload.ts";
+import { toolOutputPage } from "./model/tool-output.ts";
 import { hasAnsiCodes, parseAnsiSegments } from "./rich/ansi.ts";
 import { formatImageBytes } from "./rich/image-format.ts";
 import type { SnippetDraftMaterial } from "./SnippetPopover.tsx";
@@ -246,14 +247,12 @@ function ToolPeekBody({ item: initialItem, actions, onExpandInline, ctx }: ToolP
     let hasMore = true;
     setFullOut({ text, offset, hasMore: true, loading: true });
     try {
-      const encoder = new TextEncoder();
       const budgetEnd = offset + SPILL_LOAD_ALL_CAP_BYTES;
       while (hasMore && offset < budgetEnd) {
-        const chunk = await actions.readToolOutput(item.id, offset, SPILL_CHUNK_BYTES);
-        text += chunk.text;
-        const step = encoder.encode(chunk.text).length;
-        offset += step;
-        hasMore = chunk.hasMore && step > 0;
+        const page = toolOutputPage(await actions.readToolOutput(item.id, offset, SPILL_CHUNK_BYTES));
+        text += page.text;
+        hasMore = page.hasMore && page.offset > offset;
+        offset = page.offset;
       }
       setFullOut({ text, offset, hasMore, loading: false });
     } catch (err) {

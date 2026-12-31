@@ -219,6 +219,8 @@ it("resumes the visual fence scan only after complete lines outside fences", () 
 });
 
 it("observes only running marks, shares one observer, and clears stale clipping on reuse", () => {
+  vi.useFakeTimers();
+  const frames = vi.spyOn(globalThis, "requestAnimationFrame");
   const observe = vi.fn();
   const unobserve = vi.fn();
   const disconnect = vi.fn();
@@ -246,17 +248,31 @@ it("observes only running marks, shares one observer, and clears stale clipping 
   expect(observe).toHaveBeenCalledTimes(2);
   const a = getByLabelText("A");
   const b = getByLabelText("B");
+  emit!(a, true);
+  expect(frames).not.toHaveBeenCalled();
   emit!(a, false);
+  emit!(b, false);
+  expect(frames).toHaveBeenCalledTimes(1);
+  expect(a.dataset.motionHidden).toBeUndefined();
+  emit!(b, true);
+  vi.advanceTimersToNextFrame();
   expect(a.dataset.motionHidden).toBe("true");
   expect(b.dataset.motionHidden).toBeUndefined();
   emit!(a, true);
+  vi.advanceTimersToNextFrame();
   expect(a.dataset.motionHidden).toBeUndefined();
   emit!(a, false);
+  emit!(b, false);
   rerender(marks(false));
   expect(unobserve).toHaveBeenCalledWith(a);
   emit!(a, false);
+  vi.advanceTimersToNextFrame();
   expect(a.dataset.motionHidden).toBeUndefined();
+  expect(b.dataset.motionHidden).toBe("true");
+  emit!(b, true);
   unmount();
+  expect(vi.getTimerCount()).toBe(0);
+  expect(b.dataset.motionHidden).toBeUndefined();
   expect(unobserve).toHaveBeenCalledWith(b);
   expect(disconnect).toHaveBeenCalledTimes(1);
 });

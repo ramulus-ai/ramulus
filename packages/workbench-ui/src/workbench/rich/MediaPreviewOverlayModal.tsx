@@ -22,7 +22,7 @@ import { type MenuItem, useOptionalOverlays } from "../../ui/overlays.tsx";
 import { PreviewStatus } from "../preview/Controls.tsx";
 import { PreviewHeaderProvider, usePreviewHeaderHost } from "../preview/header-slot.tsx";
 import { MediaPreview, PdfPreview } from "../preview/lazy-previews.ts";
-import { useVideoTransfer } from "../preview/VideoDownload.tsx";
+import { useVideoTransfer, VideoDownload } from "../preview/VideoDownload.tsx";
 import { fullscreenElement } from "../preview/video-fullscreen.ts";
 import { FileActions } from "./FileActions.tsx";
 import { readRamulusVisualSnapshot } from "./genui-kit.ts";
@@ -212,7 +212,10 @@ export function MediaPreviewOverlayModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [overlays, requestClose]);
 
-  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  const retry = useCallback(() => {
+    if (!immediateSource) setLoaded(null);
+    setAttempt((n) => n + 1);
+  }, [immediateSource]);
 
   const transfer = useVideoTransfer(request.kind === "video" ? request.id : null);
   const original = useMemo(
@@ -387,9 +390,16 @@ export function MediaPreviewOverlayModal({
             }}
           >
             {error ? (
-              <PreviewStatus error={error} retry={retry} />
+              <PreviewStatus
+                error={error}
+                retry={retry}
+                extraActions={transfer && <VideoDownload transfer={transfer} inline />}
+              />
             ) : !loaded ? (
-              <PreviewStatus skeletonKind={kind} />
+              <>
+                <PreviewStatus skeletonKind={kind} />
+                {transfer && <VideoDownload transfer={transfer} inline />}
+              </>
             ) : (
               <Suspense key={immediateSource ? attempt : undefined} fallback={<PreviewStatus skeletonKind={kind} />}>
                 {kind === "pdf" ? (
@@ -397,7 +407,7 @@ export function MediaPreviewOverlayModal({
                     <PdfPreview
                       streamUrl={loaded.url}
                       streamSize={loaded.size ?? request.size ?? undefined}
-                      readRange={request.readPdfRange}
+                      streamEtag={loaded.etag}
                       name={request.title}
                       retry={retry}
                       onDownload={handleDownload}
@@ -406,6 +416,7 @@ export function MediaPreviewOverlayModal({
                   ) : loaded.kind === "range" ? (
                     <PdfPreview
                       streamSize={loaded.size}
+                      streamEtag={loaded.etag}
                       readRange={request.readPdfRange}
                       name={request.title}
                       retry={retry}

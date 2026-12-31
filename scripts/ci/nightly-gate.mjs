@@ -47,8 +47,10 @@ export function classifyFailedJobs(jobs) {
     if (job.name === "Nightly gate") continue;
     const isUnacquired =
       job.conclusion === "cancelled" &&
-      (!job.runner_id || job.runner_id === 0) &&
-      (!Array.isArray(job.steps) || job.steps.length === 0);
+      (job.runner_id === 0 || job.runner_id === null) &&
+      !job.runner_name &&
+      Array.isArray(job.steps) &&
+      job.steps.length === 0;
     if (isUnacquired) {
       infraCapacity.push({ name: job.name, conclusion: job.conclusion, url: job.html_url || "" });
     } else {
@@ -92,14 +94,14 @@ if (import.meta.main) {
       if (infraCapacity.length > 0 && codeFailures.length === 0) {
         lines.push(
           "> [!WARNING]",
-          "> Every executed code job passed; Nightly failed solely because a GitHub-hosted runner was not acquired in time (`infra-capacity`). Re-running failed jobs is safe.",
+          "> Some jobs were cancelled before starting. Check the runner annotations and the Nightly CI Alert recovery decision before retrying.",
           "",
         );
       }
       if (infraCapacity.length > 0) {
         lines.push("#### Runner capacity / unacquired jobs");
         for (const item of infraCapacity) {
-          lines.push(`- ${item.name} (\`${item.conclusion}\`, runner_id=0): ${item.url}`);
+          lines.push(`- ${item.name} (\`${item.conclusion}\`): ${item.url}`);
         }
         lines.push("");
       }

@@ -123,7 +123,7 @@ android {
 
   sourceSets {
     main {
-      java.srcDir(directApk ? "src/direct/java" : "src/store/java")
+      java.srcDir(directApk ? 'src/direct/java' : 'src/play/java')
       assets.srcDir(directApk ? "src/direct/assets" : "src/store/assets")
       // Include tracked adaptive launcher icon resources from apps/mobile/assets/android/res
       res.srcDirs += ['../../assets/android/res']

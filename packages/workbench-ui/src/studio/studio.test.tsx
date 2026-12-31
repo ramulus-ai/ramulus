@@ -1058,7 +1058,12 @@ it("drops a delayed shelf refresh after another project is opened", async () => 
   const studio = vi.fn(async (_workspace: string, input: StudioRequest, _signal?: AbortSignal) =>
     input.action === "get" ? { ...result, projects: [input.id === project.id ? project : other] } : result,
   );
-  mountRecorder(studio);
+  // Observe the first editor commit, before React can run passive cleanup.
+  let abortedOnOpen: boolean | undefined;
+  mountRecorder(studio, undefined, undefined, () => {
+    if (document.querySelector(".vs-project-head strong")?.textContent === other.title)
+      abortedOnOpen ??= studio.mock.calls[2]?.[2]?.aborted;
+  });
   fireEvent.click(await screen.findByRole("button", { name: /Recording/ }));
   const back = await screen.findByRole("button", { name: "Projects" });
   studio.mockReturnValueOnce(deferred);
@@ -1066,7 +1071,7 @@ it("drops a delayed shelf refresh after another project is opened", async () => 
   await waitFor(() => expect(studio).toHaveBeenCalledTimes(3));
   fireEvent.click(screen.getByRole("button", { name: /Other edit/ }));
   await screen.findByRole("button", { name: "Projects" });
-  expect(studio.mock.calls[2]?.[2]?.aborted).toBe(true);
+  expect(abortedOnOpen).toBe(true);
   await act(async () => finish({ ...result, projects: [project] }));
   expect(screen.getByText("Other edit")).toBeTruthy();
   expect(studio).toHaveBeenCalledTimes(4);

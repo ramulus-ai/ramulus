@@ -874,7 +874,9 @@ export const Stage = memo(function Stage({
   }, [api, dest.Single, dest.id, hidden, group.root.kind, scope]);
 
   const land = useCallback(
-    (key: string, from: string | null, h: Hint) => {
+    (sourceKey: string, from: string | null, h: Hint) => {
+      const key = !from && dest.tabs?.resolveDropKey ? dest.tabs.resolveDropKey(api, sourceKey) : sourceKey;
+      if (!key) return;
       const target: DropTarget =
         h.dir === "center" ? { pane: h.pane, dir: "center", before: h.before } : { pane: h.pane, dir: h.dir };
       const wsOfKey = !from ? dest.tabs?.wsOf?.(key, api.host.getState(), api.ui.getState()) : null;
@@ -1645,6 +1647,17 @@ export const Stage = memo(function Stage({
       }}
       onDragLeave={(e) => {
         if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setHint(null);
+      }}
+      onDropCapture={(e) => {
+        // CodeMirror handles text/plain before the pane's bubbling drop.
+        // Let the Stage open the tab without also editing the current file.
+        if (
+          dest.id === "companion" &&
+          e.dataTransfer.types.includes(TAB_DRAG_TYPE) &&
+          (e.target as Element).closest(".cm-content")
+        ) {
+          e.preventDefault();
+        }
       }}
       onDrop={(e) => {
         document.documentElement.classList.remove("stage-drag-active");
@@ -2978,7 +2991,9 @@ function SplitPaneStart({ dest, paneId, focused }: { dest: DestDef; paneId: stri
     if (items.length) items.push({ sep: true });
     items.push({ label: t("shell.openContent"), icon: "search", run: () => api.openPalette("content", { paneId }) });
   } else if (!items.length) {
-    const key = dest.tabs?.seed(api.host.getState(), api.ui.getState().ws)[0];
+    const ui = api.ui.getState();
+    const target = dest.id === "companion" ? (ui.selectedCompanionRef?.companionId ?? null) : ui.ws;
+    const key = dest.tabs?.seed(api.host.getState(), target)[0];
     if (key) {
       items.push({
         label: t("shell.openDest", { name: t(dest.label) }),

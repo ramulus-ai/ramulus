@@ -35,6 +35,16 @@ function Frame({ children }: { children: React.ReactNode }) {
   );
 }
 
+function PairingError({ error }: { error: string }) {
+  const t = useT();
+  return (
+    <div className="notice err" role="alert">
+      <Icon name="info" cls="sm" />
+      <div>{error === "__INVALID_PAIRING_CODE__" ? t("pair.invalidCode") : error}</div>
+    </div>
+  );
+}
+
 export function PairingScreen() {
   const t = useT();
   const store = useHostStore();
@@ -59,7 +69,7 @@ export function PairingScreen() {
       try {
         const e = await completePairing(store.client, normalized, t);
         if (e) {
-          setErr(e === "__INVALID_PAIRING_CODE__" ? t("pair.invalidCode") : e);
+          setErr(e);
         } else {
           await reconnectPairedHost(store);
         }
@@ -160,10 +170,7 @@ export function PairingScreen() {
         </div>
       </Disclosure>
       {err ? (
-        <div className="notice err" role="alert">
-          <Icon name="info" cls="sm" />
-          <div>{err}</div>
-        </div>
+        <PairingError error={err} />
       ) : error ? (
         <p className="dim pair-why">{t("pair.why", { message: formatUserError(error, t) })}</p>
       ) : null}
@@ -188,7 +195,8 @@ export function PairRoute({
   const exchange = useRef<{ client: HostClient; code: string; result: Promise<string | null> } | null>(null);
   useEffect(() => {
     if (exchange.current?.client !== client || exchange.current.code !== code) {
-      exchange.current = { client, code, result: completePairing(client, code) };
+      setErr(null);
+      exchange.current = { client, code, result: completePairing(client, code, t) };
     }
     let active = true;
     void exchange.current.result.then((error) => {
@@ -199,16 +207,13 @@ export function PairRoute({
     return () => {
       active = false;
     };
-  }, [client, code, onDone]);
+  }, [client, code, onDone, t]);
   return (
     <Frame>
       <h1>{err ? t("pair.failed") : t("pair.pairing")}</h1>
       {err ? (
         <>
-          <div className="notice err" role="alert">
-            <Icon name="info" cls="sm" />
-            <div>{err}</div>
-          </div>
+          <PairingError error={err} />
           <p className="lead">{t("pair.retryHint")}</p>
           {onFallbackManual ? (
             <div className="pair-route-acts">

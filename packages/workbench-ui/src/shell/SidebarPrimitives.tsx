@@ -134,6 +134,9 @@ function flipNodes(el: HTMLElement) {
  */
 export class FlipList extends Component<FlipListProps, unknown, Map<string, number> | null> {
   private hostRef = createRef<HTMLDivElement>();
+  get element() {
+    return this.hostRef.current;
+  }
   private activeAnims: Animation[] = [];
   private cancelMeasure: (() => void) | undefined;
 

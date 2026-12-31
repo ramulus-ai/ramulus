@@ -133,7 +133,7 @@ function Suggestions({ project, timeline, take, jump, controls }: Props & { cont
     if (action === "preview" || action === "original") {
       const endMs =
         action === "original" ? item.endMs : item.startMs + (item.rate ? (item.endMs - item.startMs) / item.rate : 0);
-      controls.audition({ id, timeline: next, startMs: item.startMs, endMs });
+      controls.audition({ id, clipId: item.clipId, timeline: next, startMs: item.startMs, endMs });
     } else {
       controls.audition();
       controls.commit(next, () => {

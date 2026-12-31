@@ -3,9 +3,16 @@ export type Size = { width: number; height: number };
 export type View = Point & { scale: number };
 export const maxScale = 2;
 
-export function screenPoint(image: HTMLImageElement, x: number, y: number, rect = image.getBoundingClientRect()) {
-  const width = image.naturalWidth,
-    height = image.naturalHeight;
+export type DeviceSurface = HTMLImageElement | HTMLCanvasElement;
+export function surfaceSize(image: DeviceSurface): Size {
+  if ("naturalWidth" in image) return { width: image.naturalWidth, height: image.naturalHeight };
+  const width = Number(image.dataset.surfaceWidth);
+  const height = Number(image.dataset.surfaceHeight);
+  return width > 0 && height > 0 ? { width, height } : { width: image.width, height: image.height };
+}
+
+export function screenPoint(image: DeviceSurface, x: number, y: number, rect = image.getBoundingClientRect()) {
+  const { width, height } = surfaceSize(image);
   if (!width || !height || !rect.width || !rect.height) return null;
   return {
     x: Math.min(width - 1, Math.max(0, Math.floor(((x - rect.left) * width) / rect.width))),
@@ -37,6 +44,6 @@ export function zoomAround(view: View, next: number, from: Point, to = from): Vi
 // Reads never overlap. Sample the settling animation quickly, then back off
 // when successive frames agree, including on slow links.
 export function frameDelay(elapsed: number, unchanged: number, burst: boolean) {
-  if (burst) return Math.max(60, 175 - elapsed, Math.min(450, elapsed * 0.15));
-  return Math.min(3200, Math.max(240, elapsed * 0.5) + Math.min(unchanged, 6) ** 2 * 90);
+  if (burst) return Math.max(24, 120 - elapsed, Math.min(450, elapsed * 0.15));
+  return Math.min(3200, Math.max(100, 210 - elapsed, elapsed * 0.5) + Math.min(unchanged, 6) ** 2 * 90);
 }

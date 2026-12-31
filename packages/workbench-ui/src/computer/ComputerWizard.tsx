@@ -34,7 +34,7 @@ import {
   WizardStep,
 } from "../ui/Wizard.tsx";
 import { computerKey } from "../workbench/keys.ts";
-import { computerReadError, getComputerClientForHost } from "./host-helpers.ts";
+import { computerReadError, computerStartupHint, getComputerClientForHost } from "./host-helpers.ts";
 import { useLivePickerFocus } from "./live-entry.ts";
 import { liveStartOptions } from "./live-notes.ts";
 import { defaultLiveDraft, hasLiveProvider, liveModelSelected, warmLiveAgent } from "./live-warm.ts";
@@ -332,6 +332,7 @@ export function ComputerWizard({
 
   const hostOs = resolveComputerHostOs(status?.platform, isRemoteHost);
   const osCopy = COMPUTER_OS_COPY[hostOs];
+  const startupHint = computerStartupHint(status);
   const permsMissing = status?.status === "permissions-required" && !status.ready;
   const axGranted = status?.permissions?.accessibility ?? status?.ready ?? false;
   const srGranted = status?.permissions?.screenRecording ?? status?.ready ?? false;
@@ -356,7 +357,8 @@ export function ComputerWizard({
   const canOpenSystemSettings =
     canManageLocalPermissions &&
     (Boolean(sysPermAdapter) || typeof api.platform.openSystemPrivacySettings === "function");
-  const canRefreshRuntime = canManageLocalPermissions && typeof api.platform.refreshComputerRuntime === "function";
+  const canRefreshRuntime =
+    !startupHint && canManageLocalPermissions && typeof api.platform.refreshComputerRuntime === "function";
 
   useEffect(() => {
     // The full privacy snapshot is only needed to label an active drag guide.
@@ -439,37 +441,32 @@ export function ComputerWizard({
     void refreshRuntimeAndRecheck();
   }, [canRefreshRuntime, refreshRuntimeAndRecheck, refreshingRuntime, status?.permissions?.restartRequired, step]);
 
-  // Poll permission readiness (and recheck immediately on window focus) while waiting on Step 1
+  // A slow driver can take longer than one poll interval to answer.
   useEffect(() => {
     if (step !== 0 || status?.ready || refreshingRuntime || !status?.status) return;
     let alive = true;
     let inflight: AbortController | null = null;
     const pollOnce = () => {
-      inflight?.abort();
+      if (inflight) return;
       const ctrl = new AbortController();
       inflight = ctrl;
       void computer
         .status(ctrl.signal, { fresh: true })
-        .then((st) => {
+        .then(async (st) => {
           if (!alive || ctrl.signal.aborted) return;
           if (st.ready) {
-            void computer
-              .listTargets({ signal: ctrl.signal })
-              .catch(() => [])
-              .then((list) => {
-                if (alive && !ctrl.signal.aborted) {
-                  applyStatusAndTargets(st, list, { autoAdvance: true });
-                }
-              });
+            const list = await computer.listTargets({ signal: ctrl.signal }).catch(() => []);
+            if (alive && !ctrl.signal.aborted) applyStatusAndTargets(st, list, { autoAdvance: true });
           } else {
             applyStatusAndTargets(st, null, { autoAdvance: false });
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inflight = null;
+        });
     };
-    // Only an OS grant can change while the dialog is open. Avoid polling
-    // an absent driver indefinitely, but recheck when the user returns.
-    const id = status.status === "permissions-required" ? setInterval(pollOnce, 1500) : undefined;
+    const id = status.status === "permissions-required" || status.starting ? setInterval(pollOnce, 1500) : undefined;
     window.addEventListener("focus", pollOnce);
     return () => {
       alive = false;
@@ -477,7 +474,7 @@ export function ComputerWizard({
       window.removeEventListener("focus", pollOnce);
       inflight?.abort();
     };
-  }, [applyStatusAndTargets, computer, refreshingRuntime, status?.ready, status?.status, step]);
+  }, [applyStatusAndTargets, computer, refreshingRuntime, status?.ready, status?.starting, status?.status, step]);
 
   const steps = useMemo(
     () => [
@@ -541,7 +538,7 @@ export function ComputerWizard({
         let nextStatus: ComputerStatus | null;
         if (shouldRefreshRuntime) {
           nextStatus = await refreshRuntimeAndRecheck();
-        } else if (status?.status === "unavailable" && typeof computer.reconnect === "function") {
+        } else if (!startupHint && status?.status === "unavailable" && typeof computer.reconnect === "function") {
           try {
             const st = await computer.reconnect();
             if (!mountedRef.current) return;
@@ -682,8 +679,9 @@ export function ComputerWizard({
         // cannot start. The visible stage owns the single Desktop capsule.
         try {
           const opts = liveStartOptions(api, session.workspaceId, liveSettings);
-          const loop = await (opts.instructions || opts.maxFps
-            ? computer.startLiveLoop?.(session.id, opts)
+          const viewerAnnotations = status?.capabilities?.viewerAnnotations;
+          const loop = await (opts.instructions || opts.maxFps || viewerAnnotations
+            ? computer.startLiveLoop?.(session.id, { ...opts, ...(viewerAnnotations && { viewerAnnotations: true }) })
             : computer.startLiveLoop?.(session.id));
           if (!loop?.running || loop.state === "error") {
             api.overlays.toast(t("computer.wizard.liveStartFailed"), { kind: "err" });
@@ -756,14 +754,14 @@ export function ComputerWizard({
           ? t(osCopy.accessibilityHint)
           : permsMissing && !srGranted
             ? t(osCopy.screenRecordingHint)
-            : daemonOffline
+            : daemonOffline && !startupHint
               ? t("computer.wizard.daemonUnavailable")
               : null;
 
   const form = useLivePickerFocus(Boolean(liveSubMode) && !loading);
   return (
     <form ref={form} className="wiz-form" onSubmit={(e) => void submit(e)}>
-      {!liveSubMode ? (
+      {!liveSubMode && !startupHint ? (
         <WizardRail
           steps={steps}
           current={step}
@@ -782,15 +780,17 @@ export function ComputerWizard({
             title={t(
               driverMissing
                 ? "computer.dest.serviceNotInstalled"
-                : daemonOffline
-                  ? "computer.dest.serviceOffline"
-                  : osCopy.permsHead,
+                : status?.starting
+                  ? "computer.dest.startingService"
+                  : daemonOffline
+                    ? "computer.dest.serviceOffline"
+                    : osCopy.permsHead,
             )}
             sub={t(
               driverMissing
                 ? "computer.dest.serviceNotInstalledBody"
                 : daemonOffline
-                  ? "computer.dest.serviceOfflineBody"
+                  ? (startupHint ?? "computer.dest.serviceOfflineBody")
                   : osCopy.permsSub,
             )}
             badge={
@@ -809,7 +809,7 @@ export function ComputerWizard({
               ) : undefined
             }
           />
-          {!driverMissing ? (
+          {!driverMissing && !startupHint ? (
             <div className="comp-perm-list">
               {permissionRows.map(({ pane, granted, title, detail }) => {
                 if (liveSubMode && sysPermAdapter && granted) return null;
@@ -873,7 +873,11 @@ export function ComputerWizard({
                 ? undefined
                 : t(
                     liveSubMode === "guide"
-                      ? "computer.wizard.liveGuideHint"
+                      ? status?.capabilities?.liveAnnotations === false
+                        ? status.capabilities.viewerAnnotations
+                          ? "computer.wizard.liveGuideInViewer"
+                          : "computer.wizard.liveGuideWithoutAnnotations"
+                        : "computer.wizard.liveGuideHint"
                       : liveSubMode === "act"
                         ? "computer.wizard.liveActHint"
                         : "computer.wizard.targetSub",

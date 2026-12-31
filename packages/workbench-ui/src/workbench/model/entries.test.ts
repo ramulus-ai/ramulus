@@ -78,6 +78,58 @@ const question = (t: string): ItemOf<"question"> => ({
   answers: null,
 });
 
+describe("worker reports", () => {
+  const completed = turn("t", 1, "completed");
+  const reply = (text: string): ItemOf<"agent_message"> => ({
+    ...base("t"),
+    kind: "agent_message",
+    text,
+    streaming: false,
+  });
+  const card: ItemOf<"agent_report"> = {
+    ...base("t", 7000),
+    kind: "agent_report",
+    reportId: "r",
+    assignmentId: "task",
+    status: "done",
+    summary: "**Ready**",
+    findings: [],
+    artifacts: [],
+    nextAction: null,
+  };
+  const fence = '```ramulus-report\n{"summary":"**Ready**","status":"completed"}\n```';
+
+  it("shows a confirmed trailing report once without altering the original message or earlier examples", () => {
+    const prefix = `Example\n\n${fence}\n\nHere is the result.`;
+    const text = `${prefix}\r\n\r\n${fence}\r\n`;
+    const message = reply(text);
+    const rows = buildEntries([completed], [message, card]);
+    expect(rows.map((e) => e.k)).toEqual(["prose", "agentReport"]);
+    expect(rows[0]).toMatchObject({ id: message.id, item: { text: prefix } });
+    expect(message.text).toBe(text);
+    expect(buildEntries([completed], [reply(fence), card]).map((e) => e.k)).toEqual(["agentReport"]);
+    expect(buildEntries([completed], [reply(card.summary), card]).map((e) => e.k)).toEqual(["agentReport"]);
+  });
+
+  it("preserves an unconfirmed, malformed, quoted, or mismatched report and a longer original answer", () => {
+    const cases: [ItemOf<"agent_message">, ItemOf<"agent_report"> | undefined][] = [
+      [reply(fence), undefined],
+      [reply(fence), { ...card, status: "partial" }],
+      [reply(fence), { ...card, findings: [{ title: "Other", detail: "", severity: "warn" }] }],
+      [{ ...reply(fence), streaming: true }, card],
+      [reply(fence.replace("Ready", "Different")), card],
+      [reply(fence.replace("{", "{broken")), card],
+      [reply(`${fence}\nKeep this paragraph`), card],
+      [reply(`\`\`\`\`markdown\n${fence}\n\`\`\`\``), card],
+      [reply(`${card.summary} with more details`), card],
+    ];
+    for (const [message, next] of cases) {
+      const entries = buildEntries([completed], next ? [message, next] : [message]);
+      expect(entries[0]).toMatchObject({ k: "prose", item: message });
+    }
+  });
+});
+
 describe("final work summaries", () => {
   const done = turn("a", 1, "completed");
   const prompt = user("a");
@@ -107,6 +159,23 @@ describe("final work summaries", () => {
   it.each(["running", "interrupted", "failed", "unknown"] as const)("keeps %s work visible", (status) => {
     const entries = buildEntries([turn("a", 1, status)], trace);
     expect(collapseCompletedWork(entries)).toEqual(entries);
+  });
+
+  it("holds only the last group through a possible final reply until execution resumes", () => {
+    const turns = [turn("a", 1, "running")];
+    const steps = [prompt, tool("a"), tool("a"), progress, tool("a"), tool("a")];
+    const messages = [reply, prose("a", true)];
+    const raw = buildEntries(turns, [...steps, ...messages]);
+    expect(raw.map((e) => e.k)).toEqual(["user", "process", "prose", "process", "prose", "prose", "live"]);
+    expect(raw[1]).not.toHaveProperty("precedesReply");
+    const group = raw[3];
+    expect(group).toMatchObject({ precedesReply: true, active: false });
+    expect(group?.k === "process" && sameEntry(group, { ...group, precedesReply: false })).toBe(false);
+    const settled = buildEntries([done], [...steps, reply]);
+    expect(settled[3]).toMatchObject({ precedesReply: true });
+    expect(collapseCompletedWork(settled, { busyTurnId: "a" })[3]).toBe(settled[3]);
+    const resumed = buildEntries(turns, [...steps, reply, tool("a", "running")]);
+    expect(resumed[3]).not.toHaveProperty("precedesReply");
   });
 
   it("waits for late tool, child, question and approval updates even after the turn completes", () => {
@@ -209,10 +278,101 @@ describe("final work summaries", () => {
     expect(collapseCompletedWork(entries).map((e) => e.id)).toEqual(expect.arrayContaining(["work:a", "work:b"]));
   });
 
+  it("folds work across compactions once, keeping their order, details and the split answer", () => {
+    const note: Item = { ...base("a", 4000), kind: "note", text: "Context compacted (96k → 12k tokens): Saved" };
+    const last: Item = { ...base("a", 6000), kind: "note", text: "上下文已压缩" };
+    const early = prose("a", false, 1500);
+    const read = tool("a");
+    const end = prose("a");
+    const items = [prompt, early, read, note, progress, call, last, reply, end];
+    const raw = buildEntries([done], items);
+    const folded = collapseCompletedWork(raw);
+    expect(folded.map((e) => e.id)).toEqual([prompt.id, "work:a", reply.id, end.id]);
+    expect(folded[1]).toMatchObject({
+      seconds: 8,
+      stats: { stepCount: 2 },
+      sourceRows: raw.slice(1, -2),
+      steps: [
+        { id: early.id },
+        { id: read.id },
+        { k: "note", id: note.id, compaction: { before: "96k", after: "12k", summary: "Saved" } },
+        { id: progress.id },
+        { id: call.id },
+        { k: "note", id: last.id },
+      ],
+    });
+    expect(folded[2]).toBe(raw.at(-2));
+    expect(collapseCompletedWork(raw, { busyItems: new Map([[call.id, 1]]) })).toEqual(raw);
+  });
+
+  it("does not treat compaction as execution or hide parts of a reply around it", () => {
+    const note: Item = { ...base("a"), kind: "note", text: "Context compacted" };
+    for (const data of [[note], [progress, note], [think("a"), note]]) {
+      const raw = buildEntries([done], [prompt, ...data, reply]);
+      expect(collapseCompletedWork(raw)).toEqual(raw);
+    }
+    const split = buildEntries([done], [prompt, call, progress, note, reply]);
+    expect(collapseCompletedWork(split).map((e) => e.id)).toEqual([
+      prompt.id,
+      "work:a",
+      progress.id,
+      note.id,
+      reply.id,
+    ]);
+    const direct = buildEntries([done], [prompt, call, note, reply]);
+    expect(collapseCompletedWork(direct).map((e) => e.id)).toEqual([prompt.id, "work:a", reply.id]);
+  });
+
+  it("keeps replies, steers and cards between summaries and scopes Live to its instruction", () => {
+    const live: Item = { ...base("a"), kind: "user_message", text: "Show me", mentions: [], computerLiveInput: true };
+    const first = tool("a");
+    const steer = user("a");
+    const card: Item = { ...question("a"), status: "answered", answers: { q: ["A"] } };
+    const raw = buildEntries([done], [live, first, progress, steer, card, call, reply]);
+    const folded = collapseCompletedWork(raw);
+    expect(folded.map((e) => e.id)).toEqual([
+      live.id,
+      `work:a:${first.id}`,
+      progress.id,
+      steer.id,
+      card.id,
+      "work:a",
+      reply.id,
+    ]);
+    expect(folded[1]).toMatchObject({ computerLive: true, steps: [{ id: first.id }] });
+    expect(folded[5]).not.toHaveProperty("computerLive");
+    const waiting = buildEntries([done], [prompt, progress, first, question("a"), call, reply]);
+    expect(collapseCompletedWork(waiting)).toEqual(waiting);
+  });
+
+  it("settles interrupted work only after its linked recovery answers and is no longer busy", () => {
+    const root = turn("a", 1, "interrupted", null, "host_restart");
+    const resumed: Turn = { ...turn("b", 2, "completed"), origin: "auto_resume", autoResumeOfTurnId: "a" };
+    const items = [prompt, progress, call, user("b"), prose("b")];
+    const raw = buildEntries([root, resumed], items);
+    expect(collapseCompletedWork(raw).map((e) => e.k)).toEqual(["user", "process", "turnEnd", "user", "prose"]);
+    expect(collapseCompletedWork(raw, { busyTurnId: "b" })).toEqual(raw);
+    expect(collapseCompletedWork(raw, { busyItems: new Map([[call.id, 1]]) })).toEqual(raw);
+    for (const next of [
+      { ...resumed, autoResumeOfTurnId: "other" },
+      { ...resumed, agentId: "another-agent" },
+      { ...resumed, origin: "user" as const },
+      { ...resumed, status: "failed" as const },
+      { ...resumed, status: "running" as const, endedAt: null },
+    ]) {
+      const unresolved = buildEntries([root, next], items);
+      expect(collapseCompletedWork(unresolved)).toEqual(unresolved);
+    }
+    const late = buildEntries([root, resumed], [...items, tool("b")]);
+    expect(collapseCompletedWork(late)).toEqual(late);
+    const stopped = buildEntries([{ ...root, interruptionKind: "user_stop" }, resumed], items);
+    expect(collapseCompletedWork(stopped)).toEqual(stopped);
+  });
+
   it("never moves a steer, checkpoint or earlier answer into the summary", () => {
     const first = prose("a");
     const steer = user("a");
-    const notice: Item = { ...base("a"), kind: "note", text: "Context compacted" };
+    const notice: Item = { ...base("a"), kind: "note", text: "Checkpoint saved" };
     const raw = buildEntries([done], [prompt, first, steer, notice, progress, call, reply]);
     expect(collapseCompletedWork(raw).map((e) => e.id)).toEqual([
       prompt.id,
@@ -234,6 +394,12 @@ describe("item → entry mapping", () => {
       mentions: [],
       computerLiveInput: true,
     };
+    const running = buildEntries([turn("t", 1, "running")], [live, think("t"), tool("t", "running")]);
+    const status = running.at(-1);
+    if (status?.k !== "live") throw new Error("Missing live status");
+    expect(status.detailProcessId).toBe(running[1]?.id);
+    expect(status.computerLive).toBe(true);
+    expect(sameEntry(status, { ...status, computerLive: false })).toBe(false);
     const entries = buildEntries(
       [turn("t", 1, "completed")],
       [live, think("t"), tool("t"), user("t"), tool("t"), tool("t"), prose("t")],
@@ -410,7 +576,7 @@ describe("item → entry mapping", () => {
     expect(live?.k === "live" && live.activity.kind).toBe("replying");
     expect(live?.k === "live" && Boolean(live.detailVisibleAbove)).toBe(false);
 
-    // A grouped tool is visible only if the reader opens its group.
+    // The live strip tracks the group so its detail only appears while folded.
     const activeToolEntries = buildEntries(
       [turn("t2", 2, "running")],
       [user("t2"), think("t2"), tool("t2", "running", "execute")],

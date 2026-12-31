@@ -9,7 +9,7 @@ import {
   type Workspace,
 } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { runCommand, useHostStore, useHostTree } from "../host.tsx";
+import { runCommand, useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { ExecMark, Icon } from "../icons.tsx";
 import { confirmLaunchFullAccess, permissionHostKey } from "../model/host-permission-settings.ts";
@@ -334,6 +334,7 @@ function DelegateAgentModal({
   const hostStore = useHostStore();
   const t = useT();
   const workspaces = useHostTree((s) => s.workspaces);
+  useEnsureDeferredSnapshot(true, "library");
   const library = useHostTree((s) => s.library);
   const host = useHostTree((s) => s.host);
   const hostExecutors = useHostTree((s) => s.executors);

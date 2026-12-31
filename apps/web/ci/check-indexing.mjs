@@ -26,7 +26,7 @@ assert.equal(JSON.parse(read(worker.manifestPath.slice(1))).scope, "/");
 assert.equal(worker.remote, head.includes('name="ramulus-web-mode" content="remote"'));
 // Exercise the emitted Vite graph. A waiting worker must already have the lazy startup modules.
 const required = new Set([...worker.entry, ...worker.offline]);
-const roots = ["MobileShell", "RemoteStartSurface", "keyboard-motion", "connection", "Conversation"];
+const roots = ["MobileShell", "RemoteStartSurface", "WelcomeMascot", "keyboard-motion", "connection", "Conversation"];
 if (worker.release.channel === "nightly") roots.push("NightlyFirstRun");
 for (const name of roots) {
   const path = worker.assets.find((asset) => asset.startsWith(`/assets/${name}-`) && asset.endsWith(".js"));

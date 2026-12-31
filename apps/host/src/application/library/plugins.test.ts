@@ -616,6 +616,48 @@ it.each(["bundle", "skill", "paused", "olderHealthy", "manyToggles"] as const)(
   },
 );
 
+it.each(["current", "previous"] as const)(
+  "requires explicit repair when the %s generation includes a native command alongside a text Skill",
+  async (generation) => {
+    const f = fixture();
+    const commands = join(f.source, "commands");
+    mkdirSync(commands);
+    const memo = join(commands, "memo.md");
+    if (generation === "previous") writeFileSync(memo, "Old command");
+    const [first] = (await f.plugins.install({ source: f.source, executors: ["claude"] })).installed;
+    expect(first?.counts.commands).toBe(generation === "previous" ? 1 : 0);
+    f.version("2.0.0");
+    if (generation === "previous") rmSync(memo);
+    else writeFileSync(memo, "Current command");
+    const current = await f.plugins.update(f.name);
+    expect(current.counts.commands).toBe(generation === "current" ? 1 : 0);
+    expect(current.entryIds).toEqual(first?.entryIds);
+    writeFileSync(join(current.dirPath, "skills", f.skill, "asset.txt"), "damaged");
+
+    const broken = f.reopen();
+    expect(broken.plugins.list()[0]).toMatchObject({
+      version: "2.0.0",
+      disabled: true,
+      recovery: "needsRepair",
+      delivery: "needsAttention",
+    });
+    expect(broken.repo.libraryEntry(current.entryIds[0]!)?.disabled).toBe(true);
+    expect(readFileSync(broken.asset, "utf8")).toBe("2.0.0");
+    const assets = () => broken.repo.librarySettings().nativeAssets ?? [];
+    if (generation === "current")
+      expect(assets()).toMatchObject([{ name: `${f.name}/memo`, text: "Current command", disabled: true }]);
+    else expect(assets()).toEqual([]);
+
+    const repaired = await broken.plugins.update(f.name);
+    expect(repaired.disabled).toBe(true);
+    expect(repaired.recovery).toBeUndefined();
+    expect(assets().some((asset) => !asset.disabled)).toBe(false);
+    broken.plugins.toggle(f.name, false);
+    if (generation === "current") expect(assets()).toMatchObject([{ name: `${f.name}/memo`, disabled: false }]);
+    else expect(assets()).toEqual([]);
+  },
+);
+
 it.each(["drift", "invalidPin", "widerInvocation", "code", "removed", "repeat"] as const)(
   "quarantines instead of widening recovery after %s",
   async (kind) => {

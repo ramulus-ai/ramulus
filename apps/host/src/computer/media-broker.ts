@@ -139,6 +139,7 @@ interface StreamTicketEntry {
 
 interface SessionSubscriber {
   id: string;
+  annotationEpoch?: number;
   liveAudio?: ReturnType<ComputerCoordinator["openLiveAudio"]>;
   transport?: "local_ws" | "webrtc" | "relay_abr";
   usesRustMediaPlane?: boolean;
@@ -1369,6 +1370,57 @@ export class MediaBroker {
 
   private readonly controlInputChains = new Map<string, Promise<void>>();
 
+  /** Only clients displaying this target can opt in. Never replay guide labels to a new viewer. */
+  viewerAnnotations(sessionId: string, epoch: number, envelope?: ComputerControlEnvelope): boolean {
+    const fanout = this.fanouts.get(sessionId);
+    if (!fanout?.streamId || fanout.targetId !== this.coordinator.getSessionFast(sessionId)?.targetId) return false;
+    let sent = false;
+    const packet =
+      envelope &&
+      encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_CONTROL, textEncoder.encode(JSON.stringify(envelope)));
+    for (const sub of fanout.subscribers) {
+      if (sub.annotationEpoch !== epoch) continue;
+      if (!packet) return true;
+      try {
+        sub.onPacket(packet);
+        sent = true;
+      } catch {
+        delete sub.annotationEpoch;
+      }
+    }
+    return sent;
+  }
+
+  setHttpViewerAnnotations(
+    sessionId: string,
+    actor: ComputerActor,
+    envelope: Extract<ComputerControlEnvelope, { type: "overlay.viewer" }>,
+  ): boolean {
+    // HTTP control requests are separate from the stream. Two tabs can share the same actor.
+    const { viewerId } = envelope;
+    if (!viewerId || !this.actorConnections.get(this.actorConnKey(sessionId, actor.actorId))?.has(viewerId))
+      return false;
+    for (const sub of this.fanouts.get(sessionId)?.subscribers ?? []) {
+      if (sub.transport === "relay_abr" && sub.id === viewerId) {
+        return this.setViewerAnnotations(sessionId, actor, sub, envelope);
+      }
+    }
+    return false;
+  }
+
+  private setViewerAnnotations(
+    sessionId: string,
+    actor: ComputerActor,
+    subscriber: SessionSubscriber,
+    envelope: Extract<ComputerControlEnvelope, { type: "overlay.viewer" }>,
+  ): boolean {
+    delete subscriber.annotationEpoch;
+    if (!envelope.active) return true;
+    if (!this.coordinator.canShowViewerAnnotations(sessionId, actor, envelope.geometryEpoch)) return false;
+    subscriber.annotationEpoch = envelope.geometryEpoch;
+    return true;
+  }
+
   private dispatchStreamControl(
     sessionId: string,
     envelope: ComputerControlEnvelope,
@@ -1376,6 +1428,10 @@ export class MediaBroker {
     subscriber: SessionSubscriber,
     send: (reply: ComputerControlEnvelope) => void,
   ): Promise<void> {
+    if (envelope.type === "overlay.viewer") {
+      this.setViewerAnnotations(sessionId, actor, subscriber, envelope);
+      return Promise.resolve();
+    }
     if (
       envelope.type === "live.audio.open" ||
       envelope.type === "live.audio.close" ||
@@ -1898,23 +1954,24 @@ export class MediaBroker {
     sessionId: string,
     actor: ComputerActor,
     signal: AbortSignal,
-    options?: { relayLite?: boolean },
+    options?: { relayLite?: boolean; viewerId?: string; budget?: AbortSignal },
   ): ReadableStream<Uint8Array> {
     const session = this.coordinator.getSession(sessionId, actor);
     this.coordinator.assertSessionViewable(session, actor);
 
-    const relayLite = Boolean(options?.relayLite);
+    const budget = options?.budget;
+    let relayLite = Boolean(options?.relayLite || budget?.aborted);
     const settings = this.coordinator.getSettings();
-    const effectiveKeepaliveMs = relayLite
+    let effectiveKeepaliveMs = relayLite
       ? Math.max(this.httpKeepaliveIntervalMs, RELAY_LITE_KEEPALIVE_MS)
       : this.httpKeepaliveIntervalMs;
-    const effectivePoseIntervalMs = relayLite
+    let effectivePoseIntervalMs = relayLite
       ? Math.max(this.httpPoseIntervalMs, RELAY_LITE_POSE_INTERVAL_MS)
       : this.httpPoseIntervalMs;
-    const floorBitrateBps = relayLite
+    let floorBitrateBps = relayLite
       ? 120_000
       : Math.max(ABR_FLOOR_BITRATE_BPS, Math.round(settings.advanced.minBitrateMbps * 1_000_000));
-    const subscriberId = randomUUID();
+    const subscriberId = options?.viewerId ?? randomUUID();
     let rateLimit: { maxFps: number; maxBitrateBps: number } | null = null;
     let backpressured = false;
     let waitingForVideoKeyframe = false;
@@ -1931,6 +1988,7 @@ export class MediaBroker {
     let streamClosed = false;
     let unwatchDevice: (() => void) | undefined;
     let subscriber: SessionSubscriber | null = null;
+    let onRestriction: (() => void) | undefined;
     let onAbortListener: (() => void) | null = null;
     if (signal.aborted || this.closed) {
       return new ReadableStream<Uint8Array>({
@@ -1944,6 +2002,8 @@ export class MediaBroker {
     const cleanup = () => {
       if (streamClosed) return;
       streamClosed = true;
+      if (onRestriction) budget?.removeEventListener("abort", onRestriction);
+      onRestriction = undefined;
       if (onAbortListener) {
         signal.removeEventListener("abort", onAbortListener);
         onAbortListener = null;
@@ -2207,6 +2267,7 @@ export class MediaBroker {
 
           subscriber = {
             id: subscriberId,
+            transport: "relay_abr",
             relayLite,
             resetRateAdaptation: () => {
               rateLimit = null;
@@ -2230,6 +2291,28 @@ export class MediaBroker {
           this.attachSubscriber(sessionId, subscriber);
           if (relayLite) {
             pushToController(controller, RELAY_LITE_NOTICE_PACKET);
+          } else if (budget && !streamClosed) {
+            // Reduce this viewer in place. Disconnecting would revoke
+            // the actor's input lease. A separate full viewer keeps the
+            // shared capture at its selected rate and audio preference.
+            onRestriction = () => {
+              if (streamClosed || !subscriber || relayLite) return;
+              relayLite = true;
+              subscriber.relayLite = true;
+              effectiveKeepaliveMs = Math.max(this.httpKeepaliveIntervalMs, RELAY_LITE_KEEPALIVE_MS);
+              effectivePoseIntervalMs = Math.max(this.httpPoseIntervalMs, RELAY_LITE_POSE_INTERVAL_MS);
+              floorBitrateBps = 120_000;
+              latestKeyframe = null;
+              pendingPoses.clear();
+              if (poseTimer !== null) clearTimeout(poseTimer);
+              poseTimer = null;
+              subscriber.resetRateAdaptation?.();
+              const fanout = this.fanouts.get(sessionId);
+              if (fanout && [...fanout.subscribers].every((s) => s.relayLite)) this.syncViewerLimits(fanout);
+              pushToController(controller, RELAY_LITE_NOTICE_PACKET);
+            };
+            if (budget.aborted) onRestriction();
+            else budget.addEventListener("abort", onRestriction, { once: true });
           }
           scheduleKeepalive(controller);
         },

@@ -91,6 +91,25 @@ test("unrelated test failures do not hide an unassigned job on the same page", (
   assert.equal(chooseMacosRunner(api, { repository, runId: "9", attempt: 1, now }).runner, "macos-15-intel");
 });
 
+test("when both hosted Mac pools fail in one run, keep Nightly runtime and Rust on separate pools", () => {
+  const intel = { ...cancelled, id: 42, labels: ["macos-15-intel"] };
+  for (const later of [intel, cancelled]) {
+    const earlier = later === intel ? cancelled : intel;
+    const jobs = [earlier, { ...later, completed_at: new Date(now).toISOString() }];
+    for (const attempt of [1, 2]) {
+      const api = (path) => {
+        if (path === "runs?status=failure&per_page=10") return { workflow_runs: [run] };
+        if (path === "runs/9/attempts/1") return run;
+        return { jobs };
+      };
+      const choose = (nightlyJob) =>
+        chooseMacosRunner(api, { repository, runId: "9", attempt, nightlyJob, now }).runner;
+      assert.equal(choose("runtime"), "macos-15-intel");
+      assert.equal(choose(""), "macos-15");
+    }
+  }
+});
+
 test("a follow-up push keeps two hours of history only for the same branch", () => {
   const runs = [{ ...run, head_branch: "topic", updated_at: old }];
   const missed = { ...cancelled, completed_at: old };
@@ -137,6 +156,34 @@ test("rerunning the selector reads only the previous attempt, even after the loo
   const choice = chooseMacosRunner(api, { repository, runId: "7", attempt: 3, now });
   assert.equal(choice.runner, "macos-15-intel");
   assert.deepEqual(paths, ["runs/7/attempts/2", "runs/7/attempts/2/jobs?per_page=100"]);
+});
+
+test("a partial rerun keeps the capacity signal for a job carried over without a runner ID", () => {
+  const carried = {
+    ...cancelled,
+    run_attempt: 2,
+    runner_id: null,
+    runner_name: null,
+    created_at: new Date(now).toISOString(),
+  };
+  const retry = (jobs, conclusion = "failure") => {
+    const api = (path) => (path.includes("jobs") ? { jobs } : { conclusion });
+    return chooseMacosRunner(api, { repository, runId: "7", attempt: 3, now }).runner;
+  };
+  assert.equal(retry([carried]), "macos-15-intel");
+  assert.equal(retry([{ ...carried, run_attempt: 1 }]), "macos-15");
+  assert.equal(retry([{ ...carried, created_at: old }]), "macos-15");
+  assert.equal(retry([{ ...carried, runner_id: undefined }]), "macos-15");
+  assert.equal(retry([{ ...carried, steps: [{ name: "Checkout" }] }]), "macos-15");
+  assert.equal(retry([{ ...carried, runner_name: "GitHub Actions" }]), "macos-15");
+
+  // GitHub can mark a partial rerun cancelled even though the gate failed.
+  const gate = { name: "CI gate", conclusion: "failure" };
+  assert.equal(retry([carried, gate], "cancelled"), "macos-15-intel");
+  assert.equal(retry([carried, { ...gate, name: "Nightly gate" }], "cancelled"), "macos-15-intel");
+  assert.equal(retry([carried], "cancelled"), "macos-15");
+  assert.equal(retry([carried, gate, cancelled], "cancelled"), "macos-15");
+  assert.equal(retry([carried, gate], "success"), "macos-15");
 });
 
 test("all macOS checks retain a single required hosted job unless explicitly routed by a manual dispatch", () => {

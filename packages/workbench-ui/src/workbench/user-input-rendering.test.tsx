@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import type { Mention } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { Decoration } from "@tiptap/pm/view";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
@@ -318,6 +319,68 @@ describe("ComposerEditor — live Markdown decorations, trigger guards, smart pa
     expect(container.querySelector(".composer-editor p.cm-fence-line.is-open")).not.toBeNull();
     expect(container.querySelector(".composer-editor p.cm-fence-line.is-body")).not.toBeNull();
     expect(container.querySelector(".composer-editor p.cm-fence-line.is-close")).not.toBeNull();
+  });
+
+  it("reuses untouched Markdown paragraphs across edits and rescans when a fence opens or closes", () => {
+    const ref = createRef<ComposerEditorHandle>();
+    const { container } = render(
+      <ComposerEditor ref={ref} value="" placeholder="" ariaLabel="Editor" onChange={() => {}} />,
+    );
+    const editor = container.querySelector(".composer-editor")!;
+    const prefix = `# Heading\n${"**keep** and `code`\n".repeat(60)}`;
+    act(() => ref.current!.setText(`${prefix}line`));
+    const inline = vi.spyOn(Decoration, "inline");
+    try {
+      act(() => ref.current!.insertText(" **new**"));
+      expect(inline.mock.calls.length).toBeLessThan(10);
+      expect(editor.querySelectorAll(".cm-bold")).toHaveLength(61);
+      expect(editor.querySelectorAll(".cm-code")).toHaveLength(60);
+      expect(editor.querySelector(".cm-heading")?.textContent).toBe("# Heading");
+    } finally {
+      inline.mockRestore();
+    }
+
+    act(() => ref.current!.setText("~~\n**body**\n~~~\n`x @hidden`"));
+    // The first replacement moves the caret to paragraph 1. The next one
+    // completes a fence there and changes the meaning of every later line.
+    act(() => ref.current!.insertText(" ", { from: 1, to: 1 }));
+    act(() => ref.current!.insertText("~", { from: 4, to: 4 }));
+    expect(editor.querySelector(".cm-fence-line.is-body")?.textContent).toBe("**body**");
+    expect(editor.querySelector(".cm-bold")).toBeNull();
+    expect(editor.querySelector(".cm-code")?.textContent).toBe("x @hidden");
+    act(() => ref.current!.insertText("!", { from: 2, to: 3 }));
+    expect(editor.querySelector(".cm-bold")?.textContent).toBe("body");
+    expect(editor.querySelector(".cm-code")).toBeNull();
+  });
+
+  it("keeps trigger guards at the caret after inline replacements shift later code and cross the size limit", () => {
+    const ref = createRef<ComposerEditorHandle>();
+    const trigger = vi.fn();
+    const { container } = render(
+      <ComposerEditor
+        ref={ref}
+        value=""
+        placeholder=""
+        ariaLabel="Editor"
+        onChange={() => {}}
+        onTriggerChange={trigger}
+      />,
+    );
+    act(() => ref.current!.setText("abc\n`x @p`"));
+    act(() => ref.current!.insertText("xy", { from: 2, to: 2 }));
+    act(() => ref.current!.insertText("z", { from: 4, to: 4 }));
+    act(() => ref.current!.insertText("q", { from: 14, to: 14 }));
+    expect(trigger).toHaveBeenLastCalledWith(null);
+    expect(container.querySelector(".cm-code")?.textContent).toBe("x @pq");
+    act(() => ref.current!.insertText(" @go", { from: 16, to: 16 }));
+    expect(trigger).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "@", query: "go" }));
+
+    act(() => ref.current!.setText(`# Title\n${"x".repeat(47989)}`));
+    expect(container.querySelector(".cm-heading")).not.toBeNull();
+    act(() => ref.current!.insertText("!"));
+    expect(container.querySelector(".cm-heading")).toBeNull();
+    act(() => ref.current!.insertText("", { from: 47999, to: 48000 }));
+    expect(container.querySelector(".cm-heading")).not.toBeNull();
   });
 
   it("suppresses @ / # triggers inside fenced code blocks, inline backticks, and ## headings", () => {

@@ -1,5 +1,8 @@
 import type { MobileUpdateChannel } from "@ramulus/workbench-ui";
 import type { MobileUpdateOptions } from "./mobile-updates.ts";
+
+export const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=dev.ramulus.mobile";
+
 export interface ReleaseAsset {
   name?: unknown;
   url?: unknown;
@@ -80,8 +83,7 @@ export function storeInfo(manifest: Manifest, platform: MobileUpdateOptions["pla
     }
   } else {
     const android = mobile?.android;
-    const play = "https://play.google.com/store/apps/details?id=dev.ramulus.mobile";
-    if (android?.playStoreUrl === play) targets.push({ source: "store", url: play });
+    if (android?.playStoreUrl === PLAY_STORE_URL) targets.push({ source: "store", url: PLAY_STORE_URL });
   }
   return { version, summary, targets, android: mobile?.android };
 }

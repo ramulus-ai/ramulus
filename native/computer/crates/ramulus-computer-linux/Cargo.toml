@@ -48,7 +48,7 @@ atspi = { version = "0.30", default-features = false, features = ["proxies", "wr
 # services. The session a11y bus is what gdbus/pyatspi use and is the only
 # route this crate takes; the CI feature-graph guard keeps `p2p` out.
 atspi-connection = { version = "0.14", default-features = false, features = ["wrappers"] }
-evdev = "0.12"
+evdev = "0.13"
 # Math-expression evaluator for parallel_mouse_drag `fn` paths (y = f(x)).
 meval = "0.2"
 # Native Wayland backend (window enumeration via wlr-foreign-toplevel-management;
@@ -74,15 +74,13 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 # (org.freedesktop.portal.ScreenCast), and the libei input session
 # (org.freedesktop.portal.RemoteDesktop.ConnectToEIS). ashpd allows exactly
 # one async backend, and gpui's Linux port selects `async-io` through oo7,
-# so an app embedding both must use it here too; zbus keeps running on
-# tokio when both of its backends are enabled.
+# so an app embedding both must use it here too.
 #
 # ashpd's RemoteDesktop feature is pure Rust. Only our ScreenCast frame reader
 # pulls pipewire-rs/libspa, whose headers are newer than Debian bullseye.
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
-# zbus is pulled transitively via ashpd + atspi but declared directly so
-# the portal-probe path in wayland::portal_screenshot can talk to the
-# session bus without going through ashpd's higher-level builders.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screenshot"] }
+# AT-SPI and compositor helpers use zbus 5. Portal callers use ashpd::zbus
+# to keep their connections and proxies on the version required by ashpd.
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 # Parse `file://` URIs returned by org.freedesktop.portal.Screenshot.
 # ashpd re-exports `url` transitively; declared explicitly so ashpd
@@ -101,18 +99,13 @@ libspa = { version = "0.10", optional = true }
 # Pure-Rust libei/libeis bindings for the GNOME/KDE input path (handshake
 # → seat → device → pointer_absolute/button/scroll/keyboard/text). API is
 # documented as "incomplete and subject to change" — budget for churn on
-# the next bump. Re-exports `enumflags2` we use for `BitFlags<DeviceType>`.
+# the next bump.
 reis = { version = "0.7", features = ["tokio"], optional = true }
 # Calloop event loop drives the EIS worker thread — reis's example uses
 # calloop::EventLoop + Generic source to multiplex EIS protocol reads
 # with command-channel polling. reis 0.7 also ships a calloop adapter
 # but we use the plain Generic source for clarity.
 calloop = { version = "0.14", optional = true }
-# Used directly in the ashpd RemoteDesktop call to compose
-# `BitFlags::from(DeviceType::Keyboard) | DeviceType::Pointer`. reis also
-# re-exports this same major version; pinning explicitly prevents
-# duplicate-crate hazards.
-enumflags2 = { version = "0.7", optional = true }
 # Bounded MPSC command/reply channel for the persistent virtual-pointer
 # owner thread. EventQueue<State> is !Send, so the persistent device must
 # live on its own thread; crossbeam gives us a Send sender and synchronous
@@ -140,7 +133,6 @@ portal-input = [
     "ashpd/screencast",
     "dep:reis",
     "dep:calloop",
-    "dep:enumflags2",
 ]
 # PipeWire-backed ScreenCast capture (the full-desktop video route for
 # KDE/KWin and other compositors without wlr-screencopy) keeps its newer

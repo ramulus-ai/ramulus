@@ -180,7 +180,9 @@ export function studioPictureTimeline(
   const times = new Map(windows.map((w) => [w.ms, w]));
   const order = new Map(t.clips.map((c, i) => [c.id, i]));
   let count = 0;
-  const effects = t.effects.map((e): StudioEffect => {
+  const ids = new Set(t.effects.map((e) => e.id));
+  let serial = 0;
+  const effects = t.effects.flatMap((e): StudioEffect | StudioEffect[] => {
     if (e.kind !== "cover" || e.enabled === false) return e;
     const first = e.parts[0],
       last = e.parts.at(-1);
@@ -192,20 +194,33 @@ export function studioPictureTimeline(
     const from = Math.min(first.fromMs, times.get(first.fromMs)?.before ?? 0);
     const to = Math.max(last.toMs, times.get(last.toMs)?.after ?? Infinity);
     if (first.fromMs === from && last.toMs === to) return e;
+    // Removing time inside one held picture can leave both sides of
+    // the cut showing that picture. Follow forward cuts on this take,
+    // stopping at a replay or at the edge of the verified hold.
     while (i > 0) {
       const prev = t.clips[i - 1],
         cur = t.clips[i];
-      if (!prev || !cur || prev.take !== take || prev.endMs !== cur.startMs || cur.startMs <= from) break;
+      if (!prev || !cur || prev.take !== take || prev.endMs > cur.startMs || prev.endMs <= from) break;
       i--;
     }
     const parts: StudioEffectPart[] = [];
     for (; i < t.clips.length; i++) {
       const c = t.clips[i];
-      if (!c || c.take !== take || c.startMs >= to || (parts.length && c.startMs !== parts.at(-1)?.toMs)) break;
+      if (!c || c.take !== take || c.startMs >= to || c.startMs < (parts.at(-1)?.toMs ?? 0)) break;
       if (++count > 132000) throw Error("studio_invalid_timeline");
       parts.push({ clipId: c.id, fromMs: Math.max(from, c.startMs), toMs: Math.min(to, c.endMs) });
     }
-    return { ...e, extent: "range", parts };
+    // Keep separate source intervals valid without changing the saved edit.
+    return splitParts(parts, order, t.clips, new Set()).map((group): StudioEffect => {
+      let id = e.id;
+      if (!group.some((part) => part.clipId === first.clipId)) {
+        do {
+          id = `hold_${++serial}`;
+        } while (ids.has(id));
+        ids.add(id);
+      }
+      return { ...e, id, extent: "range", parts: group };
+    });
   });
   return { ...t, effects };
 }

@@ -3,7 +3,9 @@
 
 import { HostRequestError } from "@ramulus/client";
 import {
+  type CloudSttTestResult,
   EDGE_TTS_VOICES,
+  getCloudSttPreset,
   hasKokoroPair,
   isLocalTtsActive,
   KOKORO_EN_TTS_MODEL_ID,
@@ -21,7 +23,6 @@ import {
   VoiceConfig,
   type VoiceConfigUpdate,
   type VoiceDownloadMirror,
-  type VoiceSttProvider,
   type VoiceTranscribeResult,
   type VoiceTtsProvider,
 } from "@ramulus/core";
@@ -33,11 +34,12 @@ import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { usePanelVisible } from "../ui/KeepAlivePanels.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
-import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
+import { getBrowserSpeechRecognitionCtor, useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar } from "../workbench/VoiceDictationBar.tsx";
 import {
   isNoveltySystemVoice,
@@ -47,11 +49,13 @@ import {
   useActiveSpeechState,
 } from "../workbench/voice-player.ts";
 import { notifyVoiceStatusUpdated } from "../workbench/voice-stt-router.ts";
-import { HostPicker, hostSourceLabel, PageHead, Row, Seg, SetSection } from "./controls.tsx";
+import { BatchInstall } from "./BatchInstall.tsx";
+import { HostPicker, PageHead, Row, Seg, SetSection } from "./controls.tsx";
 import type { SettingPageId } from "./registry.ts";
+import { type CloudSttDraftSnapshot, VoiceCloudSttPanel } from "./VoiceCloudSttPanel.tsx";
 import { VoiceVocabulary } from "./VoiceVocabulary.tsx";
 
-const LANGUAGE_OPTIONS = ["auto", "zh", "en", "ja", "ko", "es", "fr", "de"] as const;
+const STT_MODEL_ORDER: readonly LocalSttModelId[] = ["qwen3-asr-0.6b", "sensevoice-small-int8", "x-asr-160ms"];
 const VOICE_PREVIEW_ID = "settings:voice-preview";
 
 function formatLangSummary(languages: readonly string[]): string {
@@ -140,12 +144,13 @@ export function VoiceSettingsPage({
   const setHostKey = setControlledHostKey ?? setLocalHostKey;
   const activeSource = sources?.find((s) => s.key === hostKey) ?? sources?.[0];
   const effectiveKey = activeSource?.key ?? "local";
-  const targetClient = api.host.directory?.clientForHost?.(effectiveKey) ?? api.host.client;
-  const available = typeof targetClient.getVoiceStatus === "function";
+  const selectedClient = api.host.directory?.clientForHost?.(effectiveKey);
+  const targetClient = selectedClient ?? api.host.client;
+  const available =
+    (!activeSource || activeSource.local || !!selectedClient) && typeof targetClient.getVoiceStatus === "function";
 
   const activeClient = useRef(targetClient);
   activeClient.current = targetClient;
-  const isLocalHost = !activeSource || activeSource.local;
   const grantReadOnly = Boolean(
     activeSource &&
       !activeSource.local &&
@@ -177,8 +182,18 @@ export function VoiceSettingsPage({
   const [voices, setVoices] = useState<SystemVoiceOption[]>(() => readSpeechVoices());
   const [qwenStyleDraft, setQwenStyleDraft] = useState<string>(() => status?.config.ttsQwenStyle ?? "");
   const [sttTestResult, setSttTestResult] = useState<SttTestResult | null>(null);
+  const [cloudTesting, setCloudTesting] = useState(false);
+  const [cloudTestDiag, setCloudTestDiag] = useState<CloudSttTestResult | null>(null);
 
   const sttAudioFileRef = useRef<HTMLInputElement>(null);
+  const cloudKeyInputRef = useRef<HTMLInputElement>(null);
+  const cloudBaseUrlInputRef = useRef<HTMLInputElement>(null);
+  const cloudDraftRef = useRef<CloudSttDraftSnapshot | null>(null);
+  const configQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const configMutationSeqRef = useRef(0);
+  const cloudTestAbortRef = useRef<AbortController | null>(null);
+  const cloudTestSeqRef = useRef(0);
+  const cloudTestHostKeyRef = useRef(effectiveKey);
   const qwenStyleFocusedRef = useRef(false);
   const qwenStyleHostRef = useRef(effectiveKey);
   const trackedTasksRef = useRef<Map<string, { kind: "stt" | "tts" | "runtime"; label: string }>>(new Map());
@@ -204,10 +219,11 @@ export function VoiceSettingsPage({
   const statusRef = useRef(status);
   statusRef.current = status;
 
+  const panelVisible = usePanelVisible();
   const sttTest = useVoiceDictation({
     targetKey: `voice-settings-test:${effectiveKey}`,
     hostKey: sources && sources.length > 0 ? effectiveKey : undefined,
-    disabled: !available || readOnly,
+    disabled: !panelVisible || !available || readOnly,
     prewarm: false,
     onCommitText: (text, meta) => {
       const full = meta && "durationMs" in meta ? (meta as VoiceTranscribeResult) : null;
@@ -226,9 +242,25 @@ export function VoiceSettingsPage({
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();
+      cloudTestAbortRef.current?.abort();
+      cloudTestSeqRef.current += 1;
+      cloudTestAbortRef.current = null;
+      setCloudTesting(false);
+      setCloudTestDiag(null);
       stopSpeechIfActive(VOICE_PREVIEW_ID);
     };
   }, []);
+
+  useEffect(() => {
+    if (cloudTestHostKeyRef.current === effectiveKey) return;
+    cloudTestHostKeyRef.current = effectiveKey;
+    cloudTestAbortRef.current?.abort();
+    cloudTestAbortRef.current = null;
+    cloudTestSeqRef.current += 1;
+    configMutationSeqRef.current += 1;
+    setCloudTesting(false);
+    setCloudTestDiag(null);
+  }, [effectiveKey]);
 
   const currentSystemVoice = status?.config.ttsVoice ?? null;
   useEffect(() => {
@@ -299,7 +331,7 @@ export function VoiceSettingsPage({
 
   const loadStatus = useCallback(
     async (silent = false) => {
-      if (!targetClient.getVoiceStatus) {
+      if (!available || !targetClient.getVoiceStatus) {
         setLoading(false);
         return;
       }
@@ -336,7 +368,7 @@ export function VoiceSettingsPage({
         }
       }
     },
-    [api.host.resources, reconcileTrackedBackgroundTasks, targetClient, voiceCacheKey],
+    [api.host.resources, reconcileTrackedBackgroundTasks, targetClient, voiceCacheKey, available],
   );
 
   useEffect(() => {
@@ -363,9 +395,9 @@ export function VoiceSettingsPage({
   }, [anyBusy, loadStatus, targetClient]);
 
   const models = useMemo<LocalSttModelStatus[]>(() => {
-    if (status?.models) return status.models;
-    return LOCAL_STT_MODELS.map((spec) => {
-      return {
+    const raw =
+      status?.models ??
+      LOCAL_STT_MODELS.map((spec) => ({
         ...spec,
         installed: false,
         active: false,
@@ -375,7 +407,11 @@ export function VoiceSettingsPage({
         totalBytes: Math.round(spec.sizeMb * 1024 * 1024),
         localPath: null,
         error: null,
-      };
+      }));
+    return [...raw].sort((a, b) => {
+      const ia = STT_MODEL_ORDER.indexOf(a.id);
+      const ib = STT_MODEL_ORDER.indexOf(b.id);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
   }, [status?.models]);
 
@@ -387,44 +423,68 @@ export function VoiceSettingsPage({
 
   const config = status?.config ?? VoiceConfig.parse({});
 
-  const canEdit = !readOnly && !grantReadOnly;
+  const canEdit =
+    available &&
+    !readOnly &&
+    !grantReadOnly &&
+    (!activeSource || (activeSource.enabled && activeSource.connection === "live"));
 
   const patchConfig = async (patch: VoiceConfigUpdate, key: string, activeModelName?: string) => {
     if (!targetClient.updateVoiceConfig || !canEdit) return false;
+    const seq = ++configMutationSeqRef.current;
     setSavingKey(key);
-    try {
-      const updated = await targetClient.updateVoiceConfig(patch);
-      if (targetClient !== activeClient.current || !mountedRef.current) return false;
-      abortRef.current?.abort();
-      notifyVoiceConfigUpdated(targetClient, updated);
-      setStatus((prev) => {
-        if (!prev) return prev;
-        const next: LocalVoiceStatus = {
-          ...prev,
-          config: updated,
-          models: prev.models.map((m) => ({
-            ...m,
-            active: m.installed && updated.activeModelId === m.id,
-          })),
-          ttsModels: prev.ttsModels.map((m) => ({
-            ...m,
-            active: m.installed && isLocalTtsActive(updated, m.id),
-          })),
-        };
-        notifyVoiceStatusUpdated(targetClient, next);
-        return next;
+    const previous = configQueueRef.current;
+    const operation = previous
+      .catch(() => undefined)
+      .then(async () => {
+        const isCurrent = () =>
+          mountedRef.current && targetClient === activeClient.current && configMutationSeqRef.current === seq;
+        try {
+          const updated = await targetClient.updateVoiceConfig?.(patch);
+          if (!updated) return false;
+          if (isCurrent()) {
+            abortRef.current?.abort();
+            notifyVoiceConfigUpdated(targetClient, updated);
+            setStatus((prev) => {
+              if (!prev) return prev;
+              const next: LocalVoiceStatus = {
+                ...prev,
+                config: updated,
+                models: prev.models.map((m) => ({
+                  ...m,
+                  active: m.installed && updated.activeModelId === m.id,
+                })),
+                ttsModels: prev.ttsModels.map((m) => ({
+                  ...m,
+                  active: m.installed && isLocalTtsActive(updated, m.id),
+                })),
+              };
+              notifyVoiceStatusUpdated(targetClient, next);
+              return next;
+            });
+            if (key === "sttProvider" || key.startsWith("cloudStt")) await loadStatus(true);
+            if (isCurrent()) {
+              triggerHaptic(api.platform, api.ui, "selection");
+              if (activeModelName)
+                api.overlays.toast(t("voice.activeToast", { name: activeModelName }), { kind: "ok" });
+            }
+          }
+          return true;
+        } catch (err) {
+          if (isCurrent()) {
+            api.overlays.toast(formatUserError(err, t), { kind: "err" });
+            if (activeModelName) void loadStatus(true);
+          }
+          return false;
+        } finally {
+          if (isCurrent()) setSavingKey(null);
+        }
       });
-      triggerHaptic(api.platform, api.ui, "selection");
-      if (activeModelName) api.overlays.toast(t("voice.activeToast", { name: activeModelName }), { kind: "ok" });
-      return true;
-    } catch (err) {
-      if (!mountedRef.current) return false;
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-      if (activeModelName) void loadStatus(true);
-      return false;
-    } finally {
-      if (mountedRef.current) setSavingKey(null);
-    }
+    configQueueRef.current = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
   };
 
   const handleInstallRuntime = async () => {
@@ -451,7 +511,7 @@ export function VoiceSettingsPage({
     }
   };
 
-  const handleDownload = async (model: VoiceModel) => {
+  const handleDownload = async (model: VoiceModel, batch = false) => {
     if (!canEdit || isDownloading(model) || model.installed) return;
     const stt = "engine" in model;
     const kind = stt ? "stt" : "tts";
@@ -483,7 +543,7 @@ export function VoiceSettingsPage({
       });
       if (updated.downloading && !updated.installed) {
         tracked.set(`${kind}:${model.id}`, { kind, label });
-        api.overlays.toast(t("voice.downloadStarted", { name: label }), { kind: "info" });
+        if (!batch) api.overlays.toast(t("voice.downloadStarted", { name: label }), { kind: "info" });
       } else if (updated.installed) {
         api.overlays.toast(t("voice.downloadDone", { name: label }), { kind: "ok" });
       } else if (updated.error) {
@@ -495,7 +555,35 @@ export function VoiceSettingsPage({
       setRequests((prev) => new Map(prev).set(model.id, { error: reason }));
       api.overlays.toast(t("voice.downloadFailed", { name: label, message: reason }), { kind: "err" });
     }
-    void loadStatus(true);
+    if (!batch) void loadStatus(true);
+  };
+
+  const downloadChoices =
+    status && canEdit
+      ? [...status.models, ...status.ttsModels].flatMap((model) => {
+          const stt = "engine" in model;
+          if (
+            model.installed ||
+            isDownloading(model) ||
+            !(stt ? targetClient.downloadVoiceModel : targetClient.downloadTtsModel)
+          )
+            return [];
+          return [
+            {
+              id: model.id,
+              title: stt ? t(`voice.model.${model.id}.name`) : t(`voice.ttsModel.${model.id}.name`),
+              group: t(stt ? "voice.sttSection" : "voice.ttsLocalModels"),
+              detail: formatModelSize(model.sizeMb, !stt && model.kind === "qwen_mlx"),
+              model,
+            },
+          ];
+        })
+      : [];
+  const downloadSelected = async (selected: typeof downloadChoices) => {
+    const tracked = trackedTasksRef.current;
+    await Promise.all(selected.map(({ model }) => handleDownload(model, true)));
+    if (mountedRef.current && targetClient === activeClient.current && tracked === trackedTasksRef.current)
+      void loadStatus(true);
   };
 
   const handleSetActive = async (model: LocalSttModelStatus) => {
@@ -576,18 +664,6 @@ export function VoiceSettingsPage({
     });
   };
 
-  const sttModes: readonly {
-    id: VoiceSttProvider;
-    icon: "sparkles" | "mic" | "monitor";
-    title: "voice.mode.auto" | "voice.mode.local_model" | "voice.mode.os_dictation";
-    desc: "voice.mode.autoDesc" | "voice.mode.local_modelDesc" | "voice.mode.os_dictationDesc";
-    recommended?: boolean;
-  }[] = [
-    { id: "auto", icon: "sparkles", title: "voice.mode.auto", desc: "voice.mode.autoDesc", recommended: true },
-    { id: "local_model", icon: "mic", title: "voice.mode.local_model", desc: "voice.mode.local_modelDesc" },
-    { id: "os_dictation", icon: "monitor", title: "voice.mode.os_dictation", desc: "voice.mode.os_dictationDesc" },
-  ];
-
   const ttsProviders: readonly {
     id: VoiceTtsProvider;
     icon: "sparkles" | "volume" | "monitor";
@@ -620,17 +696,64 @@ export function VoiceSettingsPage({
     },
   ];
 
-  const visibleSttModes = sttModes.filter(
-    (mode) => mode.id !== "os_dictation" || api.platform.kind !== "desktop" || config.sttProvider === "os_dictation",
-  );
-  const activeSttMode = visibleSttModes.find((m) => m.id === config.sttProvider) ?? visibleSttModes[0];
+  const cloudSupported = status?.cloudStt?.supported === true;
+  const isCloudMode = cloudSupported && status?.config.sttProvider === "cloud_api";
+  const clearCloudTestDiag = useCallback(() => setCloudTestDiag(null), []);
+
+  const handleTestCloudConnection = async () => {
+    const draft = cloudDraftRef.current;
+    if (cloudTesting || !targetClient.testCloudStt || !draft) return;
+    cloudTestAbortRef.current?.abort();
+    const seq = ++cloudTestSeqRef.current;
+    const clientAtStart = targetClient;
+    const ctrl = new AbortController();
+    cloudTestAbortRef.current = ctrl;
+    setCloudTesting(true);
+    try {
+      const diag = await targetClient.testCloudStt(
+        {
+          preset: draft.preset,
+          baseUrl: draft.baseUrl,
+          model: draft.model,
+          ...(draft.apiKey ? { apiKey: draft.apiKey } : {}),
+        },
+        ctrl.signal,
+      );
+      if (
+        !mountedRef.current ||
+        cloudTestSeqRef.current !== seq ||
+        activeClient.current !== clientAtStart ||
+        ctrl.signal.aborted
+      )
+        return;
+      setCloudTestDiag(diag);
+      triggerHaptic(api.platform, api.ui, diag.ok ? "selection" : "error");
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        cloudTestSeqRef.current === seq &&
+        activeClient.current === clientAtStart &&
+        !ctrl.signal.aborted
+      ) {
+        api.overlays.toast(formatUserError(err, t), { kind: "err" });
+      }
+    } finally {
+      if (
+        mountedRef.current &&
+        cloudTestSeqRef.current === seq &&
+        activeClient.current === clientAtStart &&
+        !ctrl.signal.aborted
+      ) {
+        cloudTestAbortRef.current = null;
+        setCloudTesting(false);
+      }
+    }
+  };
 
   const installedSttModels = models.filter((m) => m.installed);
   const installedSttCount = installedSttModels.length;
   const activeSttModel = installedSttModels.find((m) => m.id === config.activeModelId) ?? installedSttModels[0] ?? null;
-  const recommendedSttModel = models.find((m) => m.recommended) ?? models[0] ?? null;
   const anySttDownloading = models.some(isDownloading);
-  const recommendedSttDownloading = recommendedSttModel ? isDownloading(recommendedSttModel) : false;
 
   const installedTtsModels = ttsModels.filter((m) => m.installed);
   const installedTtsCount = installedTtsModels.length;
@@ -640,13 +763,7 @@ export function VoiceSettingsPage({
   const englishPack = ttsModels.find((m) => m.id === KOKORO_EN_TTS_MODEL_ID);
   const pairReady = hasKokoroPair(installedTtsModels);
   const autoPair = pairReady && usesKokoroDefaults(config);
-  const recommendedTtsModel =
-    (locale === "en" && englishPack?.recommended ? englishPack : undefined) ??
-    ttsModels.find((m) => m.recommended) ??
-    ttsModels[0] ??
-    null;
   const anyTtsDownloading = ttsModels.some(isDownloading);
-  const recommendedTtsDownloading = recommendedTtsModel ? isDownloading(recommendedTtsModel) : false;
 
   const effectiveLocalTtsModelId = activeTtsModel?.id ?? config.ttsLocalModelId;
   const hasLocalSpeakers =
@@ -661,28 +778,16 @@ export function VoiceSettingsPage({
     activeSttModel && (activeSttModel.engine === "sherpa_onnx" ? runtimeReady : Boolean(status?.whisperCliAvailable)),
   );
   const sttReady = Boolean(activeSttModel && sttEngineReady);
-  const hostDisplay = isLocalHost ? t("voice.hostLocalLabel") : hostSourceLabel(activeSource, "Host");
+  const browserReady = Boolean(getBrowserSpeechRecognitionCtor(api.platform.kind));
+  const sttTestReady = isCloudMode
+    ? Boolean(status?.cloudStt?.ready)
+    : config.sttProvider === "os_dictation"
+      ? browserReady
+      : sttReady ||
+        (config.sttProvider === "auto" && (browserReady || (!activeSttModel && Boolean(status?.cloudStt?.ready))));
 
-  const sttLive = sttTest.phase === "listening" || sttTest.phase === "transcribing" || sttTest.phase === "starting";
-  const sttHeroTone = sttLive ? "live" : sttReady ? "ready" : anySttDownloading || runtimeInstalling ? "busy" : "setup";
-  const sttHeroTitle = sttReady
-    ? t("voice.sttReadyTitle")
-    : installedSttCount === 0
-      ? t("voice.sttNeedsModelTitle")
-      : t("voice.sttNeedsEngineTitle");
-  const sttHeroSub =
-    sttReady && activeSttModel
-      ? t("voice.sttReadySub", {
-          model: t(`voice.model.${activeSttModel.id}.name`),
-          host: hostDisplay,
-        })
-      : installedSttCount === 0
-        ? t("voice.sttNeedsModelSub")
-        : t("voice.sttNeedsEngineSub");
-
-  // Resolve current TTS labels cleanly for both the Hero summary and Ramulus menu pickers
+  // Resolve current TTS labels cleanly for the summary and Ramulus menu pickers.
   const clampedRate = Number(Math.min(1.75, Math.max(0.75, config.ttsRate)).toFixed(2));
-  const rateLabel = `${clampedRate.toFixed(2)}×`;
 
   const activeEdgeVoicePreset = EDGE_TTS_VOICES.find((v) => v.id === config.ttsEdgeVoice) ?? EDGE_TTS_VOICES[0];
   const activeEdgeVoiceLabel = activeEdgeVoicePreset
@@ -721,38 +826,6 @@ export function VoiceSettingsPage({
   const ttsLocalReady = Boolean(activeTtsModel);
   const ttsReady = config.ttsEnabled && (config.ttsProvider !== "local_neural" || ttsLocalReady);
 
-  const ttsHeroTone = !config.ttsEnabled
-    ? "muted"
-    : previewSpeaking || previewLoading
-      ? "live"
-      : config.ttsProvider === "local_neural" && anyTtsDownloading
-        ? "busy"
-        : config.ttsProvider === "local_neural" && !ttsLocalReady
-          ? "setup"
-          : "ready";
-
-  const ttsHeroTitle = !config.ttsEnabled
-    ? t("voice.ttsDisabledTitle")
-    : config.ttsProvider === "local_neural"
-      ? (activeTtsModelName ?? t("voice.ttsNeedsModelTitle"))
-      : config.ttsProvider === "edge_neural"
-        ? t("voice.ttsProvider.edge_neural")
-        : t("voice.ttsProvider.system");
-
-  const ttsHeroSub = !config.ttsEnabled
-    ? t("voice.ttsEnableSub")
-    : config.ttsProvider === "local_neural" && !ttsLocalReady
-      ? recommendedTtsModel
-        ? `${t(`voice.ttsModel.${recommendedTtsModel.id}.name`)} · ${formatModelSize(recommendedTtsModel.sizeMb, recommendedTtsModel.kind === "qwen_mlx")}`
-        : t("voice.ttsProvider.local_neuralDesc")
-      : config.ttsProvider === "edge_neural"
-        ? `${activeEdgeVoiceLabel} · ${rateLabel}`
-        : config.ttsProvider === "local_neural"
-          ? activeLocalSpeakerLabel
-            ? `${activeLocalSpeakerLabel} · ${rateLabel}`
-            : `${hostDisplay} · ${rateLabel}`
-          : `${activeSystemVoiceLabel} · ${rateLabel}`;
-
   const openSttModelMenu = (anchor: HTMLElement) => {
     const items: MenuItem[] = installedSttModels.map((model) => ({
       label: t(`voice.model.${model.id}.name`),
@@ -763,6 +836,52 @@ export function VoiceSettingsPage({
     }));
     api.overlays.menu(anchor, items, { align: "end", cls: "wide voice-picker-menu", toggle: true });
   };
+
+  const activeSttLanguage: "zh" | "en" =
+    config.language === "en" ? "en" : config.language === "zh" ? "zh" : locale.startsWith("en") ? "en" : "zh";
+  const activeCloudPreset = getCloudSttPreset(config.cloudStt.preset);
+  const cloudSupportsLanguage = activeCloudPreset.supportsLanguage;
+  const localSupportsLanguage = activeSttModel?.id === "sensevoice-small-int8";
+
+  const modeOption = (icon: "sparkles" | "server" | "cloud" | "globe", label: string, short: string) => (
+    <>
+      <span aria-hidden="true" className="voice-mode-option" data-tip={label}>
+        <Icon name={icon} cls="sm" />
+        {short}
+      </span>
+      <span className="sr-only">{label}</span>
+    </>
+  );
+
+  const renderLanguageRow = (englishBiasNote: boolean) => (
+    <Row
+      setting="voice.language"
+      title={t("voice.language")}
+      sub={t(englishBiasNote ? "voice.languageHintBias" : "voice.languageHint")}
+    >
+      <Seg<"zh" | "en">
+        label={t("voice.language")}
+        value={activeSttLanguage}
+        disabled={!canEdit || savingKey === "language"}
+        options={[
+          ["zh", t("voice.lang.zh")],
+          ["en", t("voice.lang.en")],
+        ]}
+        onChange={(lang) => void patchConfig({ language: lang }, "language")}
+      />
+    </Row>
+  );
+
+  const vocabularyRow = config.terms ? (
+    <VoiceVocabulary
+      key={effectiveKey}
+      terms={config.terms}
+      browserOnly={!isCloudMode && config.sttProvider === "os_dictation"}
+      disabled={!canEdit || !!savingKey}
+      extended={status?.extendedVocabulary === true}
+      save={(terms) => patchConfig({ terms }, "terms")}
+    />
+  ) : null;
 
   const openTtsModelMenu = (anchor: HTMLElement) => {
     const items: MenuItem[] = installedTtsModels.map((model) => ({
@@ -854,7 +973,17 @@ export function VoiceSettingsPage({
       <PageHead
         title={t("voice.title")}
         lead={t("voice.lead")}
-        actions={<HostPicker sources={sources} value={effectiveKey} onChange={setHostKey} />}
+        actions={
+          <>
+            <BatchInstall
+              downloadOnly
+              scope={voiceCacheKey + config.mirror}
+              choices={downloadChoices}
+              onSubmit={(items) => void downloadSelected(items)}
+            />
+            <HostPicker sources={sources} value={effectiveKey} onChange={setHostKey} />
+          </>
+        }
       />
 
       {!available ? (
@@ -879,326 +1008,301 @@ export function VoiceSettingsPage({
             setting="voice.sttSection"
             title={t("voice.sttSection")}
             actions={
-              api.platform.systemPermissions && onNavigate ? (
-                <button
-                  type="button"
-                  className="btn xs ghost voice-sec-link"
-                  onClick={() => onNavigate("systemPermissions", "sysPerm.microphone")}
-                >
-                  <Icon name="lock" cls="xs" />
-                  <span>{t("voice.micPermissionLink")}</span>
-                </button>
-              ) : undefined
+              <div className="voice-sec-actions">
+                {sttTest.phase !== "idle" ? null : sttTestReady ? (
+                  isInsecureOrigin ? (
+                    <button type="button" className="btn xs primary" onClick={() => sttAudioFileRef.current?.click()}>
+                      <Icon name="clip" cls="xs" />
+                      <span>{t("chat.dictateUploadAudio")}</span>
+                    </button>
+                  ) : (
+                    <button type="button" className="btn xs primary" onClick={sttTest.toggle}>
+                      <Icon name="mic" cls="xs" />
+                      <span>{t("voice.sttTestBtn")}</span>
+                    </button>
+                  )
+                ) : config.sttProvider === "os_dictation" ? (
+                  <span className="voice-sec-hint is-warn">{t("chat.dictateBrowserUnavailable")}</span>
+                ) : !isCloudMode && !anySttDownloading ? (
+                  <span className="voice-sec-hint is-warn">
+                    <span className="voice-status-dot is-warn" aria-hidden="true" />
+                    <span>{t("voice.status.needsModel")}</span>
+                  </span>
+                ) : isCloudMode ? (
+                  <span className={`voice-sec-hint ${status?.cloudStt?.ready ? "is-ok" : "is-warn"}`}>
+                    <span
+                      className={`voice-status-dot ${status?.cloudStt?.ready ? "is-ok" : "is-warn"}`}
+                      aria-hidden="true"
+                    />
+                    <span>{status?.cloudStt?.ready ? t("voice.status.ready") : t("voice.status.needsKey")}</span>
+                  </span>
+                ) : null}
+                {api.platform.systemPermissions && onNavigate ? (
+                  <button
+                    type="button"
+                    className="btn xs ghost voice-sec-link"
+                    onClick={() => onNavigate("systemPermissions", "sysPerm.microphone")}
+                  >
+                    <Icon name="lock" cls="xs" />
+                    <span>{t("voice.micPermissionLink")}</span>
+                  </button>
+                ) : null}
+              </div>
             }
           >
-            <div className={`voice-hero is-${sttHeroTone}`}>
-              <input
-                ref={sttAudioFileRef}
-                type="file"
-                accept="audio/*"
-                hidden
-                style={{ display: "none" }}
-                tabIndex={-1}
-                aria-hidden="true"
-                onChange={(ev) => {
-                  const file = ev.currentTarget.files?.[0];
-                  ev.currentTarget.value = "";
-                  if (file) sttTest.transcribeFile(file);
-                }}
-              />
-              <div className="voice-hero-top">
-                <div className={`voice-hero-icon is-${sttHeroTone}`} aria-hidden="true">
-                  {sttHeroTone === "busy" ? <span className="spin" /> : <Icon name={sttReady ? "mic" : "download"} />}
-                </div>
-                <div className="voice-hero-copy">
-                  <div className="voice-hero-title-row">
-                    <strong>{sttHeroTitle}</strong>
-                    {sttReady && sherpaRuntime?.version ? (
-                      <span className="voice-meta-pill">
-                        <span>Sherpa</span>
-                        <span className="num">{`v${sherpaRuntime.version}`}</span>
-                      </span>
+            <input
+              ref={sttAudioFileRef}
+              type="file"
+              accept="audio/*"
+              hidden
+              style={{ display: "none" }}
+              tabIndex={-1}
+              aria-hidden="true"
+              onChange={(ev) => {
+                const file = ev.currentTarget.files?.[0];
+                ev.currentTarget.value = "";
+                if (file) sttTest.transcribeFile(file);
+              }}
+            />
+
+            {isInsecureOrigin ? <div className="voice-stt-inline-note">{t("voice.sttInsecureNote")}</div> : null}
+            <VoiceDictationBar voice={sttTest} hideSettingsAction />
+            {sttTestResult ? (
+              <section
+                className="voice-stt-preview voice-stt-preview-inline"
+                aria-label={t("voice.sttTestResultLabel")}
+              >
+                <div className="voice-stt-preview-head">
+                  <span className="voice-stt-preview-label">{t("voice.sttTestResultLabel")}</span>
+                  <div className="voice-stt-preview-tags">
+                    {sttTestResult.language ? <span className="tag mono">{sttTestResult.language}</span> : null}
+                    {sttTestResult.durationMs !== null ? (
+                      <span className="tag num">{formatLatency(sttTestResult.durationMs)}</span>
                     ) : null}
-                  </div>
-                  <p className="voice-hero-sub">{sttHeroSub}</p>
-                </div>
-                <div className="voice-hero-acts">
-                  {sttReady ? (
-                    isInsecureOrigin ? (
-                      <button
-                        type="button"
-                        className="btn sm primary"
-                        disabled={sttTest.phase === "transcribing"}
-                        onClick={() => sttAudioFileRef.current?.click()}
-                      >
-                        <Icon name="clip" cls="xs" />
-                        <span>{t("chat.dictateUploadAudio")}</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className={`btn sm${sttTest.phase === "listening" ? " danger" : " primary"}`}
-                        disabled={sttTest.phase === "transcribing"}
-                        aria-pressed={sttTest.phase === "listening"}
-                        onClick={sttTest.toggle}
-                      >
-                        {sttTest.phase === "transcribing" || sttTest.phase === "starting" ? (
-                          <span className="spin" />
-                        ) : (
-                          <Icon name={sttTest.phase === "listening" ? "stop" : "mic"} cls="xs" />
-                        )}
-                        <span>
-                          {sttTest.phase === "listening"
-                            ? t("voice.sttTestStopBtn")
-                            : sttTest.phase === "transcribing"
-                              ? t("chat.dictateTranscribing")
-                              : t("voice.sttTestBtn")}
-                        </span>
-                      </button>
-                    )
-                  ) : installedSttCount === 0 && recommendedSttModel && canEdit ? (
-                    <button
-                      type="button"
-                      className="btn sm primary"
-                      disabled={recommendedSttDownloading || runtimeInstalling}
-                      onClick={() => void handleDownload(recommendedSttModel)}
-                    >
-                      {recommendedSttDownloading ? <span className="spin" /> : <Icon name="download" cls="xs" />}
-                      <span>{recommendedSttDownloading ? t("voice.downloadingBtn") : t("voice.sttQuickDownload")}</span>
+                    <button type="button" className="btn xs ghost" onClick={() => setSttTestResult(null)}>
+                      {t("voice.sttTestClear")}
                     </button>
-                  ) : !runtimeReady && canEdit && targetClient.installVoiceRuntime ? (
-                    <button
-                      type="button"
-                      className="btn sm primary"
-                      disabled={runtimeInstalling}
-                      onClick={() => void handleInstallRuntime()}
-                    >
-                      {runtimeInstalling ? <span className="spin" /> : <Icon name="download" cls="xs" />}
-                      <span>{t("voice.runtimeInstallBtn")}</span>
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-
-              {isInsecureOrigin ? <div className="voice-stt-inline-note">{t("voice.sttInsecureNote")}</div> : null}
-
-              <VoiceDictationBar voice={sttTest} hideSettingsAction />
-
-              {sttTestResult ? (
-                <section className="voice-stt-preview" aria-label={t("voice.sttTestResultLabel")}>
-                  <div className="voice-stt-preview-head">
-                    <span className="voice-stt-preview-label">{t("voice.sttTestResultLabel")}</span>
-                    <div className="voice-stt-preview-tags">
-                      {sttTestResult.language ? <span className="tag mono">{sttTestResult.language}</span> : null}
-                      {sttTestResult.durationMs !== null ? (
-                        <span className="tag num">{formatLatency(sttTestResult.durationMs)}</span>
-                      ) : null}
-                      <button type="button" className="btn xs ghost" onClick={() => setSttTestResult(null)}>
-                        {t("voice.sttTestClear")}
-                      </button>
-                    </div>
                   </div>
-                  <p className="voice-stt-preview-text">{sttTestResult.text}</p>
-                </section>
-              ) : null}
-            </div>
+                </div>
+                <p className="voice-stt-preview-text">{sttTestResult.text}</p>
+              </section>
+            ) : null}
 
-            <Row title={t("voice.sttMode")} sub={activeSttMode ? t(activeSttMode.desc) : undefined}>
-              <Seg<VoiceSttProvider>
+            {/* ── STT source and provider-specific configuration ── */}
+            <Row title={t("voice.sttMode")}>
+              <Seg<typeof config.sttProvider>
+                className="voice-mode"
                 label={t("voice.sttMode")}
                 value={config.sttProvider}
-                disabled={!canEdit || savingKey === "sttProvider"}
-                options={visibleSttModes.map((mode) => [mode.id, t(mode.title)] as const)}
-                onChange={(id) => void patchConfig({ sttProvider: id }, "sttProvider")}
+                disabled={!canEdit || savingKey === "sttProvider" || sttTest.phase !== "idle"}
+                options={[
+                  ["auto", modeOption("sparkles", t("voice.mode.auto"), t("voice.mode.auto"))],
+                  ["local_model", modeOption("server", t("voice.mode.local_model"), t("voice.mode.offlineShort"))],
+                  ...(cloudSupported
+                    ? [
+                        [
+                          "cloud_api",
+                          modeOption("cloud", t("voice.cloud.externalMode"), t("voice.mode.serviceShort")),
+                        ] as const,
+                      ]
+                    : []),
+                  ...(browserReady || config.sttProvider === "os_dictation"
+                    ? [
+                        [
+                          "os_dictation",
+                          modeOption("globe", t("voice.mode.os_dictation"), t("voice.mode.browserShort")),
+                          !browserReady,
+                        ] as const,
+                      ]
+                    : []),
+                ]}
+                onChange={(sttProvider) => void patchConfig({ sttProvider }, "sttProvider")}
               />
             </Row>
 
-            {installedSttModels.length >= 2 && activeSttModel ? (
-              <Row title={t("voice.activeModel")} sub={formatLangSummary(activeSttModel.languages)}>
-                <button
-                  type="button"
-                  className="voice-picker-btn"
-                  aria-haspopup="menu"
-                  aria-label={`${t("voice.activeModel")}: ${t(`voice.model.${activeSttModel.id}.name`)}`}
-                  disabled={!canEdit || Boolean(savingKey?.startsWith("active:"))}
-                  onClick={(e) => openSttModelMenu(e.currentTarget)}
-                >
-                  <Icon name="mic" cls="xs voice-picker-ic" />
-                  <span className="voice-picker-label ell">{t(`voice.model.${activeSttModel.id}.name`)}</span>
-                  <Icon name="down" cls="xs voice-picker-chev" />
-                </button>
-              </Row>
-            ) : null}
-
-            <div className="set-row voice-stack-row" data-setting="voice.language" tabIndex={-1}>
-              <div className="voice-stack-head">
-                <div className="rt">
-                  <b>{t("voice.language")}</b>
-                  <span className="set-sub">{t("voice.languageSub")}</span>
-                </div>
-              </div>
-              <fieldset className="voice-lang-grid" aria-label={t("voice.language")}>
-                {LANGUAGE_OPTIONS.map((lang) => {
-                  const selected = config.language === lang;
-                  const label = t(`voice.lang.${lang}`);
-                  return (
-                    <button
-                      key={lang}
-                      type="button"
-                      className={`voice-lang-pill${selected ? " is-active" : ""}`}
-                      aria-pressed={selected}
-                      disabled={!canEdit || savingKey === "language"}
-                      title={label}
-                      onClick={() => void patchConfig({ language: lang }, "language")}
-                    >
-                      {selected ? <Icon name="check" cls="xs voice-lang-chk" /> : null}
-                      <span className="ell">{label}</span>
-                    </button>
-                  );
-                })}
-              </fieldset>
-            </div>
-
-            {status?.livePreviewReady ? (
-              <Row title={t("voice.livePreview")} sub={t("voice.livePreviewSub")}>
-                <button
-                  type="button"
-                  className="switch"
-                  role="switch"
-                  aria-label={t("voice.livePreview")}
-                  aria-checked={config.livePreview !== false}
-                  disabled={!canEdit || !!savingKey}
-                  onClick={() => void patchConfig({ livePreview: config.livePreview === false }, "livePreview")}
-                />
-              </Row>
-            ) : null}
-            {config.terms ? (
-              <VoiceVocabulary
+            {isCloudMode ? (
+              <VoiceCloudSttPanel
                 key={effectiveKey}
-                terms={config.terms}
-                browserOnly={config.sttProvider === "os_dictation"}
-                disabled={!canEdit || !!savingKey}
-                extended={status?.extendedVocabulary === true}
-                save={(terms) => patchConfig({ terms }, "terms")}
+                status={status}
+                onPatch={patchConfig}
+                onTestConnection={() => void handleTestCloudConnection()}
+                cloudTesting={cloudTesting}
+                cloudTestDiag={cloudTestDiag}
+                onClearTestDiag={clearCloudTestDiag}
+                disabled={!canEdit}
+                apiKeyInputRef={cloudKeyInputRef}
+                baseUrlInputRef={cloudBaseUrlInputRef}
+                draftRef={cloudDraftRef}
+                languageRow={cloudSupportsLanguage ? renderLanguageRow(false) : null}
+                vocabularyRow={vocabularyRow}
               />
-            ) : null}
-            <div className="voice-disc-anchor" data-setting="voice.modelsSection" tabIndex={-1}>
-              <Disclosure
-                variant="section"
-                className="set-disc-in-group"
-                open={
-                  installedSttCount === 0 || !runtimeReady || anySttDownloading || runtimeInstalling ? true : undefined
-                }
-                summary={t("voice.modelsSection")}
-                trailing={<span className="tag num">{`${installedSttCount}/${models.length}`}</span>}
-              >
-                <div className="voice-models-list">
-                  {models.map((model) => {
-                    const isBusyDownloading = isDownloading(model);
-                    const modelError = downloadError(model);
-                    const isDeleting = deletingId === model.id;
-                    const pct = Math.max(0, Math.min(100, Math.round(model.progressPercent)));
-                    return (
-                      <article
-                        key={model.id}
-                        className={`voice-model-card${model.active ? " is-active" : ""}`}
-                        data-voice-model={model.id}
-                      >
-                        <div className="voice-model-main">
-                          <div className="voice-model-title-row">
-                            <strong>{t(`voice.model.${model.id}.name`)}</strong>
-                            {model.active ? (
-                              <span className="tag ok">
-                                <Icon name="check" cls="xs" />
-                                {t("voice.status.active")}
-                              </span>
-                            ) : isBusyDownloading ? (
-                              <span className="tag run num">{t("voice.status.downloading", { pct })}</span>
-                            ) : null}
-                            {model.recommended ? <span className="tag">{t("voice.recommended")}</span> : null}
-                          </div>
-                          <p className="voice-model-desc">{t(`voice.model.${model.id}.desc`)}</p>
-                          <div className="voice-model-specs">
-                            <span className="num">{formatModelSize(model.sizeMb)}</span>
-                            <span className="voice-spec-sep" aria-hidden="true">
-                              ·
-                            </span>
-                            {isBusyDownloading ? (
-                              <span className="num">
-                                {formatMbProgress(model.downloadedBytes, model.totalBytes, model.sizeMb)}
-                              </span>
-                            ) : (
-                              <>
-                                <span className="mono">{formatLangSummary(model.languages)}</span>
-                                {!model.active ? (
-                                  <>
-                                    <span className="voice-spec-sep" aria-hidden="true">
-                                      ·
-                                    </span>
-                                    <span>
-                                      {model.installed ? t("voice.status.installed") : t("voice.status.notInstalled")}
-                                    </span>
-                                  </>
-                                ) : null}
-                              </>
-                            )}
-                          </div>
-                          {isBusyDownloading ? (
-                            <div
-                              className="voice-progress"
-                              role="progressbar"
-                              aria-valuenow={pct}
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                            >
-                              <span className="voice-progress-fill" style={{ width: `${pct}%` }} />
-                            </div>
-                          ) : null}
-                          {modelError ? <div className="set-note err voice-model-err">{modelError}</div> : null}
-                        </div>
+            ) : config.sttProvider === "os_dictation" ? (
+              <>
+                {renderLanguageRow(false)}
+                {vocabularyRow}
+              </>
+            ) : (
+              <>
+                {installedSttModels.length >= 2 && activeSttModel ? (
+                  <Row title={t("voice.activeModel")}>
+                    <button
+                      type="button"
+                      className="voice-picker-btn"
+                      aria-haspopup="menu"
+                      aria-label={`${t("voice.activeModel")}: ${t(`voice.model.${activeSttModel.id}.name`)}`}
+                      disabled={!canEdit || Boolean(savingKey?.startsWith("active:"))}
+                      onClick={(e) => openSttModelMenu(e.currentTarget)}
+                    >
+                      <Icon name="mic" cls="xs voice-picker-ic" />
+                      <span className="voice-picker-label ell">{t(`voice.model.${activeSttModel.id}.name`)}</span>
+                      <Icon name="down" cls="xs voice-picker-chev" />
+                    </button>
+                  </Row>
+                ) : null}
 
-                        <div className="voice-model-acts">
-                          {!model.installed ? (
-                            <button
-                              type="button"
-                              className="btn sm"
-                              disabled={!canEdit || isBusyDownloading}
-                              onClick={() => void handleDownload(model)}
-                            >
-                              {isBusyDownloading ? <span className="spin" /> : <Icon name="download" cls="xs" />}
-                              <span>{isBusyDownloading ? t("voice.downloadingBtn") : t("voice.downloadBtn")}</span>
-                            </button>
-                          ) : (
-                            <>
-                              {!model.active ? (
+                {localSupportsLanguage ? renderLanguageRow(false) : null}
+
+                {status?.livePreviewReady ? (
+                  <Row title={t("voice.livePreview")}>
+                    <button
+                      type="button"
+                      className="switch"
+                      role="switch"
+                      aria-label={t("voice.livePreview")}
+                      aria-checked={config.livePreview !== false}
+                      disabled={!canEdit || !!savingKey}
+                      onClick={() => void patchConfig({ livePreview: config.livePreview === false }, "livePreview")}
+                    />
+                  </Row>
+                ) : null}
+
+                <div className="voice-disc-anchor" data-setting="voice.modelsSection" tabIndex={-1}>
+                  <Disclosure
+                    variant="section"
+                    className="set-disc-in-group"
+                    open={
+                      installedSttCount === 0 || !runtimeReady || anySttDownloading || runtimeInstalling
+                        ? true
+                        : undefined
+                    }
+                    summary={t("voice.modelsSection")}
+                    trailing={<span className="voice-disc-count num">{`${installedSttCount}/${models.length}`}</span>}
+                  >
+                    <div className="voice-models-list">
+                      {models.map((model) => {
+                        const isBusyDownloading = isDownloading(model);
+                        const modelError = downloadError(model);
+                        const isDeleting = deletingId === model.id;
+                        const pct = Math.max(0, Math.min(100, Math.round(model.progressPercent)));
+                        const isGuidedInstall = installedSttCount === 0 && model.id === "qwen3-asr-0.6b";
+                        return (
+                          <article
+                            key={model.id}
+                            className={`voice-model-card${model.active ? " is-active" : ""}${isGuidedInstall ? " is-recommended" : ""}`}
+                            data-voice-model={model.id}
+                          >
+                            <div className="voice-model-main">
+                              <div className="voice-model-title-row">
+                                <strong>{t(`voice.model.${model.id}.name`)}</strong>
+                                {model.active ? (
+                                  <span className="tag ok">
+                                    <Icon name="check" cls="xs" />
+                                    {t("voice.status.active")}
+                                  </span>
+                                ) : isBusyDownloading ? (
+                                  <span className="tag run num">{t("voice.status.downloading", { pct })}</span>
+                                ) : null}
+                                {model.id === "qwen3-asr-0.6b" ? (
+                                  <span className="tag voice-rec-tag">{t("voice.recommended")}</span>
+                                ) : null}
+                              </div>
+                              <p className="voice-model-desc">{t(`voice.model.${model.id}.desc`)}</p>
+                              <div className="voice-model-specs">
+                                <span className="num">{formatModelSize(model.sizeMb)}</span>
+                                <span className="voice-spec-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                {isBusyDownloading ? (
+                                  <span className="num">
+                                    {formatMbProgress(model.downloadedBytes, model.totalBytes, model.sizeMb)}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span className="mono">{formatLangSummary(model.languages)}</span>
+                                    {!model.active ? (
+                                      <>
+                                        <span className="voice-spec-sep" aria-hidden="true">
+                                          ·
+                                        </span>
+                                        <span>
+                                          {model.installed
+                                            ? t("voice.status.installed")
+                                            : t("voice.status.notInstalled")}
+                                        </span>
+                                      </>
+                                    ) : null}
+                                  </>
+                                )}
+                              </div>
+                              {isBusyDownloading ? (
+                                <div
+                                  className="voice-progress"
+                                  role="progressbar"
+                                  aria-valuenow={pct}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                >
+                                  <span className="voice-progress-fill" style={{ width: `${pct}%` }} />
+                                </div>
+                              ) : null}
+                              {modelError ? <div className="set-note err voice-model-err">{modelError}</div> : null}
+                            </div>
+
+                            <div className="voice-model-acts">
+                              {!model.installed ? (
                                 <button
                                   type="button"
-                                  className="btn sm"
-                                  disabled={!canEdit || savingKey === `active:${model.id}`}
-                                  onClick={() => void handleSetActive(model)}
+                                  className={`btn sm${isGuidedInstall ? " primary" : ""}`}
+                                  disabled={!canEdit || !targetClient.downloadVoiceModel || isBusyDownloading}
+                                  onClick={() => void handleDownload(model)}
                                 >
-                                  <Icon name="check" cls="xs" />
-                                  <span>{t("voice.setActiveBtn")}</span>
+                                  {isBusyDownloading ? <span className="spin" /> : <Icon name="download" cls="xs" />}
+                                  <span>{isBusyDownloading ? t("voice.downloadingBtn") : t("voice.downloadBtn")}</span>
                                 </button>
-                              ) : null}
-                              <button
-                                type="button"
-                                className="btn sm danger ghost"
-                                disabled={!canEdit || isDeleting || anySttDownloading}
-                                onClick={() => void handleDelete(model)}
-                              >
-                                <Icon name="trash" cls="xs" />
-                                <span>{t("voice.deleteBtn")}</span>
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
+                              ) : (
+                                <>
+                                  {!model.active ? (
+                                    <button
+                                      type="button"
+                                      className="btn sm"
+                                      disabled={!canEdit || savingKey === `active:${model.id}`}
+                                      onClick={() => void handleSetActive(model)}
+                                    >
+                                      <Icon name="check" cls="xs" />
+                                      <span>{t("voice.setActiveBtn")}</span>
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    className="btn sm danger ghost"
+                                    disabled={!canEdit || isDeleting || anySttDownloading}
+                                    onClick={() => void handleDelete(model)}
+                                  >
+                                    <Icon name="trash" cls="xs" />
+                                    <span>{t("voice.deleteBtn")}</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </Disclosure>
                 </div>
-              </Disclosure>
-            </div>
+                {vocabularyRow}
+              </>
+            )}
           </SetSection>
 
           {/* ── 2. Read-aloud (Output / TTS) ──────────────────────────────────────── */}
@@ -1206,78 +1310,43 @@ export function VoiceSettingsPage({
             setting="voice.ttsSection"
             title={t("voice.ttsSection")}
             actions={
-              <div className="voice-sec-toggle" data-setting="voice.ttsEnable" tabIndex={-1}>
-                <span className="voice-sec-toggle-label">{t("voice.ttsEnable")}</span>
-                <button
-                  type="button"
-                  className="switch"
-                  role="switch"
-                  aria-checked={config.ttsEnabled}
-                  aria-label={t("voice.ttsEnable")}
-                  disabled={!canEdit || savingKey === "ttsEnabled"}
-                  onClick={() => void patchConfig({ ttsEnabled: !config.ttsEnabled }, "ttsEnabled")}
-                />
+              <div className="voice-sec-actions">
+                {config.ttsEnabled && ttsReady ? (
+                  <button
+                    type="button"
+                    className={`btn xs${previewSpeaking ? " danger" : ""}`}
+                    aria-busy={previewLoading || undefined}
+                    onClick={handleTestVoice}
+                  >
+                    {previewLoading ? (
+                      <span className="spin" />
+                    ) : (
+                      <Icon name={previewSpeaking ? "stop" : "volume"} cls="xs" />
+                    )}
+                    <span>
+                      {previewLoading
+                        ? t("voice.ttsLoading")
+                        : previewSpeaking
+                          ? t("voice.ttsStopBtn")
+                          : t("voice.ttsTestBtn")}
+                    </span>
+                  </button>
+                ) : null}
+                <div className="voice-sec-toggle" data-setting="voice.ttsEnable" tabIndex={-1}>
+                  <span className="voice-sec-toggle-label">{t("voice.ttsEnable")}</span>
+                  <button
+                    type="button"
+                    className="switch"
+                    role="switch"
+                    aria-checked={config.ttsEnabled}
+                    aria-label={t("voice.ttsEnable")}
+                    disabled={!canEdit || savingKey === "ttsEnabled"}
+                    onClick={() => void patchConfig({ ttsEnabled: !config.ttsEnabled }, "ttsEnabled")}
+                  />
+                </div>
               </div>
             }
           >
-            <div className={`voice-hero is-${ttsHeroTone}${!config.ttsEnabled ? " is-solo" : ""}`}>
-              <div className="voice-hero-top">
-                <div className={`voice-hero-icon is-${ttsHeroTone}`} aria-hidden="true">
-                  {ttsHeroTone === "busy" ? (
-                    <span className="spin" />
-                  ) : (
-                    <Icon name={!config.ttsEnabled ? "mute" : ttsReady ? "volume" : "download"} />
-                  )}
-                </div>
-                <div className="voice-hero-copy">
-                  <div className="voice-hero-title-row">
-                    <strong>{ttsHeroTitle}</strong>
-                    {config.ttsEnabled && config.ttsProvider === "local_neural" && activeTtsModel ? (
-                      <span className="voice-meta-pill">{t("voice.ttsProvider.local_neural")}</span>
-                    ) : null}
-                  </div>
-                  <p className="voice-hero-sub">{ttsHeroSub}</p>
-                </div>
-                {config.ttsEnabled ? (
-                  <div className="voice-hero-acts">
-                    {ttsReady ? (
-                      <button
-                        type="button"
-                        className={`btn sm${previewSpeaking ? " danger" : " primary"}`}
-                        aria-busy={previewLoading || undefined}
-                        onClick={handleTestVoice}
-                      >
-                        {previewLoading ? (
-                          <span className="spin" />
-                        ) : (
-                          <Icon name={previewSpeaking ? "stop" : "volume"} cls="xs" />
-                        )}
-                        <span>
-                          {previewLoading
-                            ? t("voice.ttsLoading")
-                            : previewSpeaking
-                              ? t("voice.ttsStopBtn")
-                              : t("voice.ttsTestBtn")}
-                        </span>
-                      </button>
-                    ) : recommendedTtsModel && canEdit ? (
-                      <button
-                        type="button"
-                        className="btn sm primary"
-                        disabled={recommendedTtsDownloading}
-                        onClick={() => void handleDownload(recommendedTtsModel)}
-                      >
-                        {recommendedTtsDownloading ? <span className="spin" /> : <Icon name="download" cls="xs" />}
-                        <span>
-                          {recommendedTtsDownloading ? t("voice.downloadingBtn") : t("voice.ttsQuickDownload")}
-                        </span>
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-
             {config.ttsEnabled ? (
               <>
                 <div className="set-row voice-stack-row" data-setting="voice.ttsProvider" tabIndex={-1}>
@@ -1495,18 +1564,21 @@ export function VoiceSettingsPage({
                         : undefined
                     }
                     summary={t("voice.ttsLocalModels")}
-                    trailing={<span className="tag num">{`${installedTtsCount}/${ttsModels.length}`}</span>}
+                    trailing={
+                      <span className="voice-disc-count num">{`${installedTtsCount}/${ttsModels.length}`}</span>
+                    }
                   >
                     <div className="voice-models-list">
-                      {ttsModels.map((model) => {
+                      {ttsModels.map((model, index) => {
                         const isBusyDownloading = isDownloading(model);
                         const modelError = downloadError(model);
                         const isDeleting = deletingTtsId === model.id;
                         const pct = Math.max(0, Math.min(100, Math.round(model.progressPercent)));
+                        const isGuidedTtsInstall = installedTtsCount === 0 && model.recommended && index === 0;
                         return (
                           <article
                             key={model.id}
-                            className={`voice-model-card${model.active ? " is-active" : ""}`}
+                            className={`voice-model-card${model.active ? " is-active" : ""}${isGuidedTtsInstall ? " is-recommended" : ""}`}
                             data-voice-tts-model={model.id}
                           >
                             <div className="voice-model-main">
@@ -1524,7 +1596,9 @@ export function VoiceSettingsPage({
                                       : t("voice.status.downloading", { pct })}
                                   </span>
                                 ) : null}
-                                {model.recommended ? <span className="tag">{t("voice.recommended")}</span> : null}
+                                {model.recommended ? (
+                                  <span className="tag voice-rec-tag">{t("voice.recommended")}</span>
+                                ) : null}
                               </div>
                               <p className="voice-model-desc">{t(`voice.ttsModel.${model.id}.desc`)}</p>
                               <div className="voice-model-specs">
@@ -1562,8 +1636,8 @@ export function VoiceSettingsPage({
                               {!model.installed ? (
                                 <button
                                   type="button"
-                                  className="btn sm"
-                                  disabled={!canEdit || isBusyDownloading}
+                                  className={`btn sm${isGuidedTtsInstall ? " primary" : ""}`}
+                                  disabled={!canEdit || !targetClient.downloadTtsModel || isBusyDownloading}
                                   onClick={() => void handleDownload(model)}
                                 >
                                   {isBusyDownloading ? <span className="spin" /> : <Icon name="download" cls="xs" />}

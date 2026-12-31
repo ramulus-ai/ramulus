@@ -363,7 +363,7 @@ export function mergeSlashCommands(params: {
 
 function adoptionDigest(adoption: LibraryAdoption | null): string {
   if (!adoption?.skills.length) return "none";
-  return createHash("sha1")
+  return createHash("sha256")
     .update(adoption.skills.map((s) => `${s.name}:${s.digest ?? s.version ?? ""}`).join("|"))
     .digest("base64url")
     .slice(0, 12);
@@ -517,6 +517,7 @@ export class SlashCommandCatalogService {
       this.#repo.libraryAdoption(agent.id) ??
       adoptLibrary(this.#repo.library(), agent.workspaceId, agent.executor, {
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         resolveRevision: (entryId, rev) => this.#repo.libraryEntryRevision(entryId, rev),
       });
     const { auth, authKey } = this.#computeAuthKey(
@@ -578,6 +579,7 @@ export class SlashCommandCatalogService {
       (agent ? this.#repo.libraryAdoption(agent.id) : null) ??
       adoptLibrary(this.#repo.library(), workspaceId, executor, {
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         resolveRevision: (entryId, rev) => this.#repo.libraryEntryRevision(entryId, rev),
       });
     const now = this.#now();

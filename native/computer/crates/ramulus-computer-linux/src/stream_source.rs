@@ -852,7 +852,7 @@ mod imp {
         {
             if matches!(target, LinuxTarget::Root) && crate::wayland::libpipewire::libpipewire().is_ok() {
                 if let Ok(session) = crate::wayland::portal_screencast::ScreencastSession::open(
-                    ashpd::desktop::screencast::SourceType::Monitor.into(),
+                    ashpd::desktop::screencast::SourceType::MONITOR,
                     None,
                     Duration::from_secs(10),
                 ) {

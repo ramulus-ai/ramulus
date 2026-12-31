@@ -107,6 +107,7 @@ function sampleAgent(overrides: Partial<Agent> = {}): Agent {
 }
 
 function makeFakeApi(opts?: {
+  workbenchView?: "threads" | "worktrees";
   agents?: Agent[];
   workspaces?: Workspace[];
   companionNames?: string[];
@@ -139,7 +140,7 @@ function makeFakeApi(opts?: {
     },
     ui: {
       getState: () => ({
-        prefs: { shortcuts: {}, sidebarOrder: { agents: {} } },
+        prefs: { workbenchView: opts?.workbenchView, shortcuts: {}, sidebarOrder: { agents: {} } },
         terms: { t1: { workspaceId: "w-1", title: null, terminalId: "pty-1" } },
       }),
     },
@@ -153,6 +154,7 @@ function makeFakeApi(opts?: {
       newTerminal: vi.fn(),
     },
     overlays: { toast: vi.fn(), menu: vi.fn(), confirm: vi.fn() },
+    openSettings: vi.fn(),
     openTab: vi.fn(),
   } as unknown as Parameters<typeof agentMenuItems>[0];
 }
@@ -300,6 +302,11 @@ describe("Menu normalization and scenario-based condensation", () => {
     expect(deleteItem?.disabled).toBeFalsy();
 
     const personalProject: Project = { id: "p-personal", name: "Personal", personal: true, createdAt: 1 };
+    const trees = makeFakeApi({ workbenchView: "worktrees" });
+    const discovery = projectMenuItems(trees, regularProject).find((it) => it.label === trees.t("wt.disc.menu"));
+    discovery?.run?.();
+    expect(trees.openSettings).toHaveBeenCalledWith("general", "set.wtDisc.section");
+    expect(projectMenuItems(trees, personalProject).some((it) => it.label === trees.t("wt.disc.menu"))).toBe(false);
     expect(projectMenuItems(apiLocal, personalProject).some((it) => it.label === apiLocal.t("project.delete"))).toBe(
       false,
     );

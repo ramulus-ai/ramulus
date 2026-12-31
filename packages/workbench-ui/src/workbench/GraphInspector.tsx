@@ -16,6 +16,7 @@ import { rubberBandOffset } from "../ui/BottomSheet.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { motionTime } from "../ui/gesture-motion.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
+import { AgentReportBody, AgentReportStatus } from "./AgentReportBody.tsx";
 import { archetypeIcon, archetypeLabel, routingSourceLabel } from "./draft-orch-model.ts";
 import { EntityIdChip, SessionIdBadge } from "./EntityIdChip.tsx";
 import {
@@ -28,21 +29,12 @@ import {
 } from "./GraphEditorControls.tsx";
 import { InlineAgentQuestion, type InlineQuestionHandler } from "./InlineAgentQuestion.tsx";
 import { formatCompactDuration } from "./labels.ts";
+import { withUniqueKeys } from "./model/agent-reports.ts";
 import { localizePermissionOption, pendingApprovalText } from "./model/approval-guidance.ts";
 import type { DisplayGraphStatus, EnrichedGraph, EnrichedGraphNode } from "./model/delegation-graph.ts";
-import { parsePathWithLocation } from "./rich/workspace-href.ts";
+import type { FileLocationRange } from "./rich/workspace-href.ts";
 import { useNow } from "./use-now.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
-
-function withUniqueKeys<T>(items: readonly T[], baseKey: (item: T) => string): Array<{ key: string; value: T }> {
-  const seen = new Map<string, number>();
-  return items.map((value) => {
-    const base = baseKey(value);
-    const count = (seen.get(base) ?? 0) + 1;
-    seen.set(base, count);
-    return { key: count === 1 ? base : `${base}#${count}`, value };
-  });
-}
 
 export function graphStatusLabel(
   t: ReturnType<typeof useT>,
@@ -114,12 +106,12 @@ export interface GraphInspectorActions {
   live: boolean;
   onSelectNode: (id: string, panToNode?: boolean) => void;
   onOpenAgent: (agentId: string) => void;
-  onOpenFile: (wsId: string, path: string, line?: number) => void;
+  onOpenFile: (wsId: string, path: string, line?: number, location?: FileLocationRange) => void;
   onOpenDiff: (wsId: string, path: string) => void;
   onCompareWorktree?: ((baseWsId: string, targetWsId: string) => void) | undefined;
   onDeliverWorktree?: ((targetWsId: string) => void) | undefined;
   onOpenWorkspace?: ((wsId: string) => void) | undefined;
-  onOpenLink?: ((url: string) => void) | undefined;
+  onOpenLink?: ((url: string, workspaceId?: string) => void) | undefined;
   onApproveGate: (assignmentId: string) => void;
   onReconcile: (assignmentId: string) => void;
   onRetry: (assignmentId: string, opts?: { executor?: string }) => void;
@@ -576,9 +568,25 @@ export function GraphInspectorBody({
 }) {
   const t = useT();
   const api = useShell();
-  const workspaces = useVisibleHostTree((s) => s.workspaces);
   const executors = useVisibleHostTree((s) => s.executors);
   const { node, assignment, latestReport, openQuestions, reason, tone } = item;
+  const report =
+    latestReport ??
+    (node.latestReportStatus && node.latestReportSummary
+      ? {
+          status: node.latestReportStatus,
+          summary: node.latestReportSummary,
+          findings: [],
+          artifacts: [],
+          nextAction: null,
+        }
+      : null);
+  // The node already shows the outcome. A blocked node says "Needs input", which
+  // is different from the report's "Blocked" verdict.
+  const repeatsNodeStatus =
+    report?.status === "done"
+      ? item.displayStatus === "completed"
+      : report?.status !== "blocked" && report?.status === item.displayStatus;
   const [localEditingItemId, setLocalEditingItemId] = useState<string | null>(null);
   const activeEditingId = editingNodeId !== undefined ? editingNodeId : localEditingItemId;
   const setEditingItemId = onEditingNodeIdChange ?? setLocalEditingItemId;
@@ -705,107 +713,29 @@ export function GraphInspectorBody({
       ))}
 
       {/* Latest Structured Report */}
-      {latestReport ? (
-        <section className="graph-ins-sec">
+      {report ? (
+        <section className="graph-ins-sec graph-ins-report">
           <div className="graph-ins-sec-head">
-            <h4 className="graph-ins-label">{t("orch.report")}</h4>
-            <span
-              className={`orch-pill is-${latestReport.status === "done" ? "ok" : latestReport.status === "failed" ? "err" : "att"}`}
-            >
-              {t(`orch.report.${latestReport.status}` as "orch.report.done")}
-            </span>
+            <h4 className="graph-ins-label orch-report-label">
+              <Icon name="article" cls="sm" />
+              {t("orch.report")}
+            </h4>
+            {!repeatsNodeStatus ? <AgentReportStatus status={report.status} /> : null}
           </div>
-          <p className="graph-ins-prose">{latestReport.summary}</p>
-          {latestReport.findings.length > 0 ? (
-            <ul className="graph-ins-findings">
-              {withUniqueKeys(
-                latestReport.findings,
-                (f) => `${f.severity}:${f.title}:${f.location ?? ""}:${f.detail ?? ""}`,
-              ).map(({ key: findingKey, value: f }) => (
-                <li key={findingKey} className="graph-ins-finding">
-                  <span className={`orch-sev is-${f.severity}`}>{f.severity}</span>
-                  <div className="graph-ins-finding-copy">
-                    <b>{f.title}</b>
-                    {f.detail ? <span>{f.detail}</span> : null}
-                    {f.location ? (
-                      <button
-                        type="button"
-                        className="orch-loc mono"
-                        onClick={() => {
-                          if (!f.location) return;
-                          const { path, location } = parsePathWithLocation(f.location);
-                          actions.onOpenFile(node.workspaceId, path, location.line);
-                        }}
-                      >
-                        {f.location}
-                      </button>
-                    ) : null}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {latestReport.artifacts.length > 0 ? (
-            <div className="orch-artifacts">
-              {withUniqueKeys(latestReport.artifacts, (art) => `${art.kind}:${art.ref}:${art.label}`).map(
-                ({ key: artKey, value: art }) => (
-                  <button
-                    key={artKey}
-                    type="button"
-                    className="orch-artifact-pill"
-                    onClick={() => {
-                      if (art.kind === "file") {
-                        const { path, location } = parsePathWithLocation(art.ref);
-                        actions.onOpenFile(node.workspaceId, path, location.line);
-                      } else if (art.kind === "diff") {
-                        actions.onOpenDiff(node.workspaceId, art.ref);
-                      } else if (art.kind === "branch") {
-                        const matchedWs = workspaces.find((w) => w.id === art.ref || w.branch === art.ref);
-                        if (matchedWs) {
-                          actions.onOpenWorkspace?.(matchedWs.id);
-                        } else {
-                          void copyClientText(art.ref, api.platform).then((copied) => {
-                            if (copied) api.overlays.toast(t("msg.copied"), { kind: "ok", ms: 1800 });
-                          });
-                        }
-                      } else if (art.kind === "command") {
-                        void copyClientText(art.ref, api.platform).then((copied) => {
-                          if (copied) api.overlays.toast(t("msg.copied"), { kind: "ok", ms: 1800 });
-                        });
-                      } else if (art.kind === "link") {
-                        actions.onOpenLink?.(art.ref);
-                      }
-                    }}
-                  >
-                    <Icon
-                      name={
-                        art.kind === "file"
-                          ? "file"
-                          : art.kind === "diff"
-                            ? "commit"
-                            : art.kind === "branch"
-                              ? "branch"
-                              : art.kind === "command"
-                                ? "term"
-                                : "link"
-                      }
-                      cls="xs"
-                    />
-                    <span>{art.label}</span>
-                  </button>
-                ),
-              )}
-            </div>
-          ) : null}
-          {latestReport.nextAction ? (
-            <div className="orch-next">
-              <Icon name="arrowR" cls="xs" />
-              <span>
-                <b>{t("orch.nextActionLabel")}</b>
-                {latestReport.nextAction}
-              </span>
-            </div>
-          ) : null}
+          <AgentReportBody
+            report={report}
+            agentId={latestReport?.agentId ?? node.agentId}
+            workspaceId={node.workspaceId}
+            openFile={(path, line, opts) => actions.onOpenFile(opts?.workspaceId ?? node.workspaceId, path, line, opts)}
+            openDiff={(path, wsId) => actions.onOpenDiff(wsId, path)}
+            openWorkspace={actions.onOpenWorkspace}
+            onLink={actions.onOpenLink}
+            copy={(text) => {
+              void copyClientText(text, api.platform).then((copied) => {
+                if (copied) api.overlays.toast(t("msg.copied"), { kind: "ok", ms: 1800 });
+              });
+            }}
+          />
         </section>
       ) : null}
 
@@ -1281,7 +1211,9 @@ export function GraphInspectorPanel({
   const showDetails = !sheet || expanded;
   const preview = node.offline
     ? t("graph.offlineHost")
-    : (item.openQuestions[0]?.question ?? (tone === "att" || tone === "err" ? item.reason : null));
+    : (item.openQuestions[0]?.question ??
+      (tone === "att" || tone === "err" ? item.reason : null) ??
+      (item.insightKind === "report" ? item.insightText : null));
   const actionRow = (
     <GraphNodeActions
       key={`actions-${item.id}`}

@@ -71,7 +71,7 @@ export function CompanionTalkCapsule({
       aria-label={`${name} · ${api.t("common.more")}`}
       onClick={(event) => openTalkMenu(api, event.currentTarget, companionId, phase, onSearch)}
     >
-      <CompanionAvatar companionId={companionId} appearance={appearance} followWork state={pose} size={32} />
+      <CompanionAvatar companionId={companionId} appearance={appearance} followWork state={pose} size={28} />
       <CompanionActivityLabel name={name} status={status} phase={phase} />
       <Icon name="chev" cls="xs companion-talk-chevron" />
     </button>

@@ -12,8 +12,9 @@ import { type Mention, unscopeIdentifier } from "@ramulus/core";
 import { Editor, Extension, mergeAttributes, Node as TiptapNode } from "@tiptap/core";
 import { history, redo, undo } from "@tiptap/pm/history";
 import { keymap } from "@tiptap/pm/keymap";
-import type { Node as PMNode } from "@tiptap/pm/model";
-import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
+import { Fragment, type Node as PMNode, Slice } from "@tiptap/pm/model";
+import { Plugin, PluginKey, TextSelection, type Transaction } from "@tiptap/pm/state";
+import { ReplaceStep } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef } from "react";
 import { useOptionalHostStore } from "../host.tsx";
@@ -22,11 +23,12 @@ import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboa
 import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
 import { composerSelection, rememberSelection } from "../state/composer-selection.ts";
 import { isSystemShortcut } from "../state/shortcuts.ts";
+import { commitSpeech, DictationExtension, previewSpeech } from "./composer-dictation.ts";
 import { createInlineTokenSvgElement, tokenIconKind } from "./inline-token-icons.tsx";
 import {
   analyzeComposerDoc,
   buildDocContentFromTextAndTokens,
-  type ComposerDocAnalysis,
+  canDecorateParagraph,
   classifyLongPaste,
   computeActiveSyntaxKey,
   computeNewlineContinuation,
@@ -72,6 +74,9 @@ export interface LeadingCommandState {
 export interface ComposerEditorHandle {
   focus: () => void;
   blur: () => void;
+  previewDictation: (text: string | null) => void;
+  commitDictation: (text: string, onEdit: () => void) => void;
+  undoDictation: () => void;
   insertToken: (spec: InlineTokenSpec, replaceRange?: { from: number; to: number }) => void;
   /** Inserts or replaces an anchored leading `/command` pill at the start of the document. */
   armCommand: (spec: InlineTokenSpec, replaceRange?: { from: number; to: number }) => void;
@@ -407,39 +412,32 @@ function serializeEditorDoc(doc: PMNode): { text: string; tokens: Mention[] } {
   return { text: lines.join("\n"), tokens: Array.from(tokenMap.values(), (token) => ({ ...token })) };
 }
 
-const TRIGGER_AT = /(^|\s)@([^\s@]*)$/;
-const TRIGGER_SLASH = /(^|\s)\/([^\s/]*)$/;
-const TRIGGER_HASH = /(^|\s)#([^\s#]*)$/;
+const TRIGGER_SUFFIX = /(?:^|\s)([@/#])(\S*)$/;
 
 function detectTriggerFromState(
   state: Editor["state"],
-  precomputed?: Pick<ComposerDocAnalysis, "codeFenceBlocks" | "inlineCodeRanges"> | null,
+  precomputed?: ReadonlySet<number> | null,
 ): ComposerTrigger | null {
   const { selection } = state;
   if (!selection.empty) return null;
   const { $from } = selection;
   const parentStart = $from.start();
   const offset = $from.parentOffset;
-  const textBefore = $from.parent.textBetween(0, offset, "\0", "\0");
-  // Ignore triggers inside atomic token text boundaries, fenced code blocks, inline code, or ## headings.
-  const checks: [TriggerKind, RegExp][] = [
-    ["@", TRIGGER_AT],
-    ["/", TRIGGER_SLASH],
-    ["#", TRIGGER_HASH],
-  ];
-  const cachedAnalysis = precomputed !== undefined ? precomputed : (DECORATIONS_KEY.getState(state)?.analysis ?? null);
-  for (const [kind, re] of checks) {
-    const match = re.exec(textBefore);
-    if (!match) continue;
-    if (isTriggerSuppressedAtSelection(state.doc, $from.pos, kind, textBefore, cachedAnalysis)) continue;
-    const query = match[2] ?? "";
-    const tokenLen = 1 + query.length;
-    const from = parentStart + offset - tokenLen;
-    const to = parentStart + offset;
-    const atStart = from === 1;
-    return { kind, query, from, to, atStart };
-  }
-  return null;
+  const parent = $from.parent;
+  const plain = parent.childCount === 1 ? parent.firstChild?.text : undefined;
+  const textBefore = plain === undefined ? parent.textBetween(0, offset, "\0", "\0") : plain.slice(0, offset);
+  const match = TRIGGER_SUFFIX.exec(textBefore);
+  if (!match) return null;
+  const kind = match[1] as TriggerKind;
+  const query = match[2] ?? "";
+  // A repeated trigger character ends the query. Other symbols (e.g.
+  // directory separators in a file mention) are part of the query.
+  if (query.includes(kind)) return null;
+  const fences = precomputed !== undefined ? precomputed : DECORATIONS_KEY.getState(state)?.fences;
+  if (isTriggerSuppressedAtSelection(state.doc, $from.pos, kind, textBefore, fences)) return null;
+  const to = parentStart + offset;
+  const from = to - 1 - query.length;
+  return { kind, query, from, to, atStart: from === 1 };
 }
 
 const DECORATIONS_KEY = new PluginKey<DecorationsPluginState>("composerDecorations");
@@ -448,8 +446,37 @@ interface DecorationsPluginState {
   decoSet: DecorationSet;
   activeSyntaxKey: string;
   triggerKey: string;
-  ghostKey: string;
-  analysis: Pick<ComposerDocAnalysis, "codeFenceBlocks" | "inlineCodeRanges"> | null;
+  fences: ReadonlySet<number> | null;
+}
+
+// When the entire edit and both selections stay in one paragraph, all other
+// paragraphs keep their syntax and token styles. Command hints depend on the
+// entire argument text, so keep those on the full-document path.
+function paragraphEdit(tr: Transaction, prev: DecorationsPluginState, before: Editor["state"], after: Editor["state"]) {
+  const step = tr.steps[0];
+  if (!prev.fences || tr.steps.length !== 1 || !(step instanceof ReplaceStep)) return;
+  const start = before.selection.$from;
+  const end = after.selection.$from;
+  if (
+    before.doc.childCount < 2 ||
+    before.doc.childCount !== after.doc.childCount ||
+    start.depth !== 1 ||
+    end.depth !== 1 ||
+    start.start() !== end.start() ||
+    before.selection.to > start.end() ||
+    after.selection.to > end.end() ||
+    step.from < start.start() ||
+    step.to > start.end() ||
+    step.slice.openStart ||
+    step.slice.openEnd ||
+    before.doc.firstChild?.firstChild?.attrs.kind === "command" ||
+    after.doc.firstChild?.firstChild?.attrs.kind === "command" ||
+    !canDecorateParagraph(before.doc, end, prev.fences)
+  )
+    return;
+  const old = prev.decoSet.find(start.start(), start.end());
+  const outside = prev.decoSet.remove(old).map(tr.mapping, after.doc);
+  return { outside, paragraph: end, fences: prev.fences };
 }
 
 function buildDecorationsPluginState(
@@ -457,17 +484,18 @@ function buildDecorationsPluginState(
   isComposing: boolean,
   triggerOpen: boolean,
   markdownDecorations: boolean,
+  edit?: ReturnType<typeof paragraphEdit>,
 ): DecorationsPluginState {
   const decos: Decoration[] = [];
   let activeSyntaxKey = "";
-  let cachedAnalysis: Pick<ComposerDocAnalysis, "codeFenceBlocks" | "inlineCodeRanges"> | null = null;
+  let fences: ReadonlySet<number> | null = null;
 
   // 1. Live structural Markdown decorations (reusing per-paragraph WeakMap caches).
   if (markdownDecorations) {
     const { selection } = state;
-    const analysis = analyzeComposerDoc(state.doc, selection.from, selection.to, isComposing, true);
+    const analysis = analyzeComposerDoc(state.doc, selection.from, selection.to, isComposing, true, edit?.paragraph);
     activeSyntaxKey = analysis.activeSyntaxKey;
-    cachedAnalysis = { codeFenceBlocks: analysis.codeFenceBlocks, inlineCodeRanges: analysis.inlineCodeRanges };
+    fences = edit?.fences ?? analysis.codeFenceBlocks;
     if (analysis.decorations.length > 0) {
       decos.push(...analysis.decorations);
     }
@@ -476,7 +504,7 @@ function buildDecorationsPluginState(
   // 2. Highlight active `@`/`/`/`#` trigger text while popover is open.
   let triggerKey = "";
   if (triggerOpen) {
-    const trig = detectTriggerFromState(state, cachedAnalysis);
+    const trig = detectTriggerFromState(state, fences);
     if (trig && trig.to > trig.from) {
       triggerKey = `${trig.kind}:${trig.from}:${trig.to}`;
       decos.push(
@@ -489,7 +517,6 @@ function buildDecorationsPluginState(
   }
 
   // 3. Render inline ghost argument hint after a leading `/command` pill when args are empty.
-  let ghostKey = "";
   if (!isComposing) {
     const leading = extractLeadingCommand(state.doc);
     if (leading?.argumentHint && leading.args.length === 0) {
@@ -497,7 +524,6 @@ function buildDecorationsPluginState(
       if (firstPara) {
         const pos = 1 + firstPara.content.size;
         const hintText = leading.argumentHint;
-        ghostKey = `${leading.ref}:${hintText}:${pos}`;
         decos.push(
           Decoration.widget(
             pos,
@@ -518,7 +544,7 @@ function buildDecorationsPluginState(
 
   // 4. Mark inline token pills flush at the start of a line (paragraph start or after hardBreak)
   //    so CSS removes their leading inline margin and keeps them aligned with text on subsequent lines.
-  state.doc.forEach((block, blockOffset) => {
+  const markLeadingTokens = (block: PMNode, blockOffset: number) => {
     if (!block.isTextblock || block.childCount === 0) return;
     let atLineStart = true;
     block.forEach((child, childOffset) => {
@@ -528,14 +554,15 @@ function buildDecorationsPluginState(
       }
       atLineStart = child.type.name === "hardBreak";
     });
-  });
+  };
+  if (edit) markLeadingTokens(edit.paragraph.parent, edit.paragraph.before());
+  else state.doc.forEach(markLeadingTokens);
 
   return {
-    decoSet: decos.length > 0 ? DecorationSet.create(state.doc, decos) : DecorationSet.empty,
+    decoSet: edit ? edit.outside.add(state.doc, decos) : DecorationSet.create(state.doc, decos),
     activeSyntaxKey,
     triggerKey,
-    ghostKey,
-    analysis: cachedAnalysis,
+    fences,
   };
 }
 
@@ -559,7 +586,7 @@ function createDecorationsExtension(
                 markdownDecorationsRef.current,
               );
             },
-            apply(tr, prev, _oldState, newState) {
+            apply(tr, prev, oldState, newState) {
               const meta = tr.getMeta(DECORATIONS_KEY);
               // O(1) zero-allocation fast path when neither doc, selection, nor plugin meta changed.
               if (!tr.docChanged && !tr.selectionSet && meta === undefined) {
@@ -577,7 +604,7 @@ function createDecorationsExtension(
                   : "";
                 let nextTriggerKey = "";
                 if (triggerOpenRef.current) {
-                  const trig = detectTriggerFromState(newState, prev.analysis);
+                  const trig = detectTriggerFromState(newState, prev.fences);
                   if (trig && trig.to > trig.from) nextTriggerKey = `${trig.kind}:${trig.from}:${trig.to}`;
                 }
                 if (nextSyntaxKey === prev.activeSyntaxKey && nextTriggerKey === prev.triggerKey) {
@@ -589,6 +616,9 @@ function createDecorationsExtension(
                 isComposingRef.current,
                 triggerOpenRef.current,
                 markdownDecorationsRef.current,
+                tr.docChanged && meta === undefined && markdownDecorationsRef.current
+                  ? paragraphEdit(tr, prev, oldState, newState)
+                  : undefined,
               );
             },
           },
@@ -612,25 +642,20 @@ function insertPlainTextLines(ed: Editor, text: string, replaceRange?: { from: n
     dispatch(state.tr.insertText(normalized, from, to).scrollIntoView());
     return;
   }
-  const lines = normalized.split("\n");
-  const { paragraph, text: textNodeType } = state.schema.nodes;
-  if (!paragraph || !textNodeType) {
+  const { paragraph } = state.schema.nodes;
+  if (!paragraph) {
     dispatch(state.tr.insertText(normalized, from, to).scrollIntoView());
     return;
   }
-  let tr = state.tr.delete(from, to);
-  let cursor = from;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    if (i > 0) {
-      tr = tr.split(cursor);
-      cursor += 2;
-    }
-    if (line.length > 0) {
-      tr = tr.insertText(line, cursor);
-      cursor += line.length;
-    }
-  }
+  // Open both paragraph edges to join the existing prefix and suffix.
+  // One replacement keeps blank lines, caret mapping and undo atomic even
+  // for a large paste, without rebuilding the growing document per line.
+  const blocks = normalized.split("\n").map((line) => paragraph.create(null, line ? state.schema.text(line) : null));
+  const slice = new Slice(Fragment.fromArray(blocks), 1, 1);
+  const tr =
+    from === state.selection.from && to === state.selection.to
+      ? state.tr.replaceSelection(slice)
+      : state.tr.replace(from, to, slice);
   dispatch(tr.scrollIntoView());
 }
 
@@ -747,9 +772,8 @@ function handleSmartIndent(ed: Editor, outdent: boolean): boolean {
   const $to = selection.$to;
   const startBlockIdx = $from.index(0);
   const endBlockIdx = $to.index(0);
-  const cachedAnalysis = DECORATIONS_KEY.getState(state)?.analysis;
   const codeFenceBlocks =
-    cachedAnalysis?.codeFenceBlocks ??
+    DECORATIONS_KEY.getState(state)?.fences ??
     analyzeComposerDoc(doc, selection.from, selection.to, false, false).codeFenceBlocks;
 
   // Only consume Tab when editing a list item, code fence, or multi-line selection (never trap keyboard Tab in plain empty inputs).
@@ -898,7 +922,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
   const editorRef = useRef<Editor | null>(null);
   const lastSerializedRef = useRef<string>(value);
   const lastLeadingRef = useRef<LeadingCommandState | null>(null);
-  const lastTriggerDocStateRef = useRef<Editor["state"] | null>(null);
+  const lastDictation = useRef<{ doc: PMNode; onEdit: () => void } | null>(null);
   const isComposingRef = useRef(false);
   const triggerOpenRef = useRef(triggerOpen);
   const markdownDecorationsRef = useRef(markdownDecorations);
@@ -944,10 +968,27 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     if (!host) return;
 
     const decorationsExt = createDecorationsExtension(isComposingRef, triggerOpenRef, markdownDecorationsRef);
+    // A single edit can move the caret and change the document. Tiptap can
+    // deliver selectionUpdate first, so deduplicate at both entry points.
+    let lastTriggerState: Editor["state"] | undefined;
+    const emitTrigger = (state: Editor["state"]) => {
+      if (state === lastTriggerState) return;
+      lastTriggerState = state;
+      cbRef.current.onTriggerChange?.(detectTriggerFromState(state));
+    };
     const ed = new Editor({
       element: host,
       editable: !disabled,
-      extensions: [DocNode, ParagraphNode, TextNode, HardBreakNode, InlineTokenNode, HistoryExtension, decorationsExt],
+      extensions: [
+        DocNode,
+        ParagraphNode,
+        TextNode,
+        HardBreakNode,
+        InlineTokenNode,
+        HistoryExtension,
+        decorationsExt,
+        DictationExtension,
+      ],
       content: buildContent(value, tokensRef.current),
       editorProps: {
         attributes: {
@@ -961,6 +1002,32 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
           spellcheck: "true",
         },
         handleDOMEvents: {
+          beforeinput: (view, event) => {
+            // Chromium may split one multiline text insertion into many DOM
+            // mutations and restore the selection inside the previous line.
+            // Leave paste, composition and targeted replacements to their handlers.
+            if (
+              !view.editable ||
+              !event.cancelable ||
+              event.inputType !== "insertText" ||
+              event.isComposing ||
+              isComposingRef.current ||
+              view.composing ||
+              !event.data ||
+              !/[\r\n]/.test(event.data)
+            )
+              return false;
+            const target = event.getTargetRanges?.()[0];
+            if (
+              target &&
+              (view.posAtDOM(target.startContainer, target.startOffset) !== view.state.selection.from ||
+                view.posAtDOM(target.endContainer, target.endOffset) !== view.state.selection.to)
+            )
+              return false;
+            event.preventDefault();
+            insertPlainTextLines(ed, event.data);
+            return true;
+          },
           compositionstart: (view) => {
             isComposingRef.current = true;
             // Re-evaluate decorations immediately so ghost argument hint disappears during IME composition.
@@ -1083,7 +1150,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
               view.state.selection.from,
               "@",
               "",
-              DECORATIONS_KEY.getState(view.state)?.analysis,
+              DECORATIONS_KEY.getState(view.state)?.fences,
             )
           ) {
             const attrs = pastedReference(store, workspaceId, effectiveText);
@@ -1126,20 +1193,19 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         },
       },
       onUpdate({ editor }) {
-        lastTriggerDocStateRef.current = editor.state;
+        lastDictation.current?.onEdit();
+        lastDictation.current = null;
         const { text, tokens: nextTokens } = serializeEditorDoc(editor.state.doc);
         lastSerializedRef.current = text;
         const dom = editor.view.dom as HTMLElement;
-        dom.setAttribute("data-empty", text.length === 0 ? "true" : "false");
+        const empty = String(!text);
+        if (dom.dataset.empty !== empty) dom.dataset.empty = empty;
         cbRef.current.onChange(text, nextTokens);
-        cbRef.current.onTriggerChange?.(detectTriggerFromState(editor.state));
+        emitTrigger(editor.state);
         emitLeading(editor.state.doc);
       },
       onSelectionUpdate({ editor }) {
-        // Tiptap fires onSelectionUpdate immediately after onUpdate for the exact same transaction; skip duplicate trigger parse.
-        if (lastTriggerDocStateRef.current === editor.state) return;
-        lastTriggerDocStateRef.current = editor.state;
-        cbRef.current.onTriggerChange?.(detectTriggerFromState(editor.state));
+        emitTrigger(editor.state);
       },
       onFocus() {
         cbRef.current.onFocus?.();
@@ -1256,6 +1322,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       return;
     }
     lastSerializedRef.current = value;
+    lastDictation.current?.onEdit();
+    lastDictation.current = null;
     ed.commands.setContent(buildContent(value, tokensRef.current), { emitUpdate: false });
     const dom = ed.view.dom as HTMLElement;
     dom.setAttribute("data-empty", value.length === 0 ? "true" : "false");
@@ -1389,6 +1457,21 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         const needsSpace = textBefore.length > 0 && !/\s$/.test(textBefore);
         const tr = state.tr.insertText(`${needsSpace ? " " : ""}@`, state.selection.from, state.selection.to);
         dispatch(tr);
+      },
+      previewDictation(text) {
+        const editor = editorRef.current;
+        if (editor) previewSpeech(editor, text);
+      },
+      commitDictation(text, onEdit) {
+        const editor = editorRef.current;
+        if (!editor || !text.trim()) return;
+        commitSpeech(editor, text);
+        lastDictation.current = { doc: editor.state.doc, onEdit };
+      },
+      undoDictation() {
+        const editor = editorRef.current;
+        if (editor && editor.state.doc === lastDictation.current?.doc) undo(editor.state, editor.view.dispatch);
+        lastDictation.current = null;
       },
       insertText(text, replaceRange) {
         const ed = editorRef.current;

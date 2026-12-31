@@ -270,7 +270,7 @@ fn background_keys_deliver_complete_sequences_without_changing_focus() -> Result
 
     send_type_text(u64::from(target), "az")?;
     let events = keyboard_events(&conn, 4)?;
-    for (pair, keysym) in events.chunks_exact(2).zip([u32::from('a'), u32::from('z')]) {
+    for (pair, keysym) in events.as_chunks::<2>().0.iter().zip([u32::from('a'), u32::from('z')]) {
         assert!(pair[0].0 && !pair[1].0);
         assert_eq!(pair[0].1.event, target);
         assert_eq!(pair[1].1.event, target);
@@ -420,7 +420,7 @@ fn text_types_more_distinct_unmapped_characters_than_spare_keycodes() -> Result<
     for result in results {
         result?;
         let events = keyboard_events(&conn, 8)?;
-        for pair in events.chunks_exact(2) {
+        for pair in events.as_chunks::<2>().0 {
             assert!(pair[0].0 && !pair[1].0);
             assert_eq!((pair[0].1.detail, pair[1].1.detail), (free, free));
         }
@@ -836,7 +836,7 @@ fn xtest_text_syncs_before_restoring_when_sending_a_key_fails() -> Result<()> {
 /// per character, in order, each carrying the character's keysym.
 fn assert_typed(conn: &RustConnection, events: &[(bool, KeyPressEvent)], text: &str) -> Result<()> {
     assert_eq!(events.len(), text.chars().count() * 2);
-    for (pair, ch) in events.chunks_exact(2).zip(text.chars()) {
+    for (pair, ch) in events.as_chunks::<2>().0.iter().zip(text.chars()) {
         assert!(pair[0].0 && !pair[1].0, "press then release for {ch:?}");
         assert_eq!(pair[0].1.detail, pair[1].1.detail);
         let keysym = match ch {

@@ -1,21 +1,17 @@
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import "./resource-reader.css";
-import {
-  type LibraryEntry,
-  type LibraryResource,
-  type LibraryRevisionItem,
-  type NativeSyncStatus,
-  resolveLibraryTarget,
-} from "@ramulus/core";
+import { type LibraryEntry, type LibraryResource, type NativeSyncStatus, resolveLibraryTarget } from "@ramulus/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
-import { Icon } from "../../icons.tsx";
+import { ExecLogo, Icon } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
+import { Disclosure } from "../../ui/Disclosure.tsx";
 import { useDialogDismiss } from "../../ui/overlays.tsx";
 import { diffLineArrays } from "../../workbench/preview/diff.ts";
 import { ReaderPath, SkillFilesModal, SkillMarkdownDocument } from "./SkillFilesModal.tsx";
+import { SkillRevisionExport } from "./SkillRevisionExport.tsx";
 import {
   buildToggleTargetCommand,
   confirmHookEnable,
@@ -31,6 +27,7 @@ import {
   readsSharedSkill,
   targetDetails,
 } from "./target-catalog.ts";
+import { useLibraryRevisions } from "./use-library-revisions.ts";
 
 export interface PreviewReference {
   entryId?: string | undefined;
@@ -38,6 +35,7 @@ export interface PreviewReference {
   name: string;
   text?: string | undefined;
   shared?: boolean | undefined;
+  verification?: "verified" | "pending" | "conflict";
 }
 
 export function findPreviewEntry(entries: readonly LibraryEntry[], kind: string, row: PreviewReference) {
@@ -112,10 +110,6 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
   const settings = useLibrarySettings();
   const catalog = useTargetCatalog(status, workspace);
   const mutation = useLibraryMutation(workspace);
-  const [history, setHistory] = useState<LibraryRevisionItem[]>();
-  const [attempt, refresh] = useState(0);
-  const requestedHistory = useMemo(() => ({ entryId, attempt }), [entryId, attempt]);
-  const [error, setError] = useState(false);
   const [mode, setMode] = useState<"read" | "history" | "diff">("read");
   const [chosen, choose] = useState<number>();
   const [locked, setLocked] = useState(false);
@@ -132,22 +126,7 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
   const historical = requested !== latest?.revision;
   const unavailablePin = !!pin && chosen === undefined && resolved?.revision !== undefined && pin !== resolved.revision;
   const needHistory = historical || mode !== "read";
-  const revision = latest?.revision;
-  useEffect(() => {
-    if (!needHistory || !revision || !host.client.libraryRevisions) return;
-    const ctrl = new AbortController();
-    setHistory(undefined);
-    setError(false);
-    host.client
-      .libraryRevisions(requestedHistory.entryId, ctrl.signal)
-      .then((list) => {
-        if (!ctrl.signal.aborted) setHistory(list);
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setError(true);
-      });
-    return () => ctrl.abort();
-  }, [host, revision, needHistory, requestedHistory]);
+  const { history, loading, error, retry } = useLibraryRevisions(needHistory && active ? latest : undefined);
   useEffect(() => {
     if (resolved) back.current?.focus({ preventScroll: true });
   }, [resolved]);
@@ -191,7 +170,16 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
   const recipient = agent && target?.parent ? catalog.get(agent.logo) : agent;
   const detail =
     entry && recipient && chosen === undefined
-      ? targetDetails(t, recipient, entry.resource, workspace, status, entry, settings.activeInstructionSetId)
+      ? targetDetails(
+          t,
+          recipient,
+          entry.resource,
+          workspace,
+          status,
+          entry,
+          settings.activeInstructionSetId,
+          settings.instructionSets,
+        )
       : null;
   const shared = latest && readsSharedSkill(latest, agent, settings.nativeSync.sharedAgentsSkillsDir, workspace);
   const adjustment = async (inherit: boolean) => {
@@ -256,66 +244,162 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
     !mutation.locked &&
     !adjusting &&
     (operator || (source?.capabilities?.includes("operate") && latest.resource.kind !== "hook"));
-  const loading = needHistory && !history && !error && host.client.libraryRevisions;
   const accessError = unavailablePin || !entry || !latest || !active;
   const snapshot =
     historical || !!pin || !editable || !host.client.librarySkillFiles || !host.client.librarySkillFileRead;
   const liveSkill = !accessError && entry?.resource.kind === "skill" && !snapshot ? entry : undefined;
   const editing = locked ? draftOwner : liveSkill;
+  const location = latest?.origin && latest.origin.kind !== "manual" ? originName(latest) : undefined;
+  const context = [agent?.name, ws?.name].filter(Boolean).join(" · ") || t("library.scope.global");
+  const renderMetadata = (directory?: string) =>
+    latest ? (
+      <div className="lr-meta">
+        <div className="lr-title-line">
+          {resolved || historical ? <strong>{resource?.name ?? resolved?.name ?? latest.resource.name}</strong> : null}
+          {historical && entry && entry.resource.kind !== "mcp" ? (
+            <button type="button" className="btn sm" onClick={() => show("diff")}>
+              {t("library.revisions.diffTitle")}
+            </button>
+          ) : null}
+        </div>
+        {resource &&
+        (resource.kind === "profile" ||
+          (resource.kind === "skill" && resource.description.trim() !== resource.text.trim())) ? (
+          <span>{resource.description}</span>
+        ) : null}
+        <div className="lr-attributes">
+          {resource?.kind === "skill" && resource.version ? (
+            <span>{t("library.organize.version", { version: resource.version })}</span>
+          ) : null}
+          {target?.parent ? (
+            <span>{t("library.delivery.parent")}</span>
+          ) : agent?.profile && !detail?.hint ? (
+            <span>{t("library.delivery.profile")}</span>
+          ) : null}
+          {shared || resolved?.shared ? <span>{t("library.delivery.shared")}</span> : null}
+          {target?.source === "workspace" ? (
+            <span>{t("library.assignment.override")}</span>
+          ) : target?.source === "global" ? (
+            <span>{t(workspace ? "library.assignment.inherited" : "library.scope.global")}</span>
+          ) : null}
+          {resolved?.verification && chosen === undefined ? (
+            <span className="lr-proof" data-conflict={resolved.verification === "conflict" || undefined}>
+              <Icon name={resolved.verification === "verified" ? "check" : "info"} cls="xs" />
+              {resolved.verification === "verified"
+                ? t("library.organize.verified", { rev: requested ?? 0 })
+                : t(resolved.verification === "pending" ? "library.organize.pending" : "library.organize.conflict")}
+            </span>
+          ) : null}
+          {detail?.hint && !resolved?.verification ? <span>{detail.hint}</span> : null}
+          {!agent &&
+            assigned.map((a) => (
+              <span key={a.id} className="lr-assignee">
+                <ExecLogo executor={a.logo} />
+                {a.name}
+              </span>
+            ))}
+        </div>
+        {latest.note ? <p>{latest.note}</p> : null}
+        {location || directory || detail?.path || ws?.name ? (
+          <Disclosure summary={t("library.organize.paths")} className="lr-paths">
+            {ws?.name ? <span>{context}</span> : null}
+            {detail?.hint && resolved?.verification ? <span>{detail.hint}</span> : null}
+            {location ? <ReaderPath path={location} /> : null}
+            {directory && directory !== location ? <ReaderPath path={directory} /> : null}
+            {detail?.path && detail.path !== location && detail.path !== directory ? (
+              <ReaderPath path={detail.path} />
+            ) : null}
+          </Disclosure>
+        ) : null}
+        {detail?.problem ? (
+          <span className="notice err" role="alert">
+            {detail.problem}
+          </span>
+        ) : null}
+        {chosen !== undefined ? (
+          <button type="button" className="btn sm" onClick={() => choose(undefined)}>
+            {t("library.reader.original")}
+          </button>
+        ) : null}
+      </div>
+    ) : null;
   return (
     <div className="lr-reader">
       <div className="lr-top">
         {mode !== "read" || resolved ? (
           <button className="btn sm" type="button" ref={back} onClick={leave}>
             <Icon name="back" cls="xs" />
-            {t(mode !== "read" ? "library.reader.back" : "library.instr.previewEffective")}
+            {t(mode !== "read" ? "library.reader.back" : "library.organize.back")}
           </button>
         ) : null}
-        <span className="ell">{[ws?.name, agent?.name].filter(Boolean).join(" · ") || t("library.scope.global")}</span>
+        <span className="ell lr-context" title={context}>
+          {context}
+        </span>
         {entry ? (
           <span className="lr-version">
             {t(pin === requested ? "library.revisions.pinned" : "library.revisions.rev", { rev: requested ?? 0 })}
           </span>
         ) : null}
         {active && host.client.libraryRevisions && mode === "read" ? (
-          <button className="btn sm" disabled={locked} type="button" onClick={() => show("history")}>
-            {t("library.revisions.btn")}
+          <button
+            className="btn sm"
+            aria-label={t("library.revisions.btn")}
+            title={t("library.revisions.btn")}
+            disabled={locked}
+            type="button"
+            onClick={() => show("history")}
+          >
+            {t("library.organize.history")}
           </button>
         ) : null}
       </div>
       <div ref={page} className="lr-body">
         {mode === "history" && latest ? (
           <div className="lr-versions">
+            <strong>{latest.resource.name}</strong>
             {loading ? <SurfacePending variant="inline" labelKey="library.loading" /> : null}
             {error ? (
-              <button className="btn" type="button" onClick={() => refresh((v) => v + 1)}>
+              <button className="btn" type="button" onClick={retry}>
                 {t("common.retry")}
               </button>
             ) : null}
             {history?.length === 0 ? <p>{t("library.revisions.empty")}</p> : null}
             {history?.map((item) => (
               <div key={item.revision} className="lr-tools">
-                <button
-                  className="btn sm"
-                  type="button"
-                  onClick={() => {
-                    choose(item.revision);
-                    show("read");
-                  }}
-                >
-                  {t("library.revisions.rev", { rev: item.revision })}
-                </button>
-                <span>{item.resource.name}</span>
+                <div className="lr-rev-info">
+                  <button
+                    className="btn sm"
+                    type="button"
+                    onClick={() => {
+                      choose(item.revision);
+                      show("read");
+                    }}
+                  >
+                    {t("library.revisions.rev", { rev: item.revision })}
+                  </button>
+                  {item.resource.name !== latest.resource.name ? <span>{item.resource.name}</span> : null}
+                  {item.resource.kind === "skill" ? (
+                    <span className="dim">
+                      {item.skillFiles?.available
+                        ? t("library.history.files", { count: item.skillFiles.count })
+                        : t("library.history.missing")}
+                    </span>
+                  ) : null}
+                </div>
+                {editable ? <SkillRevisionExport entryId={entryId} item={item} /> : null}
                 {item.revision !== latest.revision && item.resource.kind !== "mcp" ? (
                   <button
                     type="button"
                     className="btn sm"
+                    title={t("library.revisions.diffTitle")}
+                    aria-label={t("library.revisions.diffTitle")}
                     onClick={() => {
                       choose(item.revision);
                       show("diff");
                     }}
                   >
-                    {t("library.revisions.diffTitle")}
+                    <span className="lr-diff-long">{t("library.revisions.diffTitle")}</span>
+                    <span className="lr-diff-short">{t("library.revisions.viewDiff")}</span>
                   </button>
                 ) : null}
               </div>
@@ -339,66 +423,13 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
           </div>
         ) : null}
         <div hidden={mode !== "read"}>
-          {latest ? (
-            <div className="lr-meta">
-              {resolved || historical ? (
-                <strong>{resource?.name ?? resolved?.name ?? latest.resource.name}</strong>
-              ) : null}
-              {resource && (resource.kind === "skill" || resource.kind === "profile") ? (
-                <span>{resource.description}</span>
-              ) : null}
-              <div className="lr-attributes">
-                {latest.origin && latest.origin.kind !== "manual" ? (
-                  <span className="ell" title={originName(latest)}>
-                    {originName(latest)}
-                  </span>
-                ) : null}
-                {resource?.kind === "skill" && resource.version ? <span>{resource.version}</span> : null}
-                {target?.parent ? (
-                  <span>{t("library.delivery.parent")}</span>
-                ) : agent?.profile && !detail?.hint ? (
-                  <span>{t("library.delivery.profile")}</span>
-                ) : null}
-                {shared || resolved?.shared ? <span>{t("library.delivery.shared")}</span> : null}
-                {target?.source === "workspace" ? (
-                  <span>{t("library.assignment.override")}</span>
-                ) : target?.source === "global" ? (
-                  <span>{t(workspace ? "library.assignment.inherited" : "library.scope.global")}</span>
-                ) : null}
-                {detail?.hint ? <span>{detail.hint}</span> : null}
-              </div>
-              {latest.note ? <p>{latest.note}</p> : null}
-              {detail?.path ? <ReaderPath path={detail.path} /> : null}
-              {detail?.problem ? (
-                <span className="notice err" role="alert">
-                  {detail.problem}
-                </span>
-              ) : null}
-              {!agent && assigned.length ? (
-                <div className="lr-attributes">
-                  {assigned.map((a) => (
-                    <span key={a.id}>{a.name}</span>
-                  ))}
-                </div>
-              ) : null}
-              {historical && entry && entry.resource.kind !== "mcp" ? (
-                <button type="button" className="btn sm" onClick={() => show("diff")}>
-                  {t("library.revisions.diffTitle")}
-                </button>
-              ) : null}
-              {chosen !== undefined ? (
-                <button type="button" className="btn sm" onClick={() => choose(undefined)}>
-                  {t("library.reader.original")}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+          {!editing ? renderMetadata() : null}
           {loading ? <SurfacePending variant="inline" labelKey="library.loading" /> : null}
           {accessError && !loading ? (
             <div className="notice" role="alert">
               {t("library.reader.unavailable")}{" "}
               {error ? (
-                <button className="btn sm" type="button" onClick={() => refresh((v) => v + 1)}>
+                <button className="btn sm" type="button" onClick={retry}>
                   {t("common.retry")}
                 </button>
               ) : null}
@@ -430,6 +461,7 @@ export function ResourceReader({ entryId, workspace, agent, status, resolved, cl
             <SkillFilesModal
               entry={editing}
               embedded
+              renderMetadata={renderMetadata}
               onSaved={() => setEditedHere(true)}
               disabled={!active || !editable || !mutation.live}
               close={close}
@@ -488,6 +520,15 @@ function SnapshotSkill({ resource }: { resource: Extract<LibraryResource, { kind
               </button>
             ))
           : null}
+      </div>
+      {text === undefined ? (
+        <p>{t("library.reader.unavailable")}</p>
+      ) : raw ? (
+        <pre className="lp-code lp-raw">{text}</pre>
+      ) : (
+        <SkillMarkdownDocument text={text} />
+      )}
+      <div className="lr-tools lr-snapshot-tools">
         <button className="btn sm" type="button" onClick={() => setRaw(!raw)}>
           {t(raw ? "library.editor.preview" : "library.revisions.viewRaw")}
         </button>
@@ -505,13 +546,6 @@ function SnapshotSkill({ resource }: { resource: Extract<LibraryResource, { kind
           </button>
         ) : null}
       </div>
-      {text === undefined ? (
-        <p>{t("library.reader.unavailable")}</p>
-      ) : raw ? (
-        <pre className="lp-code lp-raw">{text}</pre>
-      ) : (
-        <SkillMarkdownDocument text={text} />
-      )}
     </>
   );
 }

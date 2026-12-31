@@ -77,8 +77,8 @@ export function redactApprovalText(value: string): string {
 
 // Only abbreviate literal setup. Keep substitutions, redirects and compound commands visible.
 function compactSetup(command: string): string {
-  const shell = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh[ \t]+-(?:lc|c)[ \t]+([\s\S]+)$/.exec(command);
-  let body = shell?.[1] ?? command;
+  const shell = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh[ \t]+-(?:lc|c)[ \t]+/.exec(command);
+  let body = shell ? command.slice(shell[0].length) : command;
   if (shell) {
     const quoted = /^'([^']*)'$|^"([^"\\]*)"$/.exec(body);
     if (quoted) body = quoted[1] ?? quoted[2] ?? body;

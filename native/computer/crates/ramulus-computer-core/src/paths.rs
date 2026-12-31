@@ -211,11 +211,22 @@ fn pipe_lock(socket: &str, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
             .unwrap_or_else(std::env::temp_dir);
         let digest = sha2::Sha256::digest(socket.to_uppercase().as_bytes());
         base.join("ramulus-computer-pipe-locks")
-            .join(format!("{digest:x}.lock"))
+            .join(format!("{}.lock", hex::encode(digest)))
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = env;
         PathBuf::from(format!("{socket}.lock"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn pipe_lock_matches_existing_daemons_across_case_variants() {
+    let expected = PathBuf::from("local")
+        .join("ramulus-computer-pipe-locks")
+        .join("e379dc3dfc04d012567ca97bbdb1c171812ca58a40988bcca4382d3d59e374ea.lock");
+    for name in ["test-pipe", "TEST-PIPE"] {
+        assert_eq!(pipe_lock(name, &|_| Some("local".into())), expected);
     }
 }

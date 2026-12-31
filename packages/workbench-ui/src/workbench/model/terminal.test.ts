@@ -4,15 +4,14 @@ import { createFixtureClient } from "../../fixtures/index.ts";
 import { createUiStore } from "../../state/ui-store.ts";
 import {
   buildTerminalTheme,
-  clearTerminalRuntime,
   displayTerminalTitle,
   ensureTerminal,
   formatOscTitle,
   getTerminalRuntime,
+  registerTerminalRuntime,
   resolveXtermColor,
   TERMINAL_FONT_FAMILY,
   terminalDisconnectStatus,
-  updateTerminalRuntime,
 } from "./terminal.ts";
 
 it("recovers a dropped output stream quietly but preserves creation, permission and closed-session outcomes", () => {
@@ -118,11 +117,23 @@ describe("terminal theme, fonts and runtime registry", () => {
     expect(theme.background).toBe("rgba(0, 0, 0, 0)");
   });
 
-  it("tracks and clears runtime status per local terminal id", () => {
-    updateTerminalRuntime("t-test", { status: { kind: "running" }, hasOutput: true });
-    expect(getTerminalRuntime("t-test").status).toEqual({ kind: "running" });
-    expect(getTerminalRuntime("t-test").hasOutput).toBe(true);
-    clearTerminalRuntime("t-test");
-    expect(getTerminalRuntime("t-test").status).toEqual({ kind: "starting" });
+  it("scopes viewer state by pane, including overlapping registrations during a move", () => {
+    const localId = "t-test";
+    const running = { ...getTerminalRuntime(localId), status: { kind: "running" as const }, hasOutput: true };
+    const selected = { ...running, hasSelection: true };
+    const closeLeft = registerTerminalRuntime(localId, "left", running);
+    const closeRight = registerTerminalRuntime(localId, "right", selected);
+    expect(getTerminalRuntime(localId, "left")).toBe(running);
+    expect(getTerminalRuntime(localId, "right")).toBe(selected);
+    expect(getTerminalRuntime(localId, "other").hasOutput).toBe(false);
+    expect(getTerminalRuntime(localId).hasOutput).toBe(false);
+    const closeReplacement = registerTerminalRuntime(localId, "right", running);
+    closeRight();
+    expect(getTerminalRuntime(localId, "right")).toBe(running);
+    closeLeft();
+    expect(getTerminalRuntime(localId)).toBe(running);
+    expect(getTerminalRuntime(localId, "left").status).toEqual({ kind: "starting" });
+    closeReplacement();
+    expect(getTerminalRuntime(localId).status).toEqual({ kind: "starting" });
   });
 });

@@ -393,6 +393,9 @@ export class CustomAgentsService {
         installedVersion,
         updateAvailable,
         supportedChannels,
+        installableChannels: supportedChannels.filter((channel) =>
+          channel === "npx" ? hasNpx : channel === "uvx" ? hasUvx : true,
+        ),
         ...(binary ? { binaryDigestAvailable: Boolean(acpBinaryDigest(binary.target)) } : {}),
         preferredChannel,
       });
@@ -408,7 +411,22 @@ export class CustomAgentsService {
     };
   }
 
-  async installFromRegistry(
+  // Hold both the registry entry and its destination until activation and cleanup finish.
+  readonly #registryInstalls = new Map<string, string | null>();
+
+  async installFromRegistry(req: AcpRegistryInstallRequest, signal?: AbortSignal) {
+    if (this.#registryInstalls.has(req.registryId)) {
+      throw new CustomAgentError(409, "already_installing", "This registry agent is already being installed");
+    }
+    this.#registryInstalls.set(req.registryId, null);
+    try {
+      return await this.#installRegistryEntry(req, signal);
+    } finally {
+      this.#registryInstalls.delete(req.registryId);
+    }
+  }
+
+  async #installRegistryEntry(
     req: AcpRegistryInstallRequest,
     signal?: AbortSignal,
   ): Promise<{ agent: CustomAcpAgent; updated: boolean }> {
@@ -419,21 +437,12 @@ export class CustomAgentsService {
     }
 
     const existing = [...this.#agents.values()].find((a) => a.registryId === entry.id) ?? null;
-    if (existing && !req.overwrite && !req.customId) {
-      // Allow seamless update when overwrite is requested or version differs; otherwise upgrade in place cleanly.
+    if (req.ifMissingAtVersion && (existing || entry.builtinExecutorId || entry.version !== req.ifMissingAtVersion)) {
+      throw new CustomAgentError(409, "registry_changed", "The registry selection changed. Refresh the catalog.");
     }
 
     const env = this.#getEnv();
-    const [hasNpx, hasUvx] = await Promise.all([
-      findAgentBinary("npx", "npx", env)
-        .then(Boolean)
-        .catch(() => false),
-      findAgentBinary("uvx", "uvx", env)
-        .then(Boolean)
-        .catch(() => false),
-    ]);
-
-    const channel = req.channel ?? preferredAcpChannel(entry.distribution, { hasNpx, hasUvx });
+    const channel = req.channel ?? entry.preferredChannel;
     if ((channel === "binary" || !channel) && entry.binaryDigestAvailable === false) {
       throw new CustomAgentError(
         400,
@@ -455,6 +464,8 @@ export class CustomAgentsService {
     for (const id of Object.values(ACP_REGISTRY_BUILTIN_MAP)) takenIds.add(id);
     if (existing) takenIds.delete(existing.id);
 
+    const reserved = new Set(this.#registryInstalls.values());
+    for (const id of reserved) if (id) takenIds.add(id);
     const targetId = req.customId ?? existing?.id ?? slugifyCustomAcpId(entry.id, takenIds);
     if (
       targetId === "ramulus" ||
@@ -465,6 +476,11 @@ export class CustomAgentsService {
     if (!existing && this.#agents.has(targetId) && !req.overwrite) {
       throw new CustomAgentError(409, "already_exists", `Custom ACP Agent "${targetId}" already exists`);
     }
+
+    if (reserved.has(targetId)) {
+      throw new CustomAgentError(409, "already_installing", "Another registry agent is installing to this destination");
+    }
+    this.#registryInstalls.set(req.registryId, targetId);
 
     let command: string;
     let args: string[];
@@ -505,7 +521,7 @@ export class CustomAgentsService {
       if (!npx) {
         throw new CustomAgentError(400, "channel_unavailable", `"${entry.name}" does not support npx distribution`);
       }
-      if (!hasNpx) {
+      if (!entry.installableChannels?.includes("npx")) {
         throw new CustomAgentError(
           400,
           "toolchain_missing",
@@ -521,7 +537,7 @@ export class CustomAgentsService {
       if (!uvx) {
         throw new CustomAgentError(400, "channel_unavailable", `"${entry.name}" does not support uvx distribution`);
       }
-      if (!hasUvx) {
+      if (!entry.installableChannels?.includes("uvx")) {
         throw new CustomAgentError(
           400,
           "toolchain_missing",
@@ -560,6 +576,9 @@ export class CustomAgentsService {
       updatedAt: now,
     });
 
+    if (req.ifMissingAtVersion && this.#agents.has(targetId)) {
+      throw new CustomAgentError(409, "already_exists", "This agent was installed while downloading");
+    }
     const updated = Boolean(existing || this.#agents.has(targetId));
     this.#agents.set(record.id, record);
     this.#saveToDb();

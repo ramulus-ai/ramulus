@@ -84,6 +84,9 @@ export const WorkRunStatus = z.enum([
 ]);
 export type WorkRunStatus = z.infer<typeof WorkRunStatus>;
 
+/** Optional on both audit records so older clients keep their existing status and outcome enums. */
+export const CompanionQuietAction = z.enum(["silence", "defer_digest"]);
+
 export const WorkRun = z.object({
   id: Id,
   workspaceId: Id.nullable(),
@@ -91,6 +94,7 @@ export const WorkRun = z.object({
   triggerId: Id.nullable().optional(),
   scheduleId: Id.nullable(),
   scheduleRevision: Revision.nullable(),
+  companionQuietAction: CompanionQuietAction.optional(),
   trigger: z.enum(["interactive", "automatic", "manual"]),
   commandId: Id.nullable(),
   agentId: Id.nullable(),

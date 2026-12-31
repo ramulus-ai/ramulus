@@ -15,6 +15,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { BROWSER_STREAM_TYPE, encodeBrowserFrame } from "@ramulus/core";
 import { launchInSession, listenForSessionLaunches } from "@ramulus/host-service/runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -109,10 +110,19 @@ wss.on("connection", (ws) => {
           ws.send(JSON.stringify({ method: "Page.screencastFrame", sessionId: msg.sessionId,
             params: { data: Buffer.from("live").toString("base64"), sessionId: 9 } }));
         }
+        if (currentUrl.endsWith("/reordered")) {
+          for (const timestamp of [10, 10.033, 10.017, 10.05, 1]) {
+            ws.send(JSON.stringify({ method: "Page.screencastFrame", sessionId: msg.sessionId,
+              params: { data: Buffer.from(String(timestamp)).toString("base64"), sessionId: 9, metadata: { timestamp } } }));
+          }
+        }
         reply({});
         return;
       case "Page.getNavigationHistory":
         reply({ currentIndex: 0, entries: [{ id: 1, url: currentUrl, title: currentTitle }] });
+        return;
+      case "Input.dispatchMouseEvent":
+        if (!currentUrl.endsWith("/input-timeout")) reply({});
         return;
       case "Runtime.evaluate": {
         const expr = String(msg.params?.expression ?? "");
@@ -173,6 +183,58 @@ it("discovers the default Desktop bridge only in the selected product home", asy
       headers: { authorization: "Bearer .ramulus-nightly" },
     }),
   );
+});
+
+it("allows slow Firefox health checks but honors cancellation and failed responses", async () => {
+  const desktopDataDir = mkdtempSync(join(tmpdir(), "ramulus-firefox-health-"));
+  cleanups.push(() => rmSync(desktopDataDir, { recursive: true, force: true }));
+  writeFileSync(
+    join(desktopDataDir, DESKTOP_BROWSER_BRIDGE_FILE),
+    JSON.stringify({ url: "http://127.0.0.1:12345", token: "test", provider: "firefox-bidi", pid: process.pid }),
+  );
+  const driver = new DesktopBrowserBridgeDriver({ desktopDataDir, env: {} });
+  const fetch = vi.fn(async (_url: string, { signal }: { signal: AbortSignal }) => {
+    await delay(1_000, undefined, { signal });
+    return new Response(null, { status: 200 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  cleanups.push(() => {
+    vi.unstubAllGlobals();
+  });
+  const controller = new AbortController();
+  const pending = driver.isAvailable(controller.signal);
+  controller.abort();
+  expect(await pending).toBe(false);
+  fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  expect(await driver.isAvailable()).toBe(false);
+  expect(await driver.isAvailable()).toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("does not send Desktop display rate updates to the Firefox screenshot bridge", async () => {
+  const desktopDataDir = mkdtempSync(join(tmpdir(), "ramulus-firefox-stream-"));
+  cleanups.push(() => rmSync(desktopDataDir, { recursive: true, force: true }));
+  writeFileSync(
+    join(desktopDataDir, DESKTOP_BROWSER_BRIDGE_FILE),
+    JSON.stringify({ url: "http://127.0.0.1:12345", token: "test", provider: "firefox-bidi", pid: process.pid }),
+  );
+  const driver = new DesktopBrowserBridgeDriver({ desktopDataDir, env: {} });
+  const fetch = vi.fn(async () => {
+    const frame = encodeBrowserFrame(new Uint8Array([1]), 390, 844);
+    return new Response(frame, { headers: { "content-type": BROWSER_STREAM_TYPE } });
+  });
+  vi.stubGlobal("fetch", fetch);
+  cleanups.push(() => {
+    vi.unstubAllGlobals();
+  });
+  const accept = vi.fn(() => true);
+  const close = await driver.subscribeScreencast("br", { displayHz: () => 120 }, accept);
+  try {
+    await vi.waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
 });
 
 it("does not open a Desktop stream after disconnect or retain an abort listener if the bridge fails", async () => {
@@ -301,6 +363,32 @@ it("reuses validated Desktop packets and corrects missing viewport metadata befo
 });
 
 describe.skipIf(process.platform === "win32")("HeadlessCdpDriver & macOS session launcher", { timeout: 15_000 }, () => {
+  it("releases the stream's abort listener on CDP timeout and skips canceled input", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ramulus-input-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const browser = writeExecutableScript(root, "fake-chrome", buildFakeChromeScript());
+    const driver = new HeadlessCdpDriver({ dataDir: root, env: { ...process.env, RAMULUS_BROWSER_BIN: browser } });
+    cleanups.push(() => driver.shutdown());
+    await driver.ensureSession("br", { profileId: "cast", url: "http://127.0.0.1:4173/input-timeout" });
+    const controller = new AbortController();
+    const move = () =>
+      driver.dispatchRawInput("br", { kind: "wheel", nx: 0.5, ny: 0.5, deltaX: 0, deltaY: 8 }, controller.signal);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = move();
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
+      vi.advanceTimersByTime(20_000);
+      await expect(pending).rejects.toThrow("timed out");
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+      controller.abort();
+      const canceled = move();
+      vi.advanceTimersByTime(20_000);
+      await expect(canceled).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shares a quiet page seed, skips screenshots once CDP sends a frame and cancels the last waiter", async () => {
     const root = mkdtempSync(join(tmpdir(), "ramulus-cast-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -348,6 +436,10 @@ describe.skipIf(process.platform === "win32")("HeadlessCdpDriver & macOS session
     expect(screenshot).toHaveBeenCalledOnce();
     c.close();
     d.close();
+    await driver.navigate("br", "http://127.0.0.1:4173/reordered");
+    const ordered = await subscribe();
+    expect(ordered.frames.map((bytes) => bytes.toString())).toEqual(["10", "10.033", "10.05", "1"]);
+    ordered.close();
   });
 
   it("lets Snap discover the systemd user bus only for a virtual desktop with a user bus", () => {
@@ -698,6 +790,20 @@ setTimeout(() => process.kill(process.pid, "SIGABRT"), 20);`,
       code: "browser_unavailable",
       message: expect.stringMatching(/signal=SIGABRT.*HIServices RegisterApplication failed/),
     });
+    const bridge = vi.spyOn(desktopDriver, "isAvailable").mockResolvedValue(false);
+    const navigate = vi.spyOn(desktopDriver, "ensureSession").mockResolvedValue({ url: session.url!, title: "Ready" });
+    const start = vi.fn(async () => {
+      bridge.mockResolvedValue(true);
+      return true;
+    });
+    host.browser.setBridgeStarter(start);
+    await host.browser.openSession({ url: session.url!, backend: "headless_cdp" }, operator);
+    expect(start).not.toHaveBeenCalled();
+    const recovered = await host.browser.openSession({ url: session.url!, backend: "auto" }, operator);
+    expect(start).toHaveBeenCalledOnce();
+    expect(recovered.backend).toBe("desktop_bridge");
+    expect(navigate).toHaveBeenCalledOnce();
+    expect(host.browser.cachedReadiness()).toMatchObject({ ready: true, headless: false });
   });
 
   it("self-heals immediately when CDP WebSocket drops before child exit and keeps concurrent callers safe on abort", async () => {
@@ -893,6 +999,18 @@ setTimeout(() => process.kill(process.pid, "SIGABRT"), 20);`,
     });
     // Failed autonomous open must not leak a zombie persisted session.
     expect(host.browser.listSessions()).toHaveLength(0);
+    expect(host.browser.cachedReadiness()).toMatchObject({ ready: false, headless: false });
+    await expect(host.browser.status()).resolves.toMatchObject({
+      ready: false,
+      backend: "unavailable",
+      headlessAvailable: false,
+      headlessExecutable: sigabrtBin,
+      message: expect.stringMatching(/failed to start/),
+    });
+    writeExecutableScript(root, "agent-crash-sigabrt", buildFakeChromeScript());
+    await host.browser.openSession({ url: "http://127.0.0.1:5173/app", name: "agent-retry" }, agentActor);
+    await expect(host.browser.status()).resolves.toMatchObject({ ready: true, headlessAvailable: true });
+    expect(host.browser.cachedReadiness()).toMatchObject({ ready: true, headless: true });
     expect(isSameLocalHostname("MacBook-Pro.local", "macbook-pro")).toBe(true);
     expect(isSameLocalHostname("other-host.local", "macbook-pro.local")).toBe(false);
   });

@@ -10,6 +10,7 @@ import {
   type AgentCapabilities,
   type AgentEvent,
   type AgentLiveObservation,
+  type AgentLivePlan,
   type AgentSession,
   type AuthMethodDescriptor,
   canonicalizeEffort,
@@ -52,6 +53,7 @@ import { clampCanonicalEffort, nativeFastSupport } from "./internal/model-match.
 import { isLoopbackUrl, isMeaningfulGatewaySecret } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
 import { formatPiGoalCommand, isPiGoalCommand, PiGoalBranch } from "./internal/pi-goal.ts";
+import { PiLivePlan, piLiveExtension } from "./internal/pi-live.ts";
 import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
 import {
   AgentProcess,
@@ -1005,7 +1007,7 @@ async function stagePiFastTier(env: NodeJS.ProcessEnv, fast: boolean): Promise<P
   await writeFile(statePath, fast ? "fast\n" : "off\n", { mode: 0o600 });
   await writeFile(
     extensionPath,
-    `import { readFileSync } from "node:fs";\n\nconst statePath = ${JSON.stringify(statePath)};\n\nexport default function (pi) {\n  pi.on("before_provider_request", (event, ctx) => {\n    const api = ctx.model?.api;\n    if (api !== "openai-codex-responses" && api !== "openai-responses") return;\n    if (readFileSync(statePath, "utf8").trim() !== "fast") return;\n    const payload = event.payload;\n    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;\n    return { ...payload, service_tier: "fast" };\n  });\n}\n`,
+    `import { readFileSync } from "node:fs";\n\nconst statePath = ${JSON.stringify(statePath)};\n\n${piLiveExtension}\nexport default function (pi) {\n  installLive(pi);\n  pi.on("before_provider_request", (event, ctx) => {\n    const api = ctx.model?.api;\n    if (api !== "openai-codex-responses" && api !== "openai-responses") return;\n    if (readFileSync(statePath, "utf8").trim() !== "fast") return;\n    const payload = event.payload;\n    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;\n    return { ...payload, service_tier: "fast" };\n  });\n}\n`,
     { mode: 0o600 },
   );
   return { extensionPath, statePath, tempDir };
@@ -1021,6 +1023,7 @@ class PiSession implements AgentSession {
   readonly #options: StartOptions;
   readonly #launchedPermissionMode: PermissionMode;
   readonly #fastTier: PiFastTierStage | null;
+  #livePlan: PiLivePlan | undefined;
   #turn = 0;
   #cancelling = false;
   #cancelRequestedTurn: number | null = null;
@@ -1112,9 +1115,10 @@ class PiSession implements AgentSession {
     this.#core.bindOutput(this.#proc.child.stdout);
     this.#channel = new PiChannel(this.#proc);
     this.#proc.onFrame((frame) => this.#onFrame(frame));
-    void this.#proc.exited.then((info) =>
-      this.#core.transportClosed(transportLost(NAME, this.#proc.stderrTail(300) || info.error || `exit ${info.code}`)),
-    );
+    void this.#proc.exited.then((info) => {
+      this.#livePlan?.close();
+      this.#core.transportClosed(transportLost(NAME, this.#proc.stderrTail(300) || info.error || `exit ${info.code}`));
+    });
   }
 
   async open(resumeId: string | null, fork?: { entryId?: string; forkOnly?: boolean }): Promise<void> {
@@ -1484,10 +1488,16 @@ class PiSession implements AgentSession {
     throw lastBusyError instanceof Error ? lastBusyError : new Error("Pi remained busy while accepting a prompt");
   }
 
-  async send(input: TurnInput): Promise<void> {
+  async send(
+    input: TurnInput,
+    plan?: AgentLivePlan,
+    openingReceipt?: () => Promise<AgentLiveObservation | undefined>,
+  ): Promise<void> {
     this.#goalResumePending = false;
     this.#liveMarkers.clear();
     this.#core.beginTurn();
+    this.#livePlan?.close();
+    this.#livePlan = undefined;
     const turn = ++this.#turn;
     this.#runStarted = false;
     this.#cancelling = false;
@@ -1513,12 +1523,25 @@ class PiSession implements AgentSession {
     };
     try {
       const cmd = await this.#buildPromptCommand("prompt", input);
+      // A steer during the first response would wait for another model call.
+      // Join only the receipt belonging to this acknowledgement-only prompt.
+      if (openingReceipt && !plan && !this.#cancelling && turn === this.#turn) {
+        const view = await openingReceipt();
+        if (view?.hasActionResult) {
+          cmd.message = `${cmd.message}\n\n${view.text}`;
+          cmd.images = [...arr(cmd.images), { type: "image", ...view.image }];
+        }
+      }
       if (this.#cancelling || turn !== this.#turn) {
         this.#core.endTurn("interrupted", null, { undelivered: true });
         return;
       }
+      if (plan && this.#fastTier && this.#launchedPermissionMode === "auto") {
+        this.#livePlan = new PiLivePlan(this.#fastTier.tempDir, plan, (usage) => this.#recordUsage(usage, true));
+      }
       const reply = await this.#promptWithRecovery(cmd, turn);
       if (!reply) {
+        if (turn === this.#turn) this.#livePlan?.close();
         if (turn === this.#turn && this.#core.turnActive) {
           this.#core.endTurn("interrupted", null, { undelivered: true });
         }
@@ -1528,10 +1551,12 @@ class PiSession implements AgentSession {
       if (reply.disposition === "handled" && turn === this.#turn && this.#core.turnActive) {
         await this.#refreshSessionName();
         if (turn === this.#turn && !this.#runStarted) {
+          this.#livePlan?.close();
           this.#core.endTurn(this.#cancelling ? "interrupted" : "completed");
         }
       }
     } catch (error) {
+      this.#livePlan?.close();
       this.#core.abortTurnStart();
       if (this.#proc.hasExited) throw transportLost(NAME, this.#proc.stderrTail(300) || errorMessage(error));
       const message = errorMessage(error);
@@ -1544,14 +1569,57 @@ class PiSession implements AgentSession {
 
   readonly #liveMarkers = new Map<string, boolean>();
 
-  async observeLive({ text, image, hasActionResult = false }: AgentLiveObservation): Promise<boolean> {
+  // Separate visual inference contributes to the bill, but never
+  // changes the native conversation's context utilization.
+  #recordUsage(usage: JsonObject, separate = false) {
+    if (Object.keys(usage).length) {
+      const cw =
+        this.#contextWindow !== null && Number.isFinite(this.#contextWindow) && Math.trunc(this.#contextWindow) > 0
+          ? Math.trunc(this.#contextWindow)
+          : null;
+      const stepCacheRead = Math.max(0, Math.trunc(num(usage.cacheRead) ?? 0));
+      const stepCacheWrite = Math.max(0, Math.trunc(num(usage.cacheWrite) ?? 0));
+      const stepInput = Math.max(0, Math.trunc((num(usage.input) ?? 0) + stepCacheRead + stepCacheWrite));
+      const stepOutput = Math.max(0, Math.trunc(num(usage.output) ?? 0));
+      const stepReasoning = Math.max(0, Math.trunc(num(usage.reasoning) ?? num(usage.thinking) ?? 0));
+      const stepCost = num(obj(usage.cost).total);
+      if (!separate && stepInput > 0) this.#lastInputTokens = stepInput;
+      const stepContextTokens = stepInput + stepOutput;
+      this.#turnUsage.input += stepInput;
+      this.#turnUsage.output += stepOutput;
+      this.#turnUsage.cacheRead += stepCacheRead;
+      this.#turnUsage.cacheWrite += stepCacheWrite;
+      this.#turnUsage.reasoning += stepReasoning;
+      if (stepCost !== null && stepCost >= 0) {
+        this.#turnUsage.costTotal += stepCost;
+        this.#turnUsage.hasCost = true;
+      }
+      this.#core.emit({
+        type: "usage",
+        scope: "turn",
+        inputTokens: this.#turnUsage.input,
+        outputTokens: this.#turnUsage.output,
+        ...(this.#turnUsage.cacheRead > 0 ? { cacheReadTokens: this.#turnUsage.cacheRead } : {}),
+        ...(this.#turnUsage.cacheWrite > 0 ? { cacheWriteTokens: this.#turnUsage.cacheWrite } : {}),
+        ...(this.#turnUsage.reasoning > 0 ? { reasoningTokens: this.#turnUsage.reasoning } : {}),
+        ...(!separate && stepContextTokens > 0 ? { contextTokens: stepContextTokens } : {}),
+        contextWindow: cw,
+        ...(this.#turnUsage.hasCost ? { costUsd: Math.round(this.#turnUsage.costTotal * 1e8) / 1e8 } : {}),
+      });
+    }
+  }
+
+  async observeLive({ text, image, hasActionResult = false, duringInput }: AgentLiveObservation): Promise<boolean> {
     if (!this.#core.turnActive || this.#cancelling || this.#core.closing || this.#settlingTurn === this.#turn)
       return false;
     // Pi may wait until a long tool finishes to consume a queued picture.
     // Reserve a second slot for a receipt. Never change native queue mode
     // or let another motion frame get ahead of it.
     if (this.#liveMarkers.size && (!hasActionResult || [...this.#liveMarkers.values()].includes(true))) return false;
-    const marker = `[Live observation ${randomUUID()}]`;
+    const plan = this.#livePlan;
+    const motion = !hasActionResult && !duringInput ? plan?.motionMarker(text, image.data) : undefined;
+    if (motion === "defer") return false;
+    const marker = motion ?? plan?.marker(hasActionResult, duringInput) ?? `[Live observation ${randomUUID()}]`;
     this.#liveMarkers.set(marker, hasActionResult);
     const result = await this.#channel.command({
       type: "steer",
@@ -1560,12 +1628,14 @@ class PiSession implements AgentSession {
     });
     if (result.disposition === "handled") {
       this.#liveMarkers.delete(marker);
+      if (plan?.consumed(marker)) return true;
       throw new AgentError("unsupported", "Pi did not queue the Live view");
     }
     return true;
   }
 
   async steer(input: TurnInput): Promise<void> {
+    this.#livePlan?.close();
     if (!this.#core.turnActive) throw new AgentError("unsupported", "No active Pi turn");
     try {
       const cmd = await this.#buildPromptCommand("steer", input);
@@ -1730,6 +1800,7 @@ class PiSession implements AgentSession {
   }
 
   async cancel(): Promise<void> {
+    this.#livePlan?.close();
     if (!this.#core.turnActive) return;
     const turn = this.#turn;
     this.#cancelRequestedTurn = turn;
@@ -1806,6 +1877,7 @@ class PiSession implements AgentSession {
   }
 
   async close(): Promise<void> {
+    this.#livePlan?.close();
     this.#core.closing = true;
     this.#core.queue.releaseProducer();
     this.#core.withdrawRequests();
@@ -1989,6 +2061,8 @@ class PiSession implements AgentSession {
 
   #onFrame(frame: JsonObject) {
     if (this.#channel.settle(frame)) return;
+    const liveTool = !frame.parentToolCallId && this.#livePlan?.owns(str(frame.toolCallId));
+    this.#livePlan?.accept(frame);
     const parentToolCallId = str(frame.parentToolCallId) || null;
     const isAssistantMessageFrame =
       frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end";
@@ -2106,42 +2180,7 @@ class PiSession implements AgentSession {
           return;
         }
         this.#lastAssistant = message;
-        const usage = obj(message.usage);
-        if (Object.keys(usage).length) {
-          const cw =
-            this.#contextWindow !== null && Number.isFinite(this.#contextWindow) && Math.trunc(this.#contextWindow) > 0
-              ? Math.trunc(this.#contextWindow)
-              : null;
-          const stepCacheRead = Math.max(0, Math.trunc(num(usage.cacheRead) ?? 0));
-          const stepCacheWrite = Math.max(0, Math.trunc(num(usage.cacheWrite) ?? 0));
-          const stepInput = Math.max(0, Math.trunc((num(usage.input) ?? 0) + stepCacheRead + stepCacheWrite));
-          const stepOutput = Math.max(0, Math.trunc(num(usage.output) ?? 0));
-          const stepReasoning = Math.max(0, Math.trunc(num(usage.reasoning) ?? num(usage.thinking) ?? 0));
-          const stepCost = num(obj(usage.cost).total);
-          if (stepInput > 0) this.#lastInputTokens = stepInput;
-          const stepContextTokens = stepInput + stepOutput;
-          this.#turnUsage.input += stepInput;
-          this.#turnUsage.output += stepOutput;
-          this.#turnUsage.cacheRead += stepCacheRead;
-          this.#turnUsage.cacheWrite += stepCacheWrite;
-          this.#turnUsage.reasoning += stepReasoning;
-          if (stepCost !== null && stepCost >= 0) {
-            this.#turnUsage.costTotal += stepCost;
-            this.#turnUsage.hasCost = true;
-          }
-          this.#core.emit({
-            type: "usage",
-            scope: "turn",
-            inputTokens: this.#turnUsage.input,
-            outputTokens: this.#turnUsage.output,
-            ...(this.#turnUsage.cacheRead > 0 ? { cacheReadTokens: this.#turnUsage.cacheRead } : {}),
-            ...(this.#turnUsage.cacheWrite > 0 ? { cacheWriteTokens: this.#turnUsage.cacheWrite } : {}),
-            ...(this.#turnUsage.reasoning > 0 ? { reasoningTokens: this.#turnUsage.reasoning } : {}),
-            ...(stepContextTokens > 0 ? { contextTokens: stepContextTokens } : {}),
-            contextWindow: cw,
-            ...(this.#turnUsage.hasCost ? { costUsd: Math.round(this.#turnUsage.costTotal * 1e8) / 1e8 } : {}),
-          });
-        }
+        this.#recordUsage(obj(message.usage));
         return;
       }
       case "tool_execution_start": {
@@ -2239,7 +2278,9 @@ class PiSession implements AgentSession {
           callId,
           toolKind: piToolKind(name),
           title,
-          input: frame.args ?? null,
+          input: liveTool
+            ? { steps: arr(args.steps).map((step) => ({ kind: str(obj(step).kind) })) }
+            : (frame.args ?? null),
           locations: norm ? [{ path: norm.path, line, ...(norm.external ? { external: true } : {}) }] : [],
           ...(subagentId ? { subagentId } : {}),
         });
@@ -2287,7 +2328,10 @@ class PiSession implements AgentSession {
         if (tool) tool.settled = true;
         const failed = frame.isError === true;
         const resultObj = obj(frame.result);
-        const output = contentText(resultObj.content) || null;
+        if (liveTool) this.#recordUsage(obj(obj(resultObj.details).ramulusLiveUsage), true);
+        // Later blocks can carry a protected image and control sample for
+        // the native model. Keep those out of the public tool receipt.
+        const output = contentText(liveTool ? arr(resultObj.content).slice(0, 1) : resultObj.content) || null;
         const structured = obj(resultObj.structuredContent);
         const details = obj(resultObj.details);
         const rawExit = num(structured.exit_code ?? structured.exitCode ?? details.exitCode ?? details.exit_code);
@@ -2544,6 +2588,7 @@ class PiSession implements AgentSession {
     const turn = this.#turn;
     if (!this.#core.turnActive || this.#settlingTurn === turn) return;
     this.#settlingTurn = turn;
+    this.#livePlan?.close();
     const cancelling = this.#cancelling;
     this.#cancelling = false;
     const last = this.#lastAssistant;

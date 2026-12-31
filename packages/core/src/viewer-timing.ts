@@ -29,14 +29,17 @@ export class ViewerFramePacer {
 export class BrowserFramePump<T extends object> {
   private readonly pacer = new ViewerFramePacer();
   private readonly write: (frame: T) => boolean;
+  private readonly capturedAt: ((frame: T) => number) | undefined;
+  private sentAt = -Infinity;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private pending: T | null = null;
   private blocked = false;
   private closed = false;
   private interval = 1000 / 120;
 
-  constructor(write: (frame: T) => boolean) {
+  constructor(write: (frame: T) => boolean, capturedAt?: (frame: T) => number) {
     this.write = write;
+    this.capturedAt = capturedAt;
   }
 
   /** Use null when an upstream compositor already paces this viewer. */
@@ -62,6 +65,7 @@ export class BrowserFramePump<T extends object> {
     this.pending = null;
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
+    this.sentAt = -Infinity;
     this.pacer.reset();
   }
 
@@ -74,7 +78,12 @@ export class BrowserFramePump<T extends object> {
     if (this.blocked || !this.pending) return;
     const now = performance.now();
     const interval = this.interval;
-    const wait = this.pacer.remainingMs(now, interval);
+    // CDP JPEGs can finish several milliseconds apart even at a steady 60 Hz.
+    // Count refreshes on the capture clock. Use local time for the trailing
+    // timer and coalesce bursts that arrive within a quarter refresh.
+    const capture = this.capturedAt?.(this.pending);
+    const remaining = this.pacer.remainingMs(capture ?? now, interval);
+    const wait = capture === undefined ? remaining : this.sentAt + (remaining ? interval : interval / 4) - now;
     if (wait > 0) {
       this.timer ??= setTimeout(() => {
         this.timer = undefined;
@@ -86,7 +95,10 @@ export class BrowserFramePump<T extends object> {
     this.timer = undefined;
     const frame = this.pending;
     this.pending = null;
-    this.pacer.advance(now, interval);
+    // An early capture released by the trailing timer consumes that deadline.
+    // Advancing from its original timestamp would grant a second slot.
+    this.pacer.advance(capture === undefined ? now : capture + Math.min(remaining, interval), interval);
+    this.sentAt = now;
     this.blocked = !this.write(frame);
   }
 }

@@ -28,6 +28,7 @@ import {
   int16ToPcm16Bytes,
   pcm16ToFloat32,
   type SileroVadBackend,
+  VAD_DEFAULT_INITIAL_NOISE_FLOOR,
   VAD_DEFAULT_SAMPLE_RATE,
   type VadFrameResult,
   type VadMode,
@@ -41,6 +42,7 @@ const DEFAULT_MAX_PRE_ROLL_MS = 120;
 const DEFAULT_MAX_UTTERANCE_MS = 30_000;
 const DEFAULT_MAX_QUEUED_FRAMES = 256;
 const DEFAULT_INTERIM_INTERVAL_MS = 500;
+const MAX_RESIDENT_DRAIN_MS = 2500;
 const DEFAULT_INTERIM_WINDOW_MS = 4_000;
 const DEFAULT_MIN_INTERIM_AUDIO_MS = 240;
 const DEFAULT_MIN_FINAL_AUDIO_MS = 100;
@@ -52,6 +54,8 @@ const LIVE_FIRST_CAPTION_MS = 400;
 const LIVE_DECODE_LEAD_MS = 140;
 const LIVE_RETRY_AFTER_MS = 1000;
 const FIRST_CAPTION_PADDING_MS = 120;
+const DIRECTION_PADDING_MS = 240;
+const DIRECTION_INTERVAL_MS = 160;
 const PREVIEW_BYTES_PER_MS = 32;
 const DEFAULT_MAX_CONCURRENT_SESSIONS = 16;
 const DEFAULT_WS_MAX_PAYLOAD_BYTES = 256 * 1024;
@@ -78,6 +82,8 @@ export type StreamingVoiceEvent =
     }
   | {
       readonly type: "interim";
+      /** A later span of speech is queued. Allow interruption but defer new actions. */
+      readonly catchingUp?: true;
       readonly sessionId: string;
       readonly tsMs: number;
       readonly text: string;
@@ -122,6 +128,7 @@ export interface StreamingAudioChunkEvent {
 export interface StreamingRecognitionResult {
   readonly text: string;
   readonly isFinal: boolean;
+  readonly catchingUp?: true;
   readonly language?: string | null;
 }
 
@@ -254,6 +261,80 @@ function supportsLivePreview(language?: string) {
   return /^(auto|zh|en)(-|$)/i.test(language ?? "auto");
 }
 
+// A clipped syllable after the direction can change when the next samples
+// arrive. This pattern controls timing only. Stop accelerating once a
+// scroll verb is clear or the speaker continues into a longer phrase.
+const directionLead =
+  /^(?:请你?|帮我|麻烦你?|先)?(?:[往向朝](?:[上下左右](?:(?![滚滑划])\p{Script=Han})?)?|网[上下左右](?:[滚滑划]动?)?)$/u;
+
+interface CorrectionWindow {
+  prefix: string;
+  marker: string;
+  offset: number;
+  recheck?: "short" | "lead" | "full";
+}
+
+const revisionWord = /不对|说错了?|改成|改为|换成/u;
+
+// The previous clause and an explicit revision must both be present.
+// A subsequent direction still requires a fresh recognition of the marker.
+function correctionWindow(pcm: Buffer, previous: string, text: string): CorrectionWindow | undefined {
+  const match = revisionWord.exec(text);
+  if (!match?.index || !/[上下左右][滚滑划]/u.test(previous)) return;
+  const prefix = text.slice(0, match.index);
+  const trim = (s: string) => s.replace(/[，。！？,!.?\s]+$/u, "");
+  if (trim(prefix) !== trim(previous) || revisionWord.test(text.slice(match.index + match[0].length))) return;
+  const offset = quietBoundary(pcm);
+  if (offset !== undefined) return { prefix, marker: match[0], offset };
+}
+
+function quietBoundary(pcm: Buffer, minTailMs = DEFAULT_MIN_INTERIM_AUDIO_MS): number | undefined {
+  // Leave room for the marker itself and keep 120 ms of context. Ambiguous
+  // audio, including continuous speech, stays on the ordinary full window.
+  const context = 120 * PREVIEW_BYTES_PER_MS;
+  const quiet = VAD_DEFAULT_INITIAL_NOISE_FLOOR * 32768;
+  let bytes = 0;
+  for (let end = pcm.length - minTailMs * PREVIEW_BYTES_PER_MS; end > context; end -= 2) {
+    bytes = Math.abs(pcm.readInt16LE(end - 2)) < quiet ? bytes + 2 : 0;
+    if (bytes >= context && end >= DEFAULT_MIN_INTERIM_AUDIO_MS * PREVIEW_BYTES_PER_MS) return end - 2;
+  }
+}
+
+function speechAfterPause(pcm: Buffer, minTailMs: number) {
+  const offset = quietBoundary(pcm, minTailMs);
+  if (offset === undefined) return;
+  const quiet = VAD_DEFAULT_INITIAL_NOISE_FLOOR * 32768;
+  let resumed = offset + 120 * PREVIEW_BYTES_PER_MS;
+  while (resumed < pcm.length && Math.abs(pcm.readInt16LE(resumed)) < quiet) resumed += 2;
+  return resumed;
+}
+
+// Once a complete short scroll has been heard, spend at most one preview
+// looking for a revision after a pause. Retain 1.2 s of overlap. Do not
+// cut into continuous speech or an already recognized continuation.
+function markerStart(pcm: Buffer, after: number) {
+  // A queued batch can contain both the marker and the next pause. Prefer
+  // the original window with room for a complete marker in that case.
+  const prior = speechAfterPause(pcm, DEFAULT_MIN_INTERIM_AUDIO_MS);
+  const resumed = prior !== undefined && prior >= after ? prior : speechAfterPause(pcm, 0);
+  if (resumed === undefined || resumed < after) return;
+  const tail = (pcm.length - resumed) / PREVIEW_BYTES_PER_MS;
+  if (tail > 600) return;
+  const start = resumed - 1200 * PREVIEW_BYTES_PER_MS;
+  if (start < LIVE_FIRST_CAPTION_MS * PREVIEW_BYTES_PER_MS) return;
+  // A partial first syllable can occupy the decoder until after the
+  // correction. Keep the interval due and retain every sample for final.
+  if (tail < DEFAULT_MIN_INTERIM_AUDIO_MS) return "pending";
+  return start;
+}
+
+function repeatedScrollMarker(previous: string, text: string) {
+  const match = revisionWord.exec(text);
+  if (!match || match.index + match[0].length !== text.length) return;
+  const overlap = text.slice(0, match.index);
+  if (/[滚滑划]动?一下$/u.test(overlap) && previous.endsWith(overlap)) return previous + match[0];
+}
+
 interface LivePreview {
   push: LocalVoiceManager["previewDictation"];
   discard?: LocalVoiceManager["discardPreview"];
@@ -334,6 +415,12 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
   #liveBound = true;
   #phrase: LivePhrase | undefined;
   readonly #transcriber: OfflineTranscriber;
+  #resident?: AbortController;
+  retainRecognizer() {
+    this.#resident ??= new AbortController();
+    if (this.#disposed) this.#resident.abort();
+    return this.#resident.signal;
+  }
   readonly #sampleRate: number;
   readonly #interimIntervalMs: number;
   readonly #interimWindowBytes: number;
@@ -347,6 +434,12 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
   #bufferedBytes = 0;
   #lastInterimAt: number | undefined;
   #lastInterimText = "";
+  #directionLead = false;
+  #markerAfter: number | undefined;
+  #correction: CorrectionWindow | undefined;
+  #peakDecodeMs = 0;
+  #queuedVoiceSamples = 0;
+  #lastCatchingUp = false;
   #interimInFlight = false;
   #interimDisabled = false;
   #interimAbort: AbortController | null = null;
@@ -390,18 +483,34 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
   }
 
   setLanguage(language: string | undefined): void {
-    if (this.#language !== language) this.#prepared = undefined;
+    if (this.#language !== language) {
+      this.#prepared = undefined;
+      this.#markerAfter = undefined;
+      this.#correction = undefined;
+      this.#directionLead = false;
+    }
     this.#language = language;
     if (this.#phrase && !supportsLivePreview(language)) this.#phrase.failed = true;
   }
 
   setLiveBound(bound: boolean): void {
-    if (!bound) this.#prepared = undefined;
+    if (!bound) {
+      this.#prepared = undefined;
+      this.#markerAfter = undefined;
+      this.#correction = undefined;
+      this.#directionLead = false;
+    }
     this.#liveBound = bound;
   }
 
+  // Called at VAD ingress, before the serialized decoder can see the new
+  // PCM. Time spent in silence or waiting for CPU alone cannot stale a word.
+  noteQueuedVoice(samples: number): void {
+    if (this.#interimInFlight) this.#queuedVoiceSamples += samples;
+  }
+
   get needsTrailingSamples(): boolean {
-    return Boolean(this.#phrase && !this.#phrase.failed);
+    return Boolean(this.#correction?.recheck || (this.#phrase && !this.#phrase.failed));
   }
 
   /** Interim text is disposable. Keep appending queued PCM until finalize
@@ -417,7 +526,15 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
     // Killing the resident recognizer also discards its loaded model. Give
     // only an already-running preview a short chance to return and suppress
     // its result immediately. Cancellation and disposal still abort at once.
-    this.#retirePreview = setTimeout(() => current.abort(), 100);
+    // A fast clipped correction does not predict the cost of decoding
+    // the full window. Keep the peak for this utterance only. The same
+    // two-interval lag threshold applies only to the drain allowance.
+    const slow = this.#lastCatchingUp || this.#peakDecodeMs >= 2 * this.#interimIntervalMs;
+    const measured = slow ? MAX_RESIDENT_DRAIN_MS : this.#peakDecodeMs;
+    const grace = this.#resident
+      ? Math.min(MAX_RESIDENT_DRAIN_MS, Math.max(DEFAULT_INTERIM_INTERVAL_MS, measured))
+      : 100;
+    this.#retirePreview = setTimeout(() => current.abort(), grace);
     this.#retirePreview.unref?.();
   }
 
@@ -481,33 +598,166 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
       return null;
     }
     const now = this.#now();
-    if (this.#lastInterimAt !== undefined && now - this.#lastInterimAt < this.#interimIntervalMs) {
+    const live =
+      this.#liveBound &&
+      this.#resident &&
+      !online &&
+      !rollover &&
+      this.#sampleRate === VAD_DEFAULT_SAMPLE_RATE &&
+      this.#bufferedBytes <= this.#interimWindowBytes;
+    const correction = live ? this.#correction : undefined;
+    // Sample a short lead-in more often until the verb or corrected
+    // direction arrives. Keep one decode in flight and the usual lag limit.
+    const awaitingDirection =
+      live &&
+      this.#bufferedBytes - (correction?.offset ?? 0) <= 2000 * PREVIEW_BYTES_PER_MS &&
+      (correction
+        ? /^[往向朝]?[，。！？,!.?\s]*$/u.test(
+            this.#lastInterimText.slice(correction.prefix.length + correction.marker.length),
+          )
+        : this.#directionLead);
+    const interval = awaitingDirection
+      ? Math.min(DIRECTION_INTERVAL_MS, this.#interimIntervalMs)
+      : this.#interimIntervalMs;
+    if (this.#lastInterimAt !== undefined && now - this.#lastInterimAt < interval) {
       return null;
     }
 
+    const windowPcm = this.#sliceLatestPcm(this.#interimWindowBytes);
+    const marker =
+      live && !correction && this.#markerAfter !== undefined ? markerStart(windowPcm, this.#markerAfter) : undefined;
+    if (marker === "pending") return null;
     this.#lastInterimAt = now;
+    this.#queuedVoiceSamples = 0;
     this.#interimInFlight = true;
     const abort = new AbortController();
     this.#interimAbort = abort;
-    const windowPcm = this.#sliceLatestPcm(this.#interimWindowBytes);
-
-    try {
-      const result = await this.#transcriber.transcribeAudio({
-        bytes: wrapPcm16kMonoWav(
-          early ? Buffer.concat([windowPcm, Buffer.alloc(FIRST_CAPTION_PADDING_MS * PREVIEW_BYTES_PER_MS)]) : windowPcm,
-        ),
+    this.#correction = undefined;
+    this.#directionLead = false;
+    const cancelled = () => abort.signal.aborted || this.#disposed || this.#interimDisabled;
+    const decode = (pcm: Buffer) =>
+      this.#transcriber.transcribeAudio({
+        bytes: wrapPcm16kMonoWav(pcm),
         mime: "audio/wav",
         fileName: "stream-interim.wav",
+        ...(this.#liveBound && this.#resident && this.#sampleRate === VAD_DEFAULT_SAMPLE_RATE
+          ? { livePcm: true as const }
+          : {}),
         ...(this.#language ? { language: this.#language } : {}),
         signal: abort.signal,
       });
-      if (abort.signal.aborted || this.#disposed || this.#interimDisabled) return null;
-      const text = result.text.trim();
-      if (!text || text === this.#lastInterimText) return null;
+    try {
+      // Give the recognizer right context for a clipped final syllable
+      // without waiting for future speech or changing the actual utterance.
+      const recheckingLead = correction?.recheck === "lead";
+      const clipped = correction && correction.recheck !== "full" && (!recheckingLead || awaitingDirection);
+      if (marker !== undefined) this.#markerAfter = undefined;
+      const clip = windowPcm.subarray(clipped ? correction.offset : (marker ?? 0));
+      const padding =
+        awaitingDirection && correction?.recheck !== "full"
+          ? DIRECTION_PADDING_MS
+          : early
+            ? FIRST_CAPTION_PADDING_MS
+            : 0;
+      let result = await decode(padding ? Buffer.concat([clip], clip.length + padding * PREVIEW_BYTES_PER_MS) : clip);
+      if (cancelled()) return null;
+      if (live) this.#peakDecodeMs = Math.max(this.#peakDecodeMs, this.#now() - now);
+      let text = result.text.trim();
+      if (marker !== undefined) {
+        // Only a repeated verb and modifier followed by the revision word
+        // alone can interrupt. Never start a movement from this short cut.
+        const repeated =
+          result.modelId === "sensevoice-small-int8" && repeatedScrollMarker(this.#lastInterimText, text);
+        if (repeated) text = repeated;
+        else {
+          const retryAt = this.#now();
+          result = await decode(windowPcm);
+          if (cancelled()) return null;
+          this.#peakDecodeMs = Math.max(this.#peakDecodeMs, this.#now() - retryAt);
+          text = result.text.trim();
+        }
+      }
+      if (correction) {
+        const { prefix, marker, offset } = correction;
+        const overlap = this.#lastInterimText.slice(correction.prefix.length);
+        // Keep the acoustic context for anything other than a short direction.
+        // A homophone in a clipped window (e.g. 网上) must be re-decoded,
+        // never rewritten into a command.
+        const tail = text.slice(correction.marker.length).replace(/[\s，。！？,!.?]/gu, "");
+        const direction = recheckingLead
+          ? /^往[上下左右](?:滚动?|滑动?|划)?$/u.test(text.slice(marker.length))
+          : /^(?:[往向朝]?[上下左右](?:滚动?|滑动?|划)?|[往向朝]?)$/u.test(tail);
+        if (clipped && direction && result.modelId === "sensevoice-small-int8" && overlap && text.startsWith(overlap)) {
+          text = prefix + text;
+          this.#correction = { prefix, marker, offset };
+        } else if (clipped) {
+          // New speech can already contain a different direction. Recheck
+          // with those samples instead of decoding an old window twice.
+          if (this.#queuedVoiceSamples > 0) {
+            // One isolated syllable can straddle a cut. When another
+            // interval of real speech is already available, let the
+            // recognizer hear both syllables together once. Never emit
+            // the ambiguous word or infer a direction from it.
+            const queuedMs = (this.#queuedVoiceSamples * 1000) / this.#sampleRate;
+            const lead =
+              awaitingDirection &&
+              !correction.recheck &&
+              result.modelId === "sensevoice-small-int8" &&
+              queuedMs >= DIRECTION_INTERVAL_MS &&
+              queuedMs < 2 * this.#interimIntervalMs &&
+              overlap === marker &&
+              text.startsWith(marker) &&
+              /^[望忘网]$/u.test(text.slice(marker.length));
+            this.#correction = { prefix, marker, offset, recheck: lead ? "lead" : "full" };
+            this.#lastInterimAt = undefined;
+            return null;
+          }
+          const retryAt = this.#now();
+          result = await decode(windowPcm);
+          if (cancelled()) return null;
+          this.#peakDecodeMs = Math.max(this.#peakDecodeMs, this.#now() - retryAt);
+          text = result.text.trim();
+        }
+        // Either window can confirm the first syllable. Check queued
+        // speech immediately only on that exact extension of the marker.
+        // A repeated lead-in cannot trigger a loop of short decodes.
+        if (
+          awaitingDirection &&
+          result.modelId === "sensevoice-small-int8" &&
+          this.#lastInterimText === prefix + marker &&
+          text.startsWith(this.#lastInterimText) &&
+          /^[往向朝]$/u.test(text.slice(this.#lastInterimText.length))
+        ) {
+          this.#correction = { prefix, marker, offset };
+          if (this.#queuedVoiceSamples > 0) {
+            this.#correction.recheck = "short";
+            this.#lastInterimAt = undefined;
+          }
+        }
+      }
+      // Two more decode intervals of voiced samples can already contain a
+      // new instruction. Keep reporting the recognized words for immediate
+      // interruption. Re-emit even identical text once we have caught up.
+      const catchingUp = this.#queuedVoiceSamples * 1000 >= 2 * this.#interimIntervalMs * this.#sampleRate;
+      if (catchingUp) this.#lastInterimAt = undefined;
+      // A possible homophone can shorten the next sampling interval only.
+      // Always publish the recognizer's own words.
+      if (live && !correction && result.modelId === "sensevoice-small-int8")
+        this.#directionLead = directionLead.test(text);
+      if (!text || (text === this.#lastInterimText && catchingUp === this.#lastCatchingUp)) return null;
+      this.#lastCatchingUp = catchingUp;
+      if (live && !correction && result.modelId === "sensevoice-small-int8") {
+        this.#correction = correctionWindow(windowPcm, this.#lastInterimText, text);
+        this.#markerAfter =
+          marker === undefined && /^(?:请你?|帮我|麻烦你?|先)?[往向朝]?[上下左右][滚滑划]动?一下$/u.test(text)
+            ? windowPcm.length
+            : undefined;
+      } else this.#markerAfter = undefined;
       this.#lastInterimText = text;
       return {
         text,
         isFinal: false,
+        ...(catchingUp ? { catchingUp: true as const } : {}),
         language: result.language,
       };
     } catch (err) {
@@ -535,6 +785,9 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
       bytes: wrapPcm16kMonoWav(pcm),
       mime: "audio/wav",
       fileName: "stream-final.wav",
+      ...(this.#liveBound && this.#resident && this.#sampleRate === VAD_DEFAULT_SAMPLE_RATE
+        ? { livePcm: true as const }
+        : {}),
       ...(this.#language ? { language: this.#language } : {}),
       signal,
     });
@@ -576,6 +829,12 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
     const phrase = this.#phrase;
     this.#phrase = undefined;
     this.#lastInterimAt = undefined;
+    this.#peakDecodeMs = 0;
+    this.#queuedVoiceSamples = 0;
+    this.#lastCatchingUp = false;
+    this.#correction = undefined;
+    this.#markerAfter = undefined;
+    this.#directionLead = false;
     this.#lastInterimText = "";
     this.#interimDisabled = false;
 
@@ -631,12 +890,19 @@ export class SlidingWindowOfflineSttBackend implements StreamingRecognizerBacken
     this.#phrase = undefined;
     this.#interimInFlight = false;
     this.#lastInterimAt = undefined;
+    this.#peakDecodeMs = 0;
+    this.#queuedVoiceSamples = 0;
+    this.#lastCatchingUp = false;
+    this.#correction = undefined;
+    this.#markerAfter = undefined;
+    this.#directionLead = false;
     this.#lastInterimText = "";
     this.#interimDisabled = false;
   }
 
   dispose(): void {
     this.#disposed = true;
+    this.#resident?.abort();
     this.reset();
   }
 
@@ -765,7 +1031,14 @@ export class StreamingSttSession {
   readonly #adaptiveEndpoint: boolean;
   // One bounded tail per utterance. Merge only samples that have not yet
   // entered the offline recognizer. The first block never waits for a timer.
-  #offlineTail: { chunks: Int16Array[]; preview: boolean; speechMs: number; paddingBytes: number } | null = null;
+  #offlineTail: {
+    chunks: Int16Array[];
+    preview: boolean;
+    voicedAtMs: number | undefined;
+    speechMs: number;
+    paddingBytes: number;
+    latestMs: number;
+  } | null = null;
   #incomplete = false;
   #queuedFrames = 0;
   #droppedFrames = 0;
@@ -1103,27 +1376,47 @@ export class StreamingSttSession {
     const recognizer = this.#recognizer;
     if (!recognizer || this.#closed) return;
     const offline = this.#computerSessionId && recognizer instanceof SlidingWindowOfflineSttBackend;
+    if (offline && preview) recognizer.noteQueuedVoice(samples.length);
     if (offline && this.#offlineTail && this.#offlineTail.chunks.length < 10) {
       this.#offlineTail.chunks.push(samples);
+      this.#offlineTail.latestMs = receivedAtMs;
       this.#offlineTail.preview = preview;
+      if (preview) this.#offlineTail.voicedAtMs = receivedAtMs;
       this.#offlineTail.paddingBytes = paddingBytes;
       this.#offlineTail.speechMs = this.#utteranceAudioMs;
       return;
     }
     if (this.#queuedFrames >= this.#maxQueuedFrames) {
       this.#droppedFrames += 1;
-      if (offline) this.#incomplete = true;
+      if (offline) {
+        this.#incomplete = true;
+        // An in-flight preview could otherwise commit a direction after
+        // the queue already dropped its correction.
+        recognizer.prioritizeFinal();
+      }
       return;
     }
     const generation = this.#generation;
     const utterance = this.#utterance;
-    const tail = offline ? { chunks: [samples], preview, speechMs: this.#utteranceAudioMs, paddingBytes } : null;
+    // The last voiced frame may be in the preceding, still queued batch.
+    // A short pause cannot erase it or extend its freshness.
+    const tail = offline
+      ? {
+          chunks: [samples],
+          preview,
+          voicedAtMs: preview ? receivedAtMs : this.#offlineTail?.voicedAtMs,
+          speechMs: this.#utteranceAudioMs,
+          paddingBytes,
+          latestMs: receivedAtMs,
+        }
+      : null;
     this.#offlineTail = tail;
     this.#queuedFrames += 1;
     this.#enqueueWork(async () => {
       try {
         if (this.#closed || generation !== this.#generation) return;
-        if (this.#offlineTail === tail) this.#offlineTail = null;
+        const latest = this.#offlineTail === tail;
+        if (latest) this.#offlineTail = null;
         if (tail && tail.chunks.length > 1) {
           samples = new Int16Array(tail.chunks.reduce((n, c) => n + c.length, 0));
           let offset = 0;
@@ -1132,15 +1425,24 @@ export class StreamingSttSession {
             offset += chunk.length;
           }
         }
-        // Trailing silence advances online lookahead without another offline decode.
+        // Feed every sample in order, but spend an offline decode only
+        // on the newest queued batch. Its last chunk may already contain
+        // a correction. Keep measuring latency from the first chunk.
+        const incremental = recognizer.mode === "sherpa_online";
+        const newest = incremental ? tail?.latestMs : tail?.voicedAtMs;
+        const fresh = newest !== undefined && this.#now() - newest < 200;
+        // Silence advances online lookahead. Only a pending correction
+        // can use it to complete an offline preview of queued speech.
         const result =
           this.#computerSessionId && recognizer instanceof SlidingWindowOfflineSttBackend
             ? await recognizer.acceptSamples(
                 samples,
                 this.#sampleRate,
-                ((tail?.preview ?? preview) || recognizer.needsTrailingSamples) &&
+                !this.#incomplete &&
+                  ((tail?.preview ?? preview) || recognizer.needsTrailingSamples) &&
                   utterance === this.#utterance &&
-                  this.#now() - receivedAtMs < 200,
+                  (incremental || latest) &&
+                  fresh,
                 tail?.speechMs,
                 tail?.paddingBytes,
               )
@@ -1163,7 +1465,12 @@ export class StreamingSttSession {
             mode: recognizer.mode,
           });
         } else {
-          if (this.#computerSessionId && this.#adaptiveEndpoint && utterance === this.#utterance) {
+          if (
+            !result.catchingUp &&
+            this.#computerSessionId &&
+            this.#adaptiveEndpoint &&
+            utterance === this.#utterance
+          ) {
             // A trailing connective is a reason to wait. Punctuation alone
             // never executes a draft, and a native final needs no VAD timeout.
             const unfinished =
@@ -1173,6 +1480,7 @@ export class StreamingSttSession {
           this.#interimCount += 1;
           this.#emit({
             type: "interim",
+            ...(result.catchingUp ? { catchingUp: true as const } : {}),
             sessionId: this.#sessionId,
             tsMs: now,
             text,
@@ -1304,6 +1612,7 @@ export interface StreamingVoiceHostAdapter extends OfflineTranscriber {
     terms?: VoiceConfig["terms"];
   };
   prepareLivePreview?: LocalVoiceManager["prepareLivePreview"];
+  prepareDictation?: LocalVoiceManager["prepareDictation"];
   previewDictation?: LocalVoiceManager["previewDictation"];
   discardPreview?: LocalVoiceManager["discardPreview"];
 }
@@ -1600,7 +1909,10 @@ export class StreamingVoiceCoordinator {
 
     // 2. Clean sliding-window incremental transcription fallback via installed offline STT model.
     if (ctx.readiness.offlineFallbackReady) {
-      return new SlidingWindowOfflineSttBackend({
+      // Start the selected local worker while the microphone opens. Share
+      // its queue and language with the first partial, without sending PCM
+      // or holding the socket open for model initialization.
+      const backend = new SlidingWindowOfflineSttBackend({
         transcriber: this.#voice,
         ...(ctx.language ? { language: ctx.language } : {}),
         sampleRate: ctx.sampleRate,
@@ -1608,6 +1920,16 @@ export class StreamingVoiceCoordinator {
         ...this.#offlineFallbackOptions,
         now: this.#now,
       });
+      if (live && compatible && config.activeModelId === "sensevoice-small-int8") {
+        void voice
+          .prepareDictation?.({
+            modelId: config.activeModelId,
+            language: ctx.language,
+            lifetime: backend.retainRecognizer(),
+          })
+          .catch(() => {});
+      }
+      return backend;
     }
 
     // 3. No streaming or offline model installed yet -> graceful VAD-only mode (zero crashes).

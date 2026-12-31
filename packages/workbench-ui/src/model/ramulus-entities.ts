@@ -865,7 +865,7 @@ export function useScopedRamulusEntityIndex(
 
   useEffect(() => {
     if (!active || hidden || !needsDeferredSlice || !store?.ensureDeferredSnapshot) return;
-    void store.ensureDeferredSnapshot().catch(() => {});
+    void store.ensureDeferredSnapshot(undefined, ["activity"]).catch(() => {});
   }, [active, hidden, needsDeferredSlice, store]);
 
   const cacheRef = useRef<{

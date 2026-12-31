@@ -75,7 +75,20 @@ export type CapabilityRoutingRecommendResponse = z.infer<typeof CapabilityRoutin
 
 // ── Library Settings (persisted per Host) ──
 
+export const InstructionComposition = z
+  .array(
+    z.object({
+      id: Id,
+      executors: z.array(ExecutorId).max(128),
+    }),
+  )
+  .min(1)
+  .max(32);
+export type InstructionComposition = z.infer<typeof InstructionComposition>;
+
 export const LibraryInstructionSet = z.object({
+  /** Additional activation per executor. The base always comes first, then array order. */
+  executors: z.array(ExecutorId).max(128).optional(),
   id: z
     .string()
     .trim()
@@ -157,6 +170,13 @@ export const DEFAULT_LIBRARY_SETTINGS: LibrarySettings = LibrarySettings.parse({
 
 // ── Opt-in Host Native Sync Status, Conflicts & Backups ──
 
+/** Only returned to the operator for the active comparison. Never part of status or events. */
+export const ProjectSkillComparison = z.object({
+  files: z.array(z.object({ path: z.string(), project: z.string(), library: z.string() })),
+  omitted: z.number().int().nonnegative(),
+});
+export type ProjectSkillComparison = z.infer<typeof ProjectSkillComparison>;
+
 export const NativeSyncResolution = z.enum(["use_ramulus", "keep_mine", "import", "take_edits", "pin_shared_revision"]);
 export type NativeSyncResolution = z.infer<typeof NativeSyncResolution>;
 
@@ -167,6 +187,15 @@ export const NativeSyncProblem = z.object({
   /** The Host has no verified files for this pin. Never substitute the current revision. */
   unavailableRevision: z.number().int().positive().optional(),
   sharedRevision: z.number().int().positive().optional(),
+  projectReview: z
+    .object({
+      changedFiles: z.array(z.string()),
+      canReplace: z.boolean(),
+      canImportCopy: z.boolean(),
+      canCompare: z.boolean().optional(),
+      revision: z.number().int().optional(),
+    })
+    .optional(),
   instructionIssue: z.enum(["shared_path", "modified", "unreadable", "backup_failed", "write_failed"]).optional(),
   affectedExecutors: z.array(ExecutorId).optional(),
   workspaceId: Id.optional(),
@@ -203,6 +232,8 @@ export const NativeInventorySource = z.union([ExecutorId, z.literal("shared-agen
 export type NativeInventorySource = z.infer<typeof NativeInventorySource>;
 
 export const ProjectOwnItem = z.object({
+  comparison: z.enum(["same", "different", "unknown"]).optional(),
+  changedFiles: z.array(z.string()).optional(),
   kind: LibrarySyncKind,
   executor: NativeInventorySource,
   name: z.string(),
@@ -235,7 +266,7 @@ export const ProjectNativeStatus = z.object({
 export type ProjectNativeStatus = z.infer<typeof ProjectNativeStatus>;
 
 export const ProjectExportBundle = z.object({
-  formatVersion: z.literal(1),
+  formatVersion: z.union([z.literal(1), z.literal(2)]),
   exportedAt: z.number().int(),
   workspaceName: z.string(),
   entries: z.array(
@@ -245,6 +276,26 @@ export const ProjectExportBundle = z.object({
       note: z.string().optional(),
       group: z.string().optional(),
       resource: z.record(z.string(), z.unknown()),
+      disabled: z.boolean().optional(),
+      requiresBinding: z.boolean().optional(),
+      treeDigest: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/)
+        .optional(),
+      pins: z
+        .array(
+          z.object({
+            executor: ExecutorId,
+            revision: z.number().int().positive(),
+            resource: z.record(z.string(), z.unknown()).optional(),
+            treeDigest: z
+              .string()
+              .regex(/^[0-9a-f]{64}$/)
+              .optional(),
+          }),
+        )
+        .max(128)
+        .optional(),
       executors: z.array(ExecutorId),
       disabledExecutors: z.array(ExecutorId).default([]),
     }),
@@ -260,6 +311,53 @@ export const ProjectExportBundle = z.object({
     .default([]),
 });
 export type ProjectExportBundle = z.infer<typeof ProjectExportBundle>;
+
+export const ProjectApplyRequest = z.object({
+  bundle: ProjectExportBundle,
+  mode: z.enum(["merge", "replace"]),
+  version: z
+    .string()
+    .regex(/^sha256:[0-9a-f]{64}$/)
+    .optional(),
+});
+export type ProjectApplyRequest = z.infer<typeof ProjectApplyRequest>;
+
+export const ProjectApplyResult = z.object({
+  version: z.string(),
+  committed: z.boolean(),
+  applied: z.number().int(),
+  created: z.number().int(),
+  updated: z.number().int(),
+  skipped: z.number().int(),
+  missing: z.number().int(),
+  conflicts: z.number().int(),
+  changes: z.array(
+    z.object({
+      kind: LibraryKind,
+      name: z.string(),
+      action: z.enum(["create", "update", "skip", "missing", "conflict"]),
+      reason: z
+        .enum([
+          "legacy",
+          "approval",
+          "binding",
+          "files",
+          "version",
+          "target",
+          "invalid",
+          "different",
+          "paused",
+          "absent",
+        ])
+        .optional(),
+      added: z.array(z.string()),
+      removed: z.array(z.string()),
+      disabled: z.boolean(),
+    }),
+  ),
+  status: ProjectNativeStatus.optional(),
+});
+export type ProjectApplyResult = z.infer<typeof ProjectApplyResult>;
 
 export const NativeSyncExecutorStatus = z.object({
   projectMcpFile: z.string().optional(),
@@ -282,6 +380,7 @@ export const NativeSyncExecutorStatus = z.object({
         shared: z.boolean().optional(),
         workspaceId: Id.nullable(),
         syncedAt: z.number().int(),
+        verifiedRevision: z.number().int().positive().optional(),
       }),
     )
     .optional(),
@@ -333,6 +432,8 @@ export const InstructionSetPreview = z.object({
       workspaceName: z.string().nullable(),
       file: z.string().nullable(),
       state: z.enum(["local", "conflict", "unverified", "session", "write", "withdraw"]),
+      beforeText: z.string().optional(),
+      afterText: z.string().optional(),
       addenda: z.array(z.string()).optional(),
       added: z.array(z.string()),
       removed: z.array(z.string()),
@@ -347,8 +448,11 @@ export const NativeSyncStatus = z.object({
     .optional(),
   withdrawnInstructionFiles: z.array(z.string()).optional(),
   supportsProjectMcpCopy: z.boolean().optional(),
+  supportsCommandDiscovery: z.boolean().optional(),
+  supportsInstructionComposition: z.boolean().optional(),
   supportsInstructionSetPreview: z.boolean().optional(),
   supportsAssignment: z.boolean().optional(),
+  supportsScopedPlugins: z.boolean().optional(),
   supportsBatchEdit: z.boolean().optional(),
   supportsInstructionProtection: z.boolean().optional(),
   nativeAssets: z
@@ -545,6 +649,18 @@ export const McpHealthReport = z.object({
 export type McpHealthReport = z.infer<typeof McpHealthReport>;
 
 export const McpRouterStatus = z.object({
+  observedSince: z.number().int().optional(),
+  usage: z
+    .array(
+      z.object({
+        entryId: Id,
+        name: z.string(),
+        via: z.enum(["router", "unknown"]),
+        calls: z.number().int().nonnegative(),
+        lastCallAt: z.number().int().nullable(),
+      }),
+    )
+    .optional(),
   enabled: z.boolean(),
   endpointPath: z.string(),
   sharedEndpointPath: z.string(),
@@ -786,7 +902,26 @@ export const MarketSkillPreview = z.object({
 });
 export type MarketSkillPreview = z.infer<typeof MarketSkillPreview>;
 
+export const SkillContentReview = z.object({
+  version: z.string(),
+  checked: z.number().int(),
+  unchecked: z.array(z.string()),
+  changed: z.array(z.string()),
+  findings: z.array(
+    z.object({
+      file: z.string(),
+      line: z.number().int(),
+      excerpt: z.string(),
+      code: z.enum(["promo", "override", "script"]),
+      introduced: z.boolean(),
+    }),
+  ),
+  calls: z.array(z.object({ name: z.string(), file: z.string(), line: z.number().int(), subpath: z.string() })),
+});
+export type SkillContentReview = z.infer<typeof SkillContentReview>;
+
 export const SkillCandidate = z.object({
+  review: SkillContentReview.optional(),
   name: z.string(),
   description: z.string(),
   subpath: z.string(),
@@ -861,7 +996,18 @@ export type SkillFileResult = z.infer<typeof SkillFileResult>;
 export const LibraryPluginFormat = z.enum(["claude", "codex", "pi"]);
 export type LibraryPluginFormat = z.infer<typeof LibraryPluginFormat>;
 
+const PluginComponents = z.array(
+  z.object({
+    path: z.string(),
+    kind: z.enum(["skill", "mcp", "profile", "instruction", "hook", "command", "extension"]),
+    state: z.enum(["supported", "approval", "unsupported", "native"]),
+    reason: z.enum(["metadata", "format", "path", "native", "empty", "runtime"]).optional(),
+  }),
+);
+export type PluginComponent = z.infer<typeof PluginComponents>[number];
 export const LibraryPluginCounts = z.object({
+  commands: z.number().int().nonnegative().optional(),
+  unsupported: z.number().int().nonnegative().optional(),
   skills: z.number().int().nonnegative(),
   mcp: z.number().int().nonnegative(),
   hooks: z.number().int().nonnegative(),
@@ -871,6 +1017,9 @@ export const LibraryPluginCounts = z.object({
 export type LibraryPluginCounts = z.infer<typeof LibraryPluginCounts>;
 
 export const LibraryPluginEntry = z.object({
+  executors: z.array(ExecutorId).optional(),
+  components: PluginComponents.optional(),
+  workspaceId: Id.nullable().optional(),
   name: z.string(),
   title: z.string(),
   titleZh: z.string().optional(),
@@ -908,6 +1057,15 @@ export const PluginChange = z.strictObject({
 });
 export type PluginChange = z.infer<typeof PluginChange>;
 export const PluginImpact = z.object({
+  commandChanges: z
+    .array(
+      z.object({
+        name: z.string(),
+        action: z.enum(["add", "update", "remove", "keep", "enable", "disable"]),
+        edited: z.boolean(),
+      }),
+    )
+    .optional(),
   name: z.string(),
   action: PluginChange.shape.action,
   version: z.string(),
@@ -935,6 +1093,9 @@ export const PluginImpact = z.object({
 export type PluginImpact = z.infer<typeof PluginImpact>;
 
 export const LibraryPluginCandidate = z.object({
+  reviewVersion: z.string().length(64).optional(),
+  components: PluginComponents.optional(),
+  workspaceId: Id.nullable().optional(),
   name: z.string(),
   title: z.string(),
   titleZh: z.string().optional(),
@@ -1047,6 +1208,7 @@ export const PackageSourceInstallResult = z.object({
 export type PackageSourceInstallResult = z.infer<typeof PackageSourceInstallResult>;
 
 export const SkillUpdateItem = z.object({
+  revision: z.number().int().positive().optional(),
   entryId: Id,
   name: z.string(),
   repo: z.string(),

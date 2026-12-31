@@ -657,7 +657,7 @@ describe("Workbench default split opening (openMode)", () => {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       if (start === "live") fireEvent(window, new CustomEvent("ramulus:deep-link", { detail }));
       const frame = await screen.findByTitle("reports/trail.html");
-      expect(read).toHaveBeenCalledWith("hostfs_root", "reports/trail.html", expect.anything());
+      expect(read).toHaveBeenCalledWith("hostfs_root", "reports/trail.html", expect.anything(), { textPreview: true });
 
       await act(async () => {
         await store.command("workspace.rename", { workspaceId: "w-main", name: "Renamed" });

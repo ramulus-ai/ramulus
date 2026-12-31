@@ -20,8 +20,11 @@ it("keeps search separate from selection and supports assigning the matching res
     if (!box) throw Error("Missing Agent menu");
     const agents = store.getState().executors.filter((e) => e.kind === "external");
     expect(agents.some((e) => e.readiness.status === "not-installed")).toBe(true);
+    const menu = within(box as HTMLElement);
+    // Every count is zero in the global scope. Keep the first assignment discoverable.
+    expect(menu.queryByText("更多 Agent")).toBeNull();
     for (const agent of agents) {
-      const item = within(box as HTMLElement).getByText(agent.name);
+      const item = menu.getByText(agent.name);
       if (agent.readiness.status === "not-installed") expect(item.closest("button")?.textContent).toContain("未安装");
     }
     fireEvent.change(pick, { target: { value: "codex" } });
@@ -38,6 +41,13 @@ it("keeps search separate from selection and supports assigning the matching res
       ).toEqual([expect.objectContaining({ executor: expect.stringContaining("prof-codex-work") })]),
     );
     fireEvent.click(filter);
+    const next = (await screen.findByRole("searchbox", { name: "搜索 Agent" })).closest(".lib-ac-filter");
+    if (!next) throw Error("Missing Agent menu");
+    const assigned = within(next as HTMLElement);
+    const more = await assigned.findByRole("button", { name: /更多 Agent/ });
+    const before = assigned.getAllByRole("button").length;
+    fireEvent.click(more);
+    expect(assigned.getAllByRole("button").length).toBeGreaterThan(before);
     fireEvent.click(await screen.findByText("全部 Agent"));
     const sidebar = document.getElementById("destination-sidebar");
     if (!sidebar) throw Error("Missing sidebar");

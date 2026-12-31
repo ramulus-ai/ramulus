@@ -6,6 +6,7 @@ import { AgentManifestSummary, InstallProvenance, NativeEnvironmentInfo } from "
 import { AgentSoftwareStatus } from "./agent-software.ts";
 import { ApprovalRiskView } from "./approval.ts";
 import { TurnOrigin } from "./auto-resume.ts";
+import type { ComputerLivePlanRequest } from "./computer.ts";
 import { LibraryAdoption, type LibraryLaunch } from "./library.ts";
 import {
   ExecutorId,
@@ -163,12 +164,24 @@ export const ExecutorInfo = z.object({
   protocol: z.string(),
   manifest: AgentManifestSummary.optional(),
   readiness: Readiness,
+  /** Digest of omitted sign-in forms and environment details. Never infer login methods while present. */
+  deferredSetup: z.string().min(1).optional(),
   auth: ExecutorAuthInfo.optional(),
   installation: AgentSoftwareStatus.optional(),
   environment: NativeEnvironmentInfo.nullable().optional(),
   capabilities: AgentCapabilities,
 });
 export type ExecutorInfo = z.infer<typeof ExecutorInfo>;
+
+/** Setup-only details, scoped and fingerprinted by the same Host as the compact executor. */
+export const ExecutorSetup = z.object({
+  id: ExecutorId,
+  revision: z.string().min(1),
+  methods: ExecutorAuthInfo.shape.methods.optional(),
+  environment: ExecutorInfo.shape.environment,
+  provenance: Readiness.shape.provenance,
+});
+export type ExecutorSetup = z.infer<typeof ExecutorSetup>;
 
 /** A compact omission only requires hydration. Never infer authorization from a cached list. */
 export function executorCatalogNeedsRefresh(exec: ExecutorInfo, now: number): boolean {
@@ -818,8 +831,40 @@ export function supportsLiveObservations(
 export interface AgentLiveObservation {
   /** Prioritize action outcomes over motion without overtaking operator instructions. */
   hasActionResult?: boolean;
+  /** Changed protected pixels captured after dispatch, before the input receipt. */
+  duringInput?: boolean;
+  /** One-based input within a bound native plan. Never derived from model text. */
+  planInput?: number;
+  /** The plan's read-only wait explicitly requested this enabled view. */
+  controlReady?: true;
   text: string;
   image: { data: string; mimeType: "image/jpeg" | "image/png" | "image/webp" };
+}
+
+/** In-memory for one protected operator turn. Streaming is observation-only.
+ * The approved native tool submits its final steps through the normal CLI. */
+export interface AgentLivePlan {
+  sessionId: string;
+  request: Omit<ComputerLivePlanRequest, "steps">;
+  inputSchema: Record<string, unknown>;
+  /** Binds a native, movement-only locator to the initial background window image. */
+  pointingImageDigest?: string;
+  /** Ordered unique button names already present in the protected request.
+   * Indices permit a read-only lookup only. A native tool must agree exactly. */
+  upcomingPoints?: { viewDigest: string; indices: number[] };
+  /** The projected controls in this protected request. A zero-based index
+   * identifies an explicit wait. Without one, only the approved native
+   * plan can select a disabled target for a parallel read-only lookup.
+   * firstIndex also binds a complete default-duration click, wait, click
+   * instruction. Only a matching approved pair may expand to those steps. */
+  upcomingWait?: { viewDigest: string; index?: number; firstIndex?: number };
+  prepare(signal: AbortSignal): {
+    push(delta: string): void;
+    /** A bounded hint may wake the matching read-only wait. No input authority. */
+    prepared?(frameSeq: number, afterInput: number): void;
+    /** The native tool returned both the in-flight view and the final receipt. */
+    observed(): void;
+  };
 }
 
 /** Implemented by each adapter in packages/agents and packages/engine. */
@@ -830,11 +875,24 @@ export interface AgentSession {
   /** Native session reference, known once the Agent has created or resumed it. */
   nativeRef(): NativeRef | null;
   /** Start a turn. Resolves once the Agent accepted the input; output arrives on events(). */
-  send(input: TurnInput): Promise<void>;
+  send(
+    input: TurnInput,
+    plan?: AgentLivePlan,
+    /** One in-memory receipt for an already committed operator action in Pi or Codex. */
+    openingReceipt?: () => Promise<AgentLiveObservation | undefined>,
+  ): Promise<void>;
   /** Live steering needs a matching turn.steerEcho before automated input can resume. */
   readonly expectsSteerEcho?: boolean;
   /** Inject input into the running turn (only when capabilities.steer). */
-  steer?(input: TurnInput, options?: { inputItemId: string }): Promise<void>;
+  steer?(
+    input: TurnInput,
+    options?: {
+      inputItemId: string;
+      /** Only signal a definitive refusal because the native turn ended.
+       * The promise must still reject. Timeouts and lost replies never qualify. */
+      onTurnUnavailable?: () => void;
+    },
+  ): Promise<void>;
   cancel(): Promise<void>;
   answer(requestId: string, answer: RequestAnswer): Promise<void>;
   /** Update permission mode on this session. Return false if applying it requires a native resume. */

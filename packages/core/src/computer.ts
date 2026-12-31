@@ -360,6 +360,9 @@ export type ComputerRedactedRect = z.infer<typeof ComputerRedactedRect>;
 export const ComputerLiveAnnotationKind = z.enum(["circle", "rect", "arrow", "label", "highlight", "confirm_ring"]);
 export type ComputerLiveAnnotationKind = z.infer<typeof ComputerLiveAnnotationKind>;
 
+/** Matches the native overlay when a lifetime is omitted or zero. */
+export const DEFAULT_COMPUTER_ANNOTATION_TTL_MS = 5_000;
+
 export const ComputerLiveAnnotation = z.object({
   id: z.string().min(1).max(128),
   kind: ComputerLiveAnnotationKind,
@@ -470,6 +473,8 @@ export const ComputerLiveRunnerState = z.enum([
 export type ComputerLiveRunnerState = z.infer<typeof ComputerLiveRunnerState>;
 
 export const ComputerLiveRunnerStartRequest = z.object({
+  // The Workbench can open a Live loop before its first video frame arrives.
+  viewerAnnotations: z.boolean().optional(),
   provider: ComputerLiveRunnerProvider.optional(),
   model: z.string().trim().min(1).max(120).optional(),
   endpointUrl: z.string().trim().min(1).max(512).optional(),
@@ -487,6 +492,28 @@ export const ComputerLiveInstruction = z.object({
   text: z.string().trim().min(1).max(4000),
 });
 export type ComputerLiveInstruction = z.infer<typeof ComputerLiveInstruction>;
+
+/** A bound Standard Agent submits one ordered plan against a protected frame.
+ * The Live runner validates each step with the same decoder as realtime tools. */
+export const ComputerLivePlanRequest = z.strictObject({
+  liveRunId: Id.max(128),
+  planId: Id.max(128).regex(/^\S+$/u),
+  observedFrameSeq: ComputerFrameAnchor.shape.frameSeq,
+  expectedGeometryEpoch: geometryEpoch,
+  steps: z.array(z.record(z.string(), z.unknown())).min(1).max(8),
+});
+export type ComputerLivePlanRequest = z.infer<typeof ComputerLivePlanRequest>;
+
+/** Receipts cover the executed prefix only. Sent input still needs effect verification. */
+export const ComputerLivePlanResult = z
+  .object({
+    completedSteps: z.number().int().min(0).max(8),
+    results: z.array(z.object({ kind: z.string().min(1), status: z.enum(["sent", "confirmed", "matched"]) })).max(8),
+    stopped: z.string().min(1).optional(),
+    verificationPending: z.boolean(),
+  })
+  .refine((result) => result.completedSteps === result.results.length);
+export type ComputerLivePlanResult = z.infer<typeof ComputerLivePlanResult>;
 
 /** One successful pull. Host ipcUs contains the native stages, which use their own monotonic clock. */
 export const ComputerVisionCaptureMetrics = z.object({
@@ -535,6 +562,8 @@ export const ComputerLiveRunnerStatus = z.object({
   sessionId: Id,
   /** Standard Agent can opt into protected changes during one active turn. */
   standardFollow: z.boolean().optional(),
+  /** Host can handle bounded, reversible Standard speech previews locally. */
+  standardPreview: z.boolean().optional(),
   liveRunId: Id.optional(),
   running: z.boolean(),
   state: ComputerLiveRunnerState,
@@ -1207,6 +1236,7 @@ export type ComputerControlBatchResult = z.infer<typeof ComputerControlBatchResu
 export const ComputerControlEnvelope = z.discriminatedUnion("type", [
   // Host → viewer only. Re-read status with the viewer's own authorization.
   z.object({ type: z.literal("live.status.changed") }),
+  z.object({ type: z.literal("overlay.viewer"), active: z.boolean(), geometryEpoch, viewerId: z.uuid().optional() }),
   // Private duplex audio on the authenticated Computer connection. A channel
   // exists only for one operator, media subscriber and Live generation.
   z.object({ type: z.literal("live.audio.open"), liveRunId: Id, channelId: Id }),
@@ -1563,6 +1593,7 @@ export const ComputerCapabilities = z.object({
   backgroundInput: z.boolean(),
   blackoutZones: z.boolean().optional(),
   liveAnnotations: z.boolean().optional(),
+  viewerAnnotations: z.boolean().optional(),
   globalKillSwitch: z.boolean().optional(),
   aiVisionTap: z.boolean().optional(),
   scopedVisionFrames: z.boolean().optional(),
@@ -1720,6 +1751,7 @@ export const ComputerRoutes = {
   inspect: (id: string) => `${session(id)}/inspect`,
   act: (id: string) => `${session(id)}/act`,
   input: (id: string) => `${session(id)}/input`,
+  livePlan: (id: string) => `${session(id)}/input/live-plan`,
   batch: (id: string) => `${session(id)}/batch`,
   script: (id: string) => `${session(id)}/script`,
   wait: (id: string) => `${session(id)}/wait`,

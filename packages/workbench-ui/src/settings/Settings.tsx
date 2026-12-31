@@ -71,7 +71,6 @@ function highlightMatch(text: string, needle: string): ReactNode {
 }
 
 export function Settings() {
-  useEnsureDeferredSnapshot(true);
   const api = useShell();
   const closing = useSettingsClosing();
   const t = useT();
@@ -94,6 +93,7 @@ export function Settings() {
       : !hasSystemPermissions && parsedPage === "systemPermissions"
         ? "general"
         : parsedPage;
+  useEnsureDeferredSnapshot(page === "agents" || page === "providers", "accounts");
   const cur = SETTING_PAGE_BY_ID[page];
   const displayPage = useDeferredValue(page);
   const executors = useHostTree((s) => s.executors);

@@ -55,6 +55,8 @@ Validation warns above 2,400 estimated tokens for a Skill body and 4,000 for eac
 
 ## Guidance-first adoption, L0 team summary & `ramulus-env`
 
+Instruction adoption uses the ordered sets eligible for the current executor. The original active set remains the fallback for settings without a composition. Preserve the selected resource revisions when constructing a launch. The Host resolves file paths after adoption, keeping machine paths out of portable profiles.
+
 `resolveAgentAdoption()` builds L0 guidance from `GuidanceScenario` and in-memory `RamulusEnvContext` facts. `buildL0Bootstrap()` budgets 350 estimated tokens or 700 for Companion Main. Native discovery lists each enabled general Skill. The model can load its full guide and references directly and use `ramulus-env` as a fallback index. Each short description adds context. Same-name user Library Skills take precedence and the optional `ramulus-skills` router stays independent.
 
 When a session has general built-ins, the Workbench Agent and its orchestration workers get a shared lookup path. Native Suite roles also carry this guidance in their runtime instructions. Before using a Ramulus command, read the matching guide at `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` or use the native loader. If the name is unclear or the read fails, consult `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"`. The path works even when an adapter exposes individual files instead of a top-level directory for each Skill.

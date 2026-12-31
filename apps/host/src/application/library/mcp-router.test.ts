@@ -197,7 +197,11 @@ it("prunes only pooled backends and stops the timer after the last one expires",
     await executeCommand(host, {
       type: "library.add",
       commandId: "idle-add",
-      resource: { kind: "mcp", name: "local", server: { transport: "http", url: server.url, bearerTokenEnv: null } },
+      resource: {
+        kind: "mcp",
+        name: "local",
+        server: { transport: "http", url: server.url, bearerTokenEnv: null, idleTimeoutSec: 30, callTimeoutSec: 7 },
+      },
       targets: [{ workspaceId: null, executor: "opencode" }],
     });
     await executeCommand(host, {
@@ -226,13 +230,17 @@ it("prunes only pooled backends and stops the timer after the last one expires",
       expect(prune).not.toHaveBeenCalled();
       expect(await call("tools/list")).toContain("local__echo");
       scan.mockClear();
-      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
       expect(prune).toHaveBeenCalled();
       expect(scan).not.toHaveBeenCalled();
       prune.mockClear();
       vi.advanceTimersByTime(24 * 60 * 60_000);
       expect(prune).not.toHaveBeenCalled();
+      const timeout = vi.spyOn(AbortSignal, "timeout");
       expect(await call("tools/call")).toContain("reconnected");
+      expect(timeout).toHaveBeenCalledWith(7000);
+      timeout.mockRestore();
+      expect(router.status().usage).toMatchObject([{ name: "local", via: "router", calls: 1 }]);
       vi.advanceTimersByTime(15_000);
       expect(prune).toHaveBeenCalledOnce();
     } finally {

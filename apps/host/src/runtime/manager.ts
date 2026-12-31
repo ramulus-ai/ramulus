@@ -1,5 +1,5 @@
 // Managed Runtime Layer: private toolchain management under `<RAMULUS_HOME>/runtimes/` with
-// `<RAMULUS_HOME>/runtimes/bin/` shims (bun/bunx/npx, uv/uvx, rg, git, ffmpeg), deterministic
+// `<RAMULUS_HOME>/runtimes/bin/` shims (bun/bunx/npx, uv/uvx, rg, jq, git, ffmpeg), deterministic
 // discovery precedence, atomic on-demand installation, and clean child-process PATH injection.
 
 import { execFile } from "node:child_process";
@@ -23,7 +23,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -41,6 +41,7 @@ import {
   type RuntimeMirrorPreset,
   type RuntimeStatusEntry,
 } from "@ramulus/core";
+import runtimePins from "../../../../scripts/runtime-pins.json" with { type: "json" };
 import { batchPath } from "../util/paths.ts";
 import { androidSdkRoot } from "./android-sdk.ts";
 
@@ -50,7 +51,7 @@ const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 5_000;
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const STATUS_CACHE_TTL_MS = 30_000;
-const RIPGREP_VERSION = "14.1.1";
+const RIPGREP_VERSION = runtimePins.rg.version;
 const MINGIT_VERSION = "2.47.1";
 const DEFAULT_CN_GH_MIRROR_PREFIX = "https://gh-proxy.com/";
 
@@ -97,6 +98,16 @@ const MANAGED_RUNTIME_SPECS: Record<ManagedRuntimeId, ManagedRuntimeSpec> = {
     sizeHintMb: 2,
     preferManagedWhenActive: true,
   },
+  jq: {
+    id: "jq",
+    command: "jq",
+    aliases: [],
+    envOverride: "RAMULUS_JQ_BIN",
+    required: false,
+    versionArgs: ["--version"],
+    sizeHintMb: 2,
+    preferManagedWhenActive: true,
+  },
   git: {
     id: "git",
     command: "git",
@@ -121,7 +132,7 @@ const MANAGED_RUNTIME_SPECS: Record<ManagedRuntimeId, ManagedRuntimeSpec> = {
 
 export interface RuntimeDownloadSpec {
   readonly url: string;
-  readonly archiveFormat: "zip" | "tar.gz" | "tar.xz";
+  readonly archiveFormat: "zip" | "tar.gz" | "tar.xz" | "binary";
   readonly preserveTree?: boolean;
   readonly sha256?: string;
 }
@@ -138,7 +149,7 @@ export type RuntimeCustomInstaller = (ctx: {
 export type RuntimeArchiveExtractor = (ctx: {
   archivePath: string;
   extractDir: string;
-  format: RuntimeDownloadSpec["archiveFormat"];
+  format: Exclude<RuntimeDownloadSpec["archiveFormat"], "binary">;
   signal?: AbortSignal;
 }) => Promise<void>;
 
@@ -162,6 +173,7 @@ export interface RuntimeManagerOptions {
 export interface ResolveRuntimeEnvOptions {
   extraPrependDirs?: readonly string[];
   preferManaged?: boolean;
+  includeAndroidSdk?: boolean;
 }
 
 function pathDelimiter(platform: NodeJS.Platform): string {
@@ -325,7 +337,8 @@ function readSmallTextPrefix(filePath: string, maxBytes = 2048): string | null {
   let fd: number | null = null;
   try {
     const st = statSync(filePath);
-    if (!st.isFile() || st.size === 0 || st.size > 16 * 1024) return null;
+    if (!st.isFile() || st.size > 16 * 1024) return null;
+    if (st.size === 0) return "";
     const len = Math.min(st.size, maxBytes);
     const buf = Buffer.alloc(len);
     fd = openSync(filePath, "r");
@@ -376,6 +389,7 @@ function detectUnusableRuntimeShim(
 
   const text = readSmallTextPrefix(realCandidate);
   if (text === null) return null;
+  if (!text) return `Empty runtime executable: ${candidatePath}`;
 
   const isScript = text.startsWith("#!") || /^@echo off\b/iu.test(text.trimStart());
   if (!isScript) return null;
@@ -476,6 +490,9 @@ async function probeBinaryVersion(
       ...(signal ? { signal } : {}),
     });
     const combined = `${String(stdout ?? "")}\n${String(stderr ?? "")}`.trim();
+    if (id === "jq" && !/^jq-\d+\.\d+/i.test(combined)) {
+      return { ok: false, error: "Unexpected jq version output" };
+    }
     return { ok: true, version: parseVersionString(id, combined) };
   } catch (err) {
     const e = err as NodeJS.ErrnoException & {
@@ -679,6 +696,19 @@ export function resolveRuntimeDownloadSpec(
     };
   }
 
+  if (id === "jq") {
+    // Recovery uses the same pinned asset and digest as the release package.
+    const { version, targets } = runtimePins.jq;
+    const key = `${platform}-${arch}${platform === "linux" ? "-gnu" : ""}`;
+    if (!Object.hasOwn(targets, key)) return null;
+    const { target, sha256 } = targets[key as keyof typeof targets];
+    return {
+      url: applyMirror(`https://github.com/jqlang/jq/releases/download/jq-${version}/jq-${target}`, mirror, env),
+      archiveFormat: "binary",
+      sha256,
+    };
+  }
+
   if (id === "git") {
     if (platform === "win32") {
       const variant = arch === "arm64" ? "arm64" : "64-bit";
@@ -736,7 +766,7 @@ export function resolveRuntimeDownloadSpec(
 async function defaultExtractArchive(ctx: {
   archivePath: string;
   extractDir: string;
-  format: RuntimeDownloadSpec["archiveFormat"];
+  format: Exclude<RuntimeDownloadSpec["archiveFormat"], "binary">;
   platform: NodeJS.Platform;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -828,6 +858,7 @@ export class RuntimeManager {
     { path: string; mtimeMs: number; size: number; error: string }
   >();
   #hasManagedPrependCandidate = false;
+  #shims = new Map<ManagedRuntimeId, { file: string; targetPath: string }>();
   #minGitCmdDir: string | undefined;
 
   constructor(options: RuntimeManagerOptions) {
@@ -971,6 +1002,7 @@ export class RuntimeManager {
   syncShims(): void {
     mkdirSync(this.managedBinDir, { recursive: true, mode: 0o700 });
     const activeFiles = new Set<string>();
+    const shims = new Map<ManagedRuntimeId, { file: string; targetPath: string }>();
     let hasPrepend = false;
     let minGitCmdDir: string | undefined;
 
@@ -994,13 +1026,11 @@ export class RuntimeManager {
         minGitCmdDir = dirname(found.path);
       }
 
-      const primary = renderRuntimeShim({
-        name: spec.command,
-        targetPath: found.path,
-        platform: this.platform,
-      });
-      writeAtomicShim(join(this.managedBinDir, primary.filename), primary.content, this.platform);
-      activeFiles.add(primary.filename);
+      const shim = renderRuntimeShim({ name: spec.command, targetPath: found.path, platform: this.platform });
+      const file = join(this.managedBinDir, shim.filename);
+      writeAtomicShim(file, shim.content, this.platform);
+      activeFiles.add(shim.filename);
+      shims.set(id, { file, targetPath: found.path });
 
       if (id === "bun") {
         const rawSiblingBunx = findSiblingBinary(found.path, "bunx", this.platform, this.#baseEnv);
@@ -1057,13 +1087,14 @@ export class RuntimeManager {
     } catch {
       // ignore cleanup errors
     }
+    this.#shims = shims;
     this.#hasManagedPrependCandidate = hasPrepend;
     this.#minGitCmdDir = minGitCmdDir;
   }
 
   /**
    * Produces a clean child-process environment with `<dataDir>/runtimes/bin` merged into `PATH`.
-   * Prepends managed shims before system PATH when override or managed `bun`/`uv`/`rg` is active,
+   * Prepends managed shims before system PATH for active overrides or preferred runtimes,
    * otherwise appends as a clean fallback when system binaries are absent.
    */
   resolveEnv(baseEnv: NodeJS.ProcessEnv = this.#baseEnv, options: ResolveRuntimeEnvOptions = {}): NodeJS.ProcessEnv {
@@ -1074,7 +1105,10 @@ export class RuntimeManager {
     // SDK packages may appear while this Host is running. Derive fallback
     // paths without probing disks or changing the system shell profile.
     const vendorBins: string[] = [];
-    if (baseEnv.ANDROID_HOME || baseEnv.ANDROID_SDK_ROOT || baseEnv.HOME || baseEnv.USERPROFILE) {
+    if (
+      options.includeAndroidSdk !== false &&
+      (baseEnv.ANDROID_HOME || baseEnv.ANDROID_SDK_ROOT || baseEnv.HOME || baseEnv.USERPROFILE)
+    ) {
       const root = androidSdkRoot(baseEnv, this.platform);
       vendorBins.push(join(root, "platform-tools"), join(root, "emulator"));
     }
@@ -1113,15 +1147,22 @@ export class RuntimeManager {
     return this.#inspectInternal(id, options, false);
   }
 
+  private canInstallRuntime(id: ManagedRuntimeId): boolean {
+    return (
+      !this.#baseEnv[MANAGED_RUNTIME_SPECS[id].envOverride]?.trim() &&
+      Boolean(
+        this.#customInstaller || resolveRuntimeDownloadSpec(id, this.platform, this.arch, "official", this.#baseEnv),
+      )
+    );
+  }
+
   async #inspectInternal(
     id: ManagedRuntimeId,
     options: { fresh?: boolean; signal?: AbortSignal },
     ignoreInstalling: boolean,
   ): Promise<RuntimeStatusEntry> {
     const spec = MANAGED_RUNTIME_SPECS[id];
-    const installable = Boolean(
-      this.#customInstaller || resolveRuntimeDownloadSpec(id, this.platform, this.arch, "official", this.#baseEnv),
-    );
+    const installable = this.canInstallRuntime(id);
     const bundledPath = this.bundledRuntimesDir
       ? findBinaryInRoot(this.bundledRuntimesDir, id, spec.command, this.platform, this.#baseEnv)
       : null;
@@ -1153,6 +1194,16 @@ export class RuntimeManager {
     }
 
     const save = (entry: RuntimeStatusEntry): RuntimeStatusEntry => {
+      // A bundle can disappear or be restored while the Host keeps running.
+      // Reconcile its private launcher on a probe, without polling on every spawn.
+      const shim = this.#shims.get(id);
+      const target = entry.status === "ready" && entry.source !== "system" ? entry.path : null;
+      if (
+        entry.source !== "override" &&
+        ((shim?.targetPath ?? null) !== target || (shim && !isExecutableFile(shim.file, this.platform)))
+      ) {
+        this.syncShims();
+      }
       this.#cache.set(id, { at: this.#now(), entry });
       return entry;
     };
@@ -1315,7 +1366,7 @@ export class RuntimeManager {
       if (options.signal?.aborted) {
         throw createAbortError();
       }
-      if (detectUnusableRuntimeShim(candidate, this.managedBinDir, this.platform)) {
+      if (!isAbsolute(candidate) || detectUnusableRuntimeShim(candidate, this.managedBinDir, this.platform)) {
         continue;
       }
       const probe = await probeBinaryVersion(id, candidate, spec.versionArgs, this.#baseEnv, options.signal);
@@ -1373,8 +1424,11 @@ export class RuntimeManager {
     });
   }
 
-  async inspectAll(options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<RuntimeStatusEntry[]> {
-    return Promise.all(MANAGED_RUNTIME_IDS.map((id) => this.inspect(id, options)));
+  async inspectAll(
+    options: { fresh?: boolean; signal?: AbortSignal; legacy?: boolean } = {},
+  ): Promise<RuntimeStatusEntry[]> {
+    const ids = options.legacy ? MANAGED_RUNTIME_IDS.filter((id) => id !== "jq") : MANAGED_RUNTIME_IDS;
+    return Promise.all(ids.map((id) => this.inspect(id, options)));
   }
 
   /**
@@ -1398,14 +1452,17 @@ export class RuntimeManager {
     const mirror: RuntimeMirrorPreset = input.mirror ?? "official";
     const spec = MANAGED_RUNTIME_SPECS[id];
 
-    // If a healthy managed copy already exists and force is not set, return immediately.
-    if (!input.force) {
+    // A reviewed selection may already be ready by the time its turn arrives.
+    if (!input.force || this.#baseEnv[spec.envOverride]?.trim()) {
       const current = await this.#inspectInternal(id, { fresh: true, ...(signal ? { signal } : {}) }, true);
-      if (current.source === "managed" && current.status === "ready") {
+      if (current.source === "override" && current.status !== "ready") {
+        return { ok: false, runtime: current, message: current.error ?? spec.envOverride };
+      }
+      if (current.status === "ready" && (input.ifNeeded || current.source !== "system")) {
         return {
           ok: true,
           runtime: current,
-          message: `Managed runtime "${id}" (${current.version ?? "ready"}) is already installed.`,
+          message: `Runtime "${id}" (${current.version ?? "ready"}) is already installed.`,
         };
       }
     }
@@ -1443,16 +1500,26 @@ export class RuntimeManager {
           };
         }
 
-        const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
-        const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-        const response = await this.#fetchImpl(dlSpec.url, { redirect: "follow", signal: combinedSignal });
-        if (!response.ok) {
-          throw new Error(`Download failed (${response.status} ${response.statusText}) from ${dlSpec.url}`);
-        }
-        const bytes = Buffer.from(await response.arrayBuffer());
-        if (bytes.byteLength === 0) {
-          throw new Error(`Downloaded archive for "${id}" was empty`);
-        }
+        const download = async (url: string) => {
+          const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+          const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+          const response = await this.#fetchImpl(url, { redirect: "follow", signal: combinedSignal });
+          if (!response.ok) {
+            await response.body?.cancel();
+            throw new Error(`Download failed (${response.status} ${response.statusText})`);
+          }
+          const bytes = Buffer.from(await response.arrayBuffer());
+          if (!bytes.byteLength) throw new Error(`Downloaded archive for "${id}" was empty`);
+          return bytes;
+        };
+        // Retry a failed mirror transfer at the original publisher only. Never
+        // switch sources after cancellation, extraction or verification failure.
+        const bytes = await download(dlSpec.url).catch((error) => {
+          const official =
+            mirror === "cn" && resolveRuntimeDownloadSpec(id, this.platform, this.arch, "official", this.#baseEnv);
+          if (!official || official.url === dlSpec.url || signal?.aborted) throw error;
+          return download(official.url);
+        });
         if (dlSpec.sha256) {
           const actual = createHash("sha256").update(bytes).digest("hex");
           if (actual.toLowerCase() !== dlSpec.sha256.toLowerCase()) {
@@ -1460,50 +1527,57 @@ export class RuntimeManager {
           }
         }
 
-        const ext = dlSpec.archiveFormat === "zip" ? ".zip" : dlSpec.archiveFormat === "tar.xz" ? ".tar.xz" : ".tar.gz";
-        const archivePath = join(stagingDir, `archive${ext}`);
-        const extractDir = join(stagingDir, "extracted");
-        writeFileSync(archivePath, bytes, { mode: 0o600 });
-
-        if (this.#extractArchive) {
-          await this.#extractArchive({
-            archivePath,
-            extractDir,
-            format: dlSpec.archiveFormat,
-            ...(signal ? { signal } : {}),
-          });
+        if (dlSpec.archiveFormat === "binary") {
+          if (!dlSpec.sha256) throw new Error(`Missing checksum for "${id}"`);
+          stagedBinary = join(payloadDir, this.platform === "win32" ? `${spec.command}.exe` : spec.command);
+          writeFileSync(stagedBinary, bytes, { mode: 0o700 });
         } else {
-          await defaultExtractArchive({
-            archivePath,
-            extractDir,
-            format: dlSpec.archiveFormat,
-            platform: this.platform,
-            ...(signal ? { signal } : {}),
-          });
-        }
-        assertExtractedInside(extractDir);
+          const ext =
+            dlSpec.archiveFormat === "zip" ? ".zip" : dlSpec.archiveFormat === "tar.xz" ? ".tar.xz" : ".tar.gz";
+          const archivePath = join(stagingDir, `archive${ext}`);
+          const extractDir = join(stagingDir, "extracted");
+          writeFileSync(archivePath, bytes, { mode: 0o600 });
 
-        const extractedBin = findBinaryRecursive(extractDir, spec.command, this.platform, this.#baseEnv);
-        if (!extractedBin) {
-          throw new Error(`Archive for "${id}" did not contain executable "${spec.command}"`);
-        }
+          if (this.#extractArchive) {
+            await this.#extractArchive({
+              archivePath,
+              extractDir,
+              format: dlSpec.archiveFormat,
+              ...(signal ? { signal } : {}),
+            });
+          } else {
+            await defaultExtractArchive({
+              archivePath,
+              extractDir,
+              format: dlSpec.archiveFormat,
+              platform: this.platform,
+              ...(signal ? { signal } : {}),
+            });
+          }
+          assertExtractedInside(extractDir);
 
-        if (dlSpec.preserveTree) {
-          swapSourceDir = extractDir;
-          stagedBinary = extractedBin;
-        } else {
-          const destBin = join(payloadDir, this.platform === "win32" ? `${spec.command}.exe` : spec.command);
-          copyFileSync(extractedBin, destBin);
-          if (this.platform !== "win32") chmodSync(destBin, 0o755);
-          stagedBinary = destBin;
+          const extractedBin = findBinaryRecursive(extractDir, spec.command, this.platform, this.#baseEnv);
+          if (!extractedBin) {
+            throw new Error(`Archive for "${id}" did not contain executable "${spec.command}"`);
+          }
 
-          // Copy sibling alias binaries if bundled in the same archive (e.g. uvx next to uv).
-          for (const alias of spec.aliases) {
-            const sib = findSiblingBinary(extractedBin, alias, this.platform, this.#baseEnv);
-            if (!sib) continue;
-            const destSib = join(payloadDir, this.platform === "win32" ? `${alias}.exe` : alias);
-            copyFileSync(sib, destSib);
-            if (this.platform !== "win32") chmodSync(destSib, 0o755);
+          if (dlSpec.preserveTree) {
+            swapSourceDir = extractDir;
+            stagedBinary = extractedBin;
+          } else {
+            const destBin = join(payloadDir, this.platform === "win32" ? `${spec.command}.exe` : spec.command);
+            copyFileSync(extractedBin, destBin);
+            if (this.platform !== "win32") chmodSync(destBin, 0o755);
+            stagedBinary = destBin;
+
+            // Copy sibling alias binaries if bundled in the same archive (e.g. uvx next to uv).
+            for (const alias of spec.aliases) {
+              const sib = findSiblingBinary(extractedBin, alias, this.platform, this.#baseEnv);
+              if (!sib) continue;
+              const destSib = join(payloadDir, this.platform === "win32" ? `${alias}.exe` : alias);
+              copyFileSync(sib, destSib);
+              if (this.platform !== "win32") chmodSync(destSib, 0o755);
+            }
           }
         }
       }
@@ -1521,6 +1595,7 @@ export class RuntimeManager {
         throw new Error(`Verification failed for "${id}": ${verified.error}`);
       }
 
+      signal?.throwIfAborted();
       // Atomic directory swap into `<dataDir>/runtimes/<id>/` with rollback safety.
       const targetDir = join(this.runtimesDir, id);
       const backupDir = join(this.runtimesDir, `.prev-${id}-${randomUUID()}`);
@@ -1529,26 +1604,29 @@ export class RuntimeManager {
         renameSync(targetDir, backupDir);
         backedUp = true;
       }
+      let activated = false;
+      let fresh: RuntimeStatusEntry;
       try {
         renameSync(swapSourceDir, targetDir);
-      } catch (swapErr) {
-        if (backedUp && !existsSync(targetDir)) {
-          try {
-            renameSync(backupDir, targetDir);
-          } catch {
-            // preserve error
-          }
+        activated = true;
+        this.#unhealthyManaged.delete(id);
+        this.invalidate(id);
+        this.syncShims();
+        // A staged binary can depend on relative paths or disappear during
+        // replacement. Do not mistake a healthy system fallback for success.
+        fresh = await this.#inspectInternal(id, { fresh: true }, true);
+        if (fresh.status !== "ready" || fresh.source !== "managed") {
+          throw new Error(`Managed runtime "${id}" did not activate`);
         }
-        throw swapErr;
+      } catch (error) {
+        if (activated) renameSync(targetDir, join(stagingDir, "rejected"));
+        if (backedUp && !existsSync(targetDir)) renameSync(backupDir, targetDir);
+        this.#unhealthyManaged.delete(id);
+        this.invalidate(id);
+        this.syncShims();
+        throw error;
       }
-      if (backedUp) {
-        rmSync(backupDir, { recursive: true, force: true });
-      }
-
-      this.#unhealthyManaged.delete(id);
-      this.invalidate(id);
-      this.syncShims();
-      const fresh = await this.#inspectInternal(id, { fresh: true, ...(signal ? { signal } : {}) }, true);
+      if (backedUp) rmSync(backupDir, { recursive: true, force: true });
       return {
         ok: true,
         runtime: fresh,

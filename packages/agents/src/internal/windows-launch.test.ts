@@ -299,6 +299,9 @@ describe("Windows CLI launch selection", () => {
     const cmd = resolveLaunchCommand(batch, ["", "ok", "with space"], { ComSpec: "attacker" }, "win32");
     expect(cmd.binary).toBe(win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"));
     expect(cmd.args.slice(0, 4)).toEqual(["/d", "/v:off", "/s", "/c"]);
+    const path = "folder\\nested\\";
+    expect(resolveLaunchCommand(batch, [path], {}, "win32").args[4]).toContain(`"${path}\\"`);
+    expect(() => resolveLaunchCommand(batch, ["\\".repeat(30_000)], {}, "win32")).toThrow(/too long/);
     for (const arg of ['"', "%X%", "!X!", "\r", "\n", "\0", "& whoami", "|", "<", ">", "^"]) {
       expect(() => resolveLaunchCommand(batch, [arg], {}, "win32")).toThrow(/Unsafe/);
     }

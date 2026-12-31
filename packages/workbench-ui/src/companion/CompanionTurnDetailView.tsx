@@ -36,8 +36,8 @@ import {
   useCompanionActions,
   useCompanionArtifacts,
   useCompanionLiveTrace,
-  useCompanionStream,
   useCompanionsDirectory,
+  useCompanionTurnMessages,
   useCompanionTurns,
   useCompanionTurnTrace,
 } from "./use-companion.ts";
@@ -124,15 +124,14 @@ function CompanionTurnSilentHeartbeatNotice({ running, lastBeatAt }: { running: 
   );
 }
 
-export function CompanionTurnDetailView({
-  companionId,
-  turn,
-  onClose,
-}: {
-  companionId: string;
-  turn: CompanionTurn;
-  onClose?: () => void;
-}) {
+export function CompanionTurnDetailView(
+  props: {
+    companionId: string;
+    onClose?: () => void;
+  } & ({ turn: CompanionTurn } | { turnId: string }),
+) {
+  const { companionId, onClose } = props;
+  const turnId = "turn" in props ? props.turn.turnId : props.turnId;
   const api = useShell();
   const t = useT();
   const locale = useLocale();
@@ -151,17 +150,18 @@ export function CompanionTurnDetailView({
   );
   const workspaces = useHostTree((s) => s.workspaces);
   const { retryTurn, checkTurn } = useCompanionActions();
-  const { cancelTurn } = useCompanionTurns(companionId, 20);
+  const { turns, cancelTurn } = useCompanionTurns(companionId);
+  const turn = "turn" in props ? props.turn : turns.find((item) => item.turnId === turnId);
   const { artifacts } = useCompanionArtifacts(companionId);
-  const { messages } = useCompanionStream(companionId);
-  const liveEntries = useCompanionLiveTrace(companionId, turn.turnId);
+  const messages = useCompanionTurnMessages(companionId, turnId, turn);
+  const liveEntries = useCompanionLiveTrace(companionId, turnId);
 
-  const isLive = turn.status === "running" || turn.status === "queued";
+  const isLive = turn?.status === "running" || turn?.status === "queued";
 
   // Fetch a generous page of raw events so delta coalescing & tool start/done pairing stay coherent.
   const { entries, total, hasMore, loading, loadingMore, error, loadMore, refresh } = useCompanionTurnTrace(
     companionId,
-    turn.turnId,
+    turnId,
     {
       pageSize: 200,
     },
@@ -194,21 +194,21 @@ export function CompanionTurnDetailView({
     () => normalizeCompanionTraceEntries(mergedEntries, turn, messages),
     [mergedEntries, turn, messages],
   );
-  const turnArtifacts = useMemo(() => artifacts.filter((a) => a.turnId === turn.turnId), [artifacts, turn.turnId]);
+  const turnArtifacts = useMemo(() => artifacts.filter((a) => a.turnId === turnId), [artifacts, turnId]);
   const effectiveCounts = normalized.counts;
   const threadEntries = useMemo(
     () =>
       showRaw
         ? []
         : buildCompanionTurnThreadEntries({
-            turn,
+            turn: turn ?? { turnId },
             steps: normalized.steps,
             usage: normalized.usage,
             companionWorkspacePath: companion?.workspacePath ?? null,
             filterKind,
             query,
           }),
-    [turn, normalized, companion?.workspacePath, filterKind, query, showRaw],
+    [turn, turnId, normalized, companion?.workspacePath, filterKind, query, showRaw],
   );
   const threadMeta = useMemo<ThreadMeta>(
     () => ({
@@ -252,21 +252,15 @@ export function CompanionTurnDetailView({
   }, [keyedRawEntries, query]);
 
   const latestLiveTs = liveEntries.length > 0 ? (liveEntries[liveEntries.length - 1]?.at ?? 0) : 0;
-  const lastBeatAt = Math.max(turn.lastEventAt ?? 0, latestLiveTs, turn.startedAt ?? turn.queuedAt);
+  const lastBeatAt = Math.max(turn?.lastEventAt ?? 0, latestLiveTs, turn?.startedAt ?? turn?.queuedAt ?? 0);
 
   const failureView = useMemo(() => {
-    if (turn.status !== "failed" && turn.status !== "unknown" && !turn.error) return null;
+    if (!turn || (turn.status !== "failed" && turn.status !== "unknown" && !turn.error)) return null;
     return buildCompanionFailureView({ turn });
   }, [turn]);
 
   const statusTone =
-    turn.status === "failed"
-      ? "error"
-      : turn.status === "running" || turn.status === "queued"
-        ? "working"
-        : turn.status === "completed"
-          ? "ok"
-          : "muted";
+    turn?.status === "failed" ? "error" : isLive ? "working" : turn?.status === "completed" ? "ok" : "muted";
 
   const copy = useCallback(
     (text: string, rich = false) => {
@@ -279,17 +273,17 @@ export function CompanionTurnDetailView({
 
   const handleStop = useCallback(() => {
     setActionBusy("stop");
-    void cancelTurn(turn.turnId).finally(() => setActionBusy(null));
-  }, [cancelTurn, turn.turnId]);
+    void cancelTurn(turnId).finally(() => setActionBusy(null));
+  }, [cancelTurn, turnId]);
 
   const handleRetry = () => {
     setActionBusy("retry");
-    void retryTurn(companionId, turn.turnId).finally(() => setActionBusy(null));
+    void retryTurn(companionId, turnId).finally(() => setActionBusy(null));
   };
 
   const handleCheck = () => {
     setActionBusy("check");
-    void checkTurn(companionId, turn.turnId).finally(() => setActionBusy(null));
+    void checkTurn(companionId, turnId).finally(() => setActionBusy(null));
   };
 
   const companionWsId = companionFsWorkspaceId(companionId);
@@ -304,10 +298,10 @@ export function CompanionTurnDetailView({
   const threadActions = useMemo<ThreadActions>(
     () => ({
       agent: {
-        id: `companion-turn:${turn.turnId}`,
+        id: `companion-turn:${turnId}`,
         workspaceId: companionWsId,
         workspacePath: companion?.workspacePath,
-        executor: turn.executor ?? "companion",
+        executor: turn?.executor ?? "companion",
         title: companion?.name ?? t("companion.turn.detail"),
       },
       workspaces: workspaceCandidates,
@@ -320,8 +314,8 @@ export function CompanionTurnDetailView({
           line,
         });
       },
-      openDiff: (path, ws) =>
-        api.openTab(diffKey(ws ?? companionWsId, "unstaged", path), { dest: "companion", beside: true }),
+      openDiff: (path, ws, area = "unstaged") =>
+        api.openTab(diffKey(ws ?? companionWsId, area, path), { dest: "companion", beside: true }),
       answerPermission: () => {},
       canAnswer: false,
       focusQuestion: () => {},
@@ -351,14 +345,20 @@ export function CompanionTurnDetailView({
       companion?.workspacePath,
       companionWsId,
       t,
-      turn.executor,
-      turn.turnId,
+      turn?.executor,
+      turnId,
       workspaceCandidates,
     ],
   );
 
-  const toolCount = Math.max(turn.toolCount, normalized.counts.tools);
-  const model = turn.runtimeModel
+  const toolCount = Math.max(turn?.toolCount ?? 0, normalized.counts.tools);
+  const emptyTrace =
+    error || initialLoad ? null : (
+      <div className="companion-insp-empty">
+        {t(query || (!showRaw && filterKind !== "all") ? "companion.search.noMatches" : "companion.turn.noTrace")}
+      </div>
+    );
+  const model = turn?.runtimeModel
     ? [turn.runtimeModel.model, turn.runtimeModel.effort].filter(Boolean).join(" · ")
     : t("model.unknown");
 
@@ -366,12 +366,16 @@ export function CompanionTurnDetailView({
     <div className="companion-turn-detail">
       <header className="companion-turn-bar">
         <div className="companion-turn-bar-main">
-          <span className={`companion-turn-status-pill is-${statusTone}`}>
-            <span className="companion-turn-status-dot" aria-hidden="true" />
-            <span>{t(turnStatusKey(turn.status))}</span>
-          </span>
+          {turn ? (
+            <span className={`companion-turn-status-pill is-${statusTone}`}>
+              <span className="companion-turn-status-dot" aria-hidden="true" />
+              <span>{t(turnStatusKey(turn.status))}</span>
+            </span>
+          ) : (
+            <span>{t("companion.turn.trace")}</span>
+          )}
           <div className="companion-turn-inline-meta">
-            {turn.executor ? (
+            {turn?.executor ? (
               <span className="companion-turn-chip mono" title={[turn.executor, model].filter(Boolean).join(" · ")}>
                 {turn.executor}
                 {` · ${model}`}
@@ -380,12 +384,14 @@ export function CompanionTurnDetailView({
             {toolCount > 0 ? (
               <span className="companion-turn-chip num">{t("companion.exec.tools", { n: toolCount })}</span>
             ) : null}
-            <CompanionTurnDurationChip
-              isLive={isLive}
-              startedAt={turn.startedAt ?? null}
-              queuedAt={turn.queuedAt}
-              endedAt={turn.endedAt ?? null}
-            />
+            {turn && (
+              <CompanionTurnDurationChip
+                isLive={isLive}
+                startedAt={turn.startedAt ?? null}
+                queuedAt={turn.queuedAt}
+                endedAt={turn.endedAt ?? null}
+              />
+            )}
             {normalized.usage ? (
               <span
                 className="companion-turn-chip num"
@@ -408,7 +414,7 @@ export function CompanionTurnDetailView({
               <span>{t("companion.turn.stop")}</span>
             </button>
           ) : null}
-          {turn.status === "cancelled" && !failureView?.canRetry ? (
+          {turn?.status === "cancelled" && !failureView?.canRetry ? (
             <button type="button" className="btn xs" disabled={actionBusy !== null} onClick={handleRetry}>
               <Icon name="reload" cls="xs" />
               {t("common.retry")}
@@ -426,10 +432,10 @@ export function CompanionTurnDetailView({
             type="button"
             className="btn xs ghost mono"
             data-tip={t("common.copy")}
-            aria-label={`${t("common.copy")} ${turn.turnId}`}
-            onClick={() => copy(turn.turnId)}
+            aria-label={`${t("common.copy")} ${turnId}`}
+            onClick={() => copy(turnId)}
           >
-            <span>#{turn.turnId.slice(-6)}</span>
+            <span>#{turnId.slice(-6)}</span>
             <Icon name="copy" cls="xs" />
           </button>
           {onClose ? (
@@ -440,7 +446,7 @@ export function CompanionTurnDetailView({
         </div>
       </header>
 
-      <CompanionTurnSilentHeartbeatNotice running={turn.status === "running"} lastBeatAt={lastBeatAt} />
+      <CompanionTurnSilentHeartbeatNotice running={turn?.status === "running"} lastBeatAt={lastBeatAt} />
 
       {turnArtifacts.length > 0 ? (
         <section className="companion-turn-artifacts-card" aria-label={t("companion.panel.artifacts")}>
@@ -466,7 +472,7 @@ export function CompanionTurnDetailView({
         </section>
       ) : null}
 
-      {turn.silenceReason ? (
+      {turn?.silenceReason ? (
         <div className="notice" role="status">
           <Icon name="info" cls="xs" />
           <span>{t("companion.turn.silenceReason", { reason: turn.silenceReason })}</span>
@@ -492,8 +498,8 @@ export function CompanionTurnDetailView({
               </button>
             ) : null}
             {failureView.canCheck ? (
-              <button type="button" className="btn xs" disabled={actionBusy !== null} onClick={handleCheck}>
-                <Icon name="reload" cls="xs" />
+              <button type="button" className="btn xs primary" disabled={actionBusy !== null} onClick={handleCheck}>
+                {actionBusy === "check" ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
                 <span>{t("companion.failure.checkStatus")}</span>
               </button>
             ) : null}
@@ -608,30 +614,16 @@ export function CompanionTurnDetailView({
       {initialLoad ? <SurfacePending variant="lines" labelKey="conv.loading" /> : null}
       {showRaw ? (
         <section className="companion-trace-entries" aria-label={t("companion.turn.rawEvents")}>
-          {visibleRawEntries.length === 0 && !initialLoad ? (
-            <div className="companion-insp-empty">
-              {t(
-                query || (!showRaw && filterKind !== "all")
-                  ? "companion.search.noMatches"
-                  : "companion.inspector.emptyRun",
-              )}
-            </div>
-          ) : (
-            visibleRawEntries.map((item) => (
-              <RawTraceEntryCard key={item.key} entry={item.entry} label={item.label} ts={item.ts} />
-            ))
-          )}
+          {visibleRawEntries.length === 0
+            ? emptyTrace
+            : visibleRawEntries.map((item) => (
+                <RawTraceEntryCard key={item.key} entry={item.entry} label={item.label} ts={item.ts} />
+              ))}
         </section>
       ) : (
         <section className="companion-turn-thread conv" aria-label={t("companion.turn.trace")}>
-          {threadEntries.length === 0 && !initialLoad ? (
-            <div className="companion-insp-empty">
-              {t(
-                query || (!showRaw && filterKind !== "all")
-                  ? "companion.search.noMatches"
-                  : "companion.inspector.emptyRun",
-              )}
-            </div>
+          {threadEntries.length === 0 ? (
+            emptyTrace
           ) : (
             <div className="col companion-turn-col">
               <ThreadView

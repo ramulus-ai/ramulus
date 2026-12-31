@@ -8,6 +8,7 @@ import {
   type AgentCapabilities,
   type AgentEvent,
   type AgentLiveObservation,
+  type AgentLivePlan,
   type AgentProtocolLoginHandle,
   type AgentSession,
   type AuthMethodDescriptor,
@@ -1807,11 +1808,18 @@ class CodexSession implements AgentSession {
     return buildCodexRpcError(error, "Codex failed to start thread", resumeId);
   }
 
-  async #call(method: string, params: JsonObject): Promise<JsonObject> {
+  async #call(method: string, params: JsonObject, onTurnUnavailable?: () => void): Promise<JsonObject> {
     try {
       return await this.#rpc.request(method, params);
     } catch (error) {
       if (this.#proc.hasExited) throw transportLost(NAME, this.#proc.stderrTail(300) || errorMessage(error));
+      if (
+        method === "turn/steer" &&
+        error instanceof RpcError &&
+        error.code !== null &&
+        error.message === "no active turn to steer"
+      )
+        onTurnUnavailable?.();
       if (
         method.startsWith("thread/goal/") &&
         error instanceof RpcError &&
@@ -2022,7 +2030,11 @@ class CodexSession implements AgentSession {
     this.#fileChanges.clear();
   }
 
-  async send(input: TurnInput): Promise<void> {
+  async send(
+    input: TurnInput,
+    plan?: AgentLivePlan,
+    openingReceipt?: () => Promise<AgentLiveObservation | undefined>,
+  ): Promise<void> {
     this.#beginTurn();
     this.#cancelGoalStart = false;
     const extraWritableRoots = [...new Set((this.#options.writableRoots ?? []).filter(Boolean))];
@@ -2053,9 +2065,24 @@ class CodexSession implements AgentSession {
       );
       const wantFast = this.#modelSelection.fast === true;
       const serviceTier = wantFast ? "fast" : this.#serviceTierFastActive ? "default" : undefined;
+      const items = this.#userInput(input);
+      if (openingReceipt && !plan) {
+        // A local scroll can change the value the operator asked to read.
+        // Include its result in the first inference, before any steers.
+        const view = await openingReceipt();
+        if (this.#interruptWanted || this.#core.closing || !this.#core.turnActive) {
+          if (this.#core.turnActive) this.#core.endTurn("interrupted", null, { undelivered: true });
+          return;
+        }
+        if (view?.hasActionResult)
+          items.push(
+            { type: "text", text: view.text, text_elements: [] },
+            { type: "image", url: `data:${view.image.mimeType};base64,${view.image.data}` },
+          );
+      }
       const result = await this.#call("turn/start", {
         threadId: this.#threadId,
-        input: this.#userInput(input),
+        input: items,
         ...(resolvedSelection.model ? { model: resolvedSelection.model } : {}),
         ...(resolvedSelection.effort ? { effort: resolvedSelection.effort } : {}),
         ...(serviceTier ? { serviceTier } : {}),
@@ -2115,15 +2142,22 @@ class CodexSession implements AgentSession {
     return true;
   }
 
-  async steer(input: TurnInput, options?: { inputItemId: string }): Promise<void> {
-    if (!this.#core.turnActive || !this.#turnId) throw new AgentError("unsupported", "No active Codex turn");
+  async steer(input: TurnInput, options?: Parameters<NonNullable<AgentSession["steer"]>>[1]): Promise<void> {
+    if (!this.#core.turnActive || !this.#turnId) {
+      if (!this.#core.turnActive && !this.#core.closing && !this.#interruptWanted) options?.onTurnUnavailable?.();
+      throw new AgentError("unsupported", "No active Codex turn");
+    }
     this.#steerBoundary = options ? { inputId: options.inputItemId, echoed: false, messageId: "" } : null;
-    await this.#call("turn/steer", {
-      threadId: this.#threadId,
-      ...(options ? { clientUserMessageId: options.inputItemId } : {}),
-      input: this.#userInput(input),
-      expectedTurnId: this.#turnId,
-    });
+    await this.#call(
+      "turn/steer",
+      {
+        threadId: this.#threadId,
+        ...(options ? { clientUserMessageId: options.inputItemId } : {}),
+        input: this.#userInput(input),
+        expectedTurnId: this.#turnId,
+      },
+      options?.onTurnUnavailable,
+    );
   }
 
   async cancel(): Promise<void> {

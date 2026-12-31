@@ -69,6 +69,20 @@ pub fn advertises_alternate_ui(actions: &[String]) -> bool {
 /// its ancestors. Restores the previously revealed element first. Returns
 /// `None` when nothing under the point offers alternate UI.
 pub fn reveal_alternate_ui(pid: i32, window_id: u32, x: f64, y: f64) -> Option<AxReveal> {
+    match hover_window(pid, window_id, x, y, true)? {
+        AxHover::Inspected(reveal) => Some(reveal),
+        AxHover::Sent => None,
+    }
+}
+
+pub(crate) enum AxHover {
+    Sent,
+    Inspected(AxReveal),
+}
+
+/// A Live point with Host observation needs the same hit test, AX action
+/// and restoration on departure, but no second observer in the driver.
+pub(crate) fn hover_window(pid: i32, window_id: u32, x: f64, y: f64, inspect: bool) -> Option<AxHover> {
     unsafe {
         let Some(target) = alternate_ui_target(pid, window_id, x, y) else {
             // Hovering where nothing reveals: the last revealed element loses hover.
@@ -78,8 +92,8 @@ pub fn reveal_alternate_ui(pid: i32, window_id: u32, x: f64, y: f64) -> Option<A
         // Hiding another element's controls repaints the window too, so its
         // first changed frame would not be this reveal: wait the fixed time.
         let hid_previous = restore_default_ui(Some(target));
-        let elements_before = subtree_size(target, SUBTREE_DEPTH);
-        let armed = if hid_previous {
+        let elements_before = inspect.then(|| subtree_size(target, SUBTREE_DEPTH));
+        let armed = if !inspect || hid_previous {
             None
         } else {
             // Only a window nothing covers: damage inside its bounds is then
@@ -90,16 +104,18 @@ pub fn reveal_alternate_ui(pid: i32, window_id: u32, x: f64, y: f64) -> Option<A
             CFRelease(target as CFTypeRef);
             return None;
         }
-        let reveal = AxReveal {
-            role: copy_string_attr(target, "AXRole").unwrap_or_default(),
-            label: first_label(target),
-            visible: copy_bool_attr(target, "AXAlternateUIVisible"),
-            elements_before,
-            elements_after: {
-                damage_settle::settle(armed, REVEAL_SETTLE);
-                subtree_size(target, SUBTREE_DEPTH)
-            },
-        };
+        let result = elements_before.map_or(AxHover::Sent, |elements_before| {
+            AxHover::Inspected(AxReveal {
+                role: copy_string_attr(target, "AXRole").unwrap_or_default(),
+                label: first_label(target),
+                visible: copy_bool_attr(target, "AXAlternateUIVisible"),
+                elements_before,
+                elements_after: {
+                    damage_settle::settle(armed, REVEAL_SETTLE);
+                    subtree_size(target, SUBTREE_DEPTH)
+                },
+            })
+        });
         let mut slot = REVEALED.lock().unwrap_or_else(|e| e.into_inner());
         match *slot {
             Some((_, prev)) if CFEqual(prev as CFTypeRef, target as CFTypeRef) != 0 => {
@@ -107,7 +123,7 @@ pub fn reveal_alternate_ui(pid: i32, window_id: u32, x: f64, y: f64) -> Option<A
             }
             _ => *slot = Some((pid, target as usize)),
         }
-        Some(reveal)
+        Some(result)
     }
 }
 

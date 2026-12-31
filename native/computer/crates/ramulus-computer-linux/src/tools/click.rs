@@ -1722,23 +1722,11 @@ impl Tool for ClickTool {
             // click (the agent's escalation when background didn't land).
             let inject = |fg: bool| -> anyhow::Result<(&'static str, Option<PointerRoute>, Option<crate::input::FocusGuardReport>)> {
                 if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
-                    // The accessible action under the point may open a menu or
-                    // a dialog that takes the focus: guard and restore. With a
-                    // real pointer available, an entry / spin button / cell
-                    // under the point is left to the MPX click below (its
-                    // `doAction` would not focus it for a following type_text).
-                    // Chromium: an editable's action does not focus it for a
-                    // following type, so leave it to the refusal.
-                    let real_click_for_focus_roles =
-                        chromium_atspi_only || crate::input::real_pointer_input_available();
+                    // A field's accessible action can steal focus or leave typing
+                    // aimed at the previous control. Even without MPX, leave
+                    // these hits to the pointer route or its explicit refusal.
                     let (hit, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                        Ok(match crate::atspi::perform_action_at_point_in(
-                            pid,
-                            xid,
-                            xi,
-                            yi,
-                            real_click_for_focus_roles,
-                        ) {
+                        Ok(match crate::atspi::perform_action_at_point_in(pid, xid, xi, yi, true) {
                             Ok(hit) => Ok(hit),
                             // Sent and failed: a pointer click would click twice.
                             Err(error) if crate::atspi::input_may_have_landed(&error) => {

@@ -9,12 +9,13 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::video_activity::VideoActivity;
 use anyhow::{anyhow, bail, ensure, Result};
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, Encode, Encoding};
-use objc2_foundation::{NSActivityOptions, NSDictionary, NSError, NSNumber, NSObject, NSProcessInfo, NSString, NSURL};
+use objc2_foundation::{NSDictionary, NSError, NSNumber, NSObject, NSString, NSURL};
 use ramulus_computer_core::video::{VideoCodec, VideoOptions, VideoQuality, VideoStats};
 use screencapturekit::prelude::{CMSampleBuffer, CMSampleBufferExt, CMTime};
 use screencapturekit::CVPixelBuffer;
@@ -84,26 +85,6 @@ fn target_bitrate(width: u32, height: u32, options: &VideoOptions) -> u32 {
     (pixels * u64::from(options.fps) * rate / 100).clamp(1_000_000, 160_000_000) as u32
 }
 
-// The recorder runs in a background process. Request latency-sensitive I/O
-// only for the lifetime of the Studio writer, leaving idle sleep policy alone.
-struct RecordingActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
-
-impl RecordingActivity {
-    fn begin() -> Self {
-        Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(
-            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical,
-            &NSString::from_str("Studio video capture"),
-        ))
-    }
-}
-
-impl Drop for RecordingActivity {
-    fn drop(&mut self) {
-        // SAFETY: This exact activity token is consumed once on every exit.
-        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) }
-    }
-}
-
 /// All access is serialized by the stream callback mutex until stop takes
 /// exclusive ownership. AVAssetWriter does not require main-thread affinity.
 pub(super) struct Writer {
@@ -113,7 +94,7 @@ pub(super) struct Writer {
     stats: VideoStats,
     // Keep one frame until its real duration is known, including idle time.
     pending: Option<(CVPixelBuffer, f64)>,
-    _activity: Option<RecordingActivity>,
+    _activity: Option<VideoActivity>,
 }
 
 // SAFETY: See above. The handles never escape and Writer is not Sync.
@@ -126,7 +107,10 @@ fn writer_error(writer: &AnyObject) -> anyhow::Error {
 
 impl Writer {
     pub(super) fn new(path: &Path, width: u32, height: u32, options: VideoOptions) -> Result<Self> {
-        let activity = options.studio.as_ref().map(|_| RecordingActivity::begin());
+        let activity = options
+            .studio
+            .as_ref()
+            .map(|_| VideoActivity::begin("Studio video capture"));
         let bitrate = target_bitrate(width, height, &options);
         let path = NSString::from_str(path.to_str().ok_or_else(|| anyhow!("invalid MP4 path"))?);
         // SAFETY: AVFoundation keys are framework-owned NSString constants.

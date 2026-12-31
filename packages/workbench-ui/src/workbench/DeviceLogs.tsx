@@ -1,27 +1,31 @@
 import type { HostClient } from "@ramulus/client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { copyClientText } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
+import { DeviceLoading, DeviceRefresh } from "./DeviceStatus.tsx";
 
 type Props = {
   devices: NonNullable<HostClient["nativeDevices"]>;
   id: string;
+  active: boolean;
   visible: boolean;
 };
 
 // Logs and filters belong only to this open view. Never cache them with inventory or screen frames.
-export function DeviceLogs({ devices, id, visible }: Props) {
+export const DeviceLogs = memo(function DeviceLogs({ devices, id, active, visible }: Props) {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [text, setText] = useState<string | null>(null);
+  const updated = useRef(0);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
 
   useEffect(() => {
+    if (visible && status === "ready" && Date.now() - updated.current >= 10000) setStatus("loading");
     if (!visible || status !== "loading") return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -30,6 +34,7 @@ export function DeviceLogs({ devices, id, visible }: Props) {
       try {
         const result = await devices.logs(id, signal);
         if (signal.aborted) return;
+        updated.current = Date.now();
         setText(result.text.trimEnd());
         setStatus("ready");
       } catch {
@@ -47,7 +52,6 @@ export function DeviceLogs({ devices, id, visible }: Props) {
   );
   const output = useMemo(() => matches.join("\n"), [matches]);
   const copyLabel = t(needle ? "mobileTools.copyMatches" : "mobileTools.copyLogs");
-  const refreshLabel = t(status === "error" ? "common.retry" : "right.refresh");
   const clear = () => {
     setQuery("");
     input.current?.focus({ preventScroll: true });
@@ -58,8 +62,9 @@ export function DeviceLogs({ devices, id, visible }: Props) {
     api.overlays.toast(t(ok ? "preview.copied" : "common.copyFailed"));
   }
 
+  if (!active && text === null) return null;
   return (
-    <section className="device-journal" aria-label={t("mobileTools.logs")}>
+    <section hidden={!active} className="device-journal" aria-label={active ? t("mobileTools.logs") : undefined}>
       <div className="device-log-tools">
         <div className="input-wrap device-log-filter">
           <Icon name="search" cls="sm" />
@@ -80,7 +85,7 @@ export function DeviceLogs({ devices, id, visible }: Props) {
               clear();
             }}
           />
-          {needle && (
+          {needle && text !== null && (
             <output aria-live="polite">
               {t("term.searchCount", {
                 current: matches.length.toLocaleString(locale),
@@ -104,31 +109,29 @@ export function DeviceLogs({ devices, id, visible }: Props) {
         >
           <Icon name="copy" />
         </button>
-        <button
-          type="button"
-          className="ibtn"
-          aria-label={refreshLabel}
-          data-tip={refreshLabel}
-          disabled={status === "loading"}
-          onClick={() => setStatus("loading")}
-        >
-          {status === "loading" ? <span className="spin" /> : <Icon name="reload" />}
-        </button>
+        <DeviceRefresh
+          pending={status === "loading"}
+          hasData={text !== null}
+          retry={status === "error"}
+          onRefresh={() => setStatus("loading")}
+        />
       </div>
       {status === "error" && (
         <div className="device-issue" role="alert">
           {t(text === null ? "mobileTools.failed" : "mobileTools.logsStale")}
         </div>
       )}
-      {output ? (
+      {text === null && status === "loading" ? (
+        <DeviceLoading kind="logs" />
+      ) : output ? (
         <pre className="device-logs" aria-busy={status === "loading"}>
           {output}
         </pre>
-      ) : status !== "error" || text !== null ? (
+      ) : text !== null ? (
         <div className="device-message" role="status">
-          {t(text === null ? "right.refreshing" : lines.length ? "term.searchNoMatch" : "mobileTools.noLogs")}
+          {t(lines.length ? "term.searchNoMatch" : "mobileTools.noLogs")}
         </div>
       ) : null}
     </section>
   );
-}
+});

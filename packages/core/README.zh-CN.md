@@ -4,6 +4,10 @@
 
 [插件详情](src/plugins/protocol.ts)中的可选字段 `authoring.update` 标明可编辑原稿能从哪里检查更新。仅 `kind: "registry"` 携带 `entryId`，`directory` 和 `author` 只给出来源类型。对比前须核对当前草稿标识、修订号和 `sourceOrigin`。仅凭署名无法建立更新关联。受限构建拒绝该字段。
 
+`ComputerCapabilities.viewerAnnotations` 独立于原生 `liveAnnotations`，表示支持在客户端会话画面内标注。启动实时引导时可提示模型即将打开会话画面。只有通过已鉴权的流发送 `overlay.viewer` 并登记当前 `geometryEpoch`，才会收到 `overlay.annotations.upsert` 和 `overlay.annotations.clear`。旧客户端可省略提示和登记。
+
+使用 HTTP 流时，`overlay.viewer` 的 `viewerId` 必须对应同一操作者、同一会话的特定 `stream-http` 响应。其他传输方式直接绑定当前连接。标注的 `ttlMs` 省略或为零时，五秒后自动过期。
+
 [WebView](src/plugins/views.ts)可以展示表格（`web-data-view`）或带标题的分区（`web-sections`）。表格最多 100 行、16 列，可指定数值图表列，每行最多八个只读详情元素。排序后详情仍与原行对应。分区页包含 1 至 16 个面板，每个面板放 1 至 32 个只读元素。支持 `web-graphics` 时，分区可排列成自适应网格。每张 TSX 图都带文字说明，最多包含 128 条线、矩形或圆，逐个计入整帧预算。无法绘图的客户端可显示文字说明。降级视图也受每帧四页、512 个节点、12 层和 256 KiB 的限制。两种形式都能提议同包动作。缺少交互页面的客户端使用内置控件。
 
 支持 `web-program` 时，用 `<WebView title={title} program="page.tsx" columns={columns} rows={rows} />` 保留表格作为降级视图。帧中随表格传递的只有固定文件名。在 `page.tsx` 中默认导出 [`definePage`](src/plugins/author-sdk.ts) 的调用结果。工厂函数在初始化时接收一次 `{ columns, rows, locale }`，并返回渲染函数。页面内的组件可以绘制有界图形，通过 `Button.onClick` 和 `Toggle.onChange` 更新本地状态。页面不接受自由文本输入。
@@ -36,9 +40,27 @@
 
 `PluginDiagnostic` 含 `code: "host_cooldown"` 时，必须携带 `retry: "none"` 和时间戳 `retryAt`。服务暂停期间，`PluginSystemAccess` 可通过 `serviceRetryAt` 返回同一时间。该时间仅表示最早可重新检查的时刻，到时不会自动重放请求。
 
-原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
+原生工具契约区分已连接的 Android 设备、已保存的 AVD、iOS 模拟器和 Apple 真机。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
+
+可选字段 `NativeInventory.apple` 描述真机发现状态、已安装的模拟器运行时及其兼容机型。`apple` 真机提供设备系列、截图能力以及已知的连接方式和开发者模式状态。模拟器改名后仍可通过 `simulatorFamily` 识别设备系列。严格校验的 `simCreate` 操作接收名称及相互兼容的机型和运行时标识。
+
+可选能力 `androidVideo` 支持通过在线设备 ID 和 AVD 名称发起 `video` 读取。第一版二进制格式采用 16 字节大端包头，依次为 32 位数据长度、一个标志字节（第 0 位表示独立帧，第 1–2 位表示逆时针旋转的直角个数）、三个零字节和 64 位微秒采集时间。每个数据包最多携带 8 MiB 的单个 H.264 Annex B 访问单元。空包仅用于保活。
+
+`NativeVideoPackets.push(bytes)` 默认复制输入。使用 `push(bytes, "take")` 时，调用方交出缓冲区所有权。单个包通过校验且独占整个 `ArrayBuffer` 时，可直接交给下游。分片、粘包或局部视图仍按包分配独立缓冲区，便于下游逐个转移。
+
+可选能力 `androidPreview` 在已有操作员路由上启用 `preview` 读取。每帧以大端无符号 32 位长度开头，后接一张 JPEG 或 PNG。零表示上一帧仍然有效，保留值 `0xffffffff` 表示需要重新鉴权读取。可选能力 `androidContact` 支持单指 `contact` 操作。同一传输上的按下、移动和抬起或取消由同一 UUID 关联。已选用 ADB Keyboard 的模拟器可以通过 `androidIme: "adbKeyboard"` 声明支持已确认的 UTF-8 输入。
+
+设备清单的可选字段 `androidArtwork`、`androidFiles` 和 `avdManager` 分别提供应用图标与快照图片、单文件传输和虚拟设备管理。快照图片请求携带 AVD、快照名和保存时间。文件请求限定在 `/sdcard/Download` 下，只接受经校验的文件名。上传上限为 32 MiB，请求包含摘要和显式覆盖标记。已保存设备的可选字段 `avdProfileIssue` 可取 `external`、`locked` 或 `unavailable`，仅作提示，不包含文件系统路径，也不授予权限。虚拟设备操作使用清单中的镜像标识，删除时需核对完整名称。
+
+可选字段 `NativeInventory.management` 表示支持模拟器生命周期操作、应用查询与管理、设备控制和 Android APK 安装。字段缺失时客户端隐藏相关操作。Host 校验应用标识，文本上限为 256 个 UTF-8 字节，APK 上限为 128 MiB。清空已关机模拟器的数据时必须同时提交设备 ID 和完整名称。
+
+可选的 `androidKeyboard` 和 `apkLaunch` 字段分别表示支持扩展按键和安装后打开应用。`NativeApps.details` 可为 `apps` 中的应用提供名称和版本。带 `open: true` 的安装请求可通过回执的 `opened` 字段单独确认应用是否打开。
+
+支持 Android 模拟器命名快照的 Host 通过 `androidSnapshots` 声明能力。`snapshots` 查询按保存时间从新到旧返回有效名称和可选的 Unix 毫秒时间戳。快照操作携带连接 ID、AVD 名称、快照名称和操作类型。名称以英文字母开头，只能包含英文字母、数字、点、下划线和连字符，最多 64 个字符。快速启动名称 `default_boot` 为保留名称。
 
 `NativeCliId` 定义 Skill 元数据中可声明的工具标识，`NativeCliReport` 包含检测结果与声明工具的 Skill 名称。Skill 无法注册命令、参数、路径或网址。
+
+扩展目录使用 `NativeToolId`。当报告包含 `batchInstall: true` 时，可提交 `id: "batch"` 的安装操作，`packages` 为非空且不重复的 `NativePackage` 标识列表。回执通过 `items` 跟踪各项状态，可有多项同时处于 `running` 状态。扩展诊断报告将 rg 和 jq 列为托管运行时。`source: "bundled"` 表示当前使用的是 Host 随包提供的可执行文件。排队安装运行时可指定 `ifNeeded`，跳过等待期间已就绪的系统副本。ACP 条目的 `installableChannels` 列出本机已满足依赖的渠道，`ifMissingAtVersion` 将安装限定为尚未安装且版本与确认时一致的条目。
 
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)使用 `effectiveAccountBinding` 和 `planAccountPool` 预览及分配账号。两个函数仅读取调用方传入的数据，不写入状态。
 
@@ -49,6 +71,8 @@
 `Turn.accountAttempts` 记录尝试过的路由和结果。可选字段 `Turn.poolRecovery` 记录当前池和成员的编号、配置版本，以及处理同一条用户输入时已经尝试过的成员编号。旧轮次可以不含这两个字段。
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 可选的 `DeviceGrant.management` 将受信权限与配对能力、维护权限分开。`ManagementRequest` 和 `ManagementReview` 分别描述设备操作和机主决定。
+
+`agent.delegate` 和 `assignment.apply` 的可选字段 `wakeParent` 用于请求异步跟进。Host 为符合条件的请求记录 `Assignment.parentWake`，取值为 `armed` 或 `pending`。待发消息可通过 `delegationUpdates` 携带任务 ID、状态、报告 ID 或可选的 `questionId` 引用。阻塞性问题的待发答案可携带 `replyToQuestionId`。协调 Agent 可用 `agent.send` 的 `mode: "queue"` 和 `preferSteer: true` 请求优先通过原生引导向工作 Agent 发送指令。省略这些可选字段时保留原行为。旧版 Host 可忽略偏好并让消息排队。
 
 [公开索引](src/plugins/registry.ts)、[私有目录](src/plugins/directory.ts)和[个人同步](src/plugins/sync.ts)共用完整可核验的源码修订。更新草稿前由 Host 核查调用者、访问策略和版本。恢复列表每页最多 30 条。游标中的分支头和页码用于定位列表，所选提交单独标识待恢复的源码。`pluginSyncFiles` 根据同一条 Git 树记录计算复核与提交路径。仅靠源码摘要无法区分 `plugins/plugin.ts` 和 `plugins/plugin/plugin.ts`。
 
@@ -120,7 +144,11 @@ SDK 1.2 的 `pi-review` 给三类模型审查请求增加了显式的 `delegate:
 
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
 
+HTML、Markdown（含 MDX）、SVG、JSON、CSV 和 TSV 预览响应可携带 `FileContent.previewTail`。仅在预览时将它拼接到同一响应的 `text` 末尾。截断的 `text` 仍为只读，缺少后半部分时须另取原文件才能解析或渲染。`MAX_TEXT_PREVIEW_BYTES` 将带版本的文本快照与工作台文档预览限制为 8 MiB。
+
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。
+
+`RelayRuntimeStatus.regions` 是可选的注册诊断列表，按配置顺序列出本地序号、连接代次、状态、边缘测量、计量档和配额。被取代的备用注册可能处于暂停状态。旧 Host 可以省略该字段。不得用诊断列表选择凭据、推断权限或生成新地址。
 
 `HostProofRelayCapabilities.unmeteredReprDigest` 用于声明已配对的非计量 Relay 会话的可选能力。符合条件的区间 GET 使用 `RELAY_RESUME_DIGEST_PREFERENCE` 请求完整内容的 SHA-256 `Repr-Digest`。大小限制按整个文件计算（1 至 5 MiB），需要已收到部分内容且剩余超过四分之一。
 
@@ -134,7 +162,15 @@ SDK 1.2 的 `pi-review` 给三类模型审查请求增加了显式的 `delegate:
 
 `BrowserCursorEvent` 用归一化视口坐标表示单个会话和控制租约中的 Agent 动作。`agentCursorLabel` 优先采用显式任务标题，排除从提示词截取的默认 Agent 标题。`ComputerCursorSettings.idle` 为可选项，缺省时停留 30 秒，`short` 为 15 秒，`control` 表示显示至控制结束。
 
+伙伴计划运行完成表示任务已交给伙伴。对话发布状态由 `CompanionTurn.publicDelivery` 记录。可选字段 `CompanionTriggerRun.quietAction` 和 `WorkRun.companionQuietAction` 区分静默跳过和延后汇总。摘要可用 `CompanionTriggerRun.digestOf` 关联原始触发回执。旧记录可以缺少这些字段。
+
+当可选字段 `CompanionMemoryRun.restoreScope` 为 `archive_entry` 时，回滚仅恢复一条已遗忘的记忆，保留同一归档中的其他内容。Host 根据私有快照清单执行恢复。旧记录保留文件级恢复警告。
+
 `CompanionWorkerSession.originMessageId` 可选，由 Host 记录聊天或 CLI 主轮次派发任务时对应的公开消息。旧记录、手动启动的 Worker 和后台任务可省略此字段。
+
+`companion.send` 可用 `expectedTurnId` 指定追问的目标回合。支持该字段的 Host 在目标变化时会将消息作为新回合排队。撤回仅在 `companion.turn.cancel` 回执已接受、回合标识匹配且 `withdrawn` 为 `"true"` 时成功。
+
+结果未知时，`companion.turn.check` 对可重试的用户请求返回 `checkedCompanionId`，对已经重试的请求返回 `retryTurnId`。用户明确确认后，用同一授权身份调用 `companion.turn.retry`，将核对命令的 ID 填入 `confirmedCheckId`。普通失败回合无需该可选字段。旧版 Host 可能忽略这些字段，依赖上述检查前请先升级 Host。
 
 `companion.matter.update` 支持可选字段 `expectedVersion`，取自完整读取伙伴文件时返回的版本。支持该字段的 Host 会以 `conflict` 拒绝过期编辑。旧调用方可以省略此字段。`notes` 只包含 Markdown 正文。
 
@@ -204,6 +240,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 `goalState` 允许独立于 `goals` 观察目标。`SlashCommand` 可声明已验证的 `goalActions`，并在启动依赖只读模式排除的工具时标记 `goalRequiresTools`。
 
+`SnapshotDeferredPart` 将报告、运行记录、规格和通知归入 `activity`，账号配置归入 `accounts`，资料库条目归入 `library`。若有 `ExecutorInfo.deferredSetup`，空的方法列表表示尚未加载。展示登录方式前需按标识和版本匹配 `ExecutorSetup`。
+
 `Readiness.catalogExpiresAt` 记录已有目录何时需要在使用时重新验证。`executorCatalogNeedsRefresh` 区分原生探测与 `modelsOmitted` 精简数据的按需补全，并跳过等待登录、待安装和不支持目录的状态。
 
 适配器可以实现 `probeBackground` 供后台检查使用。用户选中执行器时，Host 可用完整的 `probe` 替代尚未结束的后台检查。`auth.readRateLimits` 的可选参数 `background` 允许适配器跳过可能触发凭据提示的自动额度查询。
@@ -272,7 +310,13 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
 
-Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。提供采集时间戳后，即使编码耗时变化，调度器也能按采集节奏发送。突发帧限速和末帧发送使用本地时钟。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+
+浏览器控制权申请和输入请求可携带 `BrowserControlReceipt`，其中包含活动连接标识和正整数请求序号。它仅指定单次写入的确认路径，不授予访问权限，也不能用于重试操作。
+
+[浏览器输入协议](src/browser.ts)保留驱动使用的相对滚动量。查看器可以在活动连接上协商使用 `wheel_position`，发送一次手势的累计滚动量、起始序号和当前序号。Host 在调用驱动前将每个新位置转换为相对滚动量。
+
+Host 声明支持 `wheelSamples` 后，HTTP 请求可附带最多两个较早的采样点。这些采样点属于同一手势，序号连续且紧邻最终位置之前。每个点都包含自己的坐标、累计滚动量和距下一点的间隔，范围为 0 至 17 毫秒。
 
 `ComputerOpenSession` 要求传入已有目标的 ID。`ComputerTargetKind` 支持窗口和显示器，`BrowserBackendKind` 标识桌面桥接、无头 CDP 或后端不可用。旧版 `smart` 输入模式解析为 `background_only`。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
 
@@ -286,6 +330,14 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 
 可选的实时运行字段用于区分电脑会话和某一次模型连接。`ComputerLiveInstruction` 将文字绑定到运行标识和命令标识。`live.audio.*` 控制消息携带通道标识和运行标识。音频包独立于视频编号。实时耗时统计显示近期样本数、P50 和 P95，没有样本时省略对应序列。可选的操作速度只影响自动操作间隔，逐次点击确认单独控制。
 
+在标准模式实时操作会话中，`ComputerLivePlanRequest` 将 1 至 8 个有序步骤绑定到 `liveRunId`、`planId`、`observedFrameSeq` 和 `expectedGeometryEpoch`。`ComputerLivePlanResult` 返回 `completedSteps`，并按顺序在 `results` 中列出对应的 `sent`、`confirmed` 或 `matched` 状态。请通过 `stopped` 检查提前终止原因，通过 `verificationPending` 判断是否仍需观察实际效果。
+
+可选的 `AgentLivePlan` 由 `AgentSession.send` 在内存中交给适配器，仅用于当前受保护的操作者回合。适配器可把增量参数交给只读观察逻辑，并确认原生回执中携带的画面。`AgentLiveObservation.duringInput` 标识输入期间采到的变化画面。持久化回合输入、HTTP 命令和会话恢复均不包含这些回调和提示。 `planInput` 表示当前原生计划中从 1 开始计数的输入序号。`controlReady` 标记控件变为可用时主动请求的画面。可选回调 `prepared` 仅可提前唤醒一次帧号和输入序号均匹配的只读查询。回调不携带坐标或操作权限。对于已提交的本地动作，Pi 和 Codex 还可通过 `AgentSession.send` 接收一次性 `openingReceipt` 回调。该回调返回受保护的 `AgentLiveObservation` 或空结果，不写入持久化输入。
+
+`AgentLivePlan.upcomingWait` 绑定序列化受保护视图的摘要。可选的 `index` 从零开始，指向控件列表中的等待目标。若指令明确指定两个按钮且采用默认的五秒等待上限，`firstIndex` 还可指向首步要点击的已启用按钮。此时可在发出原请求的同时进行一次只读定位。两个名称及其顺序都必须与获批的原生调用一致。没有索引时，适配器须等已批准的计划指定目标。使用提示前，适配器必须核对当前发出的请求中的视图和绑定图像。提示不授予输入权限，适配器可以忽略它。
+
+`AgentLivePlan.upcomingPoints` 包含受保护视图摘要和二至八个从零开始且互不相同的控件索引，顺序与操作者要求一致。该可选提示仅供同一模型提前进行一次只读定位，不携带名称或坐标。输入仍须对相同目标取得原生批准并经主机校验。
+
 可选的 `timings.readyToStart` 记录实时工具调用就绪入队至处理函数开始之间的等待时间。执行前取消的调用不计入样本。原有 `tool` 单独统计执行耗时。两者都不能证明应用已经完成绘制。
 
 可选的 `ComputerVisionCaptureMetrics` 描述一次成功取图。来源包括近期窗口像素（`window_stream`）、完整编码静帧（`stream_still`）和重新采集（`fresh`）。各进程独立测量时长，单位为微秒。Host 的 IPC 往返已包含原生处理时间。
@@ -296,7 +348,7 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 
 声明支持 `ComputerLiveRunnerStatus.standardFollow` 的 Host 允许在 `agent.create` 和 `agent.send` 中为指定的实时协同会话及运行传入可选的 `computerLiveFollow`。仅支持图片输入和回合内追加消息的 Codex 与 Pi 可用。活动回合的 `AgentSession.observeLive` 接收内嵌的受保护图片和不可信上下文，可附带操作结果优先标记。返回 false 表示暂时忙碌，Host 会重新采样，不排队积压旧画面。Host 未声明该能力时客户端省略此字段，旧客户端仍然仅随明确指令发送截图。
 
-实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。
+实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。 若适配器确认原生回合已无法接收这条输入，可在拒绝修订前调用可选的 `onTurnUnavailable` 回调。缺少确认或超时无法提供这一保证。
 
 急停可以携带请求标识。只有 `ComputerEmergencyStopResult` 的请求、目标和确认状态都匹配时，才能确认停止。用户消息上的可选 `computerLiveInput` 标记用于阻止自动恢复重放受保护的回合。旧消息仍可读取。
 
@@ -311,6 +363,10 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可视化界面元数据、限额（`512 KiB`，每条消息最多 8 个界面）、离线运行库 ID（`chart`、`d3`、`katex`、`marked`、`react`、`three`）、`::genui{...}` 指令的格式化与解析，以及线性流式 HTML/CSS/SVG 稳定化（`stabilizeStreamingHtml`、`stabilizeStreamingSvg`、`extractCompleteCssPrefix`）与结构完整性校验（`checkGenuiCompleteness`）。
 
 工作区、项目、编排、终端、浏览器、电脑会话、Spec、计划和运行记录的 URI 通过 `host` 查询参数保留显式指定的 `hostId`。未指定 Host 的链接格式不变。复制的资源 ID 属于对应 Host，共享链接不包含目录的数据版本或授权 ID。
+
+终端回放游标按原始 PTY 输出的 UTF-16 代码单元计数，包含已过滤的设备查询，不包含为恢复模式而添加的序列。进程重启成功后终端 ID 保持不变，`TerminalInfo.generation` 加一。客户端在该值变化时丢弃旧游标。旧版 Host 可能省略此字段，因此客户端发起的重启成功后也会重置游标。 Host 通过 `TerminalStreamTicket.rawReplayCursors` 声明每帧游标准确。直连旧版 Host 时，客户端改用单条 SSE 事件接收回放并通过 HTTP 发送输入，避免中途断线时保存估算的游标。
+
+`ToolOutputChunk.offset` 和 `nextOffset` 都是原始 UTF-8 输出中的字节位置。`hasMore` 为真时，从 `nextOffset` 指示的下一字节继续读取。为兼容旧版 Host，该字段可省略。
 
 文件和差异链接保留工作区和可选的 Host。文件链接中的 `#L18C7-L26` 表示从第 18 行第 7 列到第 26 行。交付物链接保留 Companion ID。路径中的空格、括号和非 ASCII 字符经过编码后可还原。
 
@@ -372,6 +428,12 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 内置背景的曲线和色彩定义位于 `src/studio-art.ts`。鼠标外观、平滑和静止隐藏均为可选时间线字段。未设置这些字段的旧时间线保留原有行为。
 
 ## 配置契约
+
+资源库的单目标、整行和批量分配共用 `changeLibraryTarget`。省略 `pinnedRevision` 的启用操作保留现有固定修订和顺序。显式指定 `0` 表示跟随最新修订，即使全局目标已固定也一样。只有工作区能用 `inherit` 清除覆盖。停用或继承不能同时指定修订。暂停状态独立于分配。
+
+Library 契约分别表达分配修订、核验后的原生写入和会话采纳。可选的修订文件信息包含可用状态、文件数量与摘要。项目包 v2 携带可迁移资源、停用目标及固定修订。Host 会返回逐项操作和复核版本。旧 Host 缺少字段时，相应状态为未知。
+
+先应用活动指令集，再按声明顺序为指定的 Agent 叠加其他集合。附加集合的执行器列表为空时，该集合不生效。同源技能的显式调用按来源和相对位置解析，支持安装时改名。共享 MCP 服务的 `callTimeoutSec` 可设为 1 至 1800，`idleTimeoutSec` 可设为 15 至 86400，单位均为秒。直连仍沿用原生限制。
 
 `settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
 

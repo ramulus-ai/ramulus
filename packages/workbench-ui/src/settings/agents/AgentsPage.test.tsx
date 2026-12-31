@@ -98,12 +98,14 @@ async function openAgents({
   hostKind = "local",
   baseUrl = "http://127.0.0.1:4317",
   agentSoftware,
+  registryGate,
   probing,
 }: {
   kind?: PlatformKind;
   hostKind?: Host["kind"];
   baseUrl?: string;
   agentSoftware?: AgentSoftwareClient;
+  registryGate?: (id: string) => Promise<void>;
   probing?: { id: string; wait: Promise<void> };
 }) {
   const client = createFixtureClient({ latencyMs: 0, script: false });
@@ -125,6 +127,17 @@ async function openAgents({
         }
       : {}),
     ...(agentSoftware ? { agentSoftware } : {}),
+    ...(registryGate && client.acpRegistry
+      ? {
+          acpRegistry: {
+            ...client.acpRegistry,
+            install: async (input, signal) => {
+              await registryGate(input.registryId);
+              return client.acpRegistry!.install(input, signal);
+            },
+          },
+        }
+      : {}),
   });
   const view = render(<Workbench store={store} platform={{ kind }} storageKey={null} />);
   try {
@@ -150,6 +163,103 @@ async function openAgents({
 }
 
 describe("Unified Agents Page in Settings", () => {
+  it("selects only new registry entries with available toolchains and refreshes installed entries", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const registryGate = vi.fn((_id: string) => gate);
+    const view = await openAgents({ registryGate });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: /^官方 ACP 注册表/ }));
+      const registry = within(await screen.findByRole("dialog", { name: "官方 ACP 注册表" }));
+      fireEvent.click(await registry.findByRole("button", { name: "批量安装" }));
+      const picker = within(await screen.findByRole("dialog", { name: "批量安装" }));
+      expect(picker.getAllByRole("checkbox")).toHaveLength(2);
+      expect(picker.getByRole("checkbox", { name: /Qwen Code/ })).toBeTruthy();
+      expect(picker.getByRole("checkbox", { name: /Mistral Vibe/ })).toBeTruthy();
+      fireEvent.click(picker.getByRole("button", { name: "全选" }));
+      fireEvent.click(picker.getByRole("button", { name: "安装所选（2）" }));
+      await registry.findByText("已处理 0/2 · 正在安装 2 项");
+      expect(new Set(registryGate.mock.calls.map(([id]) => id)).size).toBe(2);
+      release();
+      await registry.findByText("已注册 2/2");
+      await waitFor(() => expect(registry.queryByRole("button", { name: "批量安装" })).toBeNull());
+    } finally {
+      view.close();
+    }
+  });
+
+  it("preserves individual vendor confirmation in a batch and never submits the declined installer", async () => {
+    const list = vi.fn(async () => [
+      makeStatus({ executor: "codex", requiresInstallConfirmation: true }),
+      OPENCODE,
+      CLAUDE,
+    ]);
+    const request = vi
+      .fn<AgentSoftwareClient["request"]>()
+      .mockResolvedValue({ ...OPENCODE, operation: "install", phase: "complete" });
+    const view = await openAgents({ agentSoftware: { list, request, checkAll: list, updateAll: vi.fn() } });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "批量安装" }));
+      const picker = within(await screen.findByRole("dialog", { name: "批量安装" }));
+      expect(picker.getAllByRole("checkbox")).toHaveLength(2);
+      fireEvent.click(picker.getByRole("button", { name: "全选" }));
+      fireEvent.click(picker.getByRole("button", { name: "安装所选（2）" }));
+      const confirm = await screen.findByText(/确认运行 Codex 官方外部安装脚本/);
+      fireEvent.click(
+        within(confirm.closest('[role="dialog"],[role="alertdialog"]') as HTMLElement).getByRole("button", {
+          name: "取消",
+        }),
+      );
+      await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+      expect(request.mock.calls[0]?.[0]).toBe("opencode");
+      expect(request.mock.calls[0]?.[1]).toEqual({ action: "install" });
+    } finally {
+      view.close();
+    }
+  });
+
+  it("admits independent installs together and waits for their terminal receipts in either order", async () => {
+    let codex = makeStatus({ executor: "codex" });
+    let opencode = OPENCODE;
+    const list = vi.fn(async () => [codex, opencode]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const request = vi.fn<AgentSoftwareClient["request"]>(async (id) => {
+      await gate;
+      if (id === "codex") {
+        codex = { ...codex, operation: "install", operationId: JOB, phase: "installing" };
+        return codex;
+      }
+      opencode = { ...OPENCODE, operationId: crypto.randomUUID(), operation: "install", phase: "downloading" };
+      return opencode;
+    });
+    const view = await openAgents({ agentSoftware: { list, request, checkAll: list, updateAll: vi.fn() } });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "批量安装" }));
+      const picker = within(await screen.findByRole("dialog", { name: "批量安装" }));
+      fireEvent.click(picker.getByRole("button", { name: "全选" }));
+      fireEvent.click(picker.getByRole("button", { name: "安装所选（2）" }));
+      await screen.findByText("已处理 0/2 · 正在安装 2 项");
+      expect(request.mock.calls.map(([id]) => id)).toEqual(["codex", "opencode"]);
+      release();
+      await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(1));
+      opencode = { ...opencode, source: "managed", phase: "complete", canInstall: false };
+      fireEvent.click(view.container.querySelector(".ag-tool-icon")!);
+      await screen.findByText("已处理 1/2 · 正在安装 1 项");
+      codex = { ...codex, phase: "failed", error: "vendor declined" };
+      fireEvent.click(view.container.querySelector(".ag-tool-icon")!);
+      await screen.findByText("已安装 1/2");
+      expect(request.mock.calls.map(([id]) => id)).toEqual(["codex", "opencode"]);
+      expect(screen.getByText("vendor declined")).toBeTruthy();
+    } finally {
+      view.close();
+    }
+  });
+
   it("keeps Update All visible from submission through installation and confirms only the finished update", async () => {
     let start!: () => void;
     const reply = new Promise<void>((resolve) => {

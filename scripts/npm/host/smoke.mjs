@@ -96,7 +96,7 @@ function checkPortableTools(project) {
   assert.deepEqual(readFileSync(join(pkg, "legal/npm-LICENSE.txt")), readFileSync(join(npmDir, "LICENSE")));
   assert.ok(readFileSync(join(pkg, "legal/npm-dependencies.txt"), "utf8").includes(`npm ${npm.version}`));
   for (const command of ["npm", "npx"]) assert.equal(run(join(pkg, "bin", command), ["--version"]).trim(), npm.version);
-  for (const tool of ["uv", "uvx", "rg"]) run(join(pkg, "bin", tool), ["--version"]);
+  for (const tool of ["uv", "uvx", "rg", "jq"]) run(join(pkg, "bin", tool), ["--version"]);
 
   // Exercise an offline tool exactly as a project-local CLI would be installed and invoked.
   const tool = join(project, "fixture");
@@ -308,7 +308,7 @@ try {
     assert.match(run(computerBin, ["--version"]), /^ramulus-computer \d+\.\d+\.\d+/);
   }
   buildSha = resolveBuildSha(packageManifest.buildSha, packageManifest.version);
-  for (const name of ["uv", "rg"]) run(join(pkg, "runtimes/bin", name + (windows ? ".exe" : "")), ["--version"]);
+  for (const name of ["uv", "rg", "jq"]) run(join(pkg, "runtimes/bin", name + (windows ? ".exe" : "")), ["--version"]);
   await start();
   if (linux) assert.equal(cli("computer", "status").ready, false, "Headless startup must stay idle");
   if (process.platform !== "win32") {
@@ -336,7 +336,7 @@ try {
   if (portable) checkPortableTools(project);
   const { workspaceId } = cli("workspace", "add", project, "--project", projectId, "--name", "example");
   const command = portable
-    ? "npm --version && uv --version && uvx --version && rg --version && npx --offline --no ramulus-local-tool ramulus-host >proof.tmp && mv proof.tmp proof.txt"
+    ? "npm --version && uv --version && uvx --version && rg --version && jq -ne '1 == 1' && npx --offline --no ramulus-local-tool ramulus-host >proof.tmp && mv proof.tmp proof.txt"
     : "echo ramulus-host>proof.txt";
   const terminal = cli("terminal", "open", workspaceId, "--name", "smoke", "--cmd", command);
   const proof = join(project, "proof.txt");

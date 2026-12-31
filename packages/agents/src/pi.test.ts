@@ -442,47 +442,28 @@ describe("pi adapter", () => {
     expect(events.of("text.done")).toEqual([{ type: "text.done", key: "2:1:1", text: "Hi!" }]);
   });
 
-  it("retries a prompt as a follow-up when Pi is still processing the previous native run", async () => {
-    const fx = fixtureEnv("pi", "fake-pi.mjs", { FAKE_PI_DELAYED_HANDLED_RUN: "1" });
-    const adapter = createPiAdapter({ env: fx.env });
-    const session = await adapter.start(startOptions(fx.dir, { permissionMode: "auto" }));
-    sessions.push(session);
-    const events = new EventLog(session);
-
-    await session.send(text("/handled-delayed"));
-    await events.waitFor("turn.done");
-    await events.waitFor("text.delta");
-
-    await expect(session.send(text("hello"))).resolves.toBeUndefined();
-    expect(
-      fx.inbound().find((frame) => frame.type === "prompt" && frame.streamingBehavior === "followUp"),
-    ).toMatchObject({
-      type: "prompt",
-      message: "hello",
-      streamingBehavior: "followUp",
-    });
-  });
-
-  it("keeps retrying a busy follow-up through a transient Pi processing race", async () => {
+  it.each([0, 2])("queues a prompt as a follow-up after %i busy follow-up responses", async (busyCount) => {
     const fx = fixtureEnv("pi", "fake-pi.mjs", {
       FAKE_PI_DELAYED_HANDLED_RUN: "1",
-      FAKE_PI_BUSY_FOLLOW_UP_COUNT: "2",
+      FAKE_PI_BUSY_FOLLOW_UP_COUNT: String(busyCount),
     });
+    tempDirs.push(fx.dir);
     const adapter = createPiAdapter({ env: fx.env });
     const session = await adapter.start(startOptions(fx.dir, { permissionMode: "auto" }));
     sessions.push(session);
     const events = new EventLog(session);
 
     await session.send(text("/handled-delayed"));
-    await events.waitFor("turn.done");
-    await events.waitFor("text.delta");
+    expect(await events.waitFor("turn.done")).toMatchObject({ status: "completed" });
 
     await expect(session.send(text("hello"))).resolves.toBeUndefined();
+    expect(await events.waitFor("text.delta")).toMatchObject({ delta: "still working" });
+    expect(await events.waitFor("text.done")).toMatchObject({ text: "Hi!" });
     const prompts = fx
       .inbound()
       .filter((frame) => frame.type === "prompt" && frame.message === "hello")
       .map((frame) => frame.streamingBehavior);
-    expect(prompts).toEqual([undefined, "followUp", "followUp", "followUp"]);
+    expect(prompts).toEqual([undefined, ...Array(busyCount + 1).fill("followUp")]);
   });
 
   it.each([
@@ -599,6 +580,27 @@ describe("pi adapter", () => {
       },
     );
   });
+
+  it.each([true, false])(
+    "folds only a committed operator result into the first prompt (receipt=%s)",
+    async (hasActionResult) => {
+      const { fx, session } = await open();
+      const image = { mimeType: "image/jpeg" as const, data: "AQID" };
+      await session.send(text("hello"), undefined, async () => ({ text: "Host receipt", hasActionResult, image }));
+      const prompts = fx.inbound().filter((frame) => frame.type === "prompt" || frame.type === "steer");
+      expect(prompts).toHaveLength(1);
+      if (hasActionResult) {
+        expect(prompts[0]).toMatchObject({
+          type: "prompt",
+          message: "hello\n\nHost receipt",
+          images: [{ type: "image", ...image }],
+        });
+      } else {
+        expect(prompts[0]).toMatchObject({ type: "prompt", message: "hello" });
+        expect(prompts[0]).not.toHaveProperty("images");
+      }
+    },
+  );
 
   it("delivers in-memory pictures only while Pi is running and waits for their actual message start", async () => {
     const { fx, session, events } = await open();

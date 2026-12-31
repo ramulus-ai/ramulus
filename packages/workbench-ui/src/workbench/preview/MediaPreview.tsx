@@ -480,6 +480,7 @@ export default function MediaPreview({
   } | null>(null);
   const url = playback ? (parts?.playback === playback ? parts.url : null) : streamUrl || blobUrl;
   const urlMatchesCurrentSource = Boolean(streamUrl) || (blob != null && previewUrlEntry.blob === blob);
+  const imagePending = kind === "image" && (loading || !urlMatchesCurrentSource);
   const byteSize = blob ? blob.size : (streamSize ?? null);
   const { hasHost } = usePreviewHeaderState();
 
@@ -954,6 +955,7 @@ export default function MediaPreview({
   const downloadMedia = useCallback(
     (mode: SaveClientFileMode = "downloads") => {
       if (onDownload) return onDownload(mode);
+      if (imagePending) return;
       void saveMediaFile({
         filename: effectiveDownloadName,
         mimeType: mime ?? rawBlob?.type ?? blob?.type,
@@ -966,7 +968,7 @@ export default function MediaPreview({
         t,
       });
     },
-    [overlays, platform, blob, effectiveDownloadName, localPath, mime, rawBlob, streamUrl, t, onDownload],
+    [overlays, platform, blob, effectiveDownloadName, imagePending, localPath, mime, rawBlob, streamUrl, t, onDownload],
   );
 
   const togglePlay = useCallback(
@@ -1132,7 +1134,7 @@ export default function MediaPreview({
 
   const copyImage = useCallback(
     async (mode: "auto" | "image" | "file" | "svg-source" = "auto") => {
-      if (!rawBlob && !blob && !localPath) return;
+      if (imagePending || (!rawBlob && !blob && !localPath)) return;
       await copyMediaImage({
         mode,
         filename: effectiveDownloadName,
@@ -1145,7 +1147,7 @@ export default function MediaPreview({
         t,
       });
     },
-    [overlays, platform, blob, effectiveDownloadName, localPath, mime, rawBlob, t],
+    [overlays, platform, blob, effectiveDownloadName, imagePending, localPath, mime, rawBlob, t],
   );
 
   const prevHold = useHoldRepeat({
@@ -1237,7 +1239,7 @@ export default function MediaPreview({
   const openImageActionMenu = useCallback(
     (pt: { x: number; y: number }) => {
       const anchor = imageRootRef.current;
-      if (!anchor) return;
+      if (!anchor || imagePending) return;
       const items: MenuItem[] = [];
       if (onOpenLightbox) {
         items.push({ label: t("preview.openLightbox"), icon: "fullscreen", run: onOpenLightbox });
@@ -1297,6 +1299,7 @@ export default function MediaPreview({
       effectiveReveal,
       flipH,
       hasSiblings,
+      imagePending,
       isTransformed,
       isVectorImage,
       onOpenLightbox,
@@ -1365,7 +1368,7 @@ export default function MediaPreview({
     if (isTransformed) {
       items.push({ label: t("preview.resetView"), icon: "reset", kbd: "0", run: resetView });
     }
-    if (canCopyImage || canCopyOriginalFile || isVectorImage || !hasHost) {
+    if (!imagePending && (canCopyImage || canCopyOriginalFile || isVectorImage || !hasHost)) {
       items.push({ sep: true });
       if (canCopyImage) {
         items.push({ label: t("media.lightbox.copy"), icon: "copy", run: () => void copyImage("image") });
@@ -1388,14 +1391,22 @@ export default function MediaPreview({
 
   usePreviewHeaderMenu("image", kind === "image" && !error && (url || blob) ? buildImageMenu : null);
 
-  if (error && typeof error !== "string") return <PreviewStatus skeletonKind={kind} />;
+  if ((error && typeof error !== "string") || (!error && kind !== "image" && !url))
+    return (
+      <>
+        <PreviewStatus skeletonKind={kind} />
+        {transfer ? <VideoDownload transfer={transfer} inline /> : null}
+      </>
+    );
   if (error) {
     return (
       <PreviewStatus
         error={t(error)}
         retry={retry}
         extraActions={
-          blob || streamUrl || localPath || onDownload ? (
+          transfer && onDownload ? (
+            <VideoDownload transfer={transfer} inline save={onDownload} />
+          ) : !imagePending && (blob || streamUrl || localPath || onDownload) ? (
             <button type="button" className="btn sm primary" onClick={() => downloadMedia("downloads")}>
               <Icon name="download" cls="sm" />
               {t("preview.download")}
@@ -1413,7 +1424,7 @@ export default function MediaPreview({
         className="preview-body"
         data-media-kind="image"
         tabIndex={-1}
-        aria-busy={loading || undefined}
+        aria-busy={imagePending || undefined}
       >
         <PreviewHeaderControls standaloneMenu={buildImageMenu}>
           {hasSiblings && siblingImages ? (
@@ -1450,7 +1461,7 @@ export default function MediaPreview({
               </button>
             </div>
           ) : null}
-          {onOpenLightbox ? (
+          {onOpenLightbox && !imagePending ? (
             <button
               type="button"
               className="ibtn sm"
@@ -1521,8 +1532,6 @@ export default function MediaPreview({
       </div>
     );
   }
-
-  if (!url) return <PreviewStatus skeletonKind={kind} />;
 
   const openRateMenu = (anchor: HTMLElement) => {
     overlays?.menu(

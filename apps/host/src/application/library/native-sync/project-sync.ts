@@ -7,13 +7,10 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
-  symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -24,14 +21,15 @@ import {
   type NativeSyncTargetSpec,
   renderSubagentFile,
 } from "@ramulus/agents";
+import type { ProjectApplyRequest, ProjectApplyResult } from "@ramulus/core";
 import {
   type ExecutorId,
+  instructionSetOrder,
   type LibraryEntry,
   type LibraryHook,
   type LibraryInstruction,
   type LibraryMcp,
   type LibraryResource,
-  type LibrarySkill,
   type LibrarySyncKind,
   libraryNativeHookEvent,
   type NativeSyncProblem,
@@ -47,22 +45,20 @@ import { loadSkillDirectory, parseFrontmatter } from "@ramulus/profile";
 import { newId } from "../../../util/ids.ts";
 import type { CommandStore, NativeAppliedRecord } from "../../ports.ts";
 import { resolveEntryResource, resolveInstructionText } from "../catalog.ts";
-import { containedPluginPath, resourceDigest } from "../plugin-files.ts";
-import { copySkillDirFiltered, type SkillStoreService } from "../skill-store.ts";
+import { resourceDigest } from "../plugin-files.ts";
+import type { SkillStoreService } from "../skill-store.ts";
 import { workspaceAssetPaths } from "./assets.ts";
-import { configText, formatConfigText, readJsonConfig, readJsonObject } from "./config-text.ts";
+import { configText, formatConfigText, readJsonObject } from "./config-text.ts";
 import { extractMarkerBlock, sha256Hex } from "./markers.ts";
 import { parseMcpFromNativeFile } from "./mcp-import.ts";
 import type { NativePluginSkills } from "./plugin-skills.ts";
+import { exportBundle, reviewBundle } from "./project-bundle.ts";
+import { type ProjectSetting, syncProjectSettings, verifiedProjectConfig } from "./project-config.ts";
 import { currentInstructionRecord, type InstructionOwner, reconcileInstructionFile } from "./project-instructions.ts";
+import { comparisonReaders, type ProjectDelivery } from "./project-ownership.ts";
+import { compareProjectSkill, type ProjectSkill, syncProjectSkills, verifiedProjectSkill } from "./project-skills.ts";
 import { importNativeSubagent, preserveNativeFields } from "./subagent-import.ts";
-import {
-  listCodexMcpServers,
-  removeCodexMcpSection,
-  renderCodexMcpSection,
-  renderGrokMcpSection,
-  upsertCodexMcpSection,
-} from "./toml-edit.ts";
+import { listCodexMcpServers, renderCodexMcpSection, renderGrokMcpSection } from "./toml-edit.ts";
 
 const EXCLUDE_START = "# >>> ramulus-library";
 const EXCLUDE_END = "# <<< ramulus-library";
@@ -70,8 +66,6 @@ const EXCLUDE_END = "# <<< ramulus-library";
 function projectExecKey(workspaceId: string, executor: string): string {
   return `ws:${workspaceId}:${executor}`;
 }
-
-type ProjectSkill = { entryId: string; skill: LibrarySkill; revision: number; affectedExecutors?: string[] };
 
 type ProjectSyncOptions = {
   withdrawn?: Set<string>;
@@ -311,6 +305,14 @@ function isGitTracked(_workspacePath: string, _relPath: string): boolean {
   return false;
 }
 
+export function verifiedProjectRecord(record: NativeAppliedRecord): boolean {
+  if (!record.executor.startsWith("ws:")) return true;
+  if (record.meta?.mirrorFile) return false;
+  if (record.kind === "skill") return !!verifiedProjectSkill(record);
+  if (record.kind === "mcp" || record.kind === "hook") return verifiedProjectConfig(record);
+  return true;
+}
+
 export class ProjectSyncService {
   readonly #repo: CommandStore;
   readonly #skillStore: SkillStoreService;
@@ -318,6 +320,7 @@ export class ProjectSyncService {
   readonly #now: () => number;
   readonly #lastSyncedByWs = new Map<string, number>();
 
+  readonly #backupFiles: (paths: string[]) => boolean;
   readonly #backup: (path: string) => boolean;
   readonly #installed: (spec: NativeSyncTargetSpec) => boolean;
   readonly #workspaceProblems = new Map<string, NativeSyncProblem[]>();
@@ -385,6 +388,20 @@ export class ProjectSyncService {
     });
   }
 
+  compareProjectSkill(problemId: string) {
+    const problem = this.problems.find((p) => p.id === problemId);
+    if (!problem?.workspaceId || !problem.entryId) return null;
+    const ws = this.#repo.workspace(problem.workspaceId);
+    const entry = this.#repo.libraryEntry(problem.entryId);
+    if (!ws || ws.archived || !entry || entry.disabled || entry.offHere) return null;
+    const target = resolveLibraryTarget(entry, ws.id, problem.executor);
+    if (!target.enabled || (target.pinnedRevision || entry.revision) !== problem.projectReview?.revision) return null;
+    try {
+      return comparisonReaders.get(problem)?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
   instructionTarget(path: string) {
     const file = NATIVE_SYNC_SPECS.map((spec) => spec.project?.instructionsFile).find(
       (f) => f && resolve(path).endsWith(sep + f.split("/").join(sep)),
@@ -415,9 +432,11 @@ export class ProjectSyncService {
     pluginSkills: NativePluginSkills;
     now?: () => number;
     backup: (path: string) => boolean;
+    backupFiles: (paths: string[]) => boolean;
     installed: (spec: NativeSyncTargetSpec) => boolean;
   }) {
     this.#backup = options.backup;
+    this.#backupFiles = options.backupFiles;
     this.#installed = options.installed;
     this.#repo = options.repo;
     this.#skillStore = options.skillStore;
@@ -462,7 +481,7 @@ export class ProjectSyncService {
       verified ??
       this.#repo
         .nativeApplied()
-        .filter((r) => !r.meta?.mirrorFile && (r.kind !== "instruction" || currentInstructionRecord(r)));
+        .filter((r) => verifiedProjectRecord(r) && (r.kind !== "instruction" || currentInstructionRecord(r)));
     return workspaces.map((ws) => {
       const git = resolveGitInfo(ws.path);
       const wsPrefix = `ws:${ws.id}:`;
@@ -523,11 +542,11 @@ export class ProjectSyncService {
     const allWorkspaces = this.#repo.workspaces();
     const wsByPath = new Map(allWorkspaces.map((w) => [resolve(w.path), w]));
     const primary = resolve(ws.path);
-    const receipts = this.#repo.nativeApplied().filter((r) => r.executor.startsWith(`ws:${ws.id}:`));
-    const previous = receipts.filter((r) => r.kind === "instruction");
+    const prior = this.#repo.nativeApplied().filter((r) => r.executor.startsWith(`ws:${ws.id}:`));
+    const previous = prior.filter((r) => r.kind === "instruction");
     const follow = active && settings.nativeSync.followWorktrees?.includes(ws.id);
     const siblingsToConsider =
-      follow || receipts.some((r) => r.meta?.mirrorFile)
+      follow || prior.some((r) => r.meta?.mirrorFile)
         ? git.worktrees
             .filter(
               (wt) =>
@@ -543,17 +562,20 @@ export class ProjectSyncService {
     const local = new Set(
       settings.nativeSync.localInstructionFiles?.filter((item) => item.workspaceId === ws.id).map((item) => item.file),
     );
-    const sharedSkills = new Map<string, (ProjectSkill & { executor: string })[]>();
-    if (!follow) {
-      for (const record of receipts) {
-        if (record.kind !== "skill" || !record.meta?.pluginDigest || !record.meta.mirrorFile) continue;
-        const root = siblingsToConsider.find((r) => record.path.startsWith(r + sep));
-        if (root) {
-          containedPluginPath(root, dirname(record.path));
-          this.#pluginSkills.withdraw(record);
-        } else this.#repo.deleteNativeApplied(record.id);
-      }
-    }
+    const sharedSkills = new Map<string, ProjectSkill[]>();
+    const delivery: ProjectDelivery = {
+      repo: this.#repo,
+      workspaceId: ws.id,
+      primary,
+      roots: [primary, ...siblingsToConsider],
+      activeRoots: new Set(mirrorRoots),
+      exclude: excludePatterns,
+      problems,
+      now,
+      backup: options.backup ?? this.#backup,
+      backupFiles: this.#backupFiles,
+      force: options.forceOverwriteIds ?? new Set(),
+    };
 
     for (const spec of NATIVE_SYNC_SPECS) {
       const proj = spec.project;
@@ -563,7 +585,7 @@ export class ProjectSyncService {
 
       // Collect workspace-explicit enables and workspace-explicit disables (global-off overrides)
       const wsEnabledEntries: Array<{ entry: LibraryEntry; resource: LibraryResource }> = [];
-      const wsDisabledMcps: string[] = [];
+      const wsDisabledMcps: LibraryEntry[] = [];
 
       const cfg = settings.nativeSync.executors[spec.executor];
       let enabled = cfg?.enabled ?? options.installations?.get(spec.executor);
@@ -583,7 +605,7 @@ export class ProjectSyncService {
           const explicit = entry.targets.find((t) => t.workspaceId === ws.id && t.executor === spec.executor);
           if (!explicit) continue;
           if (explicit.mode === "disable") {
-            if (entry.resource.kind === "mcp") wsDisabledMcps.push(entry.resource.name);
+            if (entry.resource.kind === "mcp") wsDisabledMcps.push(entry);
             continue;
           }
           const res = resolveLibraryTarget(entry, ws.id, spec.executor);
@@ -596,13 +618,11 @@ export class ProjectSyncService {
       if (proj.instructionsFile) {
         const file = proj.instructionsFile;
         const pending = plans.get(file) ?? [];
+        const order = instructionSetOrder(settings, spec.executor);
         const body = wsEnabledEntries
           .map((i) => i.resource)
-          .filter(
-            (i): i is LibraryInstruction =>
-              i.kind === "instruction" && (i.setId ?? "default") === settings.activeInstructionSetId,
-          )
-          .sort((a, b) => a.order - b.order)
+          .filter((i): i is LibraryInstruction => i.kind === "instruction" && order.includes(i))
+          .sort(order.compare)
           .map((i) => {
             const base = resolveInstructionText(i).trim();
             const extra = i.executorAddenda?.[spec.executor]?.trim();
@@ -615,32 +635,35 @@ export class ProjectSyncService {
       }
       if (wsEnabledEntries.length === 0 && wsDisabledMcps.length === 0 && prevRecords.length === 0) continue;
 
-      // 2. Project Skills (deduplicate `.agents/skills` across shared-project-skills executors)
-      const skillItems = wsEnabledEntries.flatMap(({ entry, resource }) => {
+      const skillItems = wsEnabledEntries.flatMap(({ entry, resource }): ProjectSkill[] => {
         if (resource.kind !== "skill") return [];
-        const target = resolveLibraryTarget(entry, ws.id, spec.executor);
-        return [{ entryId: entry.id, skill: resource, revision: target.pinnedRevision || entry.revision }];
+        const res = resolveLibraryTarget(entry, ws.id, spec.executor);
+        return [
+          {
+            entryId: entry.id,
+            skill: resource,
+            revision: res.pinnedRevision || entry.revision,
+            pinned: !!res.pinnedRevision,
+            executor: spec.executor,
+          },
+        ];
       });
       if (proj.readsSharedProjectSkills) {
-        for (const s of skillItems) {
-          const choices = sharedSkills.get(s.skill.name) ?? [];
-          choices.push({ ...s, executor: spec.executor });
-          sharedSkills.set(s.skill.name, choices);
+        for (const skill of skillItems) {
+          const group = sharedSkills.get(skill.skill.name) ?? [];
+          group.push(skill);
+          sharedSkills.set(skill.skill.name, group);
         }
-      } else if (proj.skillsDir) {
-        this.#syncProjectSkillDir(
-          ws.id,
-          ws.path,
-          mirrorRoots,
+      } else if (proj.skillsDir)
+        syncProjectSkills(
+          delivery,
+          this.#skillStore,
+          this.#pluginSkills,
           spec.executor,
           proj.skillsDir,
           skillItems,
-          problems,
           settings.nativeSync.skillDelivery,
-          excludePatterns,
-          now,
         );
-      }
 
       // 3. Project MCP + Global-Off Overrides
       if (proj.mcp) {
@@ -648,7 +671,7 @@ export class ProjectSyncService {
           (x): x is { entry: LibraryEntry; resource: Extract<LibraryResource, { kind: "mcp" }> } =>
             x.resource.kind === "mcp",
         );
-        this.#syncProjectMcp(ws.id, ws.path, mirrorRoots, spec, mcpItems, wsDisabledMcps, excludePatterns, now);
+        this.#syncProjectMcp(delivery, spec, mcpItems, wsDisabledMcps);
       }
 
       // 4. Project Hooks
@@ -656,7 +679,7 @@ export class ProjectSyncService {
         const hookItems = wsEnabledEntries.filter(
           (x): x is { entry: LibraryEntry; resource: LibraryHook } => x.resource.kind === "hook",
         );
-        this.#syncProjectHooks(ws.id, ws.path, mirrorRoots, spec, hookItems, excludePatterns, now);
+        this.#syncProjectHooks(delivery, spec, hookItems);
       }
 
       // 5. Project Subagents
@@ -710,7 +733,7 @@ export class ProjectSyncService {
       const mismatch = choices.some((s) => s.entryId !== first.entryId || s.revision !== first.revision);
       const plugin = mismatch ? choices.find((s) => this.#repo.libraryEntry(s.entryId)?.pluginBundle) : undefined;
       if (!plugin) {
-        sharedSkillTargets.push({ ...first, affectedExecutors: choices.map((s) => s.executor) });
+        sharedSkillTargets.push(...choices);
         continue;
       }
       const affectedExecutors = choices.map((s) => s.executor);
@@ -739,19 +762,15 @@ export class ProjectSyncService {
       });
     }
 
-    this.#syncProjectSkillDir(
-      ws.id,
-      ws.path,
-      mirrorRoots,
+    syncProjectSkills(
+      delivery,
+      this.#skillStore,
+      this.#pluginSkills,
       "shared-agents",
       ".agents/skills",
       sharedSkillTargets,
-      problems,
       settings.nativeSync.skillDelivery,
-      excludePatterns,
-      now,
     );
-
     options.problems?.push(...problems);
 
     // Maintain `<gitCommonDir>/info/exclude` without ever touching `.gitignore`
@@ -767,8 +786,8 @@ export class ProjectSyncService {
       .filter(
         (r) =>
           r.executor.startsWith(wsPrefix) &&
-          !r.meta?.mirrorFile &&
-          (r.kind !== "instruction" || currentInstructionRecord(r)),
+          verifiedProjectRecord(r) &&
+          (r.kind !== "instruction" || (!r.meta?.mirrorFile && currentInstructionRecord(r))),
       );
     const siblings = git.worktrees
       .filter((wt) => resolve(wt.path) !== resolve(ws.path))
@@ -793,502 +812,97 @@ export class ProjectSyncService {
     };
   }
 
-  #syncProjectSkillDir(
-    workspaceId: string,
-    primaryRoot: string,
-    mirrorRoots: readonly string[],
-    executor: string,
-    relSkillsDir: string,
-    items: readonly ProjectSkill[],
-    problems: NativeSyncProblem[],
-    delivery: "link" | "copy",
-    excludePatterns: Set<string>,
-    now: number,
-  ): void {
-    const execKey = projectExecKey(workspaceId, executor);
-    const prevRecords = this.#repo.nativeApplied(execKey).filter((r) => r.kind === "skill");
-    const wantedNames = new Set(items.map((i) => i.skill.name));
-
-    for (const prev of prevRecords) {
-      if (wantedNames.has(prev.entryKey)) continue;
-      if (prev.meta?.pluginDigest || (prev.entryId && this.#repo.libraryEntry(prev.entryId)?.pluginBundle)) {
-        const root = mirrorRoots.find((root) => resolve(prev.path) === resolve(root, relSkillsDir, prev.entryKey));
-        if (root) {
-          containedPluginPath(root, dirname(prev.path));
-          this.#pluginSkills.withdraw(prev);
-        } else this.#repo.deleteNativeApplied(prev.id);
-        continue;
-      }
-      for (const rootDir of mirrorRoots) {
-        const dest = join(rootDir, relSkillsDir, prev.entryKey);
-        try {
-          const st = lstatSync(dest);
-          if (st.isSymbolicLink() && readlinkSync(dest).startsWith(this.#skillStore.rootDir)) {
-            unlinkSync(dest);
-          } else if (st.isDirectory()) {
-            rmSync(dest, { recursive: true, force: true });
-          }
-        } catch {
-          // ignore
-        }
-      }
-      this.#repo.deleteNativeApplied(prev.id);
-    }
-
-    for (const { entryId, skill, revision, affectedExecutors } of items) {
-      const relPath = `${relSkillsDir}/${skill.name}`;
-      if (this.#repo.libraryEntry(entryId)?.pluginBundle) {
-        for (const root of mirrorRoots) {
-          const path = join(root, relPath);
-          const written = this.#pluginSkills.deliver(
-            {
-              workspaceId,
-              root,
-              mirror: resolve(root) !== resolve(primaryRoot),
-              executor,
-              entryId,
-              revision,
-              ...(affectedExecutors ? { affectedExecutors } : {}),
-              name: skill.name,
-              path,
-              delivery,
-              now,
-              problems,
-            },
-            prevRecords.find((prev) => prev.path === path),
-          );
-          if (written && !isGitTracked(root, relPath)) excludePatterns.add(`${relPath}/`);
-        }
-        continue;
-      }
-      const srcDir = this.#skillStore.ensureMaterialized(skill);
-      if (!isGitTracked(primaryRoot, relPath)) excludePatterns.add(`${relPath}/`);
-
-      for (const rootDir of mirrorRoots) {
-        const dest = join(rootDir, relSkillsDir, skill.name);
-        mkdirSync(dirname(dest), { recursive: true });
-        let isOurLink = false;
-        let destExists = false;
-        try {
-          const st = lstatSync(dest);
-          destExists = true;
-          if (st.isSymbolicLink() && resolve(dirname(dest), readlinkSync(dest)) === resolve(srcDir)) {
-            isOurLink = true;
-          }
-        } catch {
-          destExists = false;
-        }
-        // Never overwrite a real user-authored skill in the repo!
-        const prev = prevRecords.find((r) => r.entryKey === skill.name);
-        if (destExists && !isOurLink && !prev) continue;
-
-        if (delivery === "link") {
-          if (!isOurLink) {
-            if (destExists) rmSync(dest, { recursive: true, force: true });
-            try {
-              symlinkSync(srcDir, dest, process.platform === "win32" ? "junction" : "dir");
-            } catch {
-              copySkillDirFiltered(srcDir, dest);
-            }
-          }
-        } else {
-          if (destExists) rmSync(dest, { recursive: true, force: true });
-          copySkillDirFiltered(srcDir, dest);
-        }
-      }
-
-      this.#repo.saveNativeApplied({
-        id: projectRecordId(workspaceId, executor, "skill", skill.name),
-        executor: execKey,
-        kind: "skill",
-        entryKey: skill.name,
-        entryId,
-        path: join(primaryRoot, relSkillsDir, skill.name),
-        hash: sha256Hex(`${srcDir}:${skill.digest ?? skill.text}`),
-        syncedAt: now,
-      });
-    }
-  }
-
   #syncProjectMcp(
-    workspaceId: string,
-    primaryRoot: string,
-    mirrorRoots: readonly string[],
+    ctx: ProjectDelivery,
     spec: NativeSyncTargetSpec,
     items: ReadonlyArray<{ entry: LibraryEntry; resource: Extract<LibraryResource, { kind: "mcp" }> }>,
-    disabledGlobalNames: readonly string[],
-    excludePatterns: Set<string>,
-    now: number,
-  ): void {
-    const mcpSpec = spec.project?.mcp;
-    if (!mcpSpec) return;
-    const execKey = projectExecKey(workspaceId, spec.executor);
-    const prevRecords = this.#repo.nativeApplied(execKey).filter((r) => r.kind === "mcp");
-    const prevServerRecs = prevRecords.filter(
-      (r) => !r.entryKey.startsWith("disable:") && !r.entryKey.startsWith("tool-deny:"),
-    );
-    const prevDisableRecs = prevRecords.filter((r) => r.entryKey.startsWith("disable:"));
-    const prevToolDenyRecs = prevRecords.filter((r) => r.entryKey.startsWith("tool-deny:"));
-
-    const wantedNames = new Set(items.map((i) => i.resource.name));
-    const wantedDisabled = new Set(disabledGlobalNames);
-
-    // 1. Codex / Grok Build project TOML
-    if (mcpSpec.format === "codex-toml" || mcpSpec.format === "grok-toml") {
-      const effectiveDisabled = mcpSpec.supportsInlineDisable ? disabledGlobalNames : [];
-      if (items.length === 0 && effectiveDisabled.length === 0 && prevRecords.length === 0) return;
-      const renderToml = mcpSpec.format === "grok-toml" ? renderGrokMcpSection : renderCodexMcpSection;
-      for (const rootDir of mirrorRoots) {
-        const filePath = join(rootDir, mcpSpec.path);
-        const original = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
-        let content = original;
-        for (const prev of prevServerRecs) {
-          if (!wantedNames.has(prev.entryKey)) content = removeCodexMcpSection(content, prev.entryKey);
-        }
-        for (const prev of prevDisableRecs) {
-          const srvName = prev.entryKey.slice("disable:".length);
-          if (!mcpSpec.supportsInlineDisable || !wantedDisabled.has(srvName)) {
-            content = removeCodexMcpSection(content, srvName);
-          }
-        }
-        for (const { resource } of items) {
-          const section = renderToml(resource.name, resolveEffectiveProjectMcp(resource.server));
-          content = upsertCodexMcpSection(content, resource.name, section);
-        }
-        for (const disabledName of effectiveDisabled) {
-          if (wantedNames.has(disabledName)) continue;
-          const section = `[mcp_servers.${/^[A-Za-z0-9_-]+$/.test(disabledName) ? disabledName : JSON.stringify(disabledName)}]\nenabled = false`;
-          content = upsertCodexMcpSection(content, disabledName, section);
-        }
-        if (content.trim()) {
-          const next = formatConfigText(original, `${content.trimEnd()}\n`);
-          if (next !== original) writeAtomic(filePath, next);
-          if (rootDir === primaryRoot && !isGitTracked(primaryRoot, mcpSpec.path)) {
-            excludePatterns.add(mcpSpec.path);
-          }
-        } else if (existsSync(filePath) && prevRecords.length > 0) {
-          rmSync(filePath, { force: true });
+    disabled: LibraryEntry[],
+  ) {
+    const cfg = spec.project?.mcp;
+    if (!cfg) return;
+    const toml = cfg.format === "codex-toml" || cfg.format === "grok-toml";
+    const render = cfg.format === "grok-toml" ? renderGrokMcpSection : renderCodexMcpSection;
+    const settings: ProjectSetting[] = [];
+    const local: ProjectSetting[] = [];
+    for (const { entry, resource } of items) {
+      const { name, server } = resource;
+      const base = { kind: "mcp" as const, entryId: entry.id, revision: entry.revision, name };
+      settings.push({
+        ...base,
+        entryKey: name,
+        key: name,
+        field: toml ? "toml" : cfg.format === "opencode" ? "mcp" : "mcpServers",
+        value: toml
+          ? render(name, resolveEffectiveProjectMcp(server)).trim()
+          : formatProjectMcpJson(cfg.format, server, {
+              executor: spec.executor,
+              supportsDisabledTools: spec.mcp?.supportsDisabledTools === true,
+              supportsStartupTimeout: spec.mcp?.supportsStartupTimeout === true,
+            }),
+      });
+      for (const tool of server.disabledTools ?? []) {
+        if (cfg.format === "opencode") {
+          const key = `${name}_${tool}`;
+          settings.push({ ...base, entryKey: `tool-deny:${key}`, field: "tools", key, value: false });
+        } else if (cfg.format === "claude") {
+          const key = `mcp__${name}__${tool}`;
+          local.push({ ...base, entryKey: `tool-deny:${key}`, field: "deny", key, value: key });
         }
       }
-      for (const prev of prevServerRecs) {
-        if (!wantedNames.has(prev.entryKey)) this.#repo.deleteNativeApplied(prev.id);
-      }
-      for (const prev of prevDisableRecs) {
-        if (!wantedDisabled.has(prev.entryKey.slice("disable:".length))) this.#repo.deleteNativeApplied(prev.id);
-      }
-      for (const { entry, resource } of items) {
-        this.#repo.saveNativeApplied({
-          id: projectRecordId(workspaceId, spec.executor, "mcp", resource.name),
-          executor: execKey,
-          kind: "mcp",
-          entryKey: resource.name,
-          entryId: entry.id,
-          path: join(primaryRoot, mcpSpec.path),
-          hash: sha256Hex(JSON.stringify(resource.server)),
-          syncedAt: now,
+    }
+    for (const entry of disabled) {
+      const name = entry.resource.name;
+      const base = {
+        kind: "mcp" as const,
+        entryId: entry.id,
+        revision: entry.revision,
+        name,
+        entryKey: `disable:${name}`,
+        key: name,
+      };
+      if (toml && cfg.supportsInlineDisable)
+        settings.push({
+          ...base,
+          field: "toml",
+          value: `[mcp_servers.${/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name)}]\nenabled = false`,
         });
-      }
-      for (const disabledName of effectiveDisabled) {
-        this.#repo.saveNativeApplied({
-          id: projectRecordId(workspaceId, spec.executor, "mcp", `disable:${disabledName}`),
-          executor: execKey,
-          kind: "mcp",
-          entryKey: `disable:${disabledName}`,
-          entryId: null,
-          path: join(primaryRoot, mcpSpec.path),
-          hash: sha256Hex(`disable:${disabledName}`),
-          syncedAt: now,
-        });
-      }
-      return;
+      else if (cfg.localDisableFile) local.push({ ...base, field: "disable", value: name });
     }
-
-    // 2. JSON project MCP files (`.mcp.json`, `opencode.json`, `.gemini/settings.json`, `.pi/mcp.json`, etc.)
-    const containerKey = mcpSpec.format === "opencode" ? "mcp" : "mcpServers";
-    const supportsDisabledTools = spec.mcp?.supportsDisabledTools === true;
-    const supportsStartupTimeout = spec.mcp?.supportsStartupTimeout === true;
-    const openCodeDesiredDeny = new Map<string, string>();
-    if (mcpSpec.format === "opencode") {
-      for (const { entry, resource } of items) {
-        for (const tool of resource.server.disabledTools ?? []) {
-          openCodeDesiredDeny.set(`${resource.name}_${tool}`, entry.id);
-        }
-      }
-    }
-    if (
-      items.length > 0 ||
-      prevServerRecs.length > 0 ||
-      (mcpSpec.format === "opencode" && (openCodeDesiredDeny.size > 0 || prevToolDenyRecs.length > 0))
-    ) {
-      for (const rootDir of mirrorRoots) {
-        const filePath = join(rootDir, mcpSpec.path);
-        const config = readJsonConfig(filePath);
-        if (!config) continue;
-        const { root } = config;
-        const container =
-          root[containerKey] && typeof root[containerKey] === "object" && !Array.isArray(root[containerKey])
-            ? { ...(root[containerKey] as Record<string, unknown>) }
-            : {};
-        for (const prev of prevServerRecs) {
-          if (!wantedNames.has(prev.entryKey)) delete container[prev.entryKey];
-        }
-        for (const { resource } of items) {
-          const prev = prevServerRecs.find((r) => r.entryKey === resource.name);
-          if (Object.hasOwn(container, resource.name) && !prev) continue; // never overwrite repo's own server
-          container[resource.name] = formatProjectMcpJson(mcpSpec.format, resource.server, {
-            executor: spec.executor,
-            supportsDisabledTools,
-            supportsStartupTimeout,
-          });
-        }
-        if (Object.keys(container).length > 0) {
-          root[containerKey] = container;
-        } else {
-          delete root[containerKey];
-        }
-
-        // OpenCode project disabledTools: top-level `tools["<server>_<tool>"] = false` in opencode.json
-        if (mcpSpec.format === "opencode") {
-          const existingTools = root.tools;
-          const toolsObj: Record<string, unknown> =
-            existingTools && typeof existingTools === "object" && !Array.isArray(existingTools)
-              ? { ...(existingTools as Record<string, unknown>) }
-              : {};
-          for (const prev of prevToolDenyRecs) {
-            const toolKey = prev.entryKey.slice("tool-deny:".length);
-            if (!openCodeDesiredDeny.has(toolKey) && toolsObj[toolKey] === false) {
-              delete toolsObj[toolKey];
-            }
-          }
-          for (const toolKey of openCodeDesiredDeny.keys()) {
-            toolsObj[toolKey] = false;
-          }
-          if (Object.keys(toolsObj).length > 0) root.tools = toolsObj;
-          else delete root.tools;
-        }
-
-        if (Object.keys(root).length > 0) {
-          writeAtomic(filePath, config.serialize());
-          if (rootDir === primaryRoot && !isGitTracked(primaryRoot, mcpSpec.path)) {
-            excludePatterns.add(mcpSpec.path);
-          }
-        } else if (existsSync(filePath)) {
-          rmSync(filePath, { force: true });
-        }
-      }
-      for (const prev of prevServerRecs) {
-        if (!wantedNames.has(prev.entryKey)) this.#repo.deleteNativeApplied(prev.id);
-      }
-      for (const { entry, resource } of items) {
-        this.#repo.saveNativeApplied({
-          id: projectRecordId(workspaceId, spec.executor, "mcp", resource.name),
-          executor: execKey,
-          kind: "mcp",
-          entryKey: resource.name,
-          entryId: entry.id,
-          path: join(primaryRoot, mcpSpec.path),
-          hash: sha256Hex(JSON.stringify(resource.server)),
-          syncedAt: now,
-        });
-      }
-      if (mcpSpec.format === "opencode") {
-        for (const prev of prevToolDenyRecs) {
-          const toolKey = prev.entryKey.slice("tool-deny:".length);
-          if (!openCodeDesiredDeny.has(toolKey)) this.#repo.deleteNativeApplied(prev.id);
-        }
-        for (const [toolKey, entryId] of openCodeDesiredDeny) {
-          const entryKey = `tool-deny:${toolKey}`;
-          this.#repo.saveNativeApplied({
-            id: projectRecordId(workspaceId, spec.executor, "mcp", entryKey),
-            executor: execKey,
-            kind: "mcp",
-            entryKey,
-            entryId,
-            path: join(primaryRoot, mcpSpec.path),
-            hash: sha256Hex("false"),
-            syncedAt: now,
-          });
-        }
-      }
-    }
-
-    // 3. Claude Code project global-off overrides (`disabledMcpServers`) & `disabledTools` (`permissions.deny`) via `.claude/settings.local.json`
-    const claudeDesiredDeny = new Map<string, string>();
-    if (mcpSpec.format === "claude") {
-      for (const { entry, resource } of items) {
-        for (const tool of resource.server.disabledTools ?? []) {
-          claudeDesiredDeny.set(`mcp__${resource.name}__${tool}`, entry.id);
-        }
-      }
-    }
-    if (
-      mcpSpec.localDisableFile &&
-      (disabledGlobalNames.length > 0 ||
-        prevDisableRecs.length > 0 ||
-        claudeDesiredDeny.size > 0 ||
-        prevToolDenyRecs.length > 0)
-    ) {
-      for (const rootDir of mirrorRoots) {
-        const filePath = join(rootDir, mcpSpec.localDisableFile);
-        const config = readJsonConfig(filePath);
-        if (!config) continue;
-        const { root } = config;
-        if (disabledGlobalNames.length > 0 || prevDisableRecs.length > 0) {
-          const current = Array.isArray(root.disabledMcpServers)
-            ? root.disabledMcpServers.filter((x): x is string => typeof x === "string")
-            : [];
-          const prevNames = new Set(prevDisableRecs.map((r) => r.entryKey.slice("disable:".length)));
-          const next = current.filter((n) => !prevNames.has(n));
-          for (const name of disabledGlobalNames) {
-            if (!next.includes(name)) next.push(name);
-          }
-          if (next.length > 0) root.disabledMcpServers = next;
-          else delete root.disabledMcpServers;
-        }
-        if (mcpSpec.format === "claude" && (claudeDesiredDeny.size > 0 || prevToolDenyRecs.length > 0)) {
-          const perms =
-            root.permissions && typeof root.permissions === "object" && !Array.isArray(root.permissions)
-              ? { ...(root.permissions as Record<string, unknown>) }
-              : {};
-          const denyList: string[] = Array.isArray(perms.deny)
-            ? (perms.deny as unknown[]).filter((x): x is string => typeof x === "string")
-            : [];
-          const prevDenySet = new Set(prevToolDenyRecs.map((r) => r.entryKey.slice("tool-deny:".length)));
-          const nextDeny = denyList.filter((rule) => !prevDenySet.has(rule));
-          for (const rule of claudeDesiredDeny.keys()) {
-            if (!nextDeny.includes(rule)) nextDeny.push(rule);
-          }
-          if (nextDeny.length > 0) perms.deny = nextDeny;
-          else delete perms.deny;
-          if (Object.keys(perms).length > 0) root.permissions = perms;
-          else delete root.permissions;
-        }
-        if (Object.keys(root).length > 0) {
-          writeAtomic(filePath, config.serialize());
-          if (rootDir === primaryRoot && !isGitTracked(primaryRoot, mcpSpec.localDisableFile)) {
-            excludePatterns.add(mcpSpec.localDisableFile);
-          }
-        } else if (existsSync(filePath)) {
-          rmSync(filePath, { force: true });
-        }
-      }
-      for (const prev of prevDisableRecs) {
-        if (!wantedDisabled.has(prev.entryKey.slice("disable:".length))) this.#repo.deleteNativeApplied(prev.id);
-      }
-      for (const name of disabledGlobalNames) {
-        this.#repo.saveNativeApplied({
-          id: projectRecordId(workspaceId, spec.executor, "mcp", `disable:${name}`),
-          executor: execKey,
-          kind: "mcp",
-          entryKey: `disable:${name}`,
-          entryId: null,
-          path: join(primaryRoot, mcpSpec.localDisableFile),
-          hash: sha256Hex(`disable:${name}`),
-          syncedAt: now,
-        });
-      }
-      if (mcpSpec.format === "claude") {
-        for (const prev of prevToolDenyRecs) {
-          const rule = prev.entryKey.slice("tool-deny:".length);
-          if (!claudeDesiredDeny.has(rule)) this.#repo.deleteNativeApplied(prev.id);
-        }
-        for (const [rule, entryId] of claudeDesiredDeny) {
-          const entryKey = `tool-deny:${rule}`;
-          this.#repo.saveNativeApplied({
-            id: projectRecordId(workspaceId, spec.executor, "mcp", entryKey),
-            executor: execKey,
-            kind: "mcp",
-            entryKey,
-            entryId,
-            path: join(primaryRoot, mcpSpec.localDisableFile),
-            hash: sha256Hex(rule),
-            syncedAt: now,
-          });
-        }
-      }
-    }
+    const requireServer = syncProjectSettings(ctx, spec.executor, "mcp", cfg.path, settings, { toml });
+    if (cfg.localDisableFile)
+      syncProjectSettings(ctx, spec.executor, "mcp", cfg.localDisableFile, local, { requireServer });
   }
 
   #syncProjectHooks(
-    workspaceId: string,
-    primaryRoot: string,
-    mirrorRoots: readonly string[],
+    ctx: ProjectDelivery,
     spec: NativeSyncTargetSpec,
     items: ReadonlyArray<{ entry: LibraryEntry; resource: LibraryHook }>,
-    excludePatterns: Set<string>,
-    now: number,
-  ): void {
-    const hookSpec = spec.project?.hooks;
-    if (!hookSpec) return;
-    const execKey = projectExecKey(workspaceId, spec.executor);
-    const prevRecords = this.#repo.nativeApplied(execKey).filter((r) => r.kind === "hook");
-    if (items.length === 0 && prevRecords.length === 0) return;
-
-    const prevHashes = new Set(prevRecords.map((r) => r.hash));
-    const timeoutMult = hookSpec.format === "gemini" ? 1000 : 1;
-
-    for (const rootDir of mirrorRoots) {
-      const filePath = join(rootDir, hookSpec.path);
-      const config = readJsonConfig(filePath);
-      if (!config) continue;
-      const { root } = config;
-      const hooksObj =
-        root.hooks && typeof root.hooks === "object" && !Array.isArray(root.hooks)
-          ? { ...(root.hooks as Record<string, unknown[]>) }
-          : {};
-      for (const [ev, list] of Object.entries(hooksObj)) {
-        if (!Array.isArray(list)) continue;
-        const filtered = list.filter((item) => !prevHashes.has(sha256Hex(JSON.stringify(item))));
-        if (filtered.length > 0) hooksObj[ev] = filtered;
-        else delete hooksObj[ev];
-      }
-      for (const { resource: hook } of items) {
-        const nativeEvent = libraryNativeHookEvent(spec.executor, hook.event);
-        if (!nativeEvent) continue;
-        const matcher = translateLibraryHookMatcher(spec.executor, hook.event, hook.matcher);
-        const item = {
-          matcher,
-          hooks: [{ type: "command", command: hook.command, timeout: hook.timeout * timeoutMult }],
-        };
-        const hash = sha256Hex(JSON.stringify(item));
-        const existingList = hooksObj[nativeEvent];
-        const list = Array.isArray(existingList) ? [...existingList] : [];
-        if (!list.some((x) => sha256Hex(JSON.stringify(x)) === hash)) list.push(item);
-        hooksObj[nativeEvent] = list;
-      }
-      if (Object.keys(hooksObj).length > 0) {
-        root.hooks = hooksObj;
-        writeAtomic(filePath, config.serialize());
-        if (rootDir === primaryRoot && !isGitTracked(primaryRoot, hookSpec.path)) {
-          excludePatterns.add(hookSpec.path);
-        }
-      } else {
-        delete root.hooks;
-        if (Object.keys(root).length === 0) rmSync(filePath, { force: true });
-        else writeAtomic(filePath, config.serialize());
-      }
-    }
-
-    for (const prev of prevRecords) this.#repo.deleteNativeApplied(prev.id);
+  ) {
+    const config = spec.project?.hooks;
+    if (!config) return;
+    const settings: ProjectSetting[] = [];
     for (const { entry, resource: hook } of items) {
-      const nativeEvent = libraryNativeHookEvent(spec.executor, hook.event);
-      if (!nativeEvent) continue;
+      const key = libraryNativeHookEvent(spec.executor, hook.event);
+      if (!key) continue;
       const matcher = translateLibraryHookMatcher(spec.executor, hook.event, hook.matcher);
-      const item = {
+      const value = {
         matcher,
-        hooks: [{ type: "command", command: hook.command, timeout: hook.timeout * timeoutMult }],
+        hooks: [
+          { type: "command", command: hook.command, timeout: hook.timeout * (config.format === "gemini" ? 1000 : 1) },
+        ],
       };
-      this.#repo.saveNativeApplied({
-        id: projectRecordId(workspaceId, spec.executor, "hook", entry.id),
-        executor: execKey,
+      settings.push({
         kind: "hook",
         entryKey: entry.id,
         entryId: entry.id,
-        path: join(primaryRoot, hookSpec.path),
-        hash: sha256Hex(JSON.stringify(item)),
-        syncedAt: now,
+        revision: entry.revision,
+        name: hook.name,
+        field: "hook",
+        key,
+        value,
       });
     }
+    syncProjectSettings(ctx, spec.executor, "hook", config.path, settings);
   }
 
   #syncProjectSubagents(
@@ -1395,9 +1009,15 @@ export class ProjectSyncService {
     const ownedMcpKeys = new Set(
       appliedRecords
         .filter((r) => r.kind === "mcp" && !r.entryKey.startsWith("disable:") && !r.entryKey.startsWith("tool-deny:"))
-        .map((r) => r.entryKey),
+        .map((r) => `${resolve(r.path)}\0${r.entryKey}`),
     );
     const items: ProjectOwnItem[] = [];
+    const library = new Set(
+      this.#repo
+        .library()
+        .filter((e) => e.resource.kind === "skill")
+        .map((e) => e.resource.name),
+    );
     const seen = new Set<string>();
 
     const pushUnique = (item: ProjectOwnItem) => {
@@ -1442,6 +1062,7 @@ export class ProjectSyncService {
               name: d.name,
               path: relative(workspacePath, full).split(sep).join("/"),
               summary: desc,
+              ...(library.has(d.name) ? compareProjectSkill(full, this.#skillStore.skillDirPath(d.name)) : {}),
             });
           }
         } catch {
@@ -1456,7 +1077,7 @@ export class ProjectSyncService {
           if (rel.endsWith(".toml")) {
             const raw = readFileSync(full, "utf8");
             for (const srv of listCodexMcpServers(raw)) {
-              if (ownedMcpKeys.has(srv.name)) continue;
+              if (ownedMcpKeys.has(`${resolve(full)}\0${srv.name}`)) continue;
               pushUnique({ kind: "mcp", executor: spec.executor, name: srv.name, path: rel, summary: srv.summary });
             }
           } else {
@@ -1464,7 +1085,7 @@ export class ProjectSyncService {
             const container = (obj?.mcpServers ?? obj?.mcp) as Record<string, unknown> | undefined;
             if (container && typeof container === "object") {
               for (const [name, def] of Object.entries(container)) {
-                if (ownedMcpKeys.has(name) || !def || typeof def !== "object") continue;
+                if (ownedMcpKeys.has(`${resolve(full)}\0${name}`) || !def || typeof def !== "object") continue;
                 const d = def as Record<string, unknown>;
                 const summary =
                   typeof d.url === "string"
@@ -1508,117 +1129,24 @@ export class ProjectSyncService {
     return items;
   }
 
-  /** Exports all Workspace-scoped Library targets & global-off overrides as a portable JSON bundle. */
   exportProject(workspaceId: string): ProjectExportBundle {
-    const ws = this.#repo.workspace(workspaceId);
-    if (!ws) throw new Error(`Workspace not found: ${workspaceId}`);
-    const entries = this.#repo.library();
-    const outEntries: ProjectExportBundle["entries"] = [];
-    const globalDisableOverrides: ProjectExportBundle["globalDisableOverrides"] = [];
-
-    for (const entry of entries) {
-      if (entry.localOnly) continue;
-      const wsTargets = entry.targets.filter(
-        (t) => t.workspaceId === workspaceId && !t.executor.startsWith("@profile/"),
-      );
-      if (wsTargets.length === 0) continue;
-      const enabledExecs = wsTargets.filter((t) => (t.mode ?? "enable") !== "disable").map((t) => t.executor);
-      const disabledExecs = wsTargets.filter((t) => t.mode === "disable").map((t) => t.executor);
-      if (enabledExecs.length > 0) {
-        outEntries.push({
-          kind: entry.resource.kind,
-          name: entry.resource.name,
-          ...(entry.note ? { note: entry.note } : {}),
-          ...(entry.group ? { group: entry.group } : {}),
-          resource: entry.resource as unknown as Record<string, unknown>,
-          executors: enabledExecs,
-          disabledExecutors: disabledExecs,
-        });
-      } else if (disabledExecs.length > 0) {
-        globalDisableOverrides.push({
-          kind: entry.resource.kind,
-          name: entry.resource.name,
-          executors: disabledExecs,
-        });
-      }
-    }
-
-    return {
-      formatVersion: 1,
-      exportedAt: this.#now(),
-      workspaceName: ws.name,
-      entries: outEntries,
-      globalDisableOverrides,
-    };
+    return exportBundle(this.#repo, workspaceId, this.#now());
   }
 
-  /** Applies a portable `ProjectExportBundle` onto a Workspace and triggers immediate project sync. */
-  applyProject(
-    workspaceId: string,
-    bundle: ProjectExportBundle,
-  ): { applied: number; created: number; status: ProjectNativeStatus } {
-    const ws = this.#repo.workspace(workspaceId);
-    if (!ws) throw new Error(`Workspace not found: ${workspaceId}`);
-    const now = this.#now();
-    let created = 0;
-    let applied = 0;
+  reviewProject(workspaceId: string, input: ProjectApplyRequest): ProjectApplyResult {
+    const result = reviewBundle(this.#repo, this.#skillStore, workspaceId, input, this.#now());
+    if (result.applied) result.status = this.syncWorkspace(workspaceId);
+    return result;
+  }
 
-    this.#repo.write(() => {
-      for (const item of bundle.entries) {
-        if (item.kind === "hook") continue; // hooks require explicit operator approval
-        let entry = this.#repo.library().find((e) => e.resource.kind === item.kind && e.resource.name === item.name);
-        if (!entry) {
-          const entryId = newId("lib");
-          entry = {
-            id: entryId,
-            revision: 1,
-            createdAt: now,
-            updatedAt: now,
-            ...(item.note ? { note: item.note } : {}),
-            ...(item.group ? { group: item.group } : {}),
-            resource: item.resource as unknown as LibraryResource,
-            targets: [],
-          };
-          this.#repo.saveLibraryEntry(entry);
-          created++;
-        }
-        const nextTargets = entry.targets.filter(
-          (t) => t.workspaceId !== workspaceId || t.executor.startsWith("@profile/"),
-        );
-        for (const exec of item.executors) {
-          if (exec.startsWith("@profile/")) continue;
-          nextTargets.push({ workspaceId, executor: exec as ExecutorId });
-        }
-        for (const exec of item.disabledExecutors ?? []) {
-          if (exec.startsWith("@profile/")) continue;
-          nextTargets.push({ workspaceId, executor: exec as ExecutorId, mode: "disable" });
-        }
-        this.#repo.saveLibraryEntry({ ...entry, targets: nextTargets, updatedAt: now });
-        applied++;
-      }
-
-      for (const ov of bundle.globalDisableOverrides ?? []) {
-        const entry = this.#repo.library().find((e) => e.resource.kind === ov.kind && e.resource.name === ov.name);
-        if (!entry) continue;
-        const nextTargets = entry.targets.filter(
-          (t) => t.executor.startsWith("@profile/") || !(t.workspaceId === workspaceId && t.mode === "disable"),
-        );
-        for (const exec of ov.executors) {
-          if (exec.startsWith("@profile/")) continue;
-          nextTargets.push({ workspaceId, executor: exec as ExecutorId, mode: "disable" });
-        }
-        this.#repo.saveLibraryEntry({ ...entry, targets: nextTargets, updatedAt: now });
-        applied++;
-      }
-    });
-
-    // Materialize newly created skills into disk store
-    for (const entry of this.#repo.library()) {
-      if (entry.resource.kind === "skill") this.#skillStore.ensureMaterialized(entry.resource);
-    }
-
-    const status = this.syncWorkspace(workspaceId);
-    return { applied, created, status };
+  /** Compatibility path for old clients. Merge without enabling unknown legacy resources. */
+  applyProject(workspaceId: string, bundle: ProjectExportBundle) {
+    const request = { bundle, mode: "merge" as const };
+    const plan = this.reviewProject(workspaceId, request);
+    const done = this.reviewProject(workspaceId, { ...request, version: plan.version });
+    const status = done.status ?? this.listStatuses().find((p) => p.workspaceId === workspaceId);
+    if (!status) throw new Error("Project unavailable");
+    return { ...done, status };
   }
 
   /**
@@ -1738,6 +1266,10 @@ export class ProjectSyncService {
               source: "library",
             };
           }
+          // Reject collisions before replacing an installed Skill's files.
+          const name = resource.name.toLowerCase();
+          if (this.#repo.library().some((e) => e.resource.kind === "skill" && e.resource.name.toLowerCase() === name))
+            throw new Error(`A Library entry with this name already exists: ${resource.name}`);
           const stored = this.#skillStore.installDirectory(resource.name, full, { link: false });
           resource = {
             ...resource,

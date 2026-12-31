@@ -68,28 +68,38 @@ For a disposable trial, launch the private package in a clean environment with a
 
 ## Bundled tools
 
-Portable Beta 3 includes Node, `uv`, `uvx` and `rg`. Builds starting with portable Beta 4 also include npm and npx. In these builds the Workbench terminal inherits the Host's tool path in an interactive, non-login shell. Your interactive shell configuration can still change that path. To check the tools from SSH, run the following commands in the extracted directory.
+Portable Beta 3 includes Node, `uv`, `uvx` and `rg`. Builds starting with portable Beta 4 also include npm and npx. Current standalone and portable builds also ship jq. In these builds the Workbench terminal inherits the Host's tool path in an interactive, non-login shell. Your interactive shell configuration can still change that path. To check the tools from SSH, run the following commands in the extracted directory.
 
 ```sh
 ./bin/npm --version
 ./bin/npx --version
 ./bin/uvx --version
 ./bin/rg --version
+./bin/jq --version
 ```
 
 These commands leave the system PATH unchanged. New npm and Python packages can require network access. Install your own Git and Agent CLIs outside the extracted directory so they survive upgrades.
 
 ## Computer on Linux
 
-The x64 and ARM64 Linux archives include `bin/ramulus-computer`. Use the same Host profile, SSH tunnel and pairing steps below in all modes.
+The x64 and ARM64 Linux archives include `bin/ramulus-computer`. The launcher passes its absolute path to the Host, so you do not need to add it to `PATH`. Use the same Host profile, SSH tunnel and pairing steps below in all modes.
 
 - **Server only** — `./ramulus-host` works without a desktop. Projects, Agents and the Workbench terminal stay available. Browser can use an installed Chromium-based browser headlessly. For a nonstandard installation set `RAMULUS_BROWSER_BIN` to its absolute executable path.
 - **Existing desktop** — Start the Host from a terminal in the local X11 session. It starts Computer automatically. An SSH-forwarded display such as `localhost:10.0` does not qualify. For a user service, make the graphical session's `DISPLAY`, `XAUTHORITY`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` available to the service and restart it after login.
+- **Local VNC** — If both display variables are absent, `serve` can use a numeric `VNC_DISPLAY` from the local session. The X11 socket must belong to the current user and `xdpyinfo` must succeed. SSH sessions, explicit opt-outs and `--virtual-desktop` skip this fallback.
 - **Wayland** — XWayland may only show X11 applications. For experimental native capture and input, run `RAMULUS_COMPUTER_ENABLE_WAYLAND=1 ./ramulus-host` in the session with `WAYLAND_DISPLAY` and the session bus available. Keep `DISPLAY` if the compositor provides XWayland. For Sway or another wlroots compositor, use `./ramulus-host setup --wlroots` to check `wtype` for keyboard input and `grim` for fallback capture in place of virtual desktop tools. Add `--install` on Debian or Ubuntu to request them. Capture, control and permission prompts depend on the compositor.
 
 ### Virtual desktop on a headless server
 
-Run `setup` to check the driver, desktop tools and Git before starting a Host. Add `--browser` to require a supported browser too. The check prints any missing commands or shared library. Use `--json` for scripts. Exit 0 means the requested prerequisites were found, 1 means a check failed. These checks do not launch a desktop or create a profile.
+Run `setup` to check the driver, virtual desktop tools and Git before starting a Host. The check reports an accessible local X11 desktop separately. Missing virtual desktop tools do not prevent `serve` from using that desktop. Use `--json` for scripts. Exit 0 means the requested prerequisites passed, 1 means a check failed.
+
+`localDesktop` reports whether the driver responds and `xdpyinfo` can open the local X11 display. `x11OverlayMissing` lists missing extensions for the cursor overlay and live annotations (RandR and SHAPE 1.1), or `null` if the check is inconclusive or inapplicable. These extensions are optional for desktop capture and input.
+
+Add `--browser` to test loading a local page in a temporary headless profile. The check removes the profile afterwards and leaves the Host profile untouched. `browser` reports executable discovery. `browserStatus` distinguishes `missing`, `found` (untested), `ready` and `cannot-start`. If startup fails, check browser dependencies and sandbox support before retrying.
+
+On Linux builds with the Computer tools, `browserEngine` identifies `chromium` or `firefox`. When Chromium is absent or fails to start before opening a page in automatic mode, `serve` looks for `/usr/bin/firefox-esr` or `/usr/bin/firefox`. Set `RAMULUS_FIREFOX_BIN` to an absolute path to prefer another Firefox launcher, or `0` to opt out. An explicit `RAMULUS_BROWSER_BIN` for Chromium takes priority. Restart the standalone Host after changing these settings.
+
+Firefox needs WebDriver BiDi. The helper checks navigation, DOM inspection and JPEG capture in a disposable profile before publishing a private loopback bridge. Existing Desktop bridges keep their endpoint. Run `./ramulus-host cli browser status` after startup. Firefox uses `desktop_bridge`. The default follows the system. Selecting light or dark installs a temporary, script-free Firefox theme in the automation profile. Tabs in one profile must use the same scheme. To compare different schemes concurrently, use separate `--profile` IDs. `headless_cdp` remains specific to Chromium. Each Ramulus browser profile has its own Firefox data under `host/browser-profiles/<id>/firefox`. The helper leaves personal browser windows and profiles alone and stops the browser after the last tab closes.
 
 On Debian or Ubuntu, add `--install` to update the apt index, run the displayed package installation through apt and check again. The launcher uses sudo for the package manager when needed. Review the system prompt. Debian can install Chromium with `--browser`. On Ubuntu, install your preferred Chrome or Chromium separately. On other distributions, use the reported missing tools and your package manager. Run the Host as a regular user.
 

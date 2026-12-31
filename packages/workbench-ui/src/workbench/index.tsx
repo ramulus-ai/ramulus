@@ -14,6 +14,7 @@ import {
 } from "@ramulus/core";
 import { formatList, resolveLocalePreference } from "@ramulus/i18n/runtime";
 import { Suspense, useEffect } from "react";
+import { EndSessionButton } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { useHostLabels } from "../host/display-names.ts";
 import { useHostTree } from "../host.tsx";
@@ -212,10 +213,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   );
   const term = useUi((s) => (type === "term" ? s.terms[arg] : undefined));
   const hostTerm = useHostTree((s) =>
-    type === "term"
-      ? (s.terminals?.find((item) => item.id === (term?.terminalId ?? arg)) ??
-        s.terminals?.find((item) => item.id === arg))
-      : undefined,
+    type === "term" ? s.terminals?.find((item) => item.id === (term ? term.terminalId : arg)) : undefined,
   );
   const termWsId = term?.workspaceId ?? hostTerm?.workspaceId;
   const termWs = useHostTree((s) => (termWsId ? s.workspaces.find((w) => w.id === termWsId) : undefined));
@@ -524,7 +522,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         title,
         tip,
         mark: <TerminalMark state={markState} label={statusText ? `${title} · ${statusText}` : title} />,
-        menu: (api) => terminalMenuItems(api, arg, { surface: "tab" }),
+        menu: (api, paneId) => terminalMenuItems(api, arg, { surface: "tab", paneId }),
         onDoubleClick: (api) => renameTerminal(api, arg),
       };
     }
@@ -859,8 +857,12 @@ function TerminalTopActions({ localId }: { localId: string }) {
   const tier = useFormTier();
   const isMobile = tier === "mobile";
   const term = useUi((s) => s.terms[localId]);
-  const ws = useHostTree((s) => (term ? s.workspaces.find((w) => w.id === term.workspaceId) : undefined));
-  const runtime = useTerminalRuntime(localId);
+  const paneId = useUi((s) => api.group(s, "workbench").focus);
+  const ws = useHostTree((s) => {
+    const workspaceId = term?.workspaceId ?? s.terminals?.find((item) => item.id === localId)?.workspaceId;
+    return s.workspaces.find((w) => w.id === workspaceId);
+  });
+  const runtime = useTerminalRuntime(localId, paneId);
   const ctrl = runtime.controller;
   const canGive = !!ctrl && (runtime.hasSelection || runtime.hasOutput) && !!ws && !ws.archived;
   const giveTip = runtime.hasSelection ? t("term.giveSelection") : t("term.giveOutput");
@@ -911,6 +913,7 @@ function TerminalTopActions({ localId }: { localId: string }) {
           api.overlays.menu(
             e.currentTarget,
             terminalMenuItems(api, localId, {
+              paneId,
               includeClipboard: true,
               surface: "topbar",
               hideGive: !isMobile,
@@ -972,19 +975,7 @@ function ComputerInlineTopActions({ sessionId }: { sessionId: string }) {
   if (!session) return null;
   return (
     <>
-      <button
-        type="button"
-        className="ibtn"
-        aria-label={t("sessions.endSession")}
-        data-tip={t("sessions.endSession")}
-        onClick={() =>
-          void api.host.client.computer
-            ?.closeSession(session.id)
-            .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }))
-        }
-      >
-        <Icon name="stop" cls="sm" />
-      </button>
+      {session.state !== "stopped" && session.state !== "closed" ? <EndSessionButton session={session} /> : null}
       <button
         type="button"
         className="ibtn"

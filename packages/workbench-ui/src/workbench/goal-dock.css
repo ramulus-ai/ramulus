@@ -566,14 +566,10 @@ button.goal-summary:focus-visible .goal-mark {
 }
 
 /* ── Responsive container & pointer refinements ─────────────────────────────── */
-/* The summary also opens the editor, where budget and clear remain available. */
+/* The summary opens the editor. Keep the toggle and clear controls directly reachable. */
 @container goal (max-width: 680px) {
-  .goal-toggle {
-    margin-inline-end: calc(var(--button-inset) - var(--shelf-end, 0px));
-  }
   .goal-count,
   .goal-copy,
-  .goal-icon-acts:has(.goal-expand-btn) [data-goal-action="clear"],
   .goal-icon-acts:has(.goal-toggle) .goal-expand-btn {
     display: none;
   }

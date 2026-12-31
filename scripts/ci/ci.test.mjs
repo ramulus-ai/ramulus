@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -413,6 +414,10 @@ test("nightly-gate enforces every selected check and classifies runner-capacity 
     { name: "ios / iOS Simulator launch", conclusion: "cancelled", url: "u/ios" },
   ]);
   assert.deepEqual(classified.codeFailures, [{ name: "Test host (1/3)", conclusion: "failure", url: "u/host" }]);
+  for (const patch of [{ runner_name: "assigned" }, { runner_id: undefined }, { steps: undefined }]) {
+    const job = { name: "Build web", conclusion: "cancelled", runner_id: 0, steps: [], ...patch };
+    assert.deepEqual(classifyFailedJobs([job]).infraCapacity, []);
+  }
 });
 
 test("bundle overruns warn in advisory mode, but missing builds always fail", (t) => {
@@ -431,6 +436,45 @@ test("bundle overruns warn in advisory mode, but missing builds always fail", (t
   assert.equal(strict.status, 1);
   assert.match(strict.stderr, /::error title=Bundle budget exceeded/);
   assert.equal(measure(join(dir, "missing")).status, 1);
+});
+
+test("Nightly collects both audits after setup even when npm fails and either failure blocks the gate", () => {
+  const { parse } = createRequire(new URL("../../apps/desktop/package.json", import.meta.url))("yaml");
+  const { jobs } = parse(readFileSync(new URL("../../.github/workflows/nightly.yml", import.meta.url), "utf8"));
+  const { steps } = jobs.security;
+  const setup = steps.find((step) => step.uses === "./.github/actions/setup");
+  const npm = steps.find((step) => step.run === "node scripts/ci/audit-npm.mjs");
+  const cargo = steps.find((step) => step.run === "node scripts/ci/audit-cargo.mjs");
+  assert.ok(steps.indexOf(setup) < steps.indexOf(npm) && steps.indexOf(npm) < steps.indexOf(cargo));
+  assert.equal(setup.id, "setup");
+  assert.equal(npm.if, undefined);
+  assert.equal(cargo.if, `\${{ !cancelled() && steps.setup.outcome == 'success' }}`);
+  for (const entry of [jobs.security, npm, cargo]) assert.equal(entry["continue-on-error"], undefined);
+  assert.ok(jobs.gate.needs.includes("security"));
+});
+
+test("Cargo lists only OSV fix versions for the affected crate across release lines", () => {
+  const ranges = [
+    {
+      type: "SEMVER",
+      events: [{ introduced: "0" }, { fixed: "5.19.1" }, { introduced: "6.0.0-0" }, { fixed: "6.9.0" }],
+    },
+    { type: "GIT", events: [{ fixed: "b".repeat(40) }] },
+    {
+      type: "ECOSYSTEM",
+      events: [{ fixed: "6.9.0" }, { last_affected: "4.0.0" }, { fixed: "1.0.0\n::warning::invalid" }],
+    },
+  ];
+  const affected = [
+    { package: { name: "example", ecosystem: "npm" }, ranges },
+    { package: { name: "example", ecosystem: "crates.io" }, ranges },
+    { package: { name: "other", ecosystem: "crates.io" }, ranges: [{ type: "SEMVER", events: [{ fixed: "2.0.0" }] }] },
+  ];
+  const detail = { id: "RUSTSEC-2026-0001", affected };
+  assert.deepEqual(classifyAdvisory(detail, "example").fixedVersions, ["5.19.1", "6.9.0"]);
+  assert.deepEqual(classifyAdvisory(detail, "other").fixedVersions, ["2.0.0"]);
+  assert.deepEqual(classifyAdvisory(detail, "missing").fixedVersions, []);
+  assert.deepEqual(classifyAdvisory({ affected: [affected[0]] }, "example").fixedVersions, []);
 });
 
 test("audit-cargo, audit-npm, bundle-sizes and timings produce clean summaries", async (t) => {
@@ -500,7 +544,13 @@ test("audit-cargo, audit-npm, bundle-sizes and timings produce clean summaries",
             id: "RUSTSEC-2026-0001",
             summary: "Real vuln",
             aliases: ["CVE-2026-0001"],
-            affected: [{ package: { name: "foo" }, database_specific: { informational: null } }],
+            affected: [
+              {
+                package: { name: "foo", ecosystem: "crates.io" },
+                database_specific: { informational: null },
+                ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "1.0.1" }] }],
+              },
+            ],
           }),
         };
       }
@@ -532,6 +582,7 @@ test("audit-cargo, audit-npm, bundle-sizes and timings produce clean summaries",
   assert.equal(report.skipped.length, 1);
   assert.equal(report.skipped[0].id, "RUSTSEC-2026-9999");
   assert.match(formatCargoAuditSummary(report), /RUSTSEC-2026-0001/);
+  assert.match(formatCargoAuditSummary(report), /1\.0\.1/);
   assert.match(formatCargoAuditSummary(report), /Informational notices \(1\)/);
 
   const npmPayload = {
@@ -828,7 +879,14 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(platform, /macos-runner:\s+if: inputs\.macos/);
   assert.match(platform, /pnpm install --frozen-lockfile --ignore-scripts/);
   assert.match(platform, /node scripts\/ci\/smoke-platform\.mjs/);
-  assert.match(platform, /src\/storage\/migrations\.test\.ts/);
+  const { parse } = createRequire(new URL("../../apps/desktop/package.json", import.meta.url))("yaml");
+  const { jobs } = parse(platform);
+  for (const os of ["windows", "macos"]) {
+    const step = jobs[os].steps.find((step) => step.run?.includes("src/storage/migrations.test.ts"));
+    assert.ok(step, os);
+    assert.match(step.run, /src\/main\.test\.ts\b/, os);
+    assert.match(step.run, /--maxWorkers=1\b/, os);
+  }
   assert.match(nightly, /--filter @ramulus\/web --filter @ramulus\/desktop --parallel build/);
   assert.match(nightly, /desktop-clients\.mjs stage-check/);
   assert.match(nightly, /name: regression-clients/);

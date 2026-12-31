@@ -4,6 +4,10 @@
 
 The optional `authoring.update` in [plugin details](src/plugins/protocol.ts) identifies the source an editable original can check. Only `kind: "registry"` carries an `entryId`. The `directory` and `author` variants expose only the kind. Verify the current draft ID, revision and `sourceOrigin` before comparing. Attribution alone grants no update link. Restricted builds reject this field.
 
+`ComputerCapabilities.viewerAnnotations` advertises viewer-only guides separately from the native `liveAnnotations` flag. The optional Live start hint allows the model to prepare for a viewer before video arrives. Only `overlay.viewer` on the authenticated stream enables delivery for its current `geometryEpoch`. Existing `overlay.annotations.upsert` and `overlay.annotations.clear` controls carry updates. Older clients can omit the hint and subscription.
+
+For HTTP streaming, `overlay.viewer.viewerId` identifies the specific `stream-http` response owned by the same actor and session. Other transports use the connection itself. An omitted or zero `ttlMs` expires after five seconds.
+
 A [WebView](src/plugins/views.ts) contains either a table (`web-data-view`) or titled panels (`web-sections`). Tables allow up to 100 rows and 16 columns, an optional numeric chart column and eight read-only details per row. Sorting keeps details attached to their original rows. A section page has 1–16 panels with 1–32 read-only items each. With `web-graphics`, sections can use a responsive grid. Each TSX drawing carries a text alternative and up to 128 lines, rectangles and circles. Every mark counts toward the frame budget. A client without graphics can show the description instead. The four-page, 512-node, depth-12 and 256 KiB frame limits also cover fallback rendering. Both forms can suggest a sibling action. Clients without an interactive page use built-in controls.
 
 With `web-program`, use `<WebView title={title} program="page.tsx" columns={columns} rows={rows} />` to keep a table as the fallback. The frame carries only the literal file reference alongside the table. In `page.tsx`, call [`definePage`](src/plugins/author-sdk.ts) and export its result as the default. Its factory receives `{ columns, rows, locale }` once and returns a render function. Local components can draw bounded graphics and update state through `Button.onClick` and `Toggle.onChange`. The page accepts no free-form input.
@@ -36,9 +40,27 @@ An installation may carry a `bunRepair` hint with the distribution and affected 
 
 A `PluginDiagnostic` with `code: "host_cooldown"` requires `retry: "none"` and a `retryAt` timestamp. For a paused service, `PluginSystemAccess` can report the same deadline as `serviceRetryAt`. The time marks the earliest point for a new check. It never schedules a replay.
 
-The native contracts distinguish connected Android transports, saved AVDs and iOS simulators. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
+The native contracts distinguish connected Android transports, saved AVDs, iOS simulators and physical Apple devices. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
+
+The optional `NativeInventory.apple` field describes discovery and installed simulator runtimes with their compatible models. A physical `apple` device reports its family, screenshot capability and any known connection and Developer Mode details. `simulatorFamily` identifies a simulator even after renaming. The strict `simCreate` action takes a name and matching model and runtime identifiers.
+
+An optional `androidVideo` capability enables a `video` read with a live device ID and AVD name. The v1 binary format uses a 16-byte big-endian header with a 32-bit byte count, one flags byte (bit 0 for an independent picture, bits 1–2 for counterclockwise quarter turns), three zero bytes and a 64-bit capture time in microseconds. Each payload is one H.264 Annex B access unit up to 8 MiB. Empty packets indicate liveness only.
+
+`NativeVideoPackets.push(bytes)` copies borrowed input. With `push(bytes, "take")`, the caller gives up ownership. A single validated packet occupying an entire `ArrayBuffer` can then pass through unchanged. Fragmented packets, coalesced packets and partial views still yield separate buffers so the consumer can transfer each one independently.
+
+The optional `androidPreview` capability enables a `preview` read on the existing operator route. Each packet starts with a big-endian 32-bit unsigned length, followed by one JPEG or PNG. Zero confirms the previous image. The reserved length `0xffffffff` requests a new authorized read. The optional `androidContact` flag covers single-pointer `contact` actions. One UUID links down, move and up or cancel on the same transport. An emulator with the selected ADB Keyboard input method can advertise `androidIme: "adbKeyboard"` for committed UTF-8 input.
+
+The optional inventory fields `androidArtwork`, `androidFiles` and `avdManager` cover launcher and snapshot images, single-file transfers and virtual device management. A snapshot image request identifies the AVD, name and save time. A file request carries a validated leaf name within `/sdcard/Download`. The 32 MiB upload contract includes the digest and an explicit replacement flag. A saved device can report `avdProfileIssue` as `external`, `locked` or `unavailable`. This hint carries no filesystem paths and grants no permission. AVD actions use advertised image IDs and require a matching name for deletion.
+
+The optional `NativeInventory.management` flag advertises simulator lifecycle actions, package reads and actions, device controls and the Android APK route. Clients should hide these actions when the flag is absent. The Host validates app identifiers and limits text to 256 UTF-8 bytes and APKs to 128 MiB. Erasing a stopped simulator requires its exact name alongside its ID.
+
+The optional `androidKeyboard` and `apkLaunch` flags enable extended key events and opening a package after installation respectively. `NativeApps.details` can supply labels and versions for entries in `apps`. An install request with `open: true` can return `opened` separately from its installation state.
+
+Hosts supporting named Android emulator snapshots advertise `androidSnapshots`. The `snapshots` read returns valid names and optional save times in Unix milliseconds, newest first. Snapshot actions carry a transport ID, AVD name, snapshot name and operation. Names start with an ASCII letter and allow up to 64 letters, digits, periods, underscores or hyphens. The Quick Boot name `default_boot` is reserved.
 
 `NativeCliId` lists the tool IDs supported in Skill frontmatter. `NativeCliReport` contains discovery results and declaring Skill names. Commands, arguments, paths and URLs cannot be registered by a Skill.
+
+The extended inventory uses `NativeToolId`. A report with `batchInstall: true` accepts an install action with `id: "batch"` and a nonempty list of distinct `NativePackage` IDs in `packages`. The receipt tracks each selection in `items`. Multiple items can be `running` concurrently. The extended doctor report includes rg and jq as managed runtimes. A runtime with `source: "bundled"` uses the executable shipped with the Host. A queued runtime install may use `ifNeeded` to skip a newly available system copy. For ACP entries, `installableChannels` lists channels with local prerequisites and `ifMissingAtVersion` binds an install to the reviewed version of a missing entry.
 
 The [AI account center](../../docs/en/product/ai-account-center.md) uses `effectiveAccountBinding` and `planAccountPool` for deterministic previews and assignment. Both functions consume caller-supplied data and have no side effects.
 
@@ -49,6 +71,8 @@ The optional `UsageExecutorQuota.gateway` field carries an opaque key and the ga
 `Turn.accountAttempts` records attempted routes and their outcomes. Optional `Turn.poolRecovery` identifies the active pool and member, their configuration revisions and previously tried member IDs for the same user input. Older turn records can omit both fields.
 
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — The optional `DeviceGrant.management` contract keeps trusted domains separate from pairing capabilities and maintenance. `ManagementRequest` and `ManagementReview` distinguish device tasks from owner decisions.
+
+The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses, report IDs or optional `questionId` references. A blocking answer can carry `replyToQuestionId` until delivery. A coordinator can request native steering of a queued worker instruction with `agent.send` using `mode: "queue"` and `preferSteer: true`. Omitting these optional fields preserves prior behavior. Older Hosts can ignore the preference and queue the message.
 
 [Registry](src/plugins/registry.ts), [private directory](src/plugins/directory.ts) and [personal sync](src/plugins/sync.ts) share a complete, verified source revision. The Host checks the caller, access policy and version before changing a draft. A restore page contains up to 30 commits. The cursor carries a fixed branch tip and page number. The selected commit identifies the source independently. `pluginSyncFiles` derives the paths for review and commit from the same Git tree entry. The source digest alone cannot distinguish `plugins/plugin.ts` from `plugins/plugin/plugin.ts`.
 
@@ -120,7 +144,11 @@ The optional `wakeParent` field on `agent.delegate` and `assignment.apply` reque
 
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
+HTML, Markdown (including MDX), SVG, JSON, CSV and TSV previews may include `FileContent.previewTail`. Append it only to `text` from the same response for display. A truncated `text` value stays read-only. If the tail is missing, fetch the original before parsing or rendering. `MAX_TEXT_PREVIEW_BYTES` limits versioned text snapshots and Workbench document previews to 8 MiB.
+
 `Routes.genuiAssetDownloadTicket` addresses the original media of one GenUI surface and asset key. It uses the same download limit and ticket shape as workspace files.
+
+`RelayRuntimeStatus.regions` optionally lists registrations in configuration order. Each entry carries the local index, connection generation, state, edge measurements, tier and quota. A superseded alternate may be parked. Absence is valid for older Hosts. Never use this diagnostic array to select credentials, infer permission or derive a new endpoint.
 
 `HostProofRelayCapabilities.unmeteredReprDigest` is an optional signal for a paired, unmetered Relay session. On an eligible suffix GET, `RELAY_RESUME_DIGEST_PREFERENCE` requests the SHA-256 `Repr-Digest` of the complete representation. The bounds apply to the whole file (1–5 MiB). A prefix must have arrived and more than one quarter must remain.
 
@@ -134,7 +162,15 @@ Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer
 
 `BrowserCursorEvent` describes an Agent action at normalized viewport coordinates for one session and control lease. `agentCursorLabel` prefers an explicit task title and excludes default prompt-derived Agent titles. `ComputerCursorSettings.idle` is optional. Omission means 30 seconds, `short` means 15 seconds and `control` keeps the cursor visible until control ends.
 
+A completed Companion Plan run records handoff to the Companion. Chat publication is tracked by `CompanionTurn.publicDelivery`. The optional fields `CompanionTriggerRun.quietAction` and `WorkRun.companionQuietAction` distinguish silence from a deferred digest. A digest can link its original trigger receipts through `CompanionTriggerRun.digestOf`. Older records may omit these fields.
+
+An optional `CompanionMemoryRun.restoreScope` of `archive_entry` means rollback restores only one forgotten note and preserves other notes in the same archive. The Host uses the private snapshot manifest to apply the restore. Older records keep the file-level warning.
+
 The optional `CompanionWorkerSession.originMessageId` identifies the public message at dispatch on a chat or CLI Main turn. Legacy records, manually started Workers and background launches can omit it.
+
+`companion.send` accepts an optional `expectedTurnId` for steering. A supporting Host queues a new turn if the target has changed. A withdrawal succeeds only when the accepted `companion.turn.cancel` receipt names the requested turn and reports `withdrawn` as `"true"`.
+
+For an unknown outcome, `companion.turn.check` can return `checkedCompanionId` for an eligible user request or `retryTurnId` for an existing retry. After explicit consent, send the check command ID as `confirmedCheckId` on `companion.turn.retry` under the same authority. Ordinary failed turns do not require this optional field. Older Hosts can ignore these fields. Upgrade the Host before relying on the new checks.
 
 `companion.matter.update` accepts an optional `expectedVersion` from a complete Companion file read. A supporting Host rejects a stale edit with `conflict`. Existing callers may omit the field. The `notes` field contains the Markdown body only.
 
@@ -204,6 +240,8 @@ The optional `Agent.nativeTasks` snapshot and `tasks.updated` adapter event iden
 
 `goalState` allows observation independently of `goals`. A `SlashCommand` may supply verified `goalActions` and mark `goalRequiresTools` when activation depends on tools excluded in read-only mode.
 
+`SnapshotDeferredPart` groups reports, runs, specs and notifications under `activity`, account configuration under `accounts`, and Library entries under `library`. When `ExecutorInfo.deferredSetup` is present, an empty methods list is incomplete. Match it with `ExecutorSetup` by ID and revision before offering sign-in methods.
+
 `Readiness.catalogExpiresAt` records when the Host should revalidate a populated catalog on use. `executorCatalogNeedsRefresh` distinguishes native discovery from client hydration of `modelsOmitted` entries and skips sign-in, installation and unsupported states.
 
 Adapters can implement `probeBackground` for unattended inventory. A selection can supersede this check with `probe`. The optional `background` flag on `auth.readRateLimits` lets an adapter decline passive quota reads that might prompt for credentials.
@@ -272,7 +310,13 @@ Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts a
 
 The [viewer clock](src/viewer-timing.ts) keeps frame deadlines on the same cadence through small timing variations. It starts a fresh schedule after a stall or rate change. A complete single-frame WebSocket message can supply its payload directly to `BrowserFrameReader.pushMessage`. An immutable Desktop bridge read passed to `pushOwnedJpeg` keeps its header for forwarding. A split packet is assembled once. Callers must keep the backing buffer intact until all consumers finish.
 
-Desktop and Host use the same `BrowserFramePump` to retain just the newest pending image per connection. An upstream rate limit can disable local pacing while keeping backpressure handling. Only independently decodable images may enter this queue.
+Desktop and Host use the same `BrowserFramePump` to retain just the newest pending image per connection. An optional capture timestamp lets the pump follow the source cadence through variable encoding delays. Local time bounds bursts and releases the trailing frame. An upstream rate limit can disable local pacing while keeping backpressure handling. Only independently decodable images may enter this queue.
+
+The optional `BrowserControlReceipt` on a Browser lease or input request pairs a live stream ID with a positive request number. It identifies the return path for a single write. It grants no access and cannot be used to retry the operation.
+
+The [Browser input contracts](src/browser.ts) keep driver actions relative. A viewer can negotiate `wheel_position` on a live stream. It carries cumulative distances for one gesture, its starting sequence and the current sequence. The Host converts each new position to a relative wheel action before driver dispatch.
+
+When the Host advertises `wheelSamples`, an HTTP position can include up to two earlier samples. They use the same gesture start and consecutive sequence numbers ending just before the final position. Each sample carries its own coordinates, cumulative distances and a 0–17 ms interval to the next sample.
 
 `ComputerOpenSession` requires an existing target ID. `ComputerTargetKind` accepts windows and displays, and `BrowserBackendKind` identifies the Desktop bridge, headless CDP or an unavailable backend. Legacy `smart` input resolves to `background_only`. See [target selection and upgrades](../../docs/en/architecture/computer-control.md#target-selection-and-upgrades).
 
@@ -286,6 +330,14 @@ Only the Host sends `live.status.changed` on the session’s control channel. It
 
 The optional Live generation fields distinguish a Computer session from a specific model connection. `ComputerLiveInstruction` binds text to a run and command ID. The `live.audio.*` control messages carry a channel ID and run ID. Audio packet sequences are independent of video. Measured Live timings report recent sample counts, P50 and P95. A missing series means there were no samples. The optional action speed controls automated pacing independently of per-click confirmation.
 
+`ComputerLivePlanRequest` binds one to eight ordered steps to `liveRunId`, `planId`, `observedFrameSeq` and `expectedGeometryEpoch` in Standard Live Act. `ComputerLivePlanResult` reports `completedSteps` and the corresponding `results` in order. Each step reports `sent`, `confirmed` or `matched`. Check `stopped` for early termination and `verificationPending` for effects that still need observation.
+
+The optional `AgentLivePlan` on `AgentSession.send` is scoped to a protected operator turn in memory. The adapter can forward incremental arguments to an observation-only reader and acknowledge a view returned with a native receipt. `AgentLiveObservation.duringInput` identifies changed pixels sampled during dispatch. These callbacks and hints stay outside persisted turn input, HTTP command payloads and session recovery. `planInput` identifies the one-based input within the current native plan. `controlReady` marks a requested view after a control becomes available. An optional `prepared` callback can wake one read-only poll for a matching frame and input. The callback carries no coordinates or permission to act. Pi and Codex can also receive a one-time `openingReceipt` callback on `AgentSession.send` for a committed local action. It returns a protected `AgentLiveObservation` or no result and stays out of persisted inputs.
+
+`AgentLivePlan.upcomingWait` binds a digest of the serialized protected view. The optional zero-based `index` identifies the wait target in its control list. For an explicit two-button sequence with a default five-second wait, `firstIndex` can also identify the enabled button to click first. This permits one read-only lookup alongside the original request. Both names and their order must match the approved native call. Without an index the adapter waits for the approved plan to identify the control. It must match the projection and bound image in the current outgoing request before using either. Adapters may ignore the hint. It grants no input authority.
+
+`AgentLivePlan.upcomingPoints` pairs the protected view digest with two to eight distinct zero-based control indices in the operator’s order. This optional hint permits one read-only lookup in the same model. It carries no labels or coordinates. Input still requires native approval for the same targets and Host validation.
+
 The optional `timings.readyToStart` series measures time from a ready realtime tool call entering the Host queue until its handler starts. Calls cancelled before execution contribute no sample. The existing `tool` series measures execution separately. Neither series confirms that the application rendered the result.
 
 The optional `ComputerVisionCaptureMetrics` describes one successful image pull. The source distinguishes recent window pixels (`window_stream`), a complete encoded still (`stream_still`) and a new capture (`fresh`). Durations use microseconds and each process measures its own intervals. The Host IPC round trip includes the native stages.
@@ -296,7 +348,7 @@ Optional `feedbackCoverage` counts inputs over the current run. Subtract `estima
 
 A Host advertising `ComputerLiveRunnerStatus.standardFollow` accepts the optional `computerLiveFollow` flag on `agent.create` and `agent.send` for a specific Live session and run. Only Codex and Pi with image input and steering qualify. An active `AgentSession.observeLive` accepts a protected inline image and untrusted context, including a priority hint for action results. A false return indicates backpressure. The Host samples again instead of queueing the old view. Clients omit the flag when the Host lacks this capability. Older callers keep explicit stills only.
 
-A Live receipt can include the user message `itemId` for a new turn or a correction. Sessions that signal `expectsSteerEcho` require a matching `turn.steerEcho` in addition to acceptance before the Host allows automated input to resume after a correction. An adapter can accept `inputItemId` with `steer`, emit `turn.steerEcho` on a matching native echo and report `afterInputId` on assistant text. A null value indicates an unverified boundary. The Host can project a verified link as `computerLiveInputId` on the assistant message. All fields are optional.
+A Live receipt can include the user message `itemId` for a new turn or a correction. Sessions that signal `expectsSteerEcho` require a matching `turn.steerEcho` in addition to acceptance before the Host allows automated input to resume after a correction. An adapter can accept `inputItemId` with `steer`, emit `turn.steerEcho` on a matching native echo and report `afterInputId` on assistant text. A null value indicates an unverified boundary. The Host can project a verified link as `computerLiveInputId` on the assistant message. All fields are optional. An adapter can call the optional `onTurnUnavailable` callback before rejecting a steer when it knows the native turn could not receive that input. A missing acknowledgement or timeout provides no such guarantee.
 
 A stop can include a request ID. Only a matching request, target and confirmed state in `ComputerEmergencyStopResult` establish success. The optional `computerLiveInput` marker on a user message prevents automatic recovery from replaying a protected turn. Older messages remain readable.
 
@@ -311,6 +363,10 @@ Archive controls can query a single Agent or build one schedule-blocker index fo
 GenUI contracts (`genui.ts`, `genui-stream.ts`) define Host-owned inline visual surface metadata, limits (`512 KiB`, max 8 surfaces per message), offline library IDs (`chart`, `d3`, `katex`, `marked`, `react`, `three`), `::genui{...}` directive formatting and parsing, linear streaming HTML/CSS/SVG stabilization (`stabilizeStreamingHtml`, `stabilizeStreamingSvg`, `extractCompleteCssPrefix`), and structural completeness validation (`checkGenuiCompleteness`).
 
 Workspace, project, coordination, terminal, browser, computer, Spec, plan and run URIs preserve an explicit `hostId` in the `host` query parameter. Links without a Host keep their original form. A copied resource ID is local to its Host. Directory epochs and grant IDs stay out of shared links.
+
+Terminal replay cursors count UTF-16 units in the original PTY output, including filtered device queries and excluding mode restoration sequences. A successful process restart keeps the terminal ID and increments `TerminalInfo.generation`. Clients discard prior cursors when this value changes. Older Hosts can omit the field, so clients also reset on a successful local restart. A Host advertises exact per-frame cursors with `TerminalStreamTicket.rawReplayCursors`. For older direct connections the Client uses the single SSE replay event and HTTP input so a disconnect cannot persist an estimated intermediate cursor.
+
+`ToolOutputChunk.offset` and `nextOffset` are byte positions in the original UTF-8 output. Continue from the exclusive `nextOffset` when `hasMore` is true. The field is optional for compatibility with older Hosts.
 
 File and diff links preserve the workspace and optional Host. A file fragment such as `#L18C7-L26` carries the starting line and column and the last line. Artifact links preserve the Companion ID. Encoded spaces, parentheses and non-ASCII characters round-trip as path data.
 
@@ -372,6 +428,12 @@ A punch-in through an existing fade can retain its original duration and offset 
 The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts`. Cursor appearance, smoothing and idle hiding are optional timeline fields. Existing timelines keep their original behavior when these fields are absent.
 
 ## Configuration contracts
+
+Single, row and batch Library assignments share `changeLibraryTarget`. Enabling without `pinnedRevision` preserves the existing pin and order. An explicit `0` tracks the latest revision even under a pinned global default. Only a workspace can use `inherit` to clear its override. Disabling and inheriting exclude revision selection. Pausing is independent of assignment.
+
+Library contracts distinguish the assignment revision, verified native delivery and session adoption. Optional revision file metadata reports availability, file count and digest. Project bundle v2 carries portable resources, disabled targets and pins. The Host returns per-resource actions and a review version. A missing field on an older Host leaves the evidence unknown.
+
+The active instruction set comes first. Additional sets apply in the declared order to the listed Agents. An empty list leaves an additional set inactive. Explicit Skill calls resolve by source and relative location, including renamed installations. Shared MCP servers accept `callTimeoutSec` from 1 to 1800 and `idleTimeoutSec` from 15 to 86400. Direct connections retain their native limits.
 
 `settings.ts` defines the explicit preference keys, scopes, allowed values and target message contracts. Add each new writable key with its settings item and validation rule. `configuration.ts` defines limited session, launch and Library views. Keep credential content and native instruction text out of these views.
 

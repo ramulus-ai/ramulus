@@ -113,7 +113,8 @@ export function extractHostIdFromScopeKey(sourceKey: string | null | undefined):
 export function splitHostScope(id: string): ScopedIdentifierParts {
   let working = id;
   let tilde = working.indexOf("~");
-  if (tilde <= 0 && /%(?:5b|255b)[\s\S]*(?:~|%7e)/i.test(working)) {
+  const bracket = tilde <= 0 ? working.search(/%(?:5b|255b)/i) : -1;
+  if (bracket >= 0 && /~|%7e/i.test(working.slice(bracket))) {
     const decoded = safeDecodeComponent(working);
     const decodedTilde = decoded.indexOf("~");
     if (decodedTilde > 0) {

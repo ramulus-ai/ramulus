@@ -19,31 +19,46 @@ import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { usePresence } from "../ui/use-presence.ts";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
+import { DeviceKeyboard } from "./DeviceKeyboard.tsx";
+import { startDeviceDrag } from "./device-drag.ts";
 import { captureDeviceMotion, imageTransform } from "./device-motion.ts";
+import { scrollGesture, wheelPixels } from "./device-scroll.ts";
 import {
   boundView,
+  type DeviceSurface,
   fitScale,
   maxScale,
   type Point,
   type Size,
   screenPoint,
+  surfaceSize,
   type View,
   zoomAround,
 } from "./device-viewport.ts";
 
-export type DeviceTransition = { prepare: () => void; resize: () => void };
+export type DeviceTransition = {
+  prepare: () => void;
+  resize: () => void;
+  setSize: (width: number, height: number) => void;
+};
 
 type Props = {
   ref: Ref<DeviceTransition>;
   device: NativeDevice;
   image: RefObject<HTMLImageElement | null>;
+  video?: RefObject<HTMLCanvasElement | null> | undefined;
+  videoReady?: boolean;
   url?: string | undefined;
   canInput: boolean;
+  contact: boolean;
+  keyboard: boolean;
+  androidKeyboard: boolean;
   panOnly: boolean;
   busy: boolean;
-  onReady: () => void;
+  onReady: (width: number, height: number) => void;
   onError: () => void;
-  perform: (action: NativeDeviceAction) => Promise<void>;
+  perform: (action: NativeDeviceAction, onSuccess?: () => void) => Promise<void>;
+  status?: ReactNode;
   navigation: ReactNode;
   actions: ReactNode;
   zoomOpen: boolean;
@@ -137,13 +152,19 @@ export function DeviceViewport({
   ref,
   device,
   image,
+  video,
+  videoReady,
   url,
   canInput,
+  contact,
+  keyboard,
+  androidKeyboard,
   panOnly,
   busy,
   onReady,
   onError,
   perform,
+  status,
   navigation,
   actions,
   zoomOpen,
@@ -151,6 +172,7 @@ export function DeviceViewport({
 }: Props) {
   const t = useT(),
     locale = useLocale();
+  const input = useRef<HTMLInputElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const pending = useRef<ReturnType<typeof captureDeviceMotion>>(undefined);
   const animations = useRef<Animation[]>([]);
@@ -164,9 +186,11 @@ export function DeviceViewport({
   const [hand, setHand] = useState(false);
   const [touch, setTouch] = useState<{ from: Point; to: Point; end: boolean } | null>(null);
   const gesture = useRef<Gesture | null>(null);
+  const drag = useRef<ReturnType<typeof startDeviceDrag> | null>(null);
   const fingers = useRef(new Map<number, Point>());
   const pointerBounds = useRef<DOMRect | null>(null);
   const wheel = useRef<WheelBatch | null>(null);
+  const scroll = useRef<{ anchor: Point; delta: Point; timer: ReturnType<typeof setTimeout> } | null>(null);
   const fit = fitScale(viewport, frame);
   const view = useMemo(
     () => boundView(viewport, frame, custom ?? { ...center, scale: fit }),
@@ -188,8 +212,15 @@ export function DeviceViewport({
   const cancelWheel = useCallback(() => {
     if (wheel.current?.frame != null) cancelAnimationFrame(wheel.current.frame);
     wheel.current = null;
+    if (scroll.current) clearTimeout(scroll.current.timer);
+    scroll.current = null;
+  }, []);
+  const cancelDrag = useCallback(() => {
+    drag.current?.(undefined, "cancel");
+    drag.current = null;
   }, []);
   const cancel = useCallback(() => {
+    cancelDrag();
     cancelWheel();
     pending.current = undefined;
     for (const animation of animations.current) animation.cancel();
@@ -197,16 +228,25 @@ export function DeviceViewport({
     fingers.current.clear();
     gesture.current = null;
     setTouch(null);
-  }, [cancelWheel]);
+  }, [cancelDrag, cancelWheel]);
   function prepare() {
-    const play = captureDeviceMotion(image.current, zoomButton.current);
+    const play = captureDeviceMotion(videoReady && video ? video.current : image.current, zoomButton.current);
     cancel();
     pending.current = play;
+  }
+  function setSize(width: number, height: number) {
+    if (width === frame.width && height === frame.height) return;
+    if (frame.width) prepare();
+    else cancel();
+    setCustom(null);
+    setHand(false);
+    setFrame({ width, height });
   }
   // Popover promotion changes the canvas before ResizeObserver is delivered.
   // Fit synchronously so that even the first paint uses the new dimensions.
   useImperativeHandle(ref, () => ({
     prepare,
+    setSize,
     resize() {
       const rect = canvas.current?.getBoundingClientRect();
       if (rect?.width && rect.height) setViewport({ width: rect.width, height: rect.height });
@@ -236,8 +276,20 @@ export function DeviceViewport({
     };
   }, []);
   useLayoutEffect(() => {
-    if (!canInput && gesture.current?.kind === "input") cancel();
-  }, [canInput, cancel]);
+    if (drag.current ? !contact : !canInput && (gesture.current?.kind === "input" || scroll.current)) cancel();
+  }, [canInput, contact, cancel]);
+  useLayoutEffect(() => {
+    // The image may own pointer capture when the first video frame arrives.
+    if (videoReady && fingers.current.size) cancel();
+  }, [videoReady, cancel]);
+  useEffect(() => {
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("blur", cancel);
+      cancelDrag();
+      cancelWheel();
+    };
+  }, [cancel, cancelDrag, cancelWheel]);
   useEffect(() => {
     if (!touch?.end) return;
     const timer = setTimeout(() => setTouch(null), 420);
@@ -293,11 +345,44 @@ export function DeviceViewport({
 
   // Fold every delta in order, including changes of anchor within a paint.
   // Keep the latest target even when React hasn't committed the preceding frame.
+  const sendScroll = useEffectEvent(() => {
+    const batch = scroll.current;
+    scroll.current = null;
+    if (!batch || !canInput || zoomed || moving || zoomOpen || gesture.current || document.hidden) return;
+    const swipe = scrollGesture(frame, batch.anchor, batch.delta);
+    if (!swipe) return;
+    void perform({ kind: "swipe", id: device.id, ...swipe, ...(device.kind === "android" ? {} : { frame }) });
+  });
   const onWheel = useEffectEvent((e: WheelEvent) => {
     const node = canvas.current;
     const pinch = e.ctrlKey || e.metaKey;
     const current = wheel.current?.view ?? view;
-    if (!node || (!pinch && current.scale <= fit)) return;
+    if (!node) return;
+    if (!pinch && current.scale <= fit) {
+      const img = videoReady && video ? video.current : image.current;
+      if (
+        !img ||
+        e.target !== img ||
+        moving ||
+        zoomOpen ||
+        gesture.current ||
+        !canInput ||
+        animations.current.some((a) => a.playState === "running")
+      )
+        return;
+      const bounds = img.getBoundingClientRect();
+      const anchor = screenPoint(img, e.clientX, e.clientY, bounds);
+      if (!anchor) return;
+      e.preventDefault();
+      // Coalesce a trackpad burst, without queuing inertia behind an ADB command.
+      const pixels = wheelPixels(e, bounds);
+      scroll.current ??= { anchor, delta: { x: 0, y: 0 }, timer: setTimeout(sendScroll, 55) };
+      const batch = scroll.current;
+      batch.delta.x += (pixels.x * frame.width) / bounds.width;
+      batch.delta.y += (pixels.y * frame.height) / bounds.height;
+      return;
+    }
+    if (scroll.current) cancelWheel();
     e.preventDefault();
     if (!wheel.current) {
       cancel();
@@ -330,7 +415,7 @@ export function DeviceViewport({
     };
   }, [sized, cancelWheel]);
 
-  function press(e: PointerEvent<HTMLImageElement>) {
+  function press(e: PointerEvent<DeviceSurface>) {
     if (e.button !== 0 || (!e.isPrimary && fingers.current.size === 0)) return;
     // Do not send a tap against a target moving under the pointer.
     if (animations.current.some((a) => a.playState === "running")) return;
@@ -347,22 +432,26 @@ export function DeviceViewport({
     map.set(e.pointerId, origin);
     const [a, b] = map.values();
     if (a && b) {
+      cancelDrag();
       setTouch(null);
       gesture.current = { kind: "pinch", center: midpoint(a, b), distance: Math.max(1, distance(a, b)), view };
     } else if (moving) gesture.current = { kind: "move", origin, view };
     else if (canInput) {
+      if (input.current && e.pointerType !== "touch") {
+        e.preventDefault();
+        input.current.focus({ preventScroll: true });
+      }
       gesture.current = {
         kind: "input",
         point,
         time: e.timeStamp,
-        width: node.naturalWidth,
-        height: node.naturalHeight,
+        ...surfaceSize(node),
         rect,
       };
       setTouch({ from: origin, to: origin, end: false });
     }
   }
-  function move(e: PointerEvent<HTMLImageElement>) {
+  function move(e: PointerEvent<DeviceSurface>) {
     const g = gesture.current;
     const map = fingers.current;
     if (!g || !map.has(e.pointerId) || !pointerBounds.current) return;
@@ -374,9 +463,23 @@ export function DeviceViewport({
       const next = Math.max(fit, Math.min(maxScale, (g.view.scale * distance(a, b)) / g.distance));
       update(zoomAround(g.view, next, g.center, midpoint(a, b)));
     } else if (g.kind === "move") update({ ...g.view, x: g.view.x + p.x - g.origin.x, y: g.view.y + p.y - g.origin.y });
-    else setTouch((prev) => prev && { ...prev, to: p });
+    else {
+      if (contact) {
+        const point = screenPoint(e.currentTarget, e.clientX, e.clientY, g.rect);
+        if (!point) return;
+        const offset = Math.hypot(
+          ((point.x - g.point.x) * g.rect.width) / g.width,
+          ((point.y - g.point.y) * g.rect.height) / g.height,
+        );
+        if (offset >= 5 || drag.current) {
+          drag.current ??= startDeviceDrag(device.id, g.point, perform);
+          drag.current(point);
+        }
+      }
+      setTouch((prev) => prev && { ...prev, to: p });
+    }
   }
-  function release(e: PointerEvent<HTMLImageElement>) {
+  function release(e: PointerEvent<DeviceSurface>) {
     if (!fingers.current.delete(e.pointerId)) return;
     const g = gesture.current;
     gesture.current = null;
@@ -387,9 +490,9 @@ export function DeviceViewport({
     const end = screenPoint(node, e.clientX, e.clientY, rect);
     if (
       !end ||
-      !canInput ||
-      node.naturalWidth !== g.width ||
-      node.naturalHeight !== g.height ||
+      (drag.current ? !contact : !canInput) ||
+      surfaceSize(node).width !== g.width ||
+      surfaceSize(node).height !== g.height ||
       rect.width !== g.rect.width ||
       rect.height !== g.rect.height ||
       rect.left !== g.rect.left ||
@@ -400,6 +503,11 @@ export function DeviceViewport({
     }
     const to = position(e.clientX, e.clientY, pointerBounds.current);
     setTouch((prev) => prev && { ...prev, to, end: true });
+    if (drag.current) {
+      drag.current(end, "up");
+      drag.current = null;
+      return;
+    }
     const duration = Math.max(80, Math.min(1500, Math.round(e.timeStamp - g.time)));
     const origin = {
       id: device.id,
@@ -413,66 +521,80 @@ export function DeviceViewport({
     if (drift < 5 && duration < 500) void perform({ kind: "tap", ...origin });
     else void perform({ kind: "swipe", ...origin, endX: end.x, endY: end.y, duration });
   }
+  const surface = {
+    draggable: false,
+    style: sized
+      ? { width: frame.width * fit, height: frame.height * fit, transform: imageTransform(view, scale) }
+      : undefined,
+    "data-input": canInput && !moving,
+    "data-move": moving,
+    onPointerDown: press,
+    onPointerMove: move,
+    onPointerUp: release,
+    onPointerCancel: cancel,
+    onLostPointerCapture(e: PointerEvent<DeviceSurface>) {
+      if (fingers.current.has(e.pointerId)) cancel();
+    },
+    onContextMenu(e: { preventDefault: () => void }) {
+      e.preventDefault();
+    },
+  };
   return (
     <div
       className="device-studio"
+      data-waiting={!frame.width}
       data-portrait={frame.height > frame.width}
       style={{ "--fit-width": `${frame.width * fit}px`, "--zoom-step": zoomStep } as CSSProperties}
     >
-      <div className="device-canvas" ref={canvas} aria-busy={busy} data-zoomed={zoomed}>
-        {url ? (
+      <div className="device-canvas" ref={canvas} aria-busy={busy || !frame.width} data-zoomed={zoomed}>
+        {keyboard && !moving && (
+          <DeviceKeyboard
+            input={input}
+            device={device}
+            extended={androidKeyboard}
+            video={!!videoReady}
+            ready={canInput}
+            perform={perform}
+          />
+        )}
+        {video && (
+          <canvas
+            {...surface}
+            ref={video}
+            role="img"
+            aria-label={device.name}
+            data-ready={!!videoReady}
+            data-preview-scale={videoReady && sized ? view.scale : undefined}
+            data-input={!!videoReady && surface["data-input"]}
+          />
+        )}
+        {url && (!video || !videoReady) && (
           <img
+            {...surface}
             ref={image}
             src={url}
-            draggable={false}
             alt={device.name}
-            style={
-              sized
-                ? {
-                    width: frame.width * fit,
-                    height: frame.height * fit,
-                    transform: imageTransform(view, scale),
-                  }
-                : undefined
-            }
-            data-input={canInput && !moving}
-            data-move={moving}
-            onLoad={({ currentTarget: node }) => {
-              if (node.naturalWidth !== frame.width || node.naturalHeight !== frame.height) {
-                cancel();
-                setCustom(null);
-                setHand(false);
-                setFrame({ width: node.naturalWidth, height: node.naturalHeight });
-              }
-              onReady();
-            }}
-            onPointerDown={press}
-            onPointerMove={move}
-            onPointerUp={release}
-            onPointerCancel={cancel}
-            onLostPointerCapture={(e) => {
-              if (fingers.current.has(e.pointerId)) cancel();
-            }}
+            onLoad={({ currentTarget: node }) => onReady(node.naturalWidth, node.naturalHeight)}
             onError={onError}
-            onContextMenu={(e) => e.preventDefault()}
           />
-        ) : (
-          <span className="spin" role="status" />
         )}
         {touch && (
-          <div className="device-trace" aria-hidden="true" data-end={touch.end}>
-            <span
-              style={{
-                left: touch.from.x,
-                top: touch.from.y,
-                width: distance(touch.from, touch.to),
-                transform: `rotate(${Math.atan2(touch.to.y - touch.from.y, touch.to.x - touch.from.x)}rad)`,
-              }}
-            />
+          <div className="device-trace" aria-hidden="true" data-end={touch.end} data-contact={contact}>
+            {!contact && (
+              <span
+                style={{
+                  left: touch.from.x,
+                  top: touch.from.y,
+                  width: distance(touch.from, touch.to),
+                  transform: `rotate(${Math.atan2(touch.to.y - touch.from.y, touch.to.x - touch.from.x)}rad)`,
+                }}
+              />
+            )}
             <i style={{ left: touch.to.x, top: touch.to.y }} />
           </div>
         )}
-        {busy && (
+        {status}
+        {!status && busy && !!frame.width && (
           <span className="device-sending" role="status" aria-label={t("mobileTools.sending")}>
             <span className="spin" />
           </span>
@@ -492,7 +614,7 @@ export function DeviceViewport({
           aria-label={t("mobileTools.zoom")}
           aria-expanded={zoomOpen}
           aria-controls={zoomOpen ? popupId : undefined}
-          disabled={!url}
+          disabled={!url && !videoReady}
           onClick={(event) => {
             focusSlider.current = !zoomOpen && event.detail === 0;
             toggleZoom(!zoomOpen);

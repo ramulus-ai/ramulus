@@ -33,7 +33,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { formatUserError } from "../errors.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
-import { runCommand, useConversation, useHostStore, useVisibleHostTree } from "../host.tsx";
+import { runCommand, useConversation, useEnsureDeferredSnapshot, useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { agentCopyItems } from "../model/entity-copy.ts";
@@ -135,6 +135,7 @@ import {
   ThreadView,
   type ThreadViewHandle,
   type TurnBranchInfo,
+  useReadingWork,
 } from "./Thread.tsx";
 import { ThreadLoading, ThreadPanePending } from "./ThreadLoading.tsx";
 import {
@@ -143,6 +144,7 @@ import {
   ThreadSelectionBar,
   type ThreadSelectionQuote,
 } from "./ThreadSelectionBar.tsx";
+import { TurnNavigator } from "./TurnNavigator.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import {
   escapeFindAttr,
@@ -180,7 +182,6 @@ const WHEEL_LOAD_EDGE_PX = 16;
 const AUTO_LOAD_COOLDOWN_MS = 380;
 const DETACH_MIN_TRAVEL_PX = 24;
 const PREFETCH_OLDER_ROOT_MARGIN = "1800px 0px 0px";
-const PREFETCH_PINNED_IDLE_MS = 600;
 const TOUCH_PULL_LOAD_THRESHOLD_PX = 36;
 
 function computeAutoLoadEdgePx(clientHeight: number, maxTop: number): number {
@@ -352,7 +353,7 @@ function collectLocalFindHits(
       }
       case "process": {
         for (const step of e.steps) {
-          if (step.k === "prose") {
+          if (step.k === "prose" || step.k === "note") {
             if (allowMsg && test(step.item, () => step.item.text)) {
               out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
             }
@@ -634,7 +635,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   } | null>(null);
   const [findSearching, setFindSearching] = useState(false);
   const [remoteFindFailed, setRemoteFindFailed] = useState(false);
-  const [pendingJump, setPendingJump] = useState<ConversationJumpRequest | null>(null);
+  const [pendingJump, setPendingJump] = useState<
+    (Pick<ConversationJumpRequest, "turnIndex" | "itemId" | "query"> & { fromRail?: boolean }) | null
+  >(null);
   const [transientJumpEntryId, setTransientJumpEntryId] = useState<string | null>(null);
   const [loadingNewer, setLoadingNewer] = useState(false);
   const [newerError, setNewerError] = useState<string | null>(null);
@@ -1210,7 +1213,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const collapseWork = useUi((s) => s.prefs.collapseCompletedWork);
   const busyTurnId =
     !threadConv?.hasNewer && (hostRunning || nativeTasks?.unlinked.length) ? latestTurn?.id : undefined;
-  const entries = useMemo(
+  const projected = useMemo(
     () =>
       collapseWork
         ? collapseCompletedWork(timeline, {
@@ -1247,14 +1250,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     activePlanCacheRef.current = { turns, items, hasNewer, value };
     return value;
   }, [conversationHint, threadConv?.hasNewer, threadConv?.items, threadConv?.turns]);
-  const lastEntryIds = useRef<string[]>([]);
-  const entryIds = useMemo(() => {
-    const ids = lastEntryIds.current;
-    if (ids.length === entries.length && entries.every((e, i) => entryKey(e) === ids[i])) return ids;
-    lastEntryIds.current = entries.map(entryKey);
-    return lastEntryIds.current;
-  }, [entries]);
-
   const optimisticFollowUp = useMemo(() => {
     if (hostRunning && submission && submission.command.type === "agent.send" && submission.command.mode === "queue") {
       const cmd = submission.command;
@@ -1306,6 +1301,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   });
 
   const readingTail = pinned && convReady && !conv?.hasNewer;
+  const entries = useReadingWork(agentId, timeline, projected, readingTail, scrollRef);
+  const lastEntryIds = useRef<string[]>([]);
+  const entryIds = useMemo(() => {
+    const ids = lastEntryIds.current;
+    if (ids.length === entries.length && entries.every((e, i) => entryKey(e) === ids[i])) return ids;
+    lastEntryIds.current = entries.map(entryKey);
+    return lastEntryIds.current;
+  }, [entries]);
   const readingTurn = useMemo(() => {
     if (!conv || conv.status !== "ready") return undefined;
     if (readingTail) return conv.turns.at(-1);
@@ -1672,9 +1675,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   useEffect(() => {
     const root = scrollRef.current;
     const button = olderButtonRef.current;
+    // A hidden or still-restoring virtual list can put the history button in view at scrollTop=0.
+    // Wait until the reader leaves the live tail before spending bandwidth on the preceding page.
     if (
       !root ||
       !button ||
+      pinned ||
+      !windowForeground ||
       !conv?.hasMore ||
       conv.oldestTurnIndex == null ||
       conv.cached ||
@@ -1686,32 +1693,19 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       typeof IntersectionObserver === "undefined"
     )
       return;
-    let observer: IntersectionObserver | null = null;
-    const startObserve = () => {
-      observer = new IntersectionObserver(
-        (rows) => {
-          if (!rows.some((row) => row.isIntersecting)) return;
-          api.host.prefetchOlderTurns?.(agentId);
-          observer?.disconnect();
-        },
-        { root, rootMargin: PREFETCH_OLDER_ROOT_MARGIN },
-      );
-      observer.observe(button);
-    };
-    // When already scrolling up (`!pinned`), start observing immediately; when pinned at tail,
-    // wait briefly after open so initial viewport bandwidth stays uncontested before warming page -1.
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    if (!pinned) {
-      startObserve();
-    } else {
-      idleTimer = setTimeout(() => {
-        idleTimer = null;
-        startObserve();
-      }, PREFETCH_PINNED_IDLE_MS);
-    }
+    let active = true;
+    const observer = new IntersectionObserver(
+      (rows) => {
+        if (!active || !rows.some((row) => row.isIntersecting)) return;
+        api.host.prefetchOlderTurns?.(agentId);
+        observer.disconnect();
+      },
+      { root, rootMargin: PREFETCH_OLDER_ROOT_MARGIN },
+    );
+    observer.observe(button);
     return () => {
-      if (idleTimer !== null) clearTimeout(idleTimer);
-      observer?.disconnect();
+      active = false;
+      observer.disconnect();
     };
   }, [
     agentId,
@@ -1725,6 +1719,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     olderError,
     pinned,
     scrollRef,
+    windowForeground,
   ]);
 
   const openFind = useCallback(() => {
@@ -1740,6 +1735,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     aroundReqRef.current = null;
     setJumpRead(null);
   }, []);
+
+  const jumpFromRail = useCallback(
+    (turnIndex: number) => {
+      cancelWindowJump();
+      setPendingJump({ turnIndex, fromRail: true });
+    },
+    [cancelWindowJump],
+  );
 
   const readAround = useCallback(
     (turn: number, retry = false) => {
@@ -1907,7 +1910,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       detachForNavigation();
       const idToScroll = targetEntryId;
       const runScroll = () => {
-        threadRef.current?.scrollToEntry(idToScroll, { instant: true });
+        threadRef.current?.scrollToEntry(idToScroll, pendingJump.fromRail ? { align: "start" } : { instant: true });
       };
       if (typeof requestAnimationFrame === "function") requestAnimationFrame(runScroll);
       else runScroll();
@@ -2252,7 +2255,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (Math.abs(e.deltaY) <= 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (e.ctrlKey || Math.abs(e.deltaY) <= 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       if (el.dataset.restoringAnchor === "true" || el.dataset.prependSettling === "true") return;
       // Scroll tracking already checks nested elements. Only repeat those
       // layout reads here when a gesture could actually request another page.
@@ -2283,11 +2286,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
     const onTouchStart = (e: TouchEvent) => {
       const touch = e.touches[0];
-      if (!touch || el.scrollTop > 4 || !autoPagingRef.current.canLoadOlder) {
+      if (!touch || e.touches.length !== 1 || el.scrollTop > 4 || !autoPagingRef.current.canLoadOlder) {
         pullStartY = null;
         pullStartX = null;
         pullArmed = false;
         pullReady = false;
+        resetPullVisual();
         return;
       }
       pullStartY = touch.clientY;
@@ -2330,8 +2334,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         if (nextReady) triggerHaptic(api.platform, api.ui, "selection");
       }
     };
-    const onTouchEnd = () => {
-      const shouldTrigger = pullArmed && pullReady && autoPagingRef.current.canLoadOlder;
+    const onTouchEnd = (event: TouchEvent) => {
+      const shouldTrigger = event.type === "touchend" && pullArmed && pullReady && autoPagingRef.current.canLoadOlder;
       pullStartY = null;
       pullStartX = null;
       pullArmed = false;
@@ -3038,8 +3042,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             ...(openChangePlugins
               ? { reviewChanges: (paths: string[]) => openChangePlugins("conversation.result", paths) }
               : {}),
-            openDiff: (path, targetWsId) =>
-              api.openTab(diffKey(targetWsId ?? wsId, "unstaged", path), {
+            openDiff: (path, targetWsId, area = "unstaged") =>
+              api.openTab(diffKey(targetWsId ?? wsId, area, path), {
                 dest: linkedDestination(api),
                 beside: { paneId },
               }),
@@ -3277,11 +3281,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               });
               focusReplyEditor(scrollRef);
             },
-            onLink: (href) => {
+            onLink: (href, targetWs = wsId) => {
               openWorkspaceFileLink(api, {
                 href,
-                activeWorkspaceId: wsId,
-                activeWorkspacePath: agentIdentityWsPath,
+                activeWorkspaceId: targetWs,
+                activeWorkspacePath:
+                  targetWs === wsId ? agentIdentityWsPath : workspaceCandidates?.find((w) => w.id === targetWs)?.path,
                 paneId,
               });
             },
@@ -3607,6 +3612,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [agentId]);
   const hasActiveOrch = Boolean(agent?.suite || agent?.profile);
   const loadOrchCatalogs = Boolean(!hidden && agent?.nativeSubagent == null && (orchCatalogRequested || hasActiveOrch));
+  useEnsureDeferredSnapshot(loadOrchCatalogs, "library");
   const listSuites = hostStore.client.listSuites;
   const suitesCatalog = useHostResource<SuitePackage[]>(
     hostStore,
@@ -4795,6 +4801,36 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // Only show continuous execution cues for confirmed, connected work.
   const executing = !hidden && live && agent.state === "running" && !needsAttentionJump;
   const jumpVisible = showJump && convReady && entries.length > 0 && !conv?.hasNewer;
+  let turnNavigator = null;
+  if (
+    !mobile &&
+    convReady &&
+    !hidden &&
+    !findOpen &&
+    !overlayCovered &&
+    connection !== "unauthorized" &&
+    (conv.turns.at(-1)?.index ?? 0) > 1
+  ) {
+    const scope = api.host.scopeForResource?.(agentId);
+    const navigatorKey = JSON.stringify([scope ? cacheScopeKey(scope) : host?.id, agentId]);
+    // Keep the target selected during the highlight even when scrolling is clamped at the end.
+    const jumpItem = transientJumpEntryId && conv.items.find((item) => item.id === transientJumpEntryId);
+    const navigationTurn =
+      (pendingJump?.fromRail && !jumpRead?.error ? pendingJump.turnIndex : null) ??
+      (jumpItem ? turnIndexById.get(jumpItem.turnId) : undefined) ??
+      readTurnIndex;
+    turnNavigator = (
+      <TurnNavigator
+        key={navigatorKey}
+        agentId={agentId}
+        scope={navigatorKey}
+        conversation={conv}
+        reading={navigationTurn}
+        live={live}
+        onJump={jumpFromRail}
+      />
+    );
+  }
   const showThreadHost = !mobile && isSplitMultiHost && Boolean(wsSource);
   const nearComposer = !isNativeSubagent && Boolean(billingNotice || agent.accountTransfer || convAuth.reviewRequired);
   const accountButton =
@@ -5307,6 +5343,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             {historyRecovery}
           </div>
         </div>
+        {turnNavigator}
         {conv?.hasNewer && convReady ? (
           <div className="conv-history-bar" role="status">
             <div className="conv-history-pill">

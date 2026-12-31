@@ -54,6 +54,17 @@ function status(terms: Array<{ term: string; aliases?: string[]; pronunciation?:
     sherpaAvailable: true,
     sherpaTtsAvailable: true,
     modelsDir: "/tmp/models",
+    cloudStt: {
+      supported: true,
+      configured: true,
+      ready: true,
+      apiKeyHint: "pk-…1234",
+      appIdConfigured: false,
+      configuredPresets: ["volcengine"],
+      effectivePreset: "volcengine",
+      effectiveBaseUrl: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime",
+      effectiveModel: "seed-asr-realtime-2.5-261225",
+    },
   };
 }
 
@@ -80,6 +91,20 @@ async function startVoiceHost() {
       terms = (body as { terms?: typeof terms }).terms ?? [];
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(config(terms)));
+      return;
+    }
+    if (url.pathname === "/api/voice/cloud/test" && req.method === "POST") {
+      const reqBody = (body ?? {}) as { preset?: string; model?: string };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          latencyMs: 88,
+          preset: reqBody.preset ?? "volcengine",
+          model: reqBody.model ?? "seed-asr-realtime-2.5-261225",
+          message: "Connected (88 ms).",
+        }),
+      );
       return;
     }
     res.writeHead(404, { "content-type": "application/json" });
@@ -117,6 +142,23 @@ describe("voice CLI vocabulary maintenance", () => {
     expect(reset.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(reset.stdout).data.terms).toEqual(DEFAULT_VOICE_TERMS);
     expect(host.requests.filter((request) => request.path === "/api/voice/config")).toHaveLength(4);
+
+    const st = await runCli(["voice", "status"], env);
+    expect(st.exitCode).toBe(EXIT_OK);
+    expect(st.stdout).toContain("Cloud:    ready (volcengine · seed-asr-realtime-2.5-261225)");
+    expect(st.stdout).toContain("API Key:  pk-…1234");
+
+    const test = await runCli(
+      ["voice", "cloud", "test", "--preset", "openai", "--model", "gpt-live-transcribe", "--json"],
+      env,
+    );
+    expect(test.exitCode).toBe(EXIT_OK);
+    expect(JSON.parse(test.stdout).data).toMatchObject({
+      ok: true,
+      preset: "openai",
+      model: "gpt-live-transcribe",
+      latencyMs: 88,
+    });
   });
 
   it("rejects voice vocabulary commands in Pinned Agent Mode", async () => {

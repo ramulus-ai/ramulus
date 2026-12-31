@@ -11,12 +11,14 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   copyFileSync,
+  createReadStream,
   createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   type WriteStream,
 } from "node:fs";
 import { basename, join } from "node:path";
@@ -43,6 +45,7 @@ import {
   type CompanionWorkerSession,
   clampText,
   classifyApprovalRisk,
+  companionFsWorkspaceId,
   defaultCompanionComputerScope,
   type ExecutorId,
   isCompanionLibraryEntryEnabled,
@@ -51,6 +54,7 @@ import {
   type NativeRef,
   type PermissionMode,
   type PermissionOption,
+  type RequestAnswer,
   type ResolvedAttachment,
   type SkillDiscoveryEntry,
   type StartOptions,
@@ -164,6 +168,7 @@ async function openTurnSession(pending: Promise<AgentSession>, signal: AbortSign
 }
 
 interface QueuedTask {
+  onTurnDone?: (status: CompanionTurn["status"], error: string | null) => void;
   review?: MemoryReview;
   taskKey: string;
   workerReports?: WorkerUpdate[];
@@ -181,6 +186,7 @@ interface QueuedTask {
 }
 
 interface WarmSessionEntry {
+  library: StartOptions["library"];
   companionId: string;
   role: "main" | "worker" | "delegate";
   session: AgentSession;
@@ -190,7 +196,6 @@ interface WarmSessionEntry {
   fast: boolean;
   permissionMode: PermissionMode;
   runtimeRevision: string | null;
-  memoryRevision: string | null;
   memoryFileHashes: Record<string, string>;
   mcpDigest: string;
   untrustedSource: boolean;
@@ -204,6 +209,8 @@ interface WarmSessionEntry {
 }
 
 interface PendingPermissionEntry {
+  answering?: boolean;
+  withdrawn: AbortController;
   permission: CompanionPendingPermission;
   session: AgentSession;
   options: PermissionOption[];
@@ -310,6 +317,7 @@ export class CompanionDispatcher {
     | ((delegationId: string, status: CompanionTurn["status"], error: string | null) => void)
     | null = null;
   private onMemoryIdle: ((companionId: string) => void) | null = null;
+  private onFallbackPublished?: (message: CompanionPublicMessage) => Promise<void>;
 
   constructor(options: {
     repo: CommandStore;
@@ -410,7 +418,14 @@ export class CompanionDispatcher {
     const artifacts: CompanionArtifact[] = [];
     for (const ref of refs) {
       const stored = this.attachments?.get(ref.id);
-      if (!stored || !existsSync(stored.filePath)) continue;
+      if (
+        !stored ||
+        stored.workspaceId !== companionFsWorkspaceId(companionId) ||
+        stored.ref.sha256 !== ref.sha256 ||
+        stored.ref.size !== ref.size ||
+        !existsSync(stored.filePath)
+      )
+        continue;
       const artifactId = newId("cart");
       const rawName = basename(ref.name || "attachment").replace(/[^\w.\-\u4e00-\u9fff ]+/g, "_") || "attachment";
       const safeName = rawName.slice(0, 120);
@@ -432,6 +447,7 @@ export class CompanionDispatcher {
       }
       artifacts.push({
         artifactId,
+        attachmentKind: stored.ref.kind,
         companionId,
         turnId,
         messageId,
@@ -600,6 +616,7 @@ export class CompanionDispatcher {
     return {
       library: {
         instructions: effectiveL0,
+        ...(opts.allowCompanionMcp ? { promptContextRefreshPending: true } : {}),
         ...(effectiveL0 ? { l0Bootstrap: effectiveL0 } : {}),
         skills: adoption.skills,
         hooks: [],
@@ -654,6 +671,7 @@ export class CompanionDispatcher {
       if (entry.permission.turnId === turnId) {
         matching.push(entry);
         this.pendingPermissions.delete(reqId);
+        entry.withdrawn.abort();
       }
     }
     if (matching.length === 0) return;
@@ -673,40 +691,68 @@ export class CompanionDispatcher {
     cmd: CommandOf<"companion.permission.answer">,
   ): Promise<{ requestId: string; decision: string }> {
     this.registry.requireCompanion(cmd.companionId);
-    const entry = this.pendingPermissions.get(cmd.requestId);
-    if (!entry || entry.permission.companionId !== cmd.companionId || entry.permission.turnId !== cmd.turnId) {
+    const key = `${cmd.turnId}:${cmd.requestId}`;
+    const entry = this.pendingPermissions.get(key);
+    const active = this.activeTurns.get(cmd.turnId);
+    if (
+      !entry ||
+      entry.permission.companionId !== cmd.companionId ||
+      entry.permission.turnId !== cmd.turnId ||
+      entry.permission.requestId !== cmd.requestId ||
+      !active ||
+      active.companionId !== cmd.companionId ||
+      active.session !== entry.session ||
+      active.abortController.signal.aborted
+    ) {
       throw new CommandError("not_found", `Pending permission request not found: ${cmd.requestId}`);
     }
-    const pickOption = (): PermissionOption | undefined => {
-      if (cmd.decision === "allow_always") {
-        return (
-          entry.options.find((o) => o.kind === "allow_always") ??
-          entry.options.find((o) => o.kind === "allow_once") ??
-          entry.options[0]
-        );
-      }
-      if (cmd.decision === "allow") {
-        return (
-          entry.options.find((o) => o.kind === "allow_once") ??
-          entry.options.find((o) => o.kind === "allow_always") ??
-          entry.options[0]
-        );
-      }
-      return (
-        entry.options.find((o) => o.kind === "reject_once") ??
-        entry.options.find((o) => o.kind === "reject_always") ??
-        entry.options.at(-1)
+    if (entry.answering) throw new CommandError("invalid_state", "Permission response already in progress");
+
+    let answer: RequestAnswer;
+    if (entry.permission.confirmation && cmd.decision === "allow_always") {
+      throw new CommandError("invalid_state", "A native confirmation applies to this request only");
+    }
+    if (entry.permission.confirmation && !entry.options.length) {
+      answer = { kind: "question", answers: { confirm: [cmd.decision === "deny" ? "decline" : "accept"] } };
+    } else {
+      const find = (kind: PermissionOption["kind"]) => entry.options.find((option) => option.kind === kind);
+      const chosen =
+        cmd.decision === "deny"
+          ? find("reject_once")
+          : cmd.decision === "allow_always"
+            ? find("allow_always")
+            : find("allow_once");
+      if (!chosen) throw new CommandError("invalid_state", "No matching native permission option");
+      answer = { kind: "permission", optionId: chosen.id };
+    }
+
+    // Keep the request visible until the adapter has accepted this exact answer.
+    // Withdrawal and teardown can win the race while a native RPC is outstanding.
+    entry.answering = true;
+    try {
+      await untilCancelled(
+        entry.session.answer(cmd.requestId, answer),
+        AbortSignal.any([active.abortController.signal, entry.withdrawn.signal]),
       );
-    };
-    const chosen = pickOption();
-    this.pendingPermissions.delete(cmd.requestId);
+    } catch (error) {
+      if (entry.withdrawn.signal.aborted) {
+        throw new CommandError("not_found", "The native request is no longer pending");
+      }
+      if (error instanceof AgentFailure) throw error;
+      throw new CommandError("outcome_unknown", "The native session did not confirm the response");
+    } finally {
+      entry.answering = false;
+    }
+    if (this.pendingPermissions.get(key) !== entry) {
+      throw new CommandError("not_found", "The native request is no longer pending");
+    }
+    this.pendingPermissions.delete(key);
     this.repo.write(() => {
       this.repo.companionPermissionResolved(cmd.companionId, cmd.turnId, cmd.requestId, cmd.decision);
     });
-    if (chosen) {
-      await entry.session.answer(cmd.requestId, { kind: "permission", optionId: chosen.id });
+    if (![...this.pendingPermissions.values()].some((item) => item.permission.turnId === cmd.turnId)) {
+      this.emitPhase(cmd.companionId, cmd.turnId, "thinking");
     }
-    this.emitPhase(cmd.companionId, cmd.turnId, "thinking");
     return { requestId: cmd.requestId, decision: cmd.decision };
   }
 
@@ -729,15 +775,24 @@ export class CompanionDispatcher {
 
   // ── Public Command Entry Points ──
 
-  async sendUserMessage(
-    cmd: CommandOf<"companion.send">,
-  ): Promise<{ messageId: string; turnId: string; queued: boolean }> {
+  private prepareUserMessage(cmd: CommandOf<"companion.send">) {
+    if (this.closed) throw new CommandError("invalid_state", "Companion dispatcher is closed");
+    // Once even the extended receipt window expires, the original authority
+    // cannot be proven. Use the message primary key to refuse a second send
+    // without scanning chat history or disclosing the previous result.
+    const messageId = `cmsg-${createHash("sha256").update(JSON.stringify(cmd.commandId)).digest("hex").slice(0, 32)}`;
+    if (this.repo.companionMessage(messageId)) {
+      throw new CommandError("command_conflict", "This delivery already exists but its receipt has expired");
+    }
     const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
     if (companion.status === "paused") {
       throw new CommandError("invalid_state", "Companion is paused; resume it before sending messages");
     }
     if (companion.status === "archived") {
       throw new CommandError("archived", "Companion is archived");
+    }
+    if (cmd.matterId && this.repo.companionMatter(cmd.matterId)?.companionId !== cmd.companionId) {
+      throw new CommandError("not_found", "Companion matter not found");
     }
 
     const defaults = this.registry.getDefaults();
@@ -748,8 +803,27 @@ export class CompanionDispatcher {
       memoryRevision: synced.memoryRevision,
     };
 
-    // If steering an active Main session turn
-    const warm = this.warmMainSessions.get(companion.companionId);
+    return { messageId, companion, defaults, synced, updatedCompanion };
+  }
+
+  private matchesSteerTarget(cmd: CommandOf<"companion.send">, turnId: string): boolean {
+    if (cmd.expectedTurnId !== undefined && cmd.expectedTurnId !== turnId) return false;
+    const turn = this.repo.companionTurn(turnId);
+    if (!turn || turn.companionId !== cmd.companionId || turn.status !== "running" || turn.publicDelivery !== null) {
+      return false;
+    }
+    // Retries keep the original message ID. A missing origin cannot prove
+    // membership of the main conversation or of any particular matter.
+    const origin = turn.originMessageId ? this.repo.companionMessage(turn.originMessageId) : null;
+    return (
+      origin?.role === "user" && origin.companionId === cmd.companionId && origin.matterId === (cmd.matterId ?? null)
+    );
+  }
+
+  async sendUserMessage(
+    cmd: CommandOf<"companion.send">,
+  ): Promise<{ messageId: string; turnId: string; queued: boolean }> {
+    const warm = this.warmMainSessions.get(cmd.companionId);
     const active = warm && this.activeTurns.get(warm.tokenTurnId);
     // A warm session is also busy during setup, background work and teardown.
     // Follow-ups outside the accepted chat window take the normal durable queue.
@@ -758,14 +832,16 @@ export class CompanionDispatcher {
       warm?.busy &&
       warm.session.steer &&
       active?.acceptingSteer &&
+      active.companionId === cmd.companionId &&
+      active.turnId === warm.tokenTurnId &&
       active.session === warm.session &&
       !active.abortController.signal.aborted &&
       (active.sourceKind === "chat" || active.sourceKind === "cli") &&
-      this.repo.companionTurn(warm.tokenTurnId)?.publicDelivery === null
+      this.matchesSteerTarget(cmd, warm.tokenTurnId)
     ) {
+      const { messageId, companion } = this.prepareUserMessage(cmd);
       const turnId = warm.tokenTurnId;
       const ts = this.now();
-      const messageId = newId("cmsg");
       const userArtifacts = this.materializeUserAttachments(
         companion.companionId,
         turnId,
@@ -793,7 +869,11 @@ export class CompanionDispatcher {
       }
       this.repo.write(() => {
         const latest = this.repo.companion(companion.companionId);
-        if (!latest) throw new CommandError("outcome_unknown", "Companion removed while steering");
+        if (!latest || warm.tokenTurnId !== turnId || !this.matchesSteerTarget(cmd, turnId)) {
+          // The native side may already have consumed this instruction. Never
+          // queue a second copy or credit the session's next turn.
+          throw new CommandError("outcome_unknown", "Companion steering target changed before acknowledgement");
+        }
         const seq = this.repo.nextCompanionMessageSeq(companion.companionId);
         this.repo.saveCompanion({ ...latest, lastReadSeq: Math.max(latest.lastReadSeq ?? 0, seq) });
         const msg: CompanionPublicMessage = {
@@ -822,9 +902,13 @@ export class CompanionDispatcher {
       });
       return { messageId, turnId, queued: false };
     }
+    return this.queueUserMessage(cmd);
+  }
 
+  queueUserMessage(cmd: CommandOf<"companion.send">) {
+    const { messageId, companion, defaults, synced, updatedCompanion } = this.prepareUserMessage(cmd);
+    const warm = this.warmMainSessions.get(companion.companionId);
     const ts = this.now();
-    const messageId = newId("cmsg");
     const turnId = newId("cturn");
     const resolved = resolveCompanionExecution({
       preferences: readComposerMemory(this.repo),
@@ -910,20 +994,20 @@ export class CompanionDispatcher {
       this.repo.saveCompanionMessage(userMsg);
       for (const art of userArtifacts) this.repo.saveCompanionArtifact(art);
       this.repo.saveCompanionTurn(turn);
-    });
-
-    this.emitPhase(companion.companionId, turnId, "queued");
-
-    this.enqueueTurn({
-      companionId: companion.companionId,
-      role: "main",
-      turnId,
-      priority: "P0",
-      sourceKind: "chat",
-      promptText: cmd.text,
-      attachments: cmd.attachments ?? [],
-      untrustedSource: false,
-      grantCap: "standard",
+      this.repo.afterCommit(() => {
+        this.emitPhase(companion.companionId, turnId, "queued");
+        this.enqueueTurn({
+          companionId: companion.companionId,
+          role: "main",
+          turnId,
+          priority: "P0",
+          sourceKind: "chat",
+          promptText: cmd.text,
+          attachments: cmd.attachments ?? [],
+          untrustedSource: false,
+          grantCap: "standard",
+        });
+      });
     });
 
     return { messageId, turnId, queued: true };
@@ -1023,6 +1107,22 @@ export class CompanionDispatcher {
 
   attachMemoryIdleCallback(cb: (companionId: string) => void): void {
     this.onMemoryIdle = cb;
+  }
+
+  attachFallbackCallback(cb: (message: CompanionPublicMessage) => Promise<void>): void {
+    this.onFallbackPublished = cb;
+  }
+
+  /** Only a write acknowledged to this live Main counts as already seen.
+   * Concurrent changes to other files still need their next-turn hint. */
+  acknowledgeMemoryEdit(companionId: string, turnId: string, files: string[], hashes: Record<string, string>): void {
+    const warm = this.warmMainSessions.get(companionId);
+    if (!warm?.busy || warm.closing || warm.tokenTurnId !== turnId) return;
+    for (const path of files) {
+      const hash = hashes[path];
+      if (hash === undefined) delete warm.memoryFileHashes[path];
+      else warm.memoryFileHashes[path] = hash;
+    }
   }
 
   private memoryReview(companionId: string) {
@@ -1159,14 +1259,45 @@ export class CompanionDispatcher {
     return { turnId };
   }
 
-  async cancelDelegateTurns(delegationId: string): Promise<void> {
-    for (let i = this.queue.length - 1; i >= 0; i--) {
-      const queued = this.queue[i];
-      if (queued?.delegationId === delegationId) {
-        queued.cancelled = true;
-        this.queue.splice(i, 1);
+  /** Queued work never enters runTurn's finally block. Settle the durable
+   * rows and notify their owners before discarding in-memory scheduling state. */
+  private cancelQueuedTasks(matches: (task: QueuedTask) => boolean): void {
+    const cancelled = this.queue.filter(matches);
+    if (cancelled.length === 0) return;
+    const endedAt = this.now();
+    this.repo.write(() => {
+      for (const task of cancelled) {
+        const turn = this.repo.companionTurn(task.turnId);
+        if (turn?.status === "queued") {
+          this.repo.saveCompanionTurn({
+            ...turn,
+            status: "cancelled",
+            failureCode: "cancelled",
+            publicDelivery: turn.publicDelivery ?? "silenced",
+            silenceReason: turn.silenceReason ?? "cancelled_while_queued",
+            endedAt,
+          });
+        }
+        if (task.workerId) {
+          const worker = this.repo.companionWorker(task.workerId);
+          if (worker && (worker.status === "queued" || worker.status === "running")) {
+            this.repo.saveCompanionWorker({ ...worker, status: "stopped", updatedAt: endedAt, endedAt });
+          }
+        }
       }
+    });
+    for (const task of cancelled) task.cancelled = true;
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      if (this.queue[i]?.cancelled) this.queue.splice(i, 1);
     }
+    for (const task of cancelled) {
+      if (task.delegationId) this.onDelegateTurnFinished?.(task.delegationId, "cancelled", null);
+      task.onTurnDone?.("cancelled", null);
+    }
+  }
+
+  async cancelDelegateTurns(delegationId: string): Promise<void> {
+    this.cancelQueuedTasks((task) => task.delegationId === delegationId);
     for (const active of this.activeTurns.values()) {
       if (active.delegationId === delegationId) {
         active.abortController.abort();
@@ -1189,14 +1320,54 @@ export class CompanionDispatcher {
       throw new CommandError("not_found", `Companion turn not found: ${cmd.turnId}`);
     }
 
-    // Remove if still queued
-    const queuedIdx = this.queue.findIndex((q) => q.turnId === cmd.turnId);
+    const queuedIdx = this.queue.findIndex(
+      (q) => q.turnId === cmd.turnId && q.companionId === cmd.companionId && !q.cancelled,
+    );
     const queuedItem = queuedIdx >= 0 ? this.queue[queuedIdx] : undefined;
+    const active = this.activeTurns.get(cmd.turnId);
+    // Withdrawal is conditional. During startup the task has already left the
+    // queue even though the durable status may still read "queued".
+    if (cmd.withdrawMessage) {
+      const message = turn.originMessageId ? this.repo.companionMessage(turn.originMessageId) : null;
+      if (
+        active ||
+        turn.status !== "queued" ||
+        queuedItem?.role !== "main" ||
+        turn.sourceKind !== "chat" ||
+        message?.role !== "user" ||
+        message.companionId !== cmd.companionId ||
+        message.turnId !== cmd.turnId
+      ) {
+        throw new CommandError("invalid_state", "Only a queued message can be withdrawn", {
+          turnId: cmd.turnId,
+          status: active && turn.status === "queued" ? "running" : turn.status,
+        });
+      }
+      this.repo.write(() => {
+        if (!this.repo.deleteCompanionMessage(cmd.companionId, message.messageId)) {
+          throw new CommandError("invalid_state", "The queued message could not be withdrawn");
+        }
+        this.repo.saveCompanionTurn({
+          ...turn,
+          status: "cancelled",
+          publicDelivery: "silenced",
+          silenceReason: "withdrawn_by_user",
+          failureCode: "cancelled",
+          endedAt: this.now(),
+        });
+        this.repo.afterCommit(() => {
+          queuedItem.cancelled = true;
+          const index = this.queue.indexOf(queuedItem);
+          if (index >= 0) this.queue.splice(index, 1);
+        });
+      });
+      return { turnId: cmd.turnId, status: "cancelled", withdrawn: "true" };
+    }
+
     if (queuedItem) {
       queuedItem.cancelled = true;
       this.queue.splice(queuedIdx, 1);
       const ts = this.now();
-      let withdrawn = false;
       this.repo.write(() => {
         const latest = this.repo.companionTurn(cmd.turnId);
         if (latest) {
@@ -1204,14 +1375,10 @@ export class CompanionDispatcher {
             ...latest,
             status: "cancelled",
             publicDelivery: latest.publicDelivery ?? "silenced",
-            silenceReason:
-              latest.silenceReason ?? (cmd.withdrawMessage ? "withdrawn_by_user" : "cancelled_while_queued"),
+            silenceReason: latest.silenceReason ?? "cancelled_while_queued",
             failureCode: "cancelled",
             endedAt: ts,
           });
-          if (cmd.withdrawMessage && latest.originMessageId) {
-            withdrawn = this.repo.deleteCompanionMessage(cmd.companionId, latest.originMessageId);
-          }
         }
         const workerId = queuedItem.workerId;
         if (workerId && !this.activeWorkersById.has(workerId) && !this.hasWorkerFollowUp(workerId)) {
@@ -1221,10 +1388,9 @@ export class CompanionDispatcher {
           }
         }
       });
-      return { turnId: cmd.turnId, status: "cancelled", ...(withdrawn ? { withdrawn: "true" } : {}) };
+      return { turnId: cmd.turnId, status: "cancelled" };
     }
 
-    const active = this.activeTurns.get(cmd.turnId);
     if (active) {
       this.resolvePermissionsForTurn(cmd.turnId, "cancelled");
       active.abortController.abort();
@@ -1237,11 +1403,49 @@ export class CompanionDispatcher {
     return { turnId: cmd.turnId, status: turn.status };
   }
 
-  retryTurn(cmd: CommandOf<"companion.turn.retry">): { turnId: string; retriedTurnId: string } {
-    const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
-    if (companion.status === "paused" || companion.status === "archived") {
-      throw new CommandError("invalid_state", `Companion is ${companion.status}`);
+  // Unbound uploads may already have been collected. Retry from the immutable
+  // message copy, validating all files before creating any new turn.
+  private async retryAttachments(origin: CompanionPublicMessage): Promise<ResolvedAttachment[]> {
+    const result: ResolvedAttachment[] = [];
+    for (const art of origin.artifacts) {
+      try {
+        if (
+          art.companionId !== origin.companionId ||
+          art.messageId !== origin.messageId ||
+          !art.immutableRelPath.startsWith(`artifacts/${art.artifactId}/`)
+        ) {
+          throw new Error("Mismatched attachment");
+        }
+        const { absPath } = assertCompanionPathContained(
+          companionArtifactsDir(this.dataDir, origin.companionId),
+          art.immutableRelPath.slice("artifacts/".length),
+        );
+        const info = statSync(absPath);
+        if (!info.isFile() || info.size !== art.sizeBytes) throw new Error("Invalid attachment");
+        const hash = createHash("sha256");
+        for await (const bytes of createReadStream(absPath)) hash.update(bytes);
+        if (hash.digest("hex") !== art.sha256) throw new Error("Attachment changed");
+        result.push({
+          id: art.artifactId,
+          kind: art.attachmentKind ?? (art.mime.startsWith("image/") ? "image" : "file"),
+          name: art.name,
+          mime: art.mime,
+          size: art.sizeBytes,
+          sha256: art.sha256,
+          width: art.width ?? null,
+          height: art.height ?? null,
+          lqip: art.lqip ?? null,
+          sourcePath: art.sourceRelPath,
+          filePath: absPath,
+        });
+      } catch {
+        throw new CommandError("invalid_state", "An original attachment is missing or changed. Upload it again.");
+      }
     }
+    return result;
+  }
+
+  async retryTurn(cmd: CommandOf<"companion.turn.retry">): Promise<{ turnId: string; retriedTurnId: string }> {
     const prev = this.repo.companionTurn(cmd.turnId);
     if (!prev || prev.companionId !== cmd.companionId) {
       throw new CommandError("not_found", `Companion turn not found: ${cmd.turnId}`);
@@ -1252,13 +1456,45 @@ export class CompanionDispatcher {
     if (prev.status === "queued" || prev.status === "running") {
       throw new CommandError("invalid_state", "Turn is already running or queued");
     }
+    if (prev.status === "unknown" || cmd.confirmedCheckId) {
+      const check = cmd.confirmedCheckId && this.repo.receipt(cmd.confirmedCheckId);
+      const actor = this.repo.receiptBinding(cmd.commandId)?.authorityId;
+      if (
+        prev.status !== "unknown" ||
+        !check ||
+        check.status !== "accepted" ||
+        check.result?.turnId !== cmd.turnId ||
+        check.result.status !== "unknown" ||
+        // A no-op cancel can also return an unknown status. Only a status
+        // check of this Companion's original user request permits a retry.
+        check.result.checkedCompanionId !== cmd.companionId ||
+        !actor ||
+        this.repo.receiptBinding(check.commandId)?.authorityId !== actor
+      ) {
+        throw new CommandError(
+          "invalid_state",
+          "Check the outcome and confirm the risk of repeating this action first",
+        );
+      }
+    }
 
     const originMsg = prev.originMessageId ? this.repo.companionMessage(prev.originMessageId) : null;
+    if (
+      prev.originMessageId &&
+      (!originMsg || originMsg.companionId !== cmd.companionId || originMsg.role !== "user")
+    ) {
+      throw new CommandError("invalid_state", "The original message is no longer available");
+    }
     const promptText = originMsg?.text ?? prev.inputPreview;
     if (!promptText.trim() && !originMsg?.artifacts.length) {
       throw new CommandError("invalid_state", "Cannot retry an empty turn");
     }
 
+    const retryAttachments = originMsg?.artifacts.length ? await this.retryAttachments(originMsg) : [];
+    const companion = this.registry.checkAvailability(cmd.companionId, { throwIfUnavailable: true });
+    if (companion.status === "paused" || companion.status === "archived") {
+      throw new CommandError("invalid_state", `Companion is ${companion.status}`);
+    }
     const defaults = this.registry.getDefaults();
     const synced = this.sync.syncWorkspace(companion, defaults);
     const updatedCompanion: CompanionInstanceConfig = {
@@ -1274,7 +1510,9 @@ export class CompanionDispatcher {
       executors: this.executors,
     });
     const ts = this.now();
-    const newTurnId = newId("cturn");
+    // Multiple clients may confirm the same unresolved action concurrently.
+    // Give it at most one successor, even after a lost retry receipt.
+    const newTurnId = prev.status === "unknown" ? this.unknownRetryId(prev.turnId) : newId("cturn");
 
     const nextTurn: CompanionTurn = {
       turnId: newTurnId,
@@ -1313,6 +1551,17 @@ export class CompanionDispatcher {
     };
 
     this.repo.write(() => {
+      if (prev.status === "unknown") {
+        const current = this.repo.companionTurn(cmd.turnId);
+        if (
+          !current ||
+          current.status !== "unknown" ||
+          this.hasPublicReply(current) ||
+          this.repo.companionTurn(newTurnId)
+        ) {
+          throw new CommandError("invalid_state", "The outcome changed or a retry already exists");
+        }
+      }
       if (synced.runtimeRevision !== companion.runtimeRevision || synced.memoryRevision !== companion.memoryRevision) {
         this.repo.saveCompanion(updatedCompanion);
       }
@@ -1327,7 +1576,8 @@ export class CompanionDispatcher {
       priority: "P0",
       sourceKind: nextTurn.sourceKind,
       promptText,
-      attachments: [],
+      attachments: retryAttachments.map(({ filePath: _filePath, ...ref }) => ref),
+      retryAttachments,
       untrustedSource: nextTurn.untrustedSource,
       grantCap: nextTurn.grantCap ?? "standard",
     });
@@ -1335,7 +1585,24 @@ export class CompanionDispatcher {
     return { turnId: newTurnId, retriedTurnId: cmd.turnId };
   }
 
-  checkTurn(cmd: CommandOf<"companion.turn.check">): { turnId: string; status: CompanionTurn["status"] } {
+  private unknownRetryId(turnId: string): string {
+    return `cturn-${createHash("sha256").update(turnId).digest("hex").slice(0, 32)}`;
+  }
+
+  private hasPublicReply(turn: CompanionTurn): boolean {
+    if (turn.publicDelivery === "published" || turn.publicDelivery === "fallback_published") return true;
+    const id = this.repo.latestCompanionTurnMessageId(turn.companionId, turn.turnId);
+    const message = id && this.repo.companionMessage(id);
+    const interactive = turn.sourceKind === "chat" || turn.sourceKind === "cli";
+    return !!message && message.role === "companion" && !(interactive && isCompanionProgressUpdate(message));
+  }
+
+  checkTurn(cmd: CommandOf<"companion.turn.check">): {
+    turnId: string;
+    status: CompanionTurn["status"];
+    checkedCompanionId?: string;
+    retryTurnId?: string;
+  } {
     this.registry.requireCompanion(cmd.companionId);
     const turn = this.repo.companionTurn(cmd.turnId);
     if (!turn || turn.companionId !== cmd.companionId) {
@@ -1350,26 +1617,30 @@ export class CompanionDispatcher {
     if (turn.status !== "unknown") {
       return { turnId: cmd.turnId, status: turn.status };
     }
-    // Check if a public reply was actually published before the stream dropped
-    const recent = this.repo.companionMessages(cmd.companionId, { limit: 100 }).messages;
-    const interactive = turn.sourceKind === "chat" || turn.sourceKind === "cli";
-    const published = recent.some(
-      (m) => m.turnId === cmd.turnId && m.role === "companion" && !(interactive && isCompanionProgressUpdate(m)),
-    );
-    const ts = this.now();
-    const nextStatus: CompanionTurn["status"] = published ? "completed" : "failed";
+    // No public reply is not evidence that an external action failed.
+    if (!this.hasPublicReply(turn)) {
+      const retry = this.repo.companionTurn(this.unknownRetryId(turn.turnId));
+      if (retry) return { turnId: cmd.turnId, status: "unknown", retryTurnId: retry.turnId };
+      // Never replay a background task or a truncated input preview as a user message.
+      const origin = turn.originMessageId ? this.repo.companionMessage(turn.originMessageId) : null;
+      const retryable =
+        (turn.sourceKind === "chat" || turn.sourceKind === "cli") &&
+        origin?.role === "user" &&
+        origin.companionId === cmd.companionId;
+      return { turnId: cmd.turnId, status: "unknown", ...(retryable ? { checkedCompanionId: cmd.companionId } : {}) };
+    }
     this.repo.write(() => {
-      const latest = this.repo.companionTurn(cmd.turnId);
-      if (!latest) return;
       this.repo.saveCompanionTurn({
-        ...latest,
-        status: nextStatus,
-        publicDelivery: published ? "published" : (latest.publicDelivery ?? "missing"),
-        failureCode: published ? null : (latest.failureCode ?? "provider_network"),
-        endedAt: latest.endedAt ?? ts,
+        ...turn,
+        status: "completed",
+        publicDelivery: turn.publicDelivery === "fallback_published" ? "fallback_published" : "published",
+        error: null,
+        failureCode: null,
+        retryAt: null,
+        endedAt: turn.endedAt ?? this.now(),
       });
     });
-    return { turnId: cmd.turnId, status: nextStatus };
+    return { turnId: cmd.turnId, status: "completed" };
   }
 
   // ── Stage 1 Worker Operations ──
@@ -1738,6 +2009,7 @@ export class CompanionDispatcher {
   // ── Priority Queue Scheduler ──
 
   private enqueueTurn(input: {
+    retryAttachments?: ResolvedAttachment[];
     review?: MemoryReview;
     companionId: string;
     role: "main" | "worker" | "delegate";
@@ -1766,6 +2038,7 @@ export class CompanionDispatcher {
     }
 
     const task: QueuedTask = {
+      ...(input.onTurnDone ? { onTurnDone: input.onTurnDone } : {}),
       ...(input.review ? { review: input.review } : {}),
       ...(input.workerReports ? { workerReports: input.workerReports } : {}),
       taskKey:
@@ -1858,6 +2131,7 @@ export class CompanionDispatcher {
 
   private async runTurn(
     input: {
+      retryAttachments?: ResolvedAttachment[];
       review?: MemoryReview;
       companionId: string;
       role: "main" | "worker" | "delegate";
@@ -2256,8 +2530,13 @@ export class CompanionDispatcher {
           session = await openTurnSession(adapter.start(startOpts), turnSignal);
         }
 
+        if (turnSignal.aborted) {
+          void session.close().catch(() => {});
+          turnSignal.throwIfAborted();
+        }
         const initialNativeRef = session.nativeRef();
         warm = {
+          library: startOpts.library,
           companionId,
           role,
           session,
@@ -2267,7 +2546,6 @@ export class CompanionDispatcher {
           fast: resolved.fast,
           permissionMode: resolved.permissionMode,
           runtimeRevision: synced.runtimeRevision,
-          memoryRevision: synced.memoryRevision,
           memoryFileHashes: { ...synced.memoryFileHashes },
           mcpDigest: companionLibrary.digest,
           untrustedSource: input.untrustedSource,
@@ -2349,12 +2627,7 @@ export class CompanionDispatcher {
           Math.max(0, defaults.maxConcurrentWorkersPerCompanion - busy),
         );
       }
-      if (
-        role === "main" &&
-        sessionContinuity === "warm_reused" &&
-        warm.memoryRevision !== null &&
-        warm.memoryRevision !== synced.memoryRevision
-      ) {
+      if (allowCompanionMcp && sessionContinuity === "warm_reused") {
         const changedMemFiles: string[] = [];
         const allKeys = new Set([...Object.keys(warm.memoryFileHashes), ...Object.keys(synced.memoryFileHashes)]);
         for (const rel of [...allKeys].sort()) {
@@ -2368,7 +2641,12 @@ export class CompanionDispatcher {
           const hint = `[Memory updated since last turn: ${preview}${more} — re-read if relevant]`;
           effectivePromptText = effectivePromptText ? `${hint}\n\n${effectivePromptText}` : hint;
         }
-        warm.memoryRevision = synced.memoryRevision;
+        // Generic ACP may have a pending prompt after compaction. Refresh its
+        // session-owned guidance before the next ordinary prompt consumes it.
+        if (warm.library && companionLibrary.library) {
+          warm.library.instructions = companionLibrary.library.instructions;
+          warm.library.l0Bootstrap = companionLibrary.library.instructions;
+        }
         warm.memoryFileHashes = { ...synced.memoryFileHashes };
       }
       if (
@@ -2381,7 +2659,7 @@ export class CompanionDispatcher {
         // consent to storing an earlier preference, even when both concern the same topic.
         effectivePromptText = `[Automatic memory off. Only change memory when this message explicitly requests it. Apply exactly the requested detail to the saved file. Never add other facts from earlier chat, even on the same topic.]\n\n${effectivePromptText}`;
       }
-      const resolvedAttachments = this.resolveTurnAttachments(input.attachments);
+      const resolvedAttachments = input.retryAttachments ?? this.resolveTurnAttachments(input.attachments);
       const turnInput: TurnInput = {
         text: effectivePromptText,
         mentions: [],
@@ -2547,44 +2825,76 @@ export class CompanionDispatcher {
           appendTraceLine({ type: "plan.updated", entries: activePlan });
           continue;
         }
-        if (ev.type === "permission.requested") {
+        const question =
+          ev.type === "question.requested" && ev.mode !== "message" && ev.questions.length === 1
+            ? ev.questions[0]
+            : undefined;
+        const confirm =
+          question?.id === "confirm" &&
+          (question.fieldKind === "url" || question.fieldKind === "choice") &&
+          question.options.some((option) => option.label === "accept") &&
+          question.options.some((option) => option.label === "decline")
+            ? question
+            : null;
+        if (ev.type === "permission.requested" || (ev.type === "question.requested" && confirm)) {
           finishReasoningSpan();
           flushCoalescedDelta();
           await closeTraceStream();
-          const autoAllow = resolved.permissionMode === "full" || resolved.permissionMode === "auto";
-          const allowOpt = autoAllow && automaticApprovalOption(ev.options);
-          if (allowOpt) {
-            await warm.session.answer(ev.requestId, { kind: "permission", optionId: allowOpt.id });
+          turnSignal.throwIfAborted();
+          const native = ev.type === "permission.requested" ? ev : null;
+          const options = native?.options ?? [];
+          const confirmation = Boolean(confirm) || options.some((option) => option.requiresUserInput);
+          const title = (native?.title ?? confirm?.prompt ?? "").trim() || "Permission required";
+          const detail = native
+            ? native.detail
+            : [confirm?.url, confirm?.description, title.length > 240 ? title : null].filter(Boolean).join("\n") ||
+              null;
+          // A risk view can veto Auto, never grant authority. Honor adapter warnings
+          // even when the readable command alone looks harmless.
+          const view = native?.riskView;
+          const classified = classifyApprovalRisk({
+            title,
+            detail,
+            command: view?.command,
+            cwd: view?.cwd,
+            paths: view?.targetPaths?.length ? view.targetPaths : undefined,
+          });
+          const risk =
+            !view || (classified.riskTier === "high_risk" && view.riskTier !== "high_risk") ? classified : view;
+          const autoAllow =
+            resolved.permissionMode === "full" || (resolved.permissionMode === "auto" && risk.riskTier !== "high_risk");
+          const allowOpt = autoAllow && !confirmation && automaticApprovalOption(options);
+          if (allowOpt && native) {
+            await untilCancelled(
+              warm.session.answer(ev.requestId, { kind: "permission", optionId: allowOpt.id }),
+              turnSignal,
+            );
             appendTraceLine({
               type: "permission.auto_allowed",
               requestId: ev.requestId,
-              title: ev.title,
-              detail: ev.detail,
+              title: native.title,
+              detail: native.detail,
             });
             continue;
           }
 
-          const title = (ev.title ?? "Permission required").trim() || "Permission required";
-          const options = ev.options ?? [];
-          const risk =
-            ev.riskView ??
-            classifyApprovalRisk({
-              title,
-              detail: ev.detail,
-            });
           const perm: CompanionPendingPermission = {
             requestId: ev.requestId,
             companionId,
             turnId,
             action: title.slice(0, 240),
-            detail: ev.detail ? ev.detail.slice(0, 16_000) : null,
-            toolName: ev.toolCallId ? ev.toolCallId.slice(0, 240) : null,
+            detail: detail ? detail.slice(0, 16_000) : null,
+            toolName: native?.toolCallId ? native.toolCallId.slice(0, 240) : null,
             command: risk.command ? risk.command.slice(0, 16_000) : null,
             risk,
-            allowAlways: options.some((o) => o.kind === "allow_always"),
+            ...(confirmation ? { confirmation: true } : {}),
+            allowAlways: !confirmation && options.some((o) => o.kind === "allow_always"),
             createdAt: this.now(),
           };
-          this.pendingPermissions.set(ev.requestId, {
+          const key = `${turnId}:${ev.requestId}`;
+          this.pendingPermissions.get(key)?.withdrawn.abort();
+          this.pendingPermissions.set(key, {
+            withdrawn: new AbortController(),
             permission: perm,
             session: warm.session,
             options,
@@ -2602,16 +2912,18 @@ export class CompanionDispatcher {
           appendTraceLine({
             type: "permission.requested",
             requestId: ev.requestId,
-            title: ev.title,
-            detail: ev.detail,
+            title,
+            detail: native?.detail ?? null,
             riskTier: risk.riskTier,
           });
           continue;
         }
         if (ev.type === "request.cancelled") {
-          const existing = this.pendingPermissions.get(ev.requestId);
+          const key = `${turnId}:${ev.requestId}`;
+          const existing = this.pendingPermissions.get(key);
           if (existing) {
-            this.pendingPermissions.delete(ev.requestId);
+            this.pendingPermissions.delete(key);
+            existing.withdrawn.abort();
             this.repo.write(() => {
               this.repo.companionPermissionResolved(
                 existing.permission.companionId,
@@ -2620,6 +2932,9 @@ export class CompanionDispatcher {
                 "cancelled",
               );
             });
+            if (![...this.pendingPermissions.values()].some((item) => item.permission.turnId === turnId)) {
+              this.emitPhase(companionId, turnId, "thinking");
+            }
           }
           appendTraceLine({ type: "request.cancelled", requestId: ev.requestId });
           continue;
@@ -2627,6 +2942,7 @@ export class CompanionDispatcher {
         if (ev.type === "question.requested") {
           if (ev.mode === "message") {
             // These are assistant messages. There is no native request to answer or redirect.
+            if (ev.subagentId != null) continue;
             setFallbackDone(
               ev.requestId,
               ev.questions
@@ -2642,7 +2958,12 @@ export class CompanionDispatcher {
               "Do not block on native interactive questions in Companion Mode. Publish your question to the user via `ramulus companion publish --intent question` with `--choice` options instead.",
             ];
           }
-          await warm.session.answer(ev.requestId, { kind: "question", answers }).catch(() => {});
+          // Structured forms cannot consume free-form guidance as field values.
+          const skipForm = ev.skipPolicy === "request" && ev.questions.some((q) => q.fieldKind);
+          await untilCancelled(
+            warm.session.answer(ev.requestId, { kind: "question", answers: skipForm ? null : answers }),
+            turnSignal,
+          );
           appendTraceLine({
             type: "question.redirected",
             requestId: ev.requestId,
@@ -2651,7 +2972,7 @@ export class CompanionDispatcher {
           continue;
         }
         if (ev.type === "text.delta" || ev.type === "reasoning.delta") {
-          if (ev.type === "text.delta") {
+          if (ev.type === "text.delta" && ev.subagentId == null) {
             appendFallbackDelta(ev.key, ev.delta);
           }
           queueDelta(ev.type, ev.key, ev.delta);
@@ -2662,7 +2983,7 @@ export class CompanionDispatcher {
 
         if (ev.type === "tool.started") {
           finishReasoningSpan();
-          resetFallbackBuffer();
+          if (ev.subagentId == null) resetFallbackBuffer();
           toolCount += 1;
           const liveTurn = this.repo.companionTurn(turnId);
           if (liveTurn && liveTurn.toolCount !== toolCount) {
@@ -2810,7 +3131,7 @@ export class CompanionDispatcher {
 
         if (ev.type === "text.done" || ev.type === "reasoning.done") {
           if (ev.type === "reasoning.done") finishReasoningSpan();
-          if (ev.type === "text.done") setFallbackDone(ev.key, ev.text);
+          if (ev.type === "text.done" && ev.subagentId == null) setFallbackDone(ev.key, ev.text);
           appendTraceLine({ type: ev.type, key: ev.key, text: ev.text });
           continue;
         }
@@ -2890,15 +3211,17 @@ export class CompanionDispatcher {
       flushCoalescedDelta();
       await closeTraceStream();
 
-      // Persist latest nativeRef and post-turn memory snapshot so self-edits inside this turn don't emit a redundant delta hint next turn
+      // A reset while reading the stream or draining a trace retires this session.
+      // Never let its late native reference undo the reset.
+      turnSignal.throwIfAborted();
       if (allowCompanionMcp && warm.nativeRef) {
         this.persistCompanionNativeRef(companionId, warm.nativeRef, configHash);
       }
       if (role === "main") {
         try {
           const postMem = this.sync.computeMemorySnapshot(companion.workspacePath);
-          warm.memoryRevision = postMem.memoryRevision;
-          warm.memoryFileHashes = { ...postMem.memoryFileHashes };
+          // Disk state can include changes made by another client while the
+          // turn was running. Only the delivered snapshot belongs to the session.
           if (postMem.memoryRevision !== synced.memoryRevision) {
             // The CLI may already have saved this revision. Preserve concurrent edits and the
             // native reference we just persisted, even when Main edited the file directly.
@@ -3104,6 +3427,9 @@ export class CompanionDispatcher {
       };
       this.repo.saveCompanionTurn(updatedTurn);
 
+      const origin = isUserInitiated && turn.originMessageId ? this.repo.companionMessage(turn.originMessageId) : null;
+      const matterId = origin?.companionId === turn.companionId ? origin.matterId : null;
+
       // Dual-plane user-turn fallback: when a chat/cli turn completes cleanly with final assistant
       // text (excluding reasoning & tool logs) but forgot `companion publish`, publish it gracefully as an answer.
       // Background turns NEVER fall back and still strictly require explicit `publish` or `turn silence`.
@@ -3121,7 +3447,7 @@ export class CompanionDispatcher {
           text: cleanFallback,
           sourceKind: turn.sourceKind === "cli" ? "cli" : "chat",
           sourceLabel: null,
-          matterId: null,
+          matterId,
           urgency: "normal",
           choices: [],
           refs: [],
@@ -3137,6 +3463,11 @@ export class CompanionDispatcher {
           createdAt: outcome.endedAt,
         };
         this.repo.saveCompanionMessage(fallbackMsg);
+        this.repo.afterCommit(() => {
+          void this.onFallbackPublished?.(fallbackMsg).catch((error) => {
+            console.warn("[companion-dispatcher] fallback notification failed", error);
+          });
+        });
         return;
       }
 
@@ -3159,7 +3490,7 @@ export class CompanionDispatcher {
           text: noticeText,
           sourceKind: "system",
           sourceLabel: null,
-          matterId: null,
+          matterId,
           urgency: "normal",
           choices: [],
           refs: [],
@@ -3216,7 +3547,7 @@ export class CompanionDispatcher {
     this.repo.write(() => this.repo.saveCompanionWorker(updated));
 
     // If worker didn't already report via companion.worker.report, wake main session on failure/completion
-    if (!reported) {
+    if (!reported && turnStatus !== "cancelled") {
       this.schedulePrivateWake(worker.companionId, {
         workerId,
         title: worker.title,
@@ -3370,6 +3701,12 @@ export class CompanionDispatcher {
   }
 
   invalidateCompanionSession(companionId: string, reason: string): void {
+    for (const active of this.activeTurns.values()) {
+      if (active.companionId !== companionId || active.role !== "main") continue;
+      this.agentAccess.revokeCompanionTurn(active.turnId);
+      active.abortController.abort();
+      void active.session?.cancel().catch(() => {});
+    }
     const warm = this.warmMainSessions.get(companionId);
     if (warm) {
       this.warmMainSessions.delete(companionId);
@@ -3383,15 +3720,9 @@ export class CompanionDispatcher {
     if (pendingWake?.timer) clearTimeout(pendingWake.timer);
     this.pendingWakes.delete(companionId);
 
-    for (let i = this.queue.length - 1; i >= 0; i--) {
-      const queued = this.queue[i];
-      if (queued?.companionId === companionId) {
-        queued.cancelled = true;
-        this.queue.splice(i, 1);
-      }
-    }
+    this.cancelQueuedTasks((task) => task.companionId === companionId);
     for (const active of this.activeTurns.values()) {
-      if (active.companionId === companionId) {
+      if (active.companionId === companionId && active.role !== "main") {
         active.abortController.abort();
         void active.session?.cancel().catch(() => {});
       }

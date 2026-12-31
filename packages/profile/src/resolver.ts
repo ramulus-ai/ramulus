@@ -95,6 +95,7 @@ export interface ResolveAdoptionInput {
   extraSkills?: readonly SkillPackage[];
   /** Active instruction set ID (default: "default"). */
   activeInstructionSetId?: string;
+  instructionSets?: readonly import("@ramulus/core").LibraryInstructionSet[];
   /** Optional historical revision lookup for pinnedRevision targets. */
   resolveRevision?: AdoptLibraryOptions["resolveRevision"];
   /** Optional Skill Router configuration from Host LibrarySettings. */
@@ -778,6 +779,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   const catalog = input.catalog ?? defaultProfileCatalog;
   const now = input.now ?? Date.now();
   const base = adoptLibrary(input.libraryEntries, input.workspaceId, input.executor, {
+    ...(input.instructionSets ? { instructionSets: input.instructionSets } : {}),
     ...(input.activeInstructionSetId ? { activeInstructionSetId: input.activeInstructionSetId } : {}),
     ...(input.resolveRevision ? { resolveRevision: input.resolveRevision } : {}),
   });

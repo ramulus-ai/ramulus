@@ -41,6 +41,8 @@ import {
   ComputerLiveInstruction,
   ComputerLiveModeTransferRequest,
   ComputerLiveOverlayUpsertRequest,
+  ComputerLivePlanRequest,
+  ComputerLivePlanResult,
   ComputerLiveRunnerStartRequest,
   ComputerLiveRunnerStatus,
   type ComputerLiveSubMode,
@@ -71,11 +73,14 @@ import {
   type RuntimeSessionLifecycle,
 } from "@ramulus/core";
 import { z } from "zod";
+import { HostRequestError } from "./errors.ts";
 import { viewerSocketBase, viewerSocketUrl } from "./viewer-websocket.ts";
 
 export const ComputerStatus = z.object({
   ready: z.boolean(),
   status: z.enum(["ready", "permissions-required", "not-installed", "unavailable", "unsupported"]),
+  starting: z.boolean().optional(),
+  startupBlocker: z.enum(["disabled", "no-display"]).optional(),
   version: z.string().nullable(),
   message: z.string().nullable(),
   connected: z.boolean(),
@@ -512,6 +517,12 @@ export interface ComputerClient {
     input: ComputerLiveInstruction,
     signal?: AbortSignal,
   ): Promise<ComputerLiveRunnerStatus>;
+  /** Only the Standard Agent bound to this Live Act session can submit a plan. */
+  executeLivePlan?(
+    sessionId: string,
+    request: ComputerLivePlanRequest,
+    signal?: AbortSignal,
+  ): Promise<ComputerLivePlanResult>;
   stopLiveLoop?(sessionId: string, signal?: AbortSignal): Promise<ComputerLiveRunnerStatus>;
   getLiveLoopStatus?(sessionId: string, signal?: AbortSignal): Promise<ComputerLiveRunnerStatus>;
   getLiveCredentials?(signal?: AbortSignal): Promise<ComputerLiveCredentialsStatus>;
@@ -576,7 +587,7 @@ const DEFAULT_RELAY_READ_TIMEOUT_MS = 35_000;
 const WEBRTC_DISCONNECT_GRACE_MS = 4_000;
 
 function isTerminalStreamCloseCode(code: number): boolean {
-  return code === 1001 || code === 4001 || code === 4003 || code === 4404;
+  return code === 1001 || code === 4001 || code === 4003 || code === 4403 || code === 4404;
 }
 
 function isTerminalStreamError(error: unknown): boolean {
@@ -1030,6 +1041,35 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         ComputerLiveInstruction.parse(input),
         signal,
       ),
+    async executeLivePlan(sessionId, request, signal) {
+      const plan = ComputerLivePlanRequest.parse(request);
+      const body = JSON.stringify(plan);
+      signal?.throwIfAborted();
+      try {
+        return await json(ComputerLivePlanResult, ComputerRoutes.livePlan(sessionId), {
+          method: "POST",
+          body,
+          signal: signal ?? null,
+          retry: false,
+          timeoutMs: 65_000,
+        });
+      } catch (error) {
+        // No durable command receipt exists for Live input. A lost or
+        // malformed response may follow a successful native dispatch.
+        if (
+          error instanceof HostRequestError &&
+          ((error.status < 500 && error.status !== 408) ||
+            error.code === "input_unknown" ||
+            error.code === "outcome_unknown")
+        )
+          throw error;
+        throw new HostRequestError(503, "outcome_unknown", "Unable to confirm the Live plan result.", undefined, {
+          sessionId,
+          liveRunId: plan.liveRunId,
+          planId: plan.planId,
+        });
+      }
+    },
     stopLiveLoop: (sessionId, signal) =>
       postJson(ComputerLiveRunnerStatus, ComputerRoutes.liveLoopStop(sessionId), {}, signal),
 
@@ -1092,6 +1132,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
       let activeTransport: ComputerActiveTransport | null = null;
       let activeRelayLite = false;
+      let relayViewer: { id: string; signal: AbortSignal; pending: Promise<void> } | null = null;
       let activeTeardown: (() => void) | null = null;
       let activeSendControl: ((env: ComputerControlEnvelope) => Promise<void>) | null = null;
       let activeSendPose: ((pose: CursorPoseBinary) => void) | null = null;
@@ -1108,7 +1149,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       let directAllowed = false;
       let mediaMode: "direct" | "turn" = "direct";
       let directRecovery: "available" | "pending" | "spent" = "spent";
-      const heldInputs = new Set<string>();
+      const heldInputs = new Map<string, StreamInput>();
       let notifyInputDrain: (() => void) | null = null;
       let routeChangePending = false;
       let pendingProbe: { id: number; startedAt: number; abort: AbortController } | null = null;
@@ -1121,6 +1162,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       const MAX_HTTP_CONTROL_BATCH = 16;
       const inputQueue: QueuedInput[] = [];
       let inputGen = 0;
+      let httpInput: AbortController | undefined;
       let inFlightInputs = 0;
       let inFlightPointerMoves = 0;
       let inFlightWheels = 0;
@@ -1172,6 +1214,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           return;
         }
         heldInputs.clear();
+        httpInput?.abort(error);
+        httpInput = undefined;
         for (const input of inputQueue.splice(0)) input.reject(error);
         for (const reply of [...pendingInputReplies.values()]) {
           reply.finish(error);
@@ -1181,9 +1225,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
       function drainInputs(): void {
         // Ordered reliable transports (Local WS, WebRTC DataChannel) pipeline up to 12
-        // discrete inputs (keystrokes, clicks, pointer down/up, drags) while bounding
-        // continuous `pointer_move` and `wheel` to 1 in-flight so bursts coalesce in
-        // `inputQueue` instead of flooding WAN RTTs.
+        // inputs. Keep continuous motion at one in flight per kind until the next
+        // discrete action needs to follow it on the same ordered channel.
         // Over HTTP Relay, batch up to 16 coalesced ordered inputs per RTT via `control-batch` (T11).
         const isHttpSender = !activeSendControl || activeSendControl === sendHttpControl;
         if (isHttpSender && httpControlBatchSupported && inFlightInputs === 0 && inputQueue.length > 1) {
@@ -1197,13 +1240,6 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
                 for (const item of batch) {
                   const outcome = bySeq.get(item.envelope.seq);
                   if (outcome?.ok) {
-                    if (gen === inputGen) {
-                      const a = item.envelope.action;
-                      if (a.kind === "pointer_down") heldInputs.add(`pointer:${a.button}`);
-                      if (a.kind === "pointer_up") heldInputs.delete(`pointer:${a.button}`);
-                      if (a.kind === "key_down") heldInputs.add(`key:${a.code ?? a.key}`);
-                      if (a.kind === "key_up") heldInputs.delete(`key:${a.code ?? a.key}`);
-                    }
                     item.resolve();
                   } else {
                     const code = outcome && !outcome.ok ? outcome.code : "input_aborted";
@@ -1223,7 +1259,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
               (error) => {
                 const failure = error instanceof Error ? error : new Error(String(error));
                 const status = "status" in failure ? Number((failure as { status?: unknown }).status) : undefined;
-                if (status === 404 || status === 405) {
+                if (gen === inputGen && !closed && (status === 404 || status === 405)) {
                   // Older Host without `control-batch`: disable batching and replay queued items sequentially.
                   httpControlBatchSupported = false;
                   inputQueue.unshift(...batch);
@@ -1246,8 +1282,16 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           const head = inputQueue[0];
           if (!head) break;
           const headKind = head.envelope.action.kind;
-          if (headKind === "pointer_move" && inFlightPointerMoves >= 1) break;
-          if (headKind === "wheel" && inFlightWheels >= 1) break;
+          if ((headKind === "pointer_move" && inFlightPointerMoves) || (headKind === "wheel" && inFlightWheels)) {
+            // Coalesce motion until a discrete input is waiting. Send the last move
+            // before the release in FIFO order without spending another RTT on it.
+            const boundary = inputQueue.find(
+              ({ envelope }) =>
+                envelope.leaseId !== head.envelope.leaseId ||
+                (envelope.action.kind !== "pointer_move" && envelope.action.kind !== "wheel"),
+            );
+            if (boundary?.envelope.leaseId !== head.envelope.leaseId) break;
+          }
           const next = inputQueue.shift();
           if (!next) break;
           const gen = inputGen;
@@ -1256,33 +1300,21 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           if (headKind === "pointer_move") inFlightPointerMoves++;
           if (headKind === "wheel") inFlightWheels++;
           void sender(next.envelope)
-            .then(
-              () => {
-                if (gen === inputGen) {
-                  const a = next.envelope.action;
-                  if (a.kind === "pointer_down") heldInputs.add(`pointer:${a.button}`);
-                  if (a.kind === "pointer_up") heldInputs.delete(`pointer:${a.button}`);
-                  if (a.kind === "key_down") heldInputs.add(`key:${a.code ?? a.key}`);
-                  if (a.kind === "key_up") heldInputs.delete(`key:${a.code ?? a.key}`);
-                }
-                next.resolve();
-              },
-              (error) => {
-                const failure = error instanceof Error ? error : new Error(String(error));
-                next.reject(failure);
-                if (gen !== inputGen) return;
-                // Hover is advisory. A following click carries its own point and
-                // can still execute when a hover was refused.
-                const code = "code" in failure ? failure.code : undefined;
-                const staleEpoch = code === "stale_epoch" || code === "stale_geometry_epoch";
-                const lostAuthority = code === "lease_inactive" || code === "input_unknown" || code === "target_lost";
-                if (next.envelope.action.kind !== "pointer_move" || lostAuthority || staleEpoch) {
-                  // Always preserve queued `key_up`/`pointer_up` releases on transient or
-                  // stale_epoch errors so remote buttons and keys never get stuck down.
-                  clearInputs(failure, !lostAuthority);
-                }
-              },
-            )
+            .then(next.resolve, (error) => {
+              const failure = error instanceof Error ? error : new Error(String(error));
+              next.reject(failure);
+              if (gen !== inputGen) return;
+              // Hover is advisory. A following click carries its own point and
+              // can still execute when a hover was refused.
+              const code = "code" in failure ? failure.code : undefined;
+              const staleEpoch = code === "stale_epoch" || code === "stale_geometry_epoch";
+              const lostAuthority = code === "lease_inactive" || code === "input_unknown" || code === "target_lost";
+              if (next.envelope.action.kind !== "pointer_move" || lostAuthority || staleEpoch) {
+                // Always preserve queued `key_up`/`pointer_up` releases on transient or
+                // stale_epoch errors so remote buttons and keys never get stuck down.
+                clearInputs(failure, !lostAuthority);
+              }
+            })
             .finally(() => {
               inFlightInputs = Math.max(0, inFlightInputs - 1);
               if (headKind === "pointer_move") inFlightPointerMoves = Math.max(0, inFlightPointerMoves - 1);
@@ -1341,7 +1373,25 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           }
         }
         return new Promise((resolve, reject) => {
-          inputQueue.push({ envelope, resolve, reject });
+          // A handoff waits for the user's release and for all writes to
+          // settle. Replies may arrive out of order, or refuse the release.
+          // Neither should leave the old route waiting for a second release.
+          const item: QueuedInput = { envelope, resolve, reject };
+          const key =
+            next.kind === "pointer_down" || next.kind === "pointer_up"
+              ? `pointer:${next.button}`
+              : next.kind === "key_down" || next.kind === "key_up"
+                ? `key:${next.code ?? next.key}`
+                : undefined;
+          if (key && isRelease) heldInputs.delete(key);
+          else if (key) {
+            heldInputs.set(key, envelope);
+            item.reject = (error) => {
+              if (heldInputs.get(key) === envelope) heldInputs.delete(key);
+              reject(error);
+            };
+          }
+          inputQueue.push(item);
           drainInputs();
         });
       }
@@ -1370,9 +1420,15 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             if (error) reject(error);
             else resolve();
           };
+          const previousProbe = completedProbe;
           const timer = setTimeout(
-            () => finish(new Error("Computer did not acknowledge input")),
-            INPUT_REPLY_TIMEOUT_MS,
+            () => {
+              finish(Object.assign(new Error("Computer did not acknowledge input"), { code: "input_unknown" }));
+              // A working video downlink can mask a dead control uplink. Retire
+              // it only if no echo made the round trip since this input either.
+              if (previousProbe === completedProbe && !closed) scheduleReconnect("probe_timeout", true);
+            },
+            INPUT_REPLY_TIMEOUT_MS + (env.observeAfter?.settleMs ?? 0),
           );
           pendingInputReplies.set(env.seq, { seq: env.seq, finish });
           try {
@@ -1396,13 +1452,13 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         callbacks.onRttChange?.(streamRttMs);
       }
 
-      let missedProbes = 0;
+      let probeChannelActive = false;
 
       function receiveProbe(id: number): void {
         if (pendingProbe?.id !== id) return;
         const elapsed = performance.now() - pendingProbe.startedAt;
         pendingProbe = null;
-        missedProbes = 0;
+        probeChannelActive = true;
         completedProbe = id;
         if (elapsed < STREAM_PROBE_INTERVAL_MS) setStreamRtt(Math.round(elapsed));
         else setStreamRtt(null);
@@ -1411,18 +1467,27 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       function startRttProbes(
         send: (env: Extract<ComputerControlEnvelope, { type: "stream.ping" }>, signal: AbortSignal) => Promise<void>,
       ): void {
-        missedProbes = 0;
+        let silentIntervals = 0;
+        probeChannelActive = true; // The first probe runs immediately on open.
         const probe = () => {
           if (pendingProbe) {
             pendingProbe.abort.abort();
             pendingProbe = null;
             setStreamRtt(null);
-            missedProbes++;
-            if (missedProbes >= 2 && !closed && activeTransport !== "relay_abr") {
-              scheduleReconnect("probe_timeout", true);
-              return;
-            }
           }
+          // A missing RTT sample says nothing about a socket still delivering
+          // frames or Host reports. Only consecutive silent intervals warrant
+          // dropping the connection (and potentially the viewer's input lease).
+          silentIntervals = probeChannelActive ? 0 : silentIntervals + 1;
+          if (
+            silentIntervals >= 2 &&
+            !closed &&
+            (activeTransport !== "relay_abr" || (!activeRelayLite && relayReadTimeoutMs > 0))
+          ) {
+            scheduleReconnect("probe_timeout", true);
+            return;
+          }
+          probeChannelActive = false;
           const id = ++probeId;
           const abort = new AbortController();
           pendingProbe = { id, startedAt: performance.now(), abort };
@@ -1444,7 +1509,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         setStreamRtt(null);
       }
 
-      function handleControlJson(rawText: string): void {
+      function handleControlJson(rawText: string, onProbeChannel = activeTransport === "local_ws"): void {
         if (closed || !rawText) return;
         try {
           const raw = JSON.parse(rawText) as Record<string, unknown> | null;
@@ -1452,6 +1517,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           if (raw.type === "keepalive" || raw.type === "ping") return;
           if (raw.type === "stream.relay_lite") {
             activeRelayLite = raw.active !== false;
+            if (activeRelayLite && activeTransport === "relay_abr") stopRttProbes();
             callbacks.onRelayLite?.({
               active: activeRelayLite,
               maxFps: typeof raw.maxFps === "number" && Number.isFinite(raw.maxFps) ? raw.maxFps : 0.5,
@@ -1461,6 +1527,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           }
           const parsed = ComputerControlEnvelope.safeParse(raw);
           if (!parsed.success) return;
+          // WebRTC telemetry and video can outlive the reliable input channel.
+          if (onProbeChannel && parsed.data.type !== "stream.pong") probeChannelActive = true;
           if (parsed.data.type === "input.result") {
             receiveInputResult(parsed.data);
             return;
@@ -1507,6 +1575,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           }
           const mediaPayload = payload.subarray(headerBytes, headerBytes + meta.payloadLen);
           if (mediaPayload.byteLength !== meta.payloadLen) return;
+          if (activeTransport === "local_ws") probeChannelActive = true;
           reconnectAttempt = 0;
           callbacks.onFrame({ meta, payload: mediaPayload, ...(owned && { transferable: true }) });
           return meta.frameSeq;
@@ -1543,20 +1612,19 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         }
       }
 
-      async function sendHttpControlBatch(
-        items: StreamInput[],
-        signal = lifetime.signal,
-      ): Promise<ComputerControlBatchResult> {
-        const bodyItems = items.map((env) => ({
-          seq: env.seq,
-          leaseId: env.leaseId,
-          ...(env.preserveHostPointer !== undefined ? { preserveHostPointer: env.preserveHostPointer } : {}),
-          action: env.action,
-        }));
+      // HTTP inputs use the same ordered sender. A stream loss retires a
+      // pending POST without transferring the gesture to the new route.
+      function httpInputSignal(): AbortSignal {
+        httpInput ??= new AbortController();
+        return httpInput.signal;
+      }
+
+      async function sendHttpControlBatch(items: StreamInput[]): Promise<ComputerControlBatchResult> {
+        const bodyItems = items.map(({ type: _type, ...item }) => item);
         const response = await deps.request(ComputerRoutes.controlBatch(sessionId), {
           method: "POST",
           body: JSON.stringify({ items: bodyItems }),
-          signal,
+          signal: httpInputSignal(),
           retry: false,
         });
         const res: unknown = await response.json();
@@ -1564,6 +1632,18 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
       }
 
       async function sendHttpControl(env: ComputerControlEnvelope, signal = lifetime.signal): Promise<void> {
+        if (env.type === "overlay.viewer") {
+          const viewer = relayViewer;
+          if (!viewer || viewer.signal.aborted) return;
+          // Preserve hide/show order without delaying input or carrying a registration across reconnects.
+          const sent = viewer.pending.then(() => postControl({ ...env, viewerId: viewer.id }, viewer.signal));
+          viewer.pending = sent.catch(() => {});
+          return sent;
+        }
+        return postControl(env, env.type === "input" ? httpInputSignal() : signal);
+      }
+
+      async function postControl(env: ComputerControlEnvelope, signal: AbortSignal): Promise<void> {
         const response = await deps.request(ComputerRoutes.control(sessionId), {
           method: "POST",
           body: JSON.stringify(env),
@@ -1649,6 +1729,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
       function filterEligibleDirectCandidates(
         candidates: readonly ComputerDirectMediaCandidate[] | undefined,
+        base: URL,
       ): ComputerDirectMediaCandidate[] {
         if (!candidates?.length) return [];
         const pageProtocol =
@@ -1659,6 +1740,14 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         const rank = (kind: ComputerDirectMediaCandidate["kind"]) => (kind === "loopback" ? 0 : kind === "lan" ? 1 : 2);
         return [...candidates]
           .filter((c) => {
+            // On a tablet the Host's loopback candidate would dial the
+            // tablet itself. Skip that race and use the verified Host path.
+            const endpoint = URL.parse(c.url);
+            if (
+              !endpoint ||
+              ((c.kind === "loopback" || isLoopbackHostname(endpoint.hostname)) && !isLoopbackHostname(base.hostname))
+            )
+              return false;
             // Browsers block ws:// from https:// pages except loopback (RFC / secure context rule).
             if (isHttpsPage && c.url.startsWith("ws://") && c.kind !== "loopback") return false;
             return true;
@@ -1689,7 +1778,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           `ramulus-stream-ticket.${ticket.ticket}`,
         ];
 
-        const eligibleDirect = filterEligibleDirectCandidates(ticket.directCandidates);
+        const eligibleDirect = filterEligibleDirectCandidates(ticket.directCandidates, base);
         let ws: WebSocket | null = null;
 
         // Race eligible Rust Direct WS candidates concurrently (1500ms budget); first open wins,
@@ -1819,8 +1908,16 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         const onWsClose = (ev: CloseEvent) => {
           if (closed) return;
           const reason = ev.reason?.trim() || "";
+          // The Host and native daemon also use Going Away for service shutdown.
+          // A session revocation shares this code, so match only known shutdown reasons.
+          if (ev.code === 1001 && (reason === "Host shutting down" || reason === "daemon_shutdown")) {
+            scheduleReconnect();
+            return;
+          }
           if (isTerminalStreamCloseCode(ev.code)) {
-            terminateWithError(new Error(reason || "Computer stream closed"));
+            const error = new Error(reason || "Computer stream closed");
+            const revoked = ev.code === 4003 || ev.code === 4403;
+            terminateWithError(revoked ? Object.assign(error, { status: 403 }) : error);
             return;
           }
           if ((ev.code >= 4000 && ev.code < 5000) || ev.code === 1012) {
@@ -2147,7 +2244,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
 
         const handleDcMessage = (ev: MessageEvent) => {
           if (typeof ev.data === "string") {
-            handleControlJson(ev.data);
+            handleControlJson(ev.data, ev.currentTarget === controlDc);
           } else if (ev.data instanceof ArrayBuffer) {
             const bytes = new Uint8Array(ev.data);
             const pose = decodeCursorPoseBinary(bytes);
@@ -2213,6 +2310,8 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             });
           }
         };
+        const onControlClose = () => scheduleReconnect("reconnecting", true);
+        controlDc.addEventListener("close", onControlClose);
         controlDc.addEventListener("open", onControlOpen);
 
         const onStateChange = () => {
@@ -2237,6 +2336,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           : undefined;
         activeTeardown = () => {
           clearDisconnectTimer();
+          controlDc.removeEventListener("close", onControlClose);
           controlDc.removeEventListener("open", onControlOpen);
           pc.removeEventListener("connectionstatechange", onStateChange);
           clearTimeout(expiry);
@@ -2461,7 +2561,10 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
         const initialReadTimeout = effectiveRelayReadTimeoutMs();
         if (initialReadTimeout > 0) readTimer = setTimeout(checkReadTimeout, initialReadTimeout);
 
+        const viewerId = res.headers?.get("x-ramulus-viewer-id");
+        relayViewer = viewerId ? { id: viewerId, signal: streamAbort.signal, pending: Promise.resolve() } : null;
         activeTeardown = () => {
+          relayViewer = null;
           stopReadTimeout();
           if (poseTimer !== null) {
             clearTimeout(poseTimer);
@@ -2489,6 +2592,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
             const { done, value } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
+              probeChannelActive = true;
               lastDataAt = performance.now();
               queue.push(value, MAX_RELAY_BUFFER_BYTES);
               while (
@@ -2539,7 +2643,9 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           reader.releaseLock();
         }
         if (timedOut && activeTransport === "relay_abr") throw new Error("Computer relay stream read timed out");
-        if (!closed && !streamAbort.signal.aborted && !routeChangePending) {
+        // A deferred handoff can wait for a release only while its original
+        // transport is alive. EOF must also recover a viewer mid-gesture.
+        if (!closed && !streamAbort.signal.aborted) {
           scheduleReconnect();
         }
       }
@@ -2593,7 +2699,7 @@ export function createComputerClient(deps: ComputerClientDeps): ComputerClient {
           if (closed || signal.aborted) return;
           await connectRelayHttp(signal);
         } catch (err) {
-          if (closed || signal.aborted || routeChangePending) return;
+          if (closed || signal.aborted) return;
           const failure = err instanceof Error ? err : new Error(String(err));
           if (isTerminalStreamError(err)) {
             terminateWithError(failure);

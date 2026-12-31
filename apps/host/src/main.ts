@@ -204,7 +204,9 @@ const server = serve({
       }
       let activity: ReturnType<typeof host.observeLocalActivity>;
       try {
-        activity = host.observeLocalActivity();
+        activity = hangWatchdog
+          ? hangWatchdog.withBlockingCall("host.localObservation", () => host.observeLocalActivity())
+          : host.observeLocalActivity();
       } catch {
         return new Response(null, { status: 503 });
       }
@@ -348,6 +350,7 @@ const host = createHost(config, {
   computerSocketPath: computerDaemon.socketPath,
   computerMediaSocketPath: computerDaemon.mediaSocketPath,
   ensureComputerDaemon: (signal) => computerDaemon.ensureRunning(signal),
+  isComputerDaemonStarting: computerDaemon.isStarting,
   computerExtensions: ({ ipcClient }) => [
     createComputerExtension({
       env: computerEnv,
@@ -365,6 +368,11 @@ const host = createHost(config, {
     serviceDir: join(config.home, "host-service"),
   },
 });
+// The standalone package owns the optional helper and its launch policy.
+export function setBrowserBridgeStarter(start: () => Promise<boolean>) {
+  host.browser.setBridgeStarter(start);
+}
+
 await Promise.all([host.waitForPtyHolderReady(), host.waitForAgentHolderReady()]);
 hangWatchdog = installHangWatchdog({
   role: "host",
@@ -411,10 +419,14 @@ function reserveActivity(limit: typeof idleLimit, expiresAt: number) {
   return true;
 }
 const maintenance = connectMaintenance(managed, HOST_VERSION, reserveActivity);
-app = createApp(host, { maintenance, ...(managed ? { previousAsset: previousDesktopWebAssets(config.home) } : {}) });
+app = createApp(host, {
+  maintenance,
+  hangWatchdog,
+  ...(managed ? { previousAsset: previousDesktopWebAssets(config.home) } : {}),
+});
 const resolvedAgentSocketPath = resolveAgentSocketPath(config.dataDir);
 if (resolvedAgentSocketPath) {
-  agentApp = createApp(host, { agentSocket: true });
+  agentApp = createApp(host, { agentSocket: true, hangWatchdog });
   try {
     agentSocket = await startAgentSocketServer(resolvedAgentSocketPath, (request, context) => {
       const current = agentApp;
@@ -538,7 +550,7 @@ function syncRelayRuntime(): Promise<void> {
       }
 
       try {
-        relayApp = createApp(host, { relay: true, maintenance });
+        relayApp = createApp(host, { relay: true, maintenance, hangWatchdog });
         const connector = await startConfiguredRelay(host, env, (request, relayPeer) => {
           const current = relayApp;
           return current

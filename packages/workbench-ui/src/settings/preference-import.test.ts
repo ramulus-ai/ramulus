@@ -8,6 +8,7 @@ it("previews only recognized changes, omits private data and restores only selec
   const source = {
     ...defaultPrefs(),
     theme: "iris" as const,
+    autoExpandToolGroups: true,
     terminal: { ...initial.prefs.terminal, cursorBlink: !initial.prefs.terminal.cursorBlink },
   };
   const bundle = exportPreferencesBundle(source);
@@ -41,13 +42,14 @@ it("previews only recognized changes, omits private data and restores only selec
   );
   expect(parsed.prefs.syncEnabled).toBe(initial.prefs.syncEnabled);
   const preview = previewPreferences(store, "prefs.json", parsed.prefs, parsed.browserSettings, parsed.skippedFields);
-  expect(preview.selected).toEqual(["appearance", "editor", "terminal", "browser"]);
+  expect(preview.selected).toEqual(["appearance", "workspace", "editor", "terminal", "browser"]);
   expect(JSON.stringify([...preview.changes])).not.toContain("not-imported");
   expect(store.getState().prefs).toEqual(initial.prefs);
   preview.selected = ["appearance", "terminal", "browser"];
   expect(applyPreferenceImport(store, preview)).toBe(true);
   expect(store.getState().prefs.theme).toBe("iris");
   expect(store.getState().prefs.editor).toEqual(initial.prefs.editor);
+  expect(store.getState().prefs.autoExpandToolGroups).toBe(false);
   expect(store.getState().browserData.settings.searchEngine).toBe("duckduckgo");
   expect(store.getState().prefs.terminal.cursorBlink).toBe(source.terminal.cursorBlink);
   expect(canUndoImport(store)).toBe(true);

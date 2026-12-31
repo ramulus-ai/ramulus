@@ -272,8 +272,12 @@ export function computerEnv(root, env, platform = process.platform) {
   const graphical = x11 || (wayland && !!env.WAYLAND_DISPLAY?.trim());
   const installed = isAbsolute(driver) && executable(driver);
   return {
-    ...(installed && custom ? { RAMULUS_COMPUTER_BIN: driver } : {}),
+    // Use the exact binary checked by this launcher across package layouts and release channels.
+    ...(installed ? { RAMULUS_COMPUTER_BIN: driver } : {}),
     ...(browser && isAbsolute(browser) ? { RAMULUS_BROWSER_BIN: browser } : {}),
+    ...(env.RAMULUS_FIREFOX_BIN === "0" || isAbsolute(env.RAMULUS_FIREFOX_BIN?.trim() || "")
+      ? { RAMULUS_FIREFOX_BIN: env.RAMULUS_FIREFOX_BIN.trim() }
+      : {}),
     ...(wayland ? { RAMULUS_COMPUTER_ENABLE_WAYLAND: "1" } : {}),
     RAMULUS_COMPUTER_AUTOSTART: installed && graphical && env.RAMULUS_COMPUTER_AUTOSTART !== "0" ? "1" : "0",
   };
@@ -400,7 +404,11 @@ async function main() {
     const { setupLinux } = await import("./linux-setup.mjs");
     const env = Object.fromEntries(
       Object.entries(process.env).filter(
-        ([key]) => !/^RAMULUS_/i.test(key) || ["RAMULUS_COMPUTER_BIN", "RAMULUS_BROWSER_BIN"].includes(key),
+        ([key]) =>
+          !/^RAMULUS_/i.test(key) ||
+          ["RAMULUS_COMPUTER_BIN", "RAMULUS_COMPUTER_AUTOSTART", "RAMULUS_BROWSER_BIN", "RAMULUS_FIREFOX_BIN"].includes(
+            key,
+          ),
       ),
     );
     process.exitCode = setupLinux(root, rest, env, t);
@@ -434,7 +442,20 @@ async function main() {
   if (mode === "patches") return console.log(servicePatches(home, rest[0]) ? "on" : "off");
   const portable = existsSync(join(root, identity.bin));
   const bin = portable ? `./${identity.bin}` : identity.bin;
-  let env = runtimeEnv(root, home, port, process.env, manifest.version, buildSha, manifest.privatePlugins);
+  let launchEnv = process.env;
+  if (
+    mode === "serve" &&
+    !rest.length &&
+    process.platform === "linux" &&
+    !launchEnv.DISPLAY &&
+    launchEnv.VNC_DISPLAY &&
+    existsSync(join(root, "linux-setup.mjs"))
+  ) {
+    const { localVncDisplay } = await import("./linux-setup.mjs");
+    const display = localVncDisplay(launchEnv);
+    if (display) launchEnv = { ...launchEnv, DISPLAY: display };
+  }
+  let env = runtimeEnv(root, home, port, launchEnv, manifest.version, buildSha, manifest.privatePlugins);
   if (interactive) {
     const { onboard } = await import("./linux-onboard.mjs");
     const cli = join(root, "cli/main.mjs");
@@ -509,14 +530,19 @@ async function main() {
     if (mode === "plugin-bun") process.argv.push(mode, ...rest);
     else if (rest[0] === "--plugin-scripts")
       process.argv.push(mode === "doctor" ? "doctor" : "start", ...rest.slice(1));
+    let runtime;
     try {
-      await import("./host/main.mjs");
+      runtime = await import("./host/main.mjs");
     } catch (error) {
       if (error.code === "EADDRINUSE")
         return fail(t("Port in use. Choose another port with --port.", "端口已占用，请使用 --port 更换端口。"), 1);
       throw error;
     }
     if (mode !== "serve" || process.exitCode) return;
+    if (process.platform === "linux" && existsSync(join(root, "linux-browser.mjs"))) {
+      const { startLinuxBrowser } = await import("./linux-setup.mjs");
+      startLinuxBrowser(home, env, runtime.setBrowserBridgeStarter);
+    }
     if (process.platform === "linux" && existsSync(join(root, "linux-onboard.mjs"))) {
       console.log(
         t(

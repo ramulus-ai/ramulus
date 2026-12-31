@@ -68,6 +68,7 @@ import { FileChipHoverPeek } from "./workbench/FileChipPeek.tsx";
 import { renderInlineTokenSvgHtml } from "./workbench/inline-token-icons.tsx";
 import { CodeBlock } from "./workbench/rich/CodeBlock.tsx";
 import { useImageLightbox } from "./workbench/rich/ImageLightbox.tsx";
+import type { OpenDiffHandler } from "./workbench/rich/InlineGenui.tsx";
 import { ImageGallery, InlineImage, type InlineImageSource } from "./workbench/rich/InlineImage.tsx";
 import { ProtocolEnvelopeBlock } from "./workbench/rich/ProtocolEnvelopeBlock.tsx";
 
@@ -134,7 +135,15 @@ const inlineMathExt = createInlineMathExtension((tex) => {
   return `${INLINE_MATH_START}${activeInlineMathCollection.passId}:${idx}${INLINE_MATH_END}`;
 });
 
-const marked = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt);
+// The sanitizer strips all form controls. Retain GFM task state as inert text
+// for streamed and completed replies, including the clipboard representation.
+const marked = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt, {
+  renderer: {
+    checkbox({ checked }) {
+      return `<span class="md-task-mark">[${checked ? "x" : " "}]</span> `;
+    },
+  },
+});
 const genuiMarkdown = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt, {
   extensions: [genuiTokenizer],
 });
@@ -153,6 +162,10 @@ type MarkdownLinks = TokensList["links"];
 const EMPTY_LINKS: MarkdownLinks = Object.create(null);
 
 const MAX_LIVE_INK_SPANS = 48;
+// Keep a short run during literal appends. Settled spans are transparent
+// to selection and are flattened together instead of editing the prefix
+// and reading native selection on every new fade.
+const INK_COMPACT_BATCH = 12;
 const INK_SETTLE_FALLBACK_MS = 320;
 // Share the very beginning of a fade across adjacent deliveries. The text
 // still updates on every reveal, including on high-refresh-rate displays.
@@ -1446,7 +1459,16 @@ function normalizeChipForCopy(chip: Element): { plain: string; htmlReplacement: 
   const lbl = chip.querySelector(".im-lbl")?.textContent?.trim() || "";
   if (rawHref) {
     const parsed = parseRamulusUri(rawHref);
-    const cleanHref = parsed ? formatRamulusUri(parsed) : rawHref;
+    // Share and invitation targets retain their original URI. Check the
+    // actual destination before including it in either clipboard format.
+    const url = parsed ? new URL(formatRamulusUri(parsed)) : null;
+    if (!url || url.protocol !== "ramulus:" || url.username || url.password || url.port) {
+      const plain = lbl || chip.textContent?.trim() || rawHref;
+      return { plain, htmlReplacement: doc.createTextNode(plain) };
+    }
+    // Escape HTML and Markdown delimiters left by URL serialization without
+    // double-encoding existing percent escapes or query separators.
+    const cleanHref = url.href.replace(/[<>"'()`\\]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
     const label = lbl || (kind !== "file" && kind !== "diff" ? unscopeIdentifier(rawIdAttr) : rawIdAttr) || cleanHref;
     const a = doc.createElement("a");
     a.setAttribute("href", cleanHref);
@@ -1733,6 +1755,9 @@ export function enhanceRenderedHtml(
           `data-file-path="${escapeHtmlAttr(target.path)}"`,
           `data-tip-file="${escapeHtmlAttr(target.path)}"`,
         ];
+        // Send encoded references through the same href handler as Markdown
+        // links. The loose path callback would reinterpret decoded delimiters.
+        if (decoded.includes("%")) attrs.push(`data-file-href="${escapeHtmlAttr(decoded)}"`);
         const location = fileTipLocation(target);
         if (location) attrs.push(`data-tip-location="${escapeHtmlAttr(location)}"`);
         if (target.crossWorkspace) {
@@ -1756,9 +1781,11 @@ export function enhanceRenderedHtml(
   // 4. Mark entity chips positioned flush at the start of a block/line so CSS drops their leading inline margin.
   if (out.includes("inline-material")) {
     out = out.replace(
-      /(^|<(?:p|li|br\s*\/?|h[1-6]|td|th|blockquote|div)(?:\s[^>]*)?>)((?:\s|<(?:strong|b|em|i|del|s|mark)(?:\s[^>]*)?>)*)(<a\b[^>]*\bclass=")([^"]*\binline-material\b[^"]*)(")/gi,
+      /(^|<(?:p|li|br|h[1-6]|td|th|blockquote|div)(?:\s[^<>]*)?\/?>)((?:\s|<(?:strong|b|em|i|del|s|mark)(?:\s[^<>]*)?>)*)(<a\b[^<>]*\bclass=")([^"<>]*)(")/gi,
       (full, boundary: string, prefix: string, open: string, cls: string, close: string) =>
-        cls.includes("is-leading") ? full : `${boundary}${prefix}${open}${cls} is-leading${close}`,
+        !/\binline-material\b/.test(cls) || cls.includes("is-leading")
+          ? full
+          : `${boundary}${prefix}${open}${cls} is-leading${close}`,
     );
     // An inline-flex chip is an atomic line break opportunity. Keep its trailing punctuation with it.
     out = out.replace(
@@ -1876,6 +1903,10 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
   const out = run.slice();
   const doc = parent.ownerDocument ?? document;
   const now = Date.now();
+  const settled = (span: HTMLSpanElement) => {
+    const start = inkStartedAt.get(span);
+    return forceSettled || start === undefined || span.dataset.settled === "1" || now - start >= INK_SETTLE_FALLBACK_MS;
+  };
   let selActive: boolean | undefined;
   let inkCount = 0;
   for (const n of out) {
@@ -1889,10 +1920,7 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
       i++;
       continue;
     }
-    const bornAt = inkStartedAt.get(node);
-    const isSettled =
-      forceSettled || bornAt === undefined || node.dataset.settled === "1" || now - bornAt >= INK_SETTLE_FALLBACK_MS;
-    if (!isSettled && inkCount <= MAX_LIVE_INK_SPANS) {
+    if (inkCount <= MAX_LIVE_INK_SPANS && !settled(node)) {
       i++;
       continue;
     }
@@ -1905,7 +1933,22 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
       i++;
       continue;
     }
-    const text = node.textContent ?? "";
+    let text = node.textContent ?? "";
+    // A single characterData mutation on the (potentially long) base
+    // Text is enough for a whole contiguous batch. Leave selected runs
+    // to the per-node budget and endpoint checks above.
+    if (!selActive) {
+      let end = i + 1;
+      while (end < out.length) {
+        const next = out[end];
+        if (!next || !isInkSpan(next) || !settled(next)) break;
+        text += next.textContent ?? "";
+        parent.removeChild(next);
+        end++;
+      }
+      inkCount -= end - i - 1;
+      out.splice(i + 1, end - i - 1);
+    }
     const prev = i > 0 ? out[i - 1] : null;
     if (prev && prev.nodeType === 3) {
       (prev as Text).appendData(text);
@@ -1987,7 +2030,7 @@ export function appendParagraphText(host: HTMLElement, previous: string, html: s
   }
   const run: Node[] = [];
   for (let node = paragraph.lastChild; node && isTextOrInk(node); node = node.previousSibling) run.push(node);
-  if (run.length) compactTextRun(paragraph, run.reverse());
+  if (run.length >= INK_COMPACT_BATCH) compactTextRun(paragraph, run.reverse());
   appendTextSlice(paragraph, paragraph.lastChild, delta, animate);
   return true;
 }
@@ -2448,7 +2491,7 @@ interface BlockOptions {
   knownFiles: ReadonlySet<string> | null | undefined;
   allowFileLinks: boolean;
   onOpenFile: ((path: string, line?: number, opts?: FileOpenTargetOptions) => void) | undefined;
-  onOpenDiff: ((path: string) => void) | undefined;
+  onOpenDiff: OpenDiffHandler | undefined;
   onFillComposer: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer: ((text: string) => void) | undefined;
   onRamulusLink: ((href: string) => void) | undefined;
@@ -2891,7 +2934,7 @@ interface MarkdownProps {
   onLink?: ((href: string) => void) | undefined;
   onRamulusLink?: ((href: string) => void) | undefined;
   onOpenFile?: ((path: string, line?: number, opts?: FileOpenTargetOptions) => void) | undefined;
-  onOpenDiff?: ((path: string) => void) | undefined;
+  onOpenDiff?: OpenDiffHandler | undefined;
   onFillComposer?: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer?: ((text: string) => void) | undefined;
   onCopy?: ((text: string) => void) | undefined;
@@ -2950,35 +2993,24 @@ const MarkdownBody = memo(function MarkdownBody({
   );
   const prefix = useRef<MarkdownPrefix>({ source: "", blocks: [] });
   const blockScan = useRef<StreamingBlockState | null>(null);
-  const envelopeScanRef = useRef<{ source: string; hadEnvelope: boolean } | null>(null);
+  const withoutEnvelopes = useRef<string | null>(null);
 
   const envelopeSplit = useMemo(() => {
-    const raw = smoothed;
-    if (!raw || (!raw.includes("<") && !raw.includes("ramulus:human:"))) {
-      envelopeScanRef.current = { source: raw, hadEnvelope: false };
+    // Both XML and human-note closing delimiters end in ">". Only skip
+    // appends that cannot complete one. A closer can match an arbitrarily
+    // distant opener, so keep the entire prefix including its fence context.
+    const prev = withoutEnvelopes.current;
+    if (effectiveStreaming && prev !== null && smoothed.startsWith(prev) && !smoothed.includes(">", prev.length)) {
+      withoutEnvelopes.current = smoothed;
       return null;
     }
-    const prev = envelopeScanRef.current;
-    // Incremental O(1) check during streaming appends: if the prior prefix had zero protocol envelopes,
-    // only check the newly appended tail (+ 64-char overlap covering all opener tags) before scanning full text.
-    if (prev && !prev.hadEnvelope && raw.length >= prev.source.length && raw.startsWith(prev.source)) {
-      if (raw.length === prev.source.length) return null;
-      const tail = raw.slice(Math.max(0, prev.source.length - 64));
-      if (!tail.includes("<") && !tail.includes("ramulus:human:")) {
-        prev.source = raw;
-        return null;
-      }
-      const tailSegs = extractProtocolEnvelopes(tail);
-      if (!tailSegs.some((s) => s.kind === "envelope")) {
-        prev.source = raw;
-        return null;
-      }
-    }
-    const segs = extractProtocolEnvelopes(raw);
+    // Always run the authoritative scanner on completion, even when the last
+    // streaming frame already contained the entire message.
+    const segs = extractProtocolEnvelopes(smoothed);
     const hasEnvelope = segs.some((s) => s.kind === "envelope");
-    envelopeScanRef.current = { source: raw, hadEnvelope: hasEnvelope };
+    withoutEnvelopes.current = effectiveStreaming && !hasEnvelope ? smoothed : null;
     return hasEnvelope ? segs : null;
-  }, [smoothed]);
+  }, [effectiveStreaming, smoothed]);
 
   const { blocks, links, linksKey, settled, tailFenceSyntheticallyClosed } = useMemo(() => {
     const startedAt = workbenchPerfStart();

@@ -18,6 +18,8 @@
 - [对话与工作树视图](product/thread-worktree-views.md) — 手机、平板和电脑的视图切换与首次使用
 - [视频工作室](../site/zh-CN/guides/video-studio.md) — 录制演示、剪辑与保护画面、混音和核验本地成片
 
+- [模拟器体验与管理推进清单](product/mobile-devices-roadmap.md) — 当前基线、开发顺序与验收记录
+
 ## 架构
 
 - [分层](architecture/layering.md) — 各层职责与依赖方向

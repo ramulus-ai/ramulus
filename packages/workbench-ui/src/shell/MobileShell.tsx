@@ -2693,7 +2693,8 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const savedOpen = useUi((s) => (tree && status === "all" ? s.open : null));
   const [filteredOpen, setFilteredOpen] = useState<Record<string, boolean>>({});
   const disclosures = tree ? (savedOpen ?? filteredOpen) : null;
-  const sort = useUi((s) => s.wbSort);
+  const sortKey = tree ? "wbSort" : "threadSort";
+  const sort = useUi((s) => s[sortKey]);
   const sidebarOrder = useUi((s) => s.prefs.sidebarOrder);
   const showArchived = useUi((s) => s.showArchived);
   const activeWs = useMobileScope(workspaces);
@@ -2801,22 +2802,23 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const allAgentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
 
   const idx = useMemo(
-    () => indexAgents(scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees),
-    [scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees],
+    () => indexAgents(scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees, view),
+    [scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees, view],
   );
   const rootAgents = useMemo(() => {
     const visible = (agent: Agent) => showArchived || !agent.archived;
     if (sort === "manual") {
-      return families.flatMap(({ project, entries }) =>
-        entries
-          .flatMap(({ ws }) => (idx.roots.get(ws.id) ?? []).filter(visible))
-          .sort(projectRootComparator(sort, sidebarOrder.agents[`p:${project.id}`], recentTimestamps)),
-      );
+      return families.flatMap(({ project, entries }) => {
+        const rows = entries.flatMap(({ ws }) => (idx.roots.get(ws.id) ?? []).filter(visible));
+        return tree
+          ? rows
+          : rows.sort(projectRootComparator(sort, sidebarOrder.agents[`p:${project.id}`], recentTimestamps));
+      });
     }
     return [...idx.roots.values()]
       .flatMap((list) => list.filter(visible))
       .sort((a, b) => compareAgents(a, b, sort, undefined, recentTimestamps));
-  }, [idx, sort, families, sidebarOrder.agents, recentTimestamps, showArchived]);
+  }, [idx, sort, families, sidebarOrder.agents, recentTimestamps, showArchived, tree]);
 
   const displayRootAgents = useMemo(() => {
     if (!mobileScopeAll || !assignments?.length) return rootAgents;
@@ -2856,9 +2858,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const showWelcomeBanner = !onboarded && !welcomeDismissed && !isNoHostEmpty && !isDemoActive;
   const showFab = !isNoHostEmpty && (workspaces.length > 0 || !conn.isDegraded);
 
-  // Mobile has no hover lead time. Warm the first four likely conversations after the Hub settles so
-  // the next tap can reuse a tail while the user is still scanning the list. The store bounds the
-  // speculative queue and the Client marks these reads P3, allowing an actual tap to win the slot.
+  // Scanning the Hub warms only saved tails. Pointer-down starts the Host read for the chosen card.
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   useSidebarScroll(hubScrollRef, activeWsId ?? "*", `${view}:${status}`, "", !peeking);
   const mobileWarmupRef = useRef<{ key: string; ids: readonly string[] } | null>(null);
@@ -2867,7 +2867,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
       if (peeking || conn.phase !== "live" || document.visibilityState === "hidden") return;
       const agent = allAgentsById.get(agentId);
       if (!agent || agent.archived) return;
-      void api.host.loadConversation(agentId, { silent: true, prefetch: true, intent: "hover" });
+      void api.host.loadConversation(agentId, { silent: true, prefetch: true, intent: "viewport" });
     },
     [allAgentsById, api.host, conn.phase, peeking],
   );
@@ -2927,10 +2927,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     };
   }, [activeWsId, allAgentsById, conn.phase, disclosures, peeking, prefetchMobileConversation, visible]);
 
-  // Keep a rolling warm window while the user scrolls through a long Hub. A generous
-  // root margin gives the remote read time to finish before a card reaches the thumb
-  // zone, while the store's bounded P3 queue prevents this from becoming a list-wide
-  // fan-out.
+  // Keep a rolling window of local tails while scrolling through a long Hub.
   useEffect(() => {
     if (
       peeking ||
@@ -3180,7 +3177,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                       className="mob-ibtn soft"
                       type="button"
                       data-act="new-in-worktree"
-                      aria-label={t("wb.view.start")}
+                      aria-label={t(tree ? "wb.newAgent" : "wb.view.start")}
                       onClick={() => startInWorkspace(activeWs.id)}
                     >
                       <Icon name="plus" cls="sm" />
@@ -3325,7 +3322,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                         label: t(`wb.sort.${mode}`),
                         checked: sort === mode,
                         run: () => {
-                          api.ui.getState().set(() => ({ wbSort: mode }));
+                          api.ui.getState().set(() => ({ [sortKey]: mode }));
                           if (mode === "recent" || mode === "attention") flushRecentSort();
                         },
                       })),
@@ -3394,7 +3391,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                     ) : showFab ? (
                       <button type="button" className="btn primary" onClick={() => startInWorkspace(activeWsId)}>
                         <Icon name="plus" cls="sm" />
-                        <span>{t("wb.view.start")}</span>
+                        <span>{t(tree ? "wb.newAgent" : "wb.view.start")}</span>
                       </button>
                     ) : undefined
                   }
@@ -4212,7 +4209,7 @@ export function MobileInspectorSheet({
 
   const header = (
     <div className="mob-insp-head" style={{ flex: 1, minWidth: 0, padding: 0, borderBottom: 0 }}>
-      <div ref={tabsThumb.trackRef} className="mob-insp-tabs" role="tablist">
+      <div ref={tabsThumb.trackRef} className="mob-insp-tabs" data-inspector={dest.id} role="tablist">
         <span ref={tabsThumb.thumbRef} className="mob-insp-thumb" aria-hidden="true" />
         {right.tabs.map((tab) => (
           <MobileRightTabButton
@@ -4293,10 +4290,21 @@ function MobileRightTabButton({
 }) {
   const t = useT();
   const count = dest.right?.useCount?.(tab.id) ?? 0;
+  const companion = dest.id === "companion";
   return (
-    <button ref={buttonRef} type="button" className="mob-rtab" data-act="rtab" aria-pressed={pressed} onClick={onClick}>
-      <span>{t(tab.title)}</span>
-      {count > 0 ? <span className="num">{count}</span> : null}
+    <button
+      ref={buttonRef}
+      type="button"
+      className="mob-rtab"
+      data-act="rtab"
+      aria-pressed={pressed}
+      onClick={onClick}
+      aria-label={companion ? t(tab.title) : undefined}
+      aria-description={count && companion ? String(count) : undefined}
+    >
+      {companion ? <Icon name={tab.icon} cls="sm" /> : null}
+      <span>{t(companion && tab.id === "work" ? "companion.panel.workShort" : tab.title)}</span>
+      {!companion && count > 0 ? <span className="num">{count}</span> : null}
     </button>
   );
 }

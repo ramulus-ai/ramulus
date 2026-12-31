@@ -2,7 +2,10 @@
 // Multi-Host switcher, single-row search & actions toolbar, interactive status filter + Update All strip,
 // unified Installed & Available-to-Install list with 7-state Morphing Action Pill, More Agents (ACP Registry + Custom ACP),
 // and Tier 3 slide-over sheets for Agent Detail & Official ACP Registry.
+
 import { readComposerMemory } from "../../model/host-composer-memory.ts";
+import { BatchInstall } from "../BatchInstall.tsx";
+import { type InstallOutcome, useInstallBatch } from "../use-install-batch.ts";
 import "./agent-store.css";
 import {
   type AgentSoftwareRequest,
@@ -17,7 +20,7 @@ import type { MessageKey } from "@ramulus/i18n/runtime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { formatUserError } from "../../errors.ts";
-import { useHostTree } from "../../host.tsx";
+import { useEnsureExecutorSetup, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { ExecLogo, Icon, syncCustomExecutorIcons } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
@@ -49,6 +52,12 @@ import {
   useAgentSoftware,
 } from "./use-agent-software.ts";
 import { useWebStepUpStatus } from "./use-step-up.ts";
+
+function installOutcome(status: AgentSoftwareStatus): InstallOutcome {
+  if (status.phase === "complete" && status.source !== "missing") return "ready";
+  if (status.phase === "failed" || status.phase === "cancelled") return "failed";
+  return "stop";
+}
 
 const CAPS: [keyof ExecutorInfo["capabilities"], MessageKey][] = [
   ["permissionRequests", "cap.permissionRequests"],
@@ -158,10 +167,12 @@ export function AgentsPage({
     syncCustomExecutorIcons(executors, `host:${effectiveKey}`);
   }, [executors, effectiveKey]);
   const connection = activeSource ? activeSource.connection : defaultConnection;
-  const connected = connection === "live";
+  const connected = connection === "live" && (!activeSource || activeSource.enabled);
   const local = !activeSource || activeSource.local;
+  useEnsureExecutorSetup(effectiveKey, connected);
   const hostKind = activeSource ? (activeSource.local ? "local" : "remote") : defaultHostKind;
-  const targetClient = api.host.directory?.clientForHost?.(effectiveKey) ?? api.host.client;
+  const selectedClient = api.host.directory?.clientForHost?.(effectiveKey);
+  const targetClient = selectedClient ?? api.host.client;
   const webStepUp = useWebStepUpStatus(targetClient, api.platform.kind, connected && local);
 
   const canSoftware = canManageAgentSoftware(
@@ -186,7 +197,25 @@ export function AgentsPage({
     webStepUp.status !== null &&
     !webStepUp.elevated;
   const [loggingOutId, setLoggingOutId] = useState<string | null>(null);
-  const softwareClient = canSoftware ? targetClient.agentSoftware : undefined;
+  const softwareClient = canSoftware && (local || selectedClient) ? targetClient.agentSoftware : undefined;
+  const installSession = useMemo(
+    () => ({
+      effectiveKey,
+      softwareClient,
+      connected,
+      waiting: new Map<string, { operationId: string; finish: (outcome: InstallOutcome) => void }>(),
+    }),
+    [effectiveKey, softwareClient, connected],
+  );
+  const currentSession = useRef<typeof installSession | null>(null);
+  useEffect(() => {
+    currentSession.current = installSession;
+    return () => {
+      currentSession.current = null;
+      for (const { finish } of installSession.waiting.values()) finish("stop");
+      installSession.waiting.clear();
+    };
+  }, [installSession]);
   const software = useAgentSoftware(softwareClient, connected, hostState.agentSoftware, {
     host: api.host,
     cacheKey: `agentSoftware:${effectiveKey}`,
@@ -432,6 +461,20 @@ export function AgentsPage({
     });
   };
 
+  const confirmInstaller = useCallback(
+    (e: ExecutorInfo, status: AgentSoftwareStatus) =>
+      api.overlays.confirm({
+        title: t("agents.store.confirmExternalInstallerTitle", { name: e.name }),
+        body: (
+          <>
+            <p>{t("agents.store.confirmExternalInstallerBody", { name: e.name })}</p>
+            {status.installSummary ? <pre className="ag-log-box">{status.installSummary}</pre> : null}
+          </>
+        ),
+        ok: t("agents.store.confirmExternalInstallerConfirm"),
+      }),
+    [api.overlays, t],
+  );
   const requestSoftware = useCallback(
     async (e: ExecutorInfo, status: AgentSoftwareStatus, req: AgentSoftwareRequest) => {
       let nextReq: AgentSoftwareRequest = req;
@@ -451,17 +494,8 @@ export function AgentsPage({
           !baseInstall.confirmedExternalInstaller &&
           effectiveStrategy === "native_default"
         ) {
-          const ok = await api.overlays.confirm({
-            title: t("agents.store.confirmExternalInstallerTitle", { name: e.name }),
-            body: (
-              <>
-                <p>{t("agents.store.confirmExternalInstallerBody", { name: e.name })}</p>
-                {status.installSummary ? <pre className="ag-log-box">{status.installSummary}</pre> : null}
-              </>
-            ),
-            ok: t("agents.store.confirmExternalInstallerConfirm"),
-          });
-          if (!ok) return;
+          const ok = await confirmInstaller(e, status);
+          if (!ok) return null;
           nextReq = { ...baseInstall, confirmedExternalInstaller: true };
         } else {
           nextReq = baseInstall;
@@ -475,9 +509,9 @@ export function AgentsPage({
           ...(safeVersion ? { version: safeVersion } : {}),
         };
       }
-      await software.request(status.executor, nextReq);
+      if (currentSession.current === installSession) return software.request(status.executor, nextReq);
     },
-    [api.overlays, software, t],
+    [confirmInstaller, software, installSession],
   );
 
   // Unified external executor catalog (never shows disconnected built-in engine)
@@ -613,6 +647,119 @@ export function AgentsPage({
   const batch = summarizeUpdateBatch(software.batch, softwareByExecutor);
   const showStatusStrip = filterPills.length > 0 || batch !== null;
   const updateCount = classified.updateTargets.length || (!batch ? classified.updatable.length : 0);
+
+  const installChoices = availableVisible.flatMap((executor) => {
+    const status = softwareByExecutor.get(rawExecId(executor.id));
+    if (
+      !status?.canInstall ||
+      !status.available ||
+      status.source !== "missing" ||
+      softwareBusy(status) ||
+      status.phase === "queued_until_idle" ||
+      software.pendingSet.has(status.executor) ||
+      executor.readiness.status === "unsupported" ||
+      executor.readiness.status === "probing"
+    )
+      return [];
+    const strategy = status.availableStrategies[0];
+    if (!strategy) return [];
+    return [
+      {
+        id: status.executor,
+        title: executor.name,
+        executor,
+        strategy,
+        leading: (
+          <span className="ag-logo">
+            <ExecLogo executor={executor.id} icon={execIconHint(executor)} />
+          </span>
+        ),
+        detail: [installStrategyLabel(t, strategy), status.requiresInstallConfirmation && t("batch.review")]
+          .filter(Boolean)
+          .join(" · "),
+      },
+    ];
+  });
+  const installs = useInstallBatch(connected && softwareClient ? installSession : null, "batch.installed");
+  const latest = useRef({ software, softwareByExecutor });
+  latest.current = { software, softwareByExecutor };
+  // Admission and completion are separate. Keep a slot until the matching
+  // operation reaches a terminal state, even if other agents finish first.
+  const { waiting } = installSession;
+  useEffect(() => {
+    if (!installs.busy) return;
+    // Read back occasionally in case the live stream missed a terminal event.
+    const timer = setInterval(() => void latest.current.software.refresh(), 15_000);
+    return () => clearInterval(timer);
+  }, [installs.busy]);
+  useEffect(() => {
+    for (const [id, receipt] of waiting) {
+      const status = softwareByExecutor.get(id);
+      const matching = status?.operation === "install" && status.operationId === receipt.operationId;
+      if (!software.listError && (software.pendingSet.has(id) || (matching && softwareBusy(status)))) continue;
+      waiting.delete(id);
+      receipt.finish(matching && !software.listError ? installOutcome(status) : "stop");
+    }
+  }, [software, softwareByExecutor, waiting]);
+
+  const installAgents = async (items: typeof installChoices) => {
+    // Serialize just the prompts. An approved installer can run while the
+    // operator reviews the next vendor script.
+    let review = Promise.resolve();
+    const result = await installs.run(items, async (item, current, canStart) => {
+      const { id, executor, strategy } = item;
+      const before = latest.current.softwareByExecutor.get(id);
+      if (!before) return "failed";
+      const confirm = before.requiresInstallConfirmation && strategy === "native_default";
+      if (confirm) {
+        const decision = review.then(() => canStart() && confirmInstaller(executor, before));
+        review = decision.then(() => {});
+        if (!(await decision)) return "failed";
+      }
+      const { software: view, softwareByExecutor: statuses } = latest.current;
+      const status = statuses.get(id);
+      if (!canStart() || view.listError || view.reconciling) return "stop";
+      if (!status || softwareBusy(status) || status.phase === "queued_until_idle" || view.pendingSet.has(id))
+        return "failed";
+      if (status.source !== "missing") return "ready";
+      if (
+        !status.available ||
+        !status.canInstall ||
+        status.availableStrategies[0] !== strategy ||
+        status.requiresInstallConfirmation !== before.requiresInstallConfirmation ||
+        status.installSummary !== before.installSummary
+      )
+        return "failed";
+      const version = freshManagedVersion(status, "install", strategy);
+      // Use the same default plan as Get. Pinning the first method here would
+      // disable the Host’s fallback to another eligible non-script installer.
+      const reply = await requestSoftware(executor, status, {
+        action: "install",
+        ...(version ? { version } : {}),
+        ...(confirm ? { confirmedExternalInstaller: true } : {}),
+      });
+      if (reply === null) return "failed";
+      if (!current() || !reply || reply.executor !== id || reply.operation !== "install") return "stop";
+      if (!softwareBusy(reply)) return installOutcome(reply);
+      const operationId = reply.operationId;
+      if (!operationId) return "stop";
+      return new Promise<InstallOutcome>((finish) => waiting.set(id, { operationId, finish }));
+    });
+    if (result)
+      api.overlays.toast(t("batch.installed", result), { kind: result.done === result.total ? "ok" : "info" });
+  };
+  const batchInstall = installs.busy ? (
+    <span role="status" className="set-status">
+      {installs.progress ?? t("mobileTools.installing")}
+    </span>
+  ) : connected && softwareClient && !software.listError ? (
+    <BatchInstall
+      scope={effectiveKey}
+      choices={installChoices}
+      disabled={software.checkingAll || !!batch?.busy || software.reconciling}
+      onSubmit={(items) => void installAgents(items)}
+    />
+  ) : null;
 
   const setupMessage = (e: ExecutorInfo) => {
     if (e.manifest?.tier !== "custom" && e.readiness.status === "needs-login") {
@@ -1503,7 +1650,7 @@ export function AgentsPage({
             <button
               type="button"
               className="btn sm"
-              disabled={software.checkingAll || batch?.busy || !connected}
+              disabled={software.checkingAll || batch?.busy || installs.busy || !connected}
               onClick={() => void software.checkAll()}
             >
               <Icon
@@ -1616,7 +1763,7 @@ export function AgentsPage({
             <AgentUpdateAll
               batch={batch}
               count={updateCount}
-              disabled={!connected || software.checkingAll || !classified.updateTargets.length}
+              disabled={!connected || software.checkingAll || installs.busy || !classified.updateTargets.length}
               onUpdate={() => void software.updateAll(classified.updateTargets)}
             />
           ) : null}
@@ -1666,6 +1813,7 @@ export function AgentsPage({
                 <div className="sec-h">
                   <span className="sec-h-title">{t("agents.store.sectionAvailable")}</span>
                   <span className="ag-sec-count">{availableVisible.length}</span>
+                  <span className="sec-act">{batchInstall}</span>
                 </div>
                 <div className="set-group">{availableVisible.map((e) => renderAgentRow(e, { installed: false }))}</div>
               </section>
@@ -1674,6 +1822,12 @@ export function AgentsPage({
         )
       ) : filteredVisible.length > 0 ? (
         <section className="set-section ag-list-section">
+          {effectiveFilter === "available" && batchInstall ? (
+            <div className="sec-h">
+              <span className="sec-h-title">{t("agents.store.sectionAvailable")}</span>
+              <span className="sec-act">{batchInstall}</span>
+            </div>
+          ) : null}
           <div className="set-group">
             {filteredVisible.map((e) => {
               const st = softwareByExecutor.get(rawExecId(e.id));
@@ -1801,9 +1955,10 @@ export function AgentsPage({
       </div>
 
       {selected && sheetHost ? createPortal(renderDetailSheet(selected), sheetHost) : null}
-      {registryOpen && sheetHost
+      {registryOpen && sheetHost && (local || selectedClient)
         ? createPortal(
             <AcpRegistrySheet
+              key={effectiveKey}
               api={api}
               client={targetClient}
               initialQuery={registrySeedQuery}

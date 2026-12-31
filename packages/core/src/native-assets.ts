@@ -41,7 +41,13 @@ export const LibraryAsset = z.discriminatedUnion("kind", [
     .object({
       ...common,
       kind: z.literal("command"),
-      name: fileName,
+      name: z
+        .string()
+        .max(194)
+        .refine(
+          (name) => name.split("/").length <= 3 && name.split("/").every((part) => fileName.safeParse(part).success),
+        ),
+      argumentHint: z.string().trim().max(256).optional(),
       description: z.string().trim().max(512),
       text: body,
     })
@@ -77,6 +83,7 @@ export function supportsLibraryAsset(asset: LibraryAsset, executor: string): boo
     case "environment":
       return true;
     case "command":
+      if (asset.name.includes("/") || asset.argumentHint) return executor === "claude";
       if (["claude", "opencode", "pi"].includes(executor)) return true;
       return ["gemini", "factory-droid"].includes(executor) && !/\$[1-9]\d*/.test(asset.text);
     case "rule":
@@ -94,3 +101,17 @@ export const LibraryAssets = z
       new Set(assets.map(libraryAssetKey)).size === assets.length &&
       assets.every((asset) => asset.executors.every((id) => supportsLibraryAsset(asset, id))),
   );
+
+export const CommandDiscovery = z.object({
+  partial: z.boolean(),
+  items: z.array(
+    z.object({
+      executor: ExecutorId,
+      file: z.string(),
+      version: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      state: z.enum(["available", "duplicate", "conflict", "unsupported"]),
+      candidate: LibraryAsset.options[1].optional(),
+    }),
+  ),
+});
+export type CommandDiscovery = z.infer<typeof CommandDiscovery>;

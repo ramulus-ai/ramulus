@@ -485,6 +485,22 @@ describe("@ramulus/companion multi-slot accessories, share codes & custom avatar
     expect(decodeCompanionShareCode(`${COMPANION_SHARE_CODE_PREFIX}!!!not-base64`).ok).toBe(false);
   });
 
+  it("keeps local SVG references, rejects excessive nesting and checks the UTF-8 byte size", () => {
+    const refs = sanitizeAvatarSvg(
+      '<svg><use href="#eyes"/><image href="data:image/png;base64,YQ=="/><use xlink:href="&#104;ttps://outside.invalid/img"/></svg>',
+    );
+    expect(refs.ok).toBe(true);
+    if (refs.ok) {
+      expect(refs.svg).toContain('href="#eyes"');
+      expect(refs.svg).toContain("data:image/png;base64,YQ==");
+      expect(refs.svg).not.toContain("outside.invalid");
+    }
+    let nested = "<animate/>";
+    for (let i = 0; i < 12; i++) nested = `<ani${nested}mate/>`;
+    expect(sanitizeAvatarSvg(`<svg>${nested}</svg>`).ok).toBe(false);
+    expect(sanitizeAvatarSvg(`<svg><text>${"界".repeat(700_000)}</text></svg>`).ok).toBe(false);
+  });
+
   it("sanitizes custom avatar SVGs, resolves pose fallbacks, and builds Agent craft prompts", () => {
     const dirty =
       '<!DOCTYPE svg><svg viewBox="0 0 192 208" onload="alert(1)"><script>evil()</script><foreignObject><div>x</div></foreignObject><a href="https://evil.example"><circle cx="96" cy="96" r="40" fill="#eee" onclick="pwn()"/></a></svg>';

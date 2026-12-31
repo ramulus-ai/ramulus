@@ -26,6 +26,7 @@ public class MainActivity extends DistributionActivity {
     // Register after setPlugins() so RamulusNativeChrome is never overwritten when FCM is absent.
     registerPlugin(RamulusNativeChromePlugin.class);
     registerPlugin(RamulusLocalNetworkPlugin.class);
+    ApkUpdates.register(this);
     prepareDistribution();
     super.load();
 

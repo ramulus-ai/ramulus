@@ -19,13 +19,17 @@ import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
-import { copyClientText } from "../platform-io.ts";
+import { nativeCliLinks } from "../native-cli-links.ts";
+import { copyClientText, openExternalUrl } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { useDeviceEnvironment } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { BatchInstall } from "./BatchInstall.tsx";
 import { CommandLine, HostPicker, PageHead, Row, Seg, SetSection } from "./controls.tsx";
+import { NativeToolIcon } from "./NativeToolIcon.tsx";
 import type { SettingPageId } from "./registry.ts";
+import { isItemRejection, useInstallBatch } from "./use-install-batch.ts";
 
 const MIRROR_STORAGE_KEY = "ramulus.runtimeMirror";
 
@@ -47,10 +51,9 @@ function saveMirror(preset: RuntimeMirrorPreset): void {
   }
 }
 
-const RUNTIME_ICONS: Record<ManagedRuntimeId, IconName> = {
+const RUNTIME_ICONS: Record<Exclude<ManagedRuntimeId, "rg" | "jq">, IconName> = {
   bun: "bolt",
   uv: "code",
-  rg: "search",
   git: "branch",
   ffmpeg: "film",
 };
@@ -335,6 +338,10 @@ function orderRuntimes(entries: readonly RuntimeStatusEntry[]): RuntimeStatusEnt
   return [...entries].sort((a, b) => (rank.get(a.id) ?? 99) - (rank.get(b.id) ?? 99));
 }
 
+function needsRuntime(rt: RuntimeStatusEntry) {
+  return rt.status === "missing" || rt.status === "outdated" || rt.status === "error";
+}
+
 function isForbiddenError(err: unknown): boolean {
   return err instanceof HostRequestError && err.status === 403;
 }
@@ -355,7 +362,9 @@ export function SystemDoctorPage({
   hostKey: hostKeyProp,
   setHostKey: setHostKeyProp,
   onNavigate,
+  onReady,
 }: {
+  onReady?: (page: SettingPageId) => void;
   hostKey?: string;
   setHostKey?: (key: string) => void;
   onNavigate?: (id: SettingPageId, key?: string) => void;
@@ -375,8 +384,11 @@ export function SystemDoctorPage({
   const activeSource = sources?.find((s) => s.key === hostKey) ?? sources?.[0];
   const effectiveKey = activeSource?.key ?? "local";
   const local = !activeSource || activeSource.local;
-  const connected = activeSource ? activeSource.connection === "live" : defaultConnected;
-  const targetClient = api.host.directory?.clientForHost?.(effectiveKey) ?? api.host.client;
+  const selectedClient = api.host.directory?.clientForHost?.(effectiveKey);
+  const connected = activeSource
+    ? activeSource.enabled && activeSource.connection === "live" && (local || !!selectedClient)
+    : defaultConnected;
+  const targetClient = selectedClient ?? api.host.client;
 
   const doctorCacheKey = `systemDoctor:${effectiveKey}`;
   const cachedDoctor = api.host.resources?.peek<SystemDoctorReport>(doctorCacheKey)?.data ?? null;
@@ -388,7 +400,12 @@ export function SystemDoctorPage({
   const [error, setError] = useState<unknown>(null);
   const [readOnly, setReadOnly] = useState(false);
   const [installForbidden, setInstallForbidden] = useState(false);
-  const [installingId, setInstallingId] = useState<ManagedRuntimeId | null>(null);
+  const installScope = useMemo(
+    () => (connected && !readOnly ? { targetClient, effectiveKey } : null),
+    [targetClient, effectiveKey, connected, readOnly],
+  );
+  const installs = useInstallBatch(installScope);
+  const { progress } = installs;
   const [feedbackByRuntime, setFeedbackByRuntime] = useState<Partial<Record<ManagedRuntimeId, InstallFeedback>>>({});
   const [cliBusy, setCliBusy] = useState<"install" | "uninstall" | null>(null);
   const [cliFeedback, setCliFeedback] = useState<InstallFeedback | null>(null);
@@ -427,6 +444,10 @@ export function SystemDoctorPage({
       }
 
       try {
+        if (!local && !selectedClient) throw new Error(t("nativeCli.offline"));
+        // A remount or Host switch can supersede this read before the next microtask.
+        await Promise.resolve();
+        if (controller.signal.aborted) return;
         const next = await targetClient.getSystemDoctor(
           fresh ? { fresh: true, signal: controller.signal } : controller.signal,
         );
@@ -450,8 +471,13 @@ export function SystemDoctorPage({
         }
       }
     },
-    [api.host.resources, effectiveKey, targetClient],
+    [api.host.resources, effectiveKey, targetClient, local, selectedClient, t],
   );
+
+  // Search targets are mounted with the first report, after the page module loads.
+  useEffect(() => {
+    if (report || !loading) onReady?.("system");
+  }, [report, loading, onReady]);
 
   // Load when mounted or when switching target Host.
   useEffect(() => {
@@ -593,60 +619,63 @@ export function SystemDoctorPage({
     }
   };
 
-  const handleInstall = async (runtimeId: ManagedRuntimeId, force = false) => {
-    if (installingId || readOnly) return;
-    const requestedHostKey = effectiveKey;
-    const runtimeLabel = t(`sys.runtime.${runtimeId}.name`);
-    setInstallingId(runtimeId);
-    setInstallForbidden(false);
-    setFeedbackByRuntime((prev) => {
-      const copy = { ...prev };
-      delete copy[runtimeId];
-      return copy;
+  const handleInstall = (runtimeId: ManagedRuntimeId, force = false) => installRuntimes([{ id: runtimeId, force }]);
+
+  const installRuntimes = async (targets: { id: ManagedRuntimeId; force: boolean }[], ifNeeded = false) => {
+    if (installForbidden || !connected || readOnly) return;
+    const result = await installs.run(targets, async ({ id, force }, current) => {
+      const name = t(`sys.runtime.${id}.name`);
+      setFeedbackByRuntime((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      let feedback: InstallFeedback;
+      let stop = false;
+      try {
+        const result = await targetClient.installManagedRuntime({
+          runtimeId: id,
+          mirror,
+          ...(ifNeeded ? { ifNeeded } : {}),
+          ...(force ? { force: true } : {}),
+        });
+        if (!current()) return "stop";
+        const ok = result.ok && result.runtime.id === id && result.runtime.status === "ready";
+        setReport(
+          (prev) =>
+            prev && {
+              ...prev,
+              runtimes: prev.runtimes.map((item) =>
+                item.id === id && result.runtime.id === id ? result.runtime : item,
+              ),
+            },
+        );
+        feedback = {
+          ok,
+          message: ok
+            ? t("sys.installSuccess", { runtime: name })
+            : t("sys.installFailed", {
+                runtime: name,
+                message: result.ok ? t("err.generic") : result.message || t("err.generic"),
+              }),
+        };
+      } catch (err) {
+        if (!current()) return "stop";
+        const forbidden = isForbiddenError(err);
+        if (forbidden) setInstallForbidden(true);
+        stop = !isItemRejection(err);
+        feedback = {
+          ok: false,
+          message: forbidden
+            ? t("sys.installReadOnly")
+            : t("sys.installFailed", { runtime: name, message: formatUserError(err, t) }),
+        };
+      }
+      setFeedbackByRuntime((prev) => ({ ...prev, [id]: feedback }));
+      if (targets.length === 1) api.overlays.toast(feedback.message, { kind: feedback.ok ? "ok" : "err" });
+      return stop ? "stop" : feedback.ok ? "ready" : "failed";
     });
-
-    try {
-      const result = await targetClient.installManagedRuntime({
-        runtimeId,
-        mirror,
-        ...(force ? { force: true } : {}),
-      });
-      if (!mountedRef.current || hostKeyRef.current !== requestedHostKey) return;
-
-      setReport((prev) => {
-        if (!prev) return prev;
-        const exists = prev.runtimes.some((r) => r.id === result.runtime.id);
-        const nextRuntimes = exists
-          ? prev.runtimes.map((r) => (r.id === result.runtime.id ? result.runtime : r))
-          : [...prev.runtimes, result.runtime];
-        return { ...prev, runtimes: nextRuntimes };
-      });
-
-      const msg = result.ok
-        ? result.message || t("sys.installSuccess", { runtime: runtimeLabel })
-        : result.message || t("sys.installFailed", { runtime: runtimeLabel, message: t("err.generic") });
-
-      setFeedbackByRuntime((prev) => ({ ...prev, [runtimeId]: { ok: result.ok, message: msg } }));
-      api.overlays.toast(msg, { kind: result.ok ? "ok" : "err" });
-      void loadDoctor(true, true);
-    } catch (err) {
-      if (!mountedRef.current || hostKeyRef.current !== requestedHostKey) return;
-      if (isForbiddenError(err)) {
-        setInstallForbidden(true);
-        const notice = t("sys.installReadOnly");
-        setFeedbackByRuntime((prev) => ({ ...prev, [runtimeId]: { ok: false, message: notice } }));
-        api.overlays.toast(notice, { kind: "err" });
-      } else {
-        const reason = formatUserError(err, t);
-        const msg = t("sys.installFailed", { runtime: runtimeLabel, message: reason });
-        setFeedbackByRuntime((prev) => ({ ...prev, [runtimeId]: { ok: false, message: msg } }));
-        api.overlays.toast(msg, { kind: "err" });
-      }
-    } finally {
-      if (mountedRef.current && hostKeyRef.current === requestedHostKey) {
-        setInstallingId(null);
-      }
-    }
+    if (result) void loadDoctor(true, true);
   };
 
   const orderedRuntimes = useMemo(() => (report ? orderRuntimes(report.runtimes) : []), [report]);
@@ -708,16 +737,16 @@ export function SystemDoctorPage({
             <button
               type="button"
               className="btn xs primary"
-              disabled={installingId !== null}
+              disabled={!connected || readOnly || installForbidden || installs.busy}
               onClick={() => void handleInstall(checkRuntimeId, check.code === "runtime.error")}
             >
-              {installingId === checkRuntimeId ? (
+              {installs.active?.has(checkRuntimeId) ? (
                 <span className="spin" aria-hidden="true" />
               ) : (
                 <Icon name={check.code === "runtime.error" ? "wrench" : "download"} cls="xs" />
               )}
               <span>
-                {installingId === checkRuntimeId
+                {installs.active?.has(checkRuntimeId)
                   ? t("sys.action.installing")
                   : t(check.code === "runtime.error" ? "sys.checks.repairRuntime" : "sys.checks.fixRuntime", {
                       runtime: runtimeName ?? checkRuntimeId,
@@ -755,7 +784,7 @@ export function SystemDoctorPage({
             <button
               type="button"
               className="btn xs ghost"
-              disabled={refreshing || installingId !== null}
+              disabled={refreshing || installs.busy}
               onClick={() => void loadDoctor(true, true)}
             >
               <Icon name="reload" cls="xs" />
@@ -794,7 +823,7 @@ export function SystemDoctorPage({
           <button
             type="button"
             className="btn sm"
-            disabled={loading || refreshing || installingId !== null}
+            disabled={loading || refreshing || installs.busy}
             aria-busy={loading || refreshing}
             aria-label={loading || refreshing ? t("sys.refreshing") : undefined}
             onClick={() => void loadDoctor(Boolean(report), true)}
@@ -1121,7 +1150,43 @@ export function SystemDoctorPage({
             : null}
 
           {/* 2. Managed Runtimes Card List */}
-          <SetSection setting="sys.runtimes.section" title={t("sys.runtimes.section")} tip={t("sys.runtimes.tip")}>
+          <SetSection
+            setting="sys.runtimes.section"
+            title={t("sys.runtimes.section")}
+            tip={t("sys.runtimes.tip")}
+            actions={
+              !readOnly &&
+              !installForbidden && (
+                <BatchInstall
+                  scope={doctorCacheKey + mirror}
+                  disabled={!connected || refreshing || installs.busy}
+                  choices={orderedRuntimes
+                    .filter((rt) => rt.installable && rt.source !== "override" && needsRuntime(rt))
+                    .map((rt) => ({
+                      id: rt.id,
+                      title: t(`sys.runtime.${rt.id}.name`),
+                      detail: [
+                        rt.status === "error" && t("sys.action.repair"),
+                        rt.sizeHintMb && t("sys.runtime.sizeHint", { mb: rt.sizeHintMb }),
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    }))}
+                  onSubmit={(items) =>
+                    void installRuntimes(
+                      items.map(({ id }) => ({ id, force: false })),
+                      true,
+                    )
+                  }
+                />
+              )
+            }
+          >
+            {progress ? (
+              <div className="set-note" role="status">
+                {progress}
+              </div>
+            ) : null}
             {installForbidden ? (
               <div className="set-note warn" role="status">
                 <Icon name="lock" cls="sm" />
@@ -1130,17 +1195,28 @@ export function SystemDoctorPage({
             ) : null}
 
             {orderedRuntimes.map((rt) => {
-              const isInstalling = installingId === rt.id || rt.status === "installing";
+              const isInstalling = installs.active?.has(rt.id) || rt.status === "installing";
               const effectiveStatus: RuntimeHealthStatus = isInstalling ? "installing" : rt.status;
               const tone = runtimeStatusTone(effectiveStatus);
               const sourceKey = `sys.runtimeSource.${rt.source as RuntimeSource}` as MessageKey;
               const feedback = feedbackByRuntime[rt.id];
-              const needsInstall = rt.status === "missing" || rt.status === "outdated" || rt.status === "error";
+              const needsInstall = needsRuntime(rt);
+              const guide = rt.id === "rg" || rt.id === "jq" ? nativeCliLinks[rt.id] : null;
 
               return (
-                <div className="set-row sys-rt-row" key={rt.id} data-runtime={rt.id}>
+                <div
+                  className="set-row sys-rt-row"
+                  key={rt.id}
+                  data-runtime={rt.id}
+                  data-setting={`system.${rt.id}`}
+                  tabIndex={-1}
+                >
                   <span className="sys-rt-tile" data-tone={tone} aria-hidden="true">
-                    <Icon name={RUNTIME_ICONS[rt.id]} cls="sm" />
+                    {rt.id === "jq" || rt.id === "rg" ? (
+                      <NativeToolIcon id={rt.id} />
+                    ) : (
+                      <Icon name={RUNTIME_ICONS[rt.id]} cls="sm" />
+                    )}
                   </span>
                   <div className="rt">
                     <div className="rt-title">
@@ -1154,9 +1230,11 @@ export function SystemDoctorPage({
                           {t(sourceKey)}
                         </span>
                       ) : null}
-                      <span className="sys-req-tag">
-                        {rt.required ? t("sys.runtime.required") : t("sys.runtime.optional")}
-                      </span>
+                      {rt.required || needsInstall ? (
+                        <span className="sys-req-tag">
+                          {rt.required ? t("sys.runtime.required") : t("sys.runtime.optional")}
+                        </span>
+                      ) : null}
                     </div>
                     <span className="set-sub">{t(`sys.runtime.${rt.id}.desc`)}</span>
                     <div className="sys-rt-meta">
@@ -1188,12 +1266,12 @@ export function SystemDoctorPage({
                         <span className="spin" aria-hidden="true" />
                         <span>{t("sys.action.installing")}</span>
                       </button>
-                    ) : rt.installable ? (
+                    ) : rt.installable && rt.source !== "override" ? (
                       needsInstall ? (
                         <button
                           type="button"
                           className="btn sm primary"
-                          disabled={installingId !== null}
+                          disabled={!connected || readOnly || installForbidden || installs.busy}
                           onClick={() => void handleInstall(rt.id, rt.status === "error")}
                         >
                           <Icon name={rt.status === "error" ? "wrench" : "download"} cls="xs" />
@@ -1203,13 +1281,22 @@ export function SystemDoctorPage({
                         <button
                           type="button"
                           className="btn sm ghost"
-                          disabled={installingId !== null}
+                          disabled={!connected || readOnly || installForbidden || installs.busy}
                           onClick={() => void handleInstall(rt.id, true)}
                         >
                           <Icon name="reload" cls="xs" />
                           <span>{t("sys.action.reinstall")}</span>
                         </button>
                       ) : null
+                    ) : needsInstall && guide ? (
+                      <button
+                        type="button"
+                        className="btn sm ghost"
+                        onClick={() => openExternalUrl(guide, api.platform)}
+                      >
+                        {t("nativeCli.guide")}
+                        <Icon name="externalLink" cls="xs" />
+                      </button>
                     ) : needsInstall ? (
                       <span className="set-status">{t("sys.runtime.notInstallable")}</span>
                     ) : null}

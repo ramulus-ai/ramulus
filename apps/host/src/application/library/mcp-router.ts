@@ -118,6 +118,8 @@ interface BackendSlot {
   tools: McpToolDefinition[];
   description: string;
   lastUsedAt: number;
+  idleMs: number;
+  inFlight: number;
 }
 
 interface RoutedToolEntry {
@@ -244,6 +246,8 @@ export class McpRouterService {
   readonly #getNativeSyncStatus: (() => NativeSyncStatus) | undefined;
   readonly #cards = new Map<string, CachedToolCard>();
   readonly #pool = new Map<string, BackendSlot>();
+  readonly #observedSince: number;
+  readonly #usage = new Map<string, { calls: number; lastCallAt: number }>();
   readonly #serverEventListeners = new Set<(event: McpServerEvent) => void>();
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -274,6 +278,7 @@ export class McpRouterService {
     const envOpt = options.env;
     this.#getEnv = typeof envOpt === "function" ? envOpt : () => envOpt ?? process.env;
     this.#now = options.now ?? (() => Date.now());
+    this.#observedSince = this.#now();
     this.#loadCardsFromDisk();
   }
 
@@ -399,6 +404,8 @@ export class McpRouterService {
           tools: [],
           description: "",
           lastUsedAt: this.#now(),
+          idleMs: entry.resource.server.idleTimeoutSec ? entry.resource.server.idleTimeoutSec * 1000 : IDLE_MS,
+          inFlight: 0,
         };
         this.#pool.set(key, created);
         this.#startPruning();
@@ -676,7 +683,23 @@ export class McpRouterService {
         throw new Error("MCP account changed. Refresh the tools.");
       const conn = slot.conn;
       if (!conn) throw new Error(`MCP server "${target.serverName}" connection unavailable`);
-      const res = await conn.callTool(target.toolName, args, AbortSignal.timeout(CALL_TIMEOUT_MS));
+      const timeout = entry.resource.server.callTimeoutSec;
+      const usage = this.#usage.get(entry.id);
+      this.#usage.set(entry.id, { calls: (usage?.calls ?? 0) + 1, lastCallAt: this.#now() });
+      const active = slot;
+      active.inFlight++;
+      const res = await (async () => {
+        try {
+          return await conn.callTool(
+            target.toolName,
+            args,
+            AbortSignal.timeout(timeout ? timeout * 1000 : CALL_TIMEOUT_MS),
+          );
+        } finally {
+          active.inFlight--;
+          active.lastUsedAt = this.#now();
+        }
+      })();
       this.emitServerEvent({
         entryId: entry.id,
         serverName: target.serverName,
@@ -1148,6 +1171,21 @@ export class McpRouterService {
     const base = this.#getHostBaseUrl?.()?.replace(/\/$/, "") ?? null;
     return {
       enabled: cfg.enabled,
+      observedSince: this.#observedSince,
+      usage: this.#repo.library().flatMap((entry) => {
+        if (entry.resource.kind !== "mcp") return [];
+        const usage = this.#usage.get(entry.id);
+        const routed = cfg.enabled && entry.resource.server.routerPolicy !== "direct";
+        return [
+          {
+            entryId: entry.id,
+            name: entry.resource.name,
+            via: routed ? ("router" as const) : ("unknown" as const),
+            calls: usage?.calls ?? 0,
+            lastCallAt: usage?.lastCallAt ?? null,
+          },
+        ];
+      }),
       endpointPath: base ? `${base}/mcp/router/<executor>` : "/mcp/router/<executor>",
       sharedEndpointPath: base ? `${base}/mcp/router/shared` : "/mcp/router/shared",
       serverCount: sharedServers.length,
@@ -1257,7 +1295,7 @@ export class McpRouterService {
           }
         }
       }
-      const stale = !activeRevision || now - slot.lastUsedAt > IDLE_MS;
+      const stale = !activeRevision || (!slot.inFlight && !slot.connecting && now - slot.lastUsedAt >= slot.idleMs);
       if (stale) await this.#removeBackend(key, slot);
     }
   }

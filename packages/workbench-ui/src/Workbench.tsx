@@ -28,7 +28,7 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { resolveCompanionFromList, toCompanionRef } from "./companion/companion-ref.ts";
-import { openCompanionViewTab } from "./companion/keys.ts";
+import { openCompanionNotification, openCompanionViewTab } from "./companion/keys.ts";
 import { findDeepLinkAgent, openCompanionMessageRef } from "./companion/open-ref.ts";
 import { pairCodeFromLocation, reconnectPairedHost } from "./connection-helpers.ts";
 import { companionDestination } from "./destinations/companion.tsx";
@@ -544,6 +544,8 @@ type DeepLinkDetail = {
   hostId?: string;
   agentId?: string;
   companionId?: string;
+  matterId?: string;
+  matterSlug?: string;
   scheduleId?: string;
   notificationId?: string;
   cloudAuthCode?: string;
@@ -559,7 +561,7 @@ export function normalizeDeepLink(detail: DeepLinkDetail): DeepLinkDetail {
     detail.agentId ||
     detail.companionId ||
     detail.scheduleId ||
-    detail.hostId ||
+    (detail.hostId && !detail.notificationId) ||
     detail.pairCode ||
     !detail.url
   ) {
@@ -567,6 +569,21 @@ export function normalizeDeepLink(detail: DeepLinkDetail): DeepLinkDetail {
   }
   const parsed = parseRamulusUri(detail.url);
   if (!parsed) return detail;
+  // A notification can carry the Companion only in its matter link. Plain
+  // matter links still go through the regular navigator to the Matters page.
+  if (
+    detail.notificationId &&
+    (parsed.kind === "matter" || parsed.kind === "companion") &&
+    parsed.companionId &&
+    (!detail.hostId || !parsed.hostId || detail.hostId === parsed.hostId)
+  ) {
+    return {
+      ...detail,
+      companionId: parsed.companionId,
+      ...(parsed.hostId ? { hostId: parsed.hostId } : {}),
+    };
+  }
+  if (detail.hostId) return detail;
   switch (parsed.kind) {
     case "pair":
       return { ...detail, pairCode: parsed.code };
@@ -1056,16 +1073,13 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
       const matched = findDeepLinkAgent(store, agentId, hostId);
       api.openTab(`agent:${matched?.id ?? agentId}`, { dest: "workbench" });
     },
-    (companion) => {
-      const matched =
-        "dataEpoch" in companion
-          ? companion
-          : companion.companionId && findDeepLinkCompanion(store, companion.companionId, companion.hostId);
+    (target) => {
+      const matched = target.companionId && findDeepLinkCompanion(store, target.companionId, target.hostId);
       if (!matched) {
         api.go("companion");
         return;
       }
-      openCompanionViewTab(api, "talk", { companionId: matched.companionId });
+      openCompanionNotification(api, matched, target);
     },
     (scheduleId) => {
       if (scheduleId) {
@@ -1387,7 +1401,7 @@ function Root({
             ? null
             : resolveCompanionFromList(companions, null, st.primaryCompanionId));
         if (matched) {
-          openCompanionViewTab(api, "talk", { companionId: matched.companionId });
+          openCompanionNotification(api, matched, detail);
           void platform.notifications?.dismissByTag?.(`ramulus:companion:${matched.companionId}`).catch(() => {});
         } else {
           api.go("companion");
@@ -2047,7 +2061,7 @@ function OutboxAnswerDrainer({ desktop }: { desktop: boolean }) {
   return null;
 }
 
-import { checkWindowOwners, flushWindow, restoreWindow } from "./state/window-transfer.ts";
+import { checkWindowOwners, deferWindowRestore, flushWindow, restoreWindow } from "./state/window-transfer.ts";
 import { collectWindowBlobKeys } from "./windows.ts";
 
 function WindowRecovery({ retry, open, locked }: { retry: () => void; open: () => void; locked: boolean }) {
@@ -2262,9 +2276,24 @@ export function Workbench({
 }
 
 /** Mounts the Workbench into an element; returns an unmount function. */
-export function mountWorkbench(el: Element, props: WorkbenchProps, wrap?: (node: ReactNode) => ReactNode): () => void {
+export function mountWorkbench(
+  el: Element,
+  { initialHostBindings, ...props }: WorkbenchProps & { initialHostBindings?: Promise<void> },
+  wrap?: (node: ReactNode) => ReactNode,
+): () => void {
   const root = createRoot(el);
   const node = <Workbench {...props} />;
-  root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
-  return () => root.unmount();
+  const render = () => root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
+  // Desktop starts its directory before mounting. Keep the launch screen until the first
+  // ownership check can distinguish a missing Host from one that is still loading.
+  const windows = props.platform.desktop?.windows;
+  const cancel =
+    windows && props.manageStore === false
+      ? deferWindowRestore(windows.identity.id, props.store, initialHostBindings, render)
+      : undefined;
+  if (!cancel) render();
+  return () => {
+    cancel?.();
+    root.unmount();
+  };
 }

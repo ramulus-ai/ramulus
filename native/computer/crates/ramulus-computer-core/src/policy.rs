@@ -179,7 +179,7 @@ fn policy_sha256(path: &Path) -> Result<String> {
         digest.update((bytes.len() as u64).to_be_bytes());
         digest.update(bytes);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn load_configured_layer(env_name: &str) -> Result<Option<ConfiguredPolicyLayer>, String> {

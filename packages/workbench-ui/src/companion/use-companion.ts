@@ -11,6 +11,7 @@ import {
   type CompanionUpload,
   type ConnectionStatus,
   cacheScopeKey,
+  HostRequestError,
   type HostSourceSummary,
   type HostStore,
   type MediaPriority,
@@ -62,7 +63,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { classifyUserError, formatUserError } from "../errors.ts";
 import { type HostDotState, sourceDotState } from "../host/use-connection-state.ts";
 import { type CommandOutcome, runCommand, useHostStore, useHostTree } from "../host.tsx";
-import { useLocale, useT } from "../i18n.tsx";
+import { type T, useLocale, useT } from "../i18n.tsx";
+import { useHostResource } from "../model/use-host-resource.ts";
 import { isWorkbenchPerformanceFlagEnabled } from "../perf-instrumentation.ts";
 
 function companionLocalMsg(key: MessageKey): string {
@@ -71,7 +73,7 @@ function companionLocalMsg(key: MessageKey): string {
 }
 
 import type { OpenBesideOption } from "../shell/api.ts";
-import { useShell, useTabHidden } from "../shell/context.ts";
+import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { paneOfKey } from "../state/layout.ts";
 import { type CompanionViewId, useUi } from "../state/ui-store.ts";
 import { openWorkspaceFile } from "../workbench/model/file-navigation.ts";
@@ -83,6 +85,7 @@ import {
   useActiveSpeechState,
 } from "../workbench/voice-player.ts";
 import type { CompanionPoseState } from "./CompanionAvatar.tsx";
+import { confirmCompanionChange, rememberInterruptedRequest, showCompanionResumed } from "./companion-lifecycle.tsx";
 import { companionTurnKey, openCompanionViewTab } from "./keys.ts";
 
 /** Tabs of the Companion right sidebar (stored in the shell's `rtab.companion`). */
@@ -107,6 +110,7 @@ const EMPTY_HOSTS: readonly HostSourceSummary[] = [];
 const COMPANION_CONFIG_TTL_MS = 15_000;
 const COMPANION_MATTERS_TTL_MS = 15_000;
 const COMPANION_WORKERS_TTL_MS = 15_000;
+const COMPANION_DELEGATIONS_TTL_MS = 5_000;
 const COMPANION_MESSAGES_TTL_MS = 5_000;
 
 const dedupCache = new WeakMap<HostStore, { pending: Map<string, Promise<unknown>>; fetchedAt: Map<string, number> }>();
@@ -155,6 +159,7 @@ function isUsableExecutor(info: ExecutorInfo): boolean {
   return info.readiness.status === "ready" || info.readiness.status === "partial";
 }
 
+import { companionActionError } from "./companion-failure.ts";
 import {
   computeCompanionPose,
   rawCompanionId,
@@ -164,7 +169,7 @@ import {
   useCompanionPhase,
   useCompanionSlice,
 } from "./companion-ref.ts";
-import { foregroundCompanionTurn } from "./display-status.ts";
+import { foregroundCompanionTurn, turnStatusKey } from "./display-status.ts";
 
 export {
   computeCompanionPose,
@@ -515,7 +520,12 @@ export function useCompanionsDirectory(): CompanionsDirectoryView {
 export function useSelectedCompanionConfig(companionId: string | null | undefined) {
   const hostStore = useHostStore();
   const t = useT();
-  const hostDefaults = useHostTree((s) => s.companionDefaults);
+  const hostDefaults = useHostTree((s) => {
+    const directory = hostStore.directory;
+    if (!companionId || !directory?.hostState || !companionId.includes("~")) return s.companionDefaults;
+    const source = s.hostSources?.find((item) => companionId.startsWith(`${item.reference}~`));
+    return source ? (directory.hostState(source.key)?.companionDefaults ?? null) : null;
+  });
   const config = useSyncExternalStore(
     useCallback(
       (l) => {
@@ -536,14 +546,16 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
     ),
   );
 
-  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
+  const [pendingRequest, setPendingRequest] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(
     async (force = false) => {
       if (!companionId) return null;
+      const seq = ++request.current;
       const hasCached = Boolean(hostStore.getState().companionConfigs?.[companionId]);
-      if (!hasCached) setLoading(true);
+      setPendingRequest(hasCached ? null : seq);
       setError(null);
       try {
         const res = await runDedupedLoad(
@@ -554,13 +566,13 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
           force,
         );
         const loaded = res ?? hostStore.getState().companionConfigs?.[companionId] ?? null;
-        if (!loaded) setError(t("err.hostResourceMissing"));
+        if (seq === request.current && !loaded) setError(t("err.hostResourceMissing"));
         return loaded;
       } catch (err) {
-        setError(formatUserError(err));
+        if (seq === request.current) setError(formatUserError(err, t));
         return null;
       } finally {
-        setLoading(false);
+        if (seq === request.current) setPendingRequest(null);
       }
     },
     [hostStore, companionId, t],
@@ -569,9 +581,19 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
   useEffect(() => {
     if (!companionId) return;
     void refresh(false);
+    return () => {
+      request.current++;
+    };
   }, [companionId, refresh]);
 
-  return { config, hostDefaults, loading, error, refresh: () => refresh(true) };
+  return {
+    config,
+    hostDefaults,
+    loading: pendingRequest !== null,
+    pendingRequest,
+    error,
+    refresh: () => refresh(true),
+  };
 }
 
 /** Granular Companion stream hook: virtualized public messages, phase bar, Outbox, local draft, and silent reconnect state. */
@@ -595,7 +617,7 @@ export function useCompanionStream(
     [hidden, hostStore, companionId],
   );
 
-  const conv: CompanionConversationState | undefined = useSyncExternalStore(
+  const snapshot: CompanionConversationState | undefined = useSyncExternalStore(
     subscribe,
     useCallback(
       () =>
@@ -615,6 +637,8 @@ export function useCompanionStream(
     ),
   );
 
+  // The selection can change one render before the store starts the next read.
+  const conv = (snapshot?.matterId ?? null) === (matterId ?? null) ? snapshot : undefined;
   const outbox: readonly CompanionOutboxItem[] = useSyncExternalStore(
     subscribe,
     useCallback(
@@ -649,12 +673,14 @@ export function useCompanionStream(
     void runDedupedLoad(
       hostStore,
       `messages:${companionId}:${matterId ?? ""}`,
-      hasFreshMessages ? COMPANION_MESSAGES_TTL_MS : 0,
+      COMPANION_MESSAGES_TTL_MS,
       async () =>
         hostStore.loadCompanionMessages?.(companionId, {
           ...(matterId !== undefined ? { matterId } : {}),
         }),
-      false,
+      // A → B → A can still have the first A promise in this hook's cache.
+      // Let the store share only reads that still own the selected window.
+      !hasFreshMessages,
     );
   }, [hidden, hostStore, matterId, companionId]);
 
@@ -714,7 +740,7 @@ export function useCompanionStream(
     [hostStore, companionId],
   );
 
-  const scrollAnchorSeq = companionId ? (hostStore.getCompanionScrollAnchor?.(companionId) ?? null) : null;
+  const scrollAnchorSeq = companionId && conv ? (hostStore.getCompanionScrollAnchor?.(companionId) ?? null) : null;
 
   const setDraft = useCallback(
     (text: string, opts?: { matterId?: string | null; mode?: "queue" | "steer"; immediate?: boolean }) => {
@@ -891,6 +917,11 @@ export function useCompanionStream(
     return raw.filter((m) => m.matterId === matterId);
   }, [conv?.messages, matterId]);
 
+  const visibleOutbox = useMemo(
+    () => (matterId ? outbox.filter((item) => item.payload.matterId === matterId) : outbox),
+    [matterId, outbox],
+  );
+
   return {
     messages,
     status: conv?.status ?? "loading",
@@ -906,7 +937,7 @@ export function useCompanionStream(
     reload,
     scrollAnchorSeq,
     setScrollAnchorSeq,
-    outbox,
+    outbox: visibleOutbox,
     draft,
     setDraft,
     clearDraft,
@@ -1028,9 +1059,41 @@ export function useCompanionPendingQuestions(companionId: string | null | undefi
   return { questions, answerChoice };
 }
 
+/** Keep Host diagnostic text out of common matter and assignment failures. */
+export function companionWorkError(t: T, result: CommandOutcome) {
+  if (result.transportUnknown || result.receipt?.error?.code === "outcome_unknown") return t("err.outcomeUnknown");
+  switch (result.receipt?.error?.code) {
+    case "slot_limit":
+      return t("companion.worker.full");
+    case "invalid_state":
+      return t("companion.worker.unavailable");
+    case "workspace_unavailable":
+      return t("companion.dir.unavailableTitle");
+    case "archived":
+    case "not_found":
+      return t("err.notFound");
+    case "forbidden":
+      return t("err.forbidden");
+    default:
+      return result.error;
+  }
+}
+
+/** Quick actions have no dialog to keep open when a command is rejected. */
+export function useCompanionWorkFeedback() {
+  const api = useShell();
+  const t = useT();
+  return (result: CommandOutcome) => {
+    const message = companionWorkError(t, result);
+    if (message) api.overlays.toast(message, { kind: "err" });
+  };
+}
+
 /** Companion Matters hook (`active`, `blocked`, `resolved`, `archived`) + CRUD commands. */
-export function useCompanionMatters(companionId: string | null | undefined) {
+export function useCompanionMatters(companionId: string | null | undefined, { visible = false } = {}) {
   const hostStore = useHostStore();
+  const t = useT();
+  const tier = useFormTier();
   const tabHidden = useTabHidden();
   const dest = useUi((s) => s.dest);
   const companionView = useUi((s) => s.companionView);
@@ -1044,9 +1107,19 @@ export function useCompanionMatters(companionId: string | null | undefined) {
         ? (targets["-"] ?? null)
         : null;
   });
-  const companionPanelTab = useUi((s) => s.rtab.companion ?? "activity");
-  const rightOpen = useUi((s) => s.right);
-  const matters = useSyncExternalStore(
+  const inspectorVisible = useUi((s) => {
+    const open = tier === "mobile" || tier === "medium-sheet" ? s.rightSheet : s.right;
+    const tab = s.rtab.companion ?? "overview";
+    return open && (tab === "work" || tab === "overview" || tab === "activity");
+  });
+  const connection = useHostTree((s) => {
+    if (!companionId || !s.hostSources?.length) return s.connection;
+    const owner = (s.allCompanions ?? s.companions).find((c) => c.companionId === companionId);
+    return (
+      s.hostSources.find((source) => (source.host?.id ?? source.key) === owner?.hostId)?.connection ?? s.connection
+    );
+  });
+  const cached = useSyncExternalStore(
     useCallback(
       (l) =>
         subscribeCompanionOrNoop(
@@ -1058,58 +1131,88 @@ export function useCompanionMatters(companionId: string | null | undefined) {
       [hostStore, companionId, tabHidden],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionMatters?.[companionId] ?? EMPTY_MATTERS) : EMPTY_MATTERS),
+      () => (companionId ? hostStore.getState().companionMatters?.[companionId] : undefined),
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionMatters?.[companionId] ?? EMPTY_MATTERS) : EMPTY_MATTERS),
+      () => (companionId ? hostStore.getState().companionMatters?.[companionId] : undefined),
       [hostStore, companionId],
     ),
   );
 
+  // An empty snapshot is a successful read. A missing snapshot is still unknown.
+  const matters = cached ?? EMPTY_MATTERS;
+  const [failure, setFailure] = useState<{ id: string; message: string } | null>(null);
+  const request = useRef(0);
   const loadMatters = useCallback(
-    async (force = false) => {
+    async (mode: "auto" | "reconnect" | "refresh") => {
       if (!companionId) return [];
-      const hasCached = hostStore.getState().companionMatters?.[companionId] !== undefined;
-      const res = await runDedupedLoad(
-        hostStore,
-        `matters:${companionId}`,
-        hasCached ? COMPANION_MATTERS_TTL_MS : 0,
-        async () => (await hostStore.loadCompanionMatters?.(companionId)) ?? [],
-        force,
-      );
-      return res ?? hostStore.getState().companionMatters?.[companionId] ?? [];
+      const seq = ++request.current;
+      setFailure(null);
+      try {
+        const hasCached = hostStore.getState().companionMatters?.[companionId] !== undefined;
+        const result = await runDedupedLoad(
+          hostStore,
+          `matters:${companionId}`,
+          hasCached && mode === "auto" ? COMPANION_MATTERS_TTL_MS : 0,
+          async () => {
+            if (!hostStore.loadCompanionMatters || !hostStore.client.companion)
+              throw new Error(t("err.hostDisconnected"));
+            return hostStore.loadCompanionMatters(companionId);
+          },
+          // An explicit refresh may follow a mutation. Reconnects still share a single read.
+          mode === "refresh",
+        );
+        if (result) return result;
+      } catch (err) {
+        if (seq === request.current) setFailure({ id: companionId, message: formatUserError(err, t) });
+      }
+      return hostStore.getState().companionMatters?.[companionId] ?? [];
     },
-    [hostStore, companionId],
+    [hostStore, companionId, t],
   );
-
-  const refresh = useCallback(() => loadMatters(true), [loadMatters]);
-
-  // Defer eager `/matters` fetch when switching Companions in Talk view unless Matters/Activity/active matter is visible.
+  const refresh = useCallback(() => loadMatters("refresh"), [loadMatters]);
   const shouldAutoFetch =
+    !!companionId &&
     !tabHidden &&
-    dest === "companion" &&
-    (companionView !== "talk" ||
-      companionActiveMatterSlug !== null ||
-      (rightOpen && (companionPanelTab === "activity" || companionPanelTab === "work")));
+    (visible ||
+      (dest === "companion" && (companionView !== "talk" || companionActiveMatterSlug !== null || inspectorVisible)));
 
+  const reconnect = useRef(false);
   useEffect(() => {
-    if (!companionId || !shouldAutoFetch) return;
-    void loadMatters(false);
-  }, [loadMatters, companionId, shouldAutoFetch]);
+    if (connection !== "live") {
+      reconnect.current = true;
+      return;
+    }
+    if (!shouldAutoFetch) return;
+    void loadMatters(reconnect.current ? "reconnect" : "auto");
+    reconnect.current = false;
+    return () => {
+      request.current++;
+    };
+  }, [loadMatters, connection, shouldAutoFetch]);
+
+  const error =
+    connection === "unauthorized"
+      ? t("err.unauthorized")
+      : connection === "reconnecting"
+        ? t("err.hostDisconnected")
+        : failure?.id === companionId
+          ? (failure?.message ?? null)
+          : null;
 
   const activeMatters = useMemo(() => matters.filter((m) => m.status !== "archived"), [matters]);
   const archivedMatters = useMemo(() => matters.filter((m) => m.status === "archived"), [matters]);
 
   const createMatter = useCallback(
-    async (input: Omit<CommandInput<"companion.matter.create">, "companionId">) => {
+    async (input: Omit<CommandInput<"companion.matter.create">, "companionId">, commandId?: string) => {
       if (!companionId)
         return {
           receipt: null,
           error: companionLocalMsg("companion.err.noCompanionSelected"),
           transportUnknown: false,
         };
-      return runCommand(hostStore, "companion.matter.create", { companionId, ...input });
+      return runCommand(hostStore, "companion.matter.create", { companionId, ...input }, commandId);
     },
     [hostStore, companionId],
   );
@@ -1159,6 +1262,9 @@ export function useCompanionMatters(companionId: string | null | undefined) {
 
   return {
     matters,
+    hasData: cached !== undefined,
+    loading: shouldAutoFetch && cached === undefined && !error,
+    error,
     activeMatters,
     companionActiveMatterSlug,
     archivedMatters,
@@ -1227,16 +1333,22 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
   );
 
   const startWorker = useCallback(
-    async (input: Omit<CommandInput<"companion.worker.start">, "companionId">) => {
+    async (input: Omit<CommandInput<"companion.worker.start">, "companionId">, commandId?: string) => {
       if (!companionId)
         return {
           receipt: null,
           error: companionLocalMsg("companion.err.noCompanionSelected"),
           transportUnknown: false,
         };
-      return runCommand(hostStore, "companion.worker.start", { companionId, ...input });
+      const result = await runCommand(hostStore, "companion.worker.start", { companionId, ...input }, commandId);
+      const workerId = result.receipt?.result?.workerId;
+      if (workerId && !hostStore.getState().companionWorkers?.[companionId]?.some((w) => w.workerId === workerId)) {
+        // The command receipt can arrive ahead of the event stream.
+        void refresh().catch(() => {});
+      }
+      return result;
     },
-    [hostStore, companionId],
+    [hostStore, companionId, refresh],
   );
 
   const sendWorker = useCallback(
@@ -1282,7 +1394,7 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
 }
 
 /** Companion Delegations hook (`local`, `peer_direct`, `client_relay`, `reply`, `cancel`, `targets`). */
-export function useCompanionDelegations(companionId: string | null | undefined) {
+export function useCompanionDelegations(companionId: string | null | undefined, { chooseTarget = false } = {}) {
   const hostStore = useHostStore();
   const tabHidden = useTabHidden();
   const delegations = useSyncExternalStore(
@@ -1313,61 +1425,75 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
   );
 
   const [targets, setTargets] = useState<CompanionDelegationTarget[]>([]);
-  const [loadingTargets, setLoadingTargets] = useState(false);
+  const [targetState, setTargetState] = useState<"loading" | "ready" | "error">("loading");
+  const targetRequest = useRef(0);
 
-  const refresh = useCallback(async () => {
-    if (!companionId) return [];
-    return (
-      (await runDedupedLoad(hostStore, `delegations:${companionId}`, 0, async () =>
-        hostStore.loadCompanionDelegations?.(companionId),
-      )) ?? []
-    );
-  }, [hostStore, companionId]);
+  const loadDelegations = useCallback(
+    async (manual: boolean) => {
+      if (!companionId) return [];
+      const cached = hostStore.getState().companionDelegations?.[companionId];
+      return (
+        (await runDedupedLoad(
+          hostStore,
+          `delegations:${companionId}`,
+          !manual && cached ? COMPANION_DELEGATIONS_TTL_MS : 0,
+          async () => hostStore.loadCompanionDelegations?.(companionId),
+        )) ??
+        cached ??
+        []
+      );
+    },
+    [hostStore, companionId],
+  );
+  const refresh = useCallback(() => loadDelegations(true), [loadDelegations]);
 
   const refreshTargets = useCallback(async () => {
-    if (!hostStore.client.companion) return [];
-    setLoadingTargets(true);
+    const ticket = ++targetRequest.current;
+    setTargetState("loading");
+    const state = hostStore.getState();
+    const origin = (state.allCompanions ?? state.companions).find((c) => c.companionId === companionId);
     try {
-      const state = hostStore.getState();
-      const originHostId = companionId
-        ? (state.allCompanions ?? state.companions ?? []).find(
-            (c) => c.companionId === companionId || rawCompanionId(c.companionId) === rawCompanionId(companionId),
-          )?.hostId
-        : undefined;
-      const list = originHostId
-        ? await hostStore.client.companion.delegationTargets(originHostId)
-        : await hostStore.client.companion.delegationTargets();
+      if (!hostStore.client.companion || !origin) {
+        setTargetState("error");
+        return;
+      }
+      const list = await hostStore.client.companion.delegationTargets(origin.hostId);
+      if (targetRequest.current !== ticket) return;
       setTargets(list);
-      return list;
+      setTargetState("ready");
     } catch {
-      return [];
-    } finally {
-      setLoadingTargets(false);
+      if (targetRequest.current === ticket) setTargetState("error");
     }
   }, [companionId, hostStore]);
 
   useEffect(() => {
-    if (!companionId || tabHidden) return;
-    void refresh();
-  }, [companionId, refresh, tabHidden]);
+    if (!companionId || tabHidden || chooseTarget) return;
+    void loadDelegations(false).catch(() => {});
+  }, [chooseTarget, companionId, loadDelegations, tabHidden]);
 
   const hasRemoteDelegation = delegations.some((d) => d.transportMode !== "local");
   const fetchedTargetsForRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!companionId || tabHidden || !hasRemoteDelegation || fetchedTargetsForRef.current === companionId) return;
+    if (
+      !companionId ||
+      tabHidden ||
+      (!chooseTarget && !hasRemoteDelegation) ||
+      fetchedTargetsForRef.current === companionId
+    )
+      return;
     fetchedTargetsForRef.current = companionId;
     void refreshTargets();
-  }, [companionId, hasRemoteDelegation, refreshTargets, tabHidden]);
+  }, [chooseTarget, companionId, hasRemoteDelegation, refreshTargets, tabHidden]);
 
   const startDelegation = useCallback(
-    async (input: Omit<CommandInput<"companion.delegate.start">, "fromCompanionId">) => {
+    async (input: Omit<CommandInput<"companion.delegate.start">, "fromCompanionId">, commandId?: string) => {
       if (!companionId)
         return {
           receipt: null,
           error: companionLocalMsg("companion.err.noCompanionSelected"),
           transportUnknown: false,
         };
-      return runCommand(hostStore, "companion.delegate.start", { fromCompanionId: companionId, ...input });
+      return runCommand(hostStore, "companion.delegate.start", { fromCompanionId: companionId, ...input }, commandId);
     },
     [hostStore, companionId],
   );
@@ -1401,7 +1527,7 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
   return {
     delegations,
     targets,
-    loadingTargets,
+    targetState,
     refresh,
     refreshTargets,
     startDelegation,
@@ -1525,9 +1651,19 @@ export function useCompanionPermissions(companionId: string | null | undefined) 
           error: companionLocalMsg("companion.err.noCompanionSelected"),
           transportUnknown: false,
         };
-      return runCommand(hostStore, "companion.permission.answer", { companionId, turnId, requestId, decision });
+      const outcome = await runCommand(hostStore, "companion.permission.answer", {
+        companionId,
+        turnId,
+        requestId,
+        decision,
+      });
+      if (outcome.transportUnknown || outcome.receipt?.status !== "accepted") {
+        // A competing answer or a lost acknowledgement must not replay a decision.
+        void refresh().catch(() => {});
+      }
+      return outcome;
     },
-    [hostStore, companionId],
+    [hostStore, companionId, refresh],
   );
 
   return { permissions, refresh, answerPermission };
@@ -1606,6 +1742,52 @@ export function useCompanionLiveTrace(companionId: string | null | undefined, tu
   );
 }
 
+// A detail pane can sit beside a filtered Talk. Observe its published messages
+// without replacing the active matter, pagination cursors or scroll anchor.
+export function useCompanionTurnMessages(companionId: string, turnId: string, turn: CompanionTurn | undefined) {
+  const host = useHostStore();
+  const hidden = useTabHidden();
+  const subscribe = useCallback(
+    (notify: () => void) => subscribeCompanionOrNoop(host, companionId, notify, !hidden),
+    [host, companionId, hidden],
+  );
+  const read = useCallback(
+    () => host.getCompanionConversation?.(companionId) ?? host.getState().companionConversations?.[companionId],
+    [host, companionId],
+  );
+  const conversation = useSyncExternalStore(subscribe, read, read);
+  const messages = conversation?.messages ?? EMPTY_MESSAGES;
+  const selectReplies = useCallback(
+    (items: readonly CompanionPublicMessage[]) =>
+      items.filter(
+        (message) =>
+          message.companionId === companionId &&
+          message.turnId === turnId &&
+          message.role === "companion" &&
+          message.text.trim(),
+      ),
+    [companionId, turnId],
+  );
+  const replies = useMemo(() => selectReplies(messages), [messages, selectReplies]);
+  const hasTail =
+    conversation?.status === "ready" && !conversation.cached && !conversation.hasNewer && !conversation.matterId;
+  const needsPage =
+    !hidden && !hasTail && !replies.length && turn?.publicDelivery !== "silenced" && turn?.publicDelivery !== "missing";
+  const client = host.client.companion;
+  const fallback = useHostResource(
+    host,
+    client && needsPage
+      ? JSON.stringify(["companion-trace-replies", companionId, turnId, turn?.status, turn?.publicDelivery])
+      : null,
+    async (signal) => {
+      const page = await client?.messages(companionId, { limit: 50, signal });
+      return page ? selectReplies(page.messages) : EMPTY_MESSAGES;
+    },
+    { staleTimeMs: COMPANION_MESSAGES_TTL_MS },
+  );
+  return replies.length ? replies : (fallback.data ?? EMPTY_MESSAGES);
+}
+
 /** L3 `TurnDetailView` paginated private trace reader with server-side `filter`. */
 export function useCompanionTurnTrace(
   companionId: string | null | undefined,
@@ -1613,19 +1795,24 @@ export function useCompanionTurnTrace(
   options?: { filter?: string; pageSize?: number },
 ) {
   const hostStore = useHostStore();
+  const t = useT();
   const pageSize = options?.pageSize ?? 50;
   const filter = options?.filter ?? "";
   const [entries, setEntries] = useState<Record<string, unknown>[]>([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(false);
-  const [pending, setPending] = useState<"refresh" | "more" | null>(null);
+  const [pending, setPending] = useState<"refresh" | "more" | null>(companionId && turnId ? "refresh" : null);
   const request = useRef<AbortController | null>(null);
   const [error, setError] = useState<string | null>(null);
   const offsetRef = useRef(0);
 
   const fetchPage = useCallback(
     async (reset: boolean) => {
-      if (!companionId || !turnId || !hostStore.client.companion) return null;
+      if (!companionId || !turnId || !hostStore.client.companion) {
+        setError(t(!hostStore.client.companion ? "err.hostDisconnected" : "companion.turn.unavailable"));
+        setPending(null);
+        return null;
+      }
       const offset = reset ? 0 : offsetRef.current;
       request.current?.abort();
       const controller = new AbortController();
@@ -1646,13 +1833,23 @@ export function useCompanionTurnTrace(
           ...(filter.trim() ? { filter: filter.trim() } : {}),
         });
         if (signal.aborted) return null;
+        if (page.turnId !== turnId) {
+          setError(t("companion.turn.unavailable"));
+          return null;
+        }
         setEntries((prev) => (reset ? page.entries : [...prev, ...page.entries]));
         offsetRef.current = offset + page.entries.length;
         setTotal(page.total);
         setHasMore(page.hasMore);
         return page;
       } catch (err) {
-        if (!signal.aborted) setError(formatUserError(err));
+        if (!signal.aborted) {
+          setError(
+            err instanceof HostRequestError && (err.status === 404 || err.code === "not_found")
+              ? t("companion.turn.unavailable")
+              : formatUserError(err, t),
+          );
+        }
         return null;
       } finally {
         if (!signal.aborted) {
@@ -1661,7 +1858,7 @@ export function useCompanionTurnTrace(
         }
       }
     },
-    [filter, hostStore, pageSize, companionId, turnId],
+    [filter, hostStore, pageSize, companionId, turnId, t],
   );
 
   useEffect(() => {
@@ -1775,6 +1972,7 @@ export function useCompanionMemory({ companionId, hostId, dataEpoch, memoryRevis
   async function update<T extends Extract<CommandType, `companion.memory.${string}`>>(
     type: T,
     input: CommandInput<T>,
+    onApplied?: (runId: string) => void,
   ): Promise<string | null> {
     const { receipt, error, transportUnknown } = await runCommand(hostStore, type, input);
     if (transportUnknown) return t("err.outcomeUnknown");
@@ -1801,6 +1999,7 @@ export function useCompanionMemory({ companionId, hostId, dataEpoch, memoryRevis
       if (status !== "applied") return t("companion.memory.notSaved");
     }
     const runId = type === "companion.memory.rollback" ? receipt?.result?.rollbackRunId : receipt?.result?.runId;
+    if (runId) onApplied?.(runId);
     const current = hostStore.getState().companionHotMemory?.[companionId]?.overview;
     if (!runId || !current?.recentRuns.some((run) => run.runId === runId)) await refresh();
     return null;
@@ -1820,7 +2019,8 @@ export function useCompanionMemory({ companionId, hostId, dataEpoch, memoryRevis
       update("companion.memory.write", { ...input, companionId }),
     pinMemory: (relPath: string, pinned: boolean) => update("companion.memory.pin", { companionId, relPath, pinned }),
     archiveMemory: (relPath: string) => update("companion.memory.archive", { companionId, relPath }),
-    deleteMemory: (relPath: string) => update("companion.memory.delete", { companionId, relPath }),
+    deleteMemory: (relPath: string, onApplied?: (runId: string) => void) =>
+      update("companion.memory.delete", { companionId, relPath }, onApplied),
     organizeMemory: (mode: "sweep" | "extract") =>
       update("companion.memory.organize", { companionId, mode, force: mode === "extract" }),
     rollbackMemoryRun: (runId: string) => update("companion.memory.rollback", { companionId, runId }),
@@ -1828,7 +2028,7 @@ export function useCompanionMemory({ companionId, hostId, dataEpoch, memoryRevis
 }
 
 /** Triggers, TriggerRun anti-storm audit log, dry-run preview, test & public hook rotation. */
-export function useCompanionTriggers(companionId: string | null | undefined) {
+export function useCompanionTriggers(companionId: string | null | undefined, load = true) {
   const hostStore = useHostStore();
   const tabHidden = useTabHidden();
   const subscribe = useCallback(
@@ -1872,28 +2072,34 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
     ),
   );
 
+  const [readError, setReadError] = useState<string | null>(null);
   const refresh = useCallback(async () => {
     if (!companionId) return;
-    await Promise.all([
-      hostStore.loadCompanionTriggers?.(companionId),
-      hostStore.loadCompanionTriggerRuns?.(companionId, { limit: 100 }),
-    ]);
+    setReadError(null);
+    try {
+      await Promise.all([
+        hostStore.loadCompanionTriggers?.(companionId),
+        hostStore.loadCompanionTriggerRuns?.(companionId, { limit: 100 }),
+      ]);
+    } catch (err) {
+      setReadError(formatUserError(err));
+    }
   }, [hostStore, companionId]);
 
-  const refreshRuns = useCallback(
-    async (triggerId?: string, limit = 100) => {
-      if (!companionId) return [];
-      return (
-        (await hostStore.loadCompanionTriggerRuns?.(companionId, { ...(triggerId ? { triggerId } : {}), limit })) ?? []
-      );
-    },
-    [hostStore, companionId],
-  );
+  const refreshRuns = useCallback(async () => {
+    if (!companionId) return;
+    try {
+      // The projection is keyed by Companion, never replace it with just one rule's history.
+      await hostStore.loadCompanionTriggerRuns?.(companionId, { limit: 100 });
+    } catch (err) {
+      setReadError(formatUserError(err));
+    }
+  }, [hostStore, companionId]);
 
   useEffect(() => {
-    if (!companionId || tabHidden) return;
+    if (!load || !companionId || tabHidden) return;
     void refresh();
-  }, [companionId, refresh, tabHidden]);
+  }, [companionId, refresh, tabHidden, load]);
 
   const upsertTrigger = useCallback(
     async (trigger: CompanionTriggerRuleInput) => {
@@ -1903,11 +2109,9 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
           error: companionLocalMsg("companion.err.noCompanionSelected"),
           transportUnknown: false,
         };
-      const res = await runCommand(hostStore, "companion.trigger.upsert", { companionId, trigger });
-      if (!res.error) void refresh();
-      return res;
+      return runCommand(hostStore, "companion.trigger.upsert", { companionId, trigger });
     },
-    [hostStore, companionId, refresh],
+    [hostStore, companionId],
   );
 
   const enableTrigger = useCallback(
@@ -1951,7 +2155,7 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
         triggerId,
         ...(payload ? { payload } : {}),
       });
-      if (!res.error) void refreshRuns(triggerId);
+      if (!res.error) void refreshRuns();
       return res;
     },
     [hostStore, companionId, refreshRuns],
@@ -1996,6 +2200,7 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
   return {
     triggers,
     runs,
+    readError,
     refresh,
     refreshRuns,
     upsertTrigger,
@@ -2008,7 +2213,7 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
 }
 
 /** Notification rules (`CompanionNotificationRule`) and delivery receipts (`CompanionNotificationDelivery`). */
-export function useCompanionNotifications(companionId: string | null | undefined) {
+export function useCompanionNotifications(companionId: string | null | undefined, includeDeliveries = true) {
   const hostStore = useHostStore();
   const tabHidden = useTabHidden();
   const deliveries = useSyncExternalStore(
@@ -2038,47 +2243,59 @@ export function useCompanionNotifications(companionId: string | null | undefined
     ),
   );
 
-  const [rules, setRules] = useState<CompanionNotificationRule[]>([]);
-  const [loading, setLoading] = useState(false);
-
+  const [read, setRead] = useState<{ owner: string; rules?: CompanionNotificationRule[]; error?: string }>({
+    owner: "",
+  });
+  const seq = useRef(0);
+  const owner = useRef(companionId);
+  owner.current = companionId;
   const refresh = useCallback(async () => {
-    if (!companionId || !hostStore.client.companion) return;
-    setLoading(true);
+    if (!companionId || owner.current !== companionId) return;
+    const ticket = ++seq.current;
+    setRead({ owner: companionId });
     try {
-      const [nextRules] = await Promise.all([
+      if (!hostStore.client.companion) throw new Error(companionLocalMsg("err.hostResourceMissing"));
+      const [rules] = await Promise.all([
         hostStore.client.companion.notificationRules(companionId),
-        hostStore.loadCompanionNotificationDeliveries?.(companionId, 100),
+        includeDeliveries ? hostStore.loadCompanionNotificationDeliveries?.(companionId, 100) : null,
       ]);
-      setRules(nextRules);
-    } finally {
-      setLoading(false);
+      if (ticket === seq.current) setRead({ owner: companionId, rules });
+    } catch (err) {
+      if (ticket === seq.current) setRead({ owner: companionId, error: formatUserError(err) });
     }
-  }, [hostStore, companionId]);
+  }, [hostStore, companionId, includeDeliveries]);
 
   useEffect(() => {
-    if (!companionId) return;
+    if (tabHidden) return;
     void refresh();
-  }, [companionId, refresh]);
+    return () => {
+      seq.current++;
+    };
+  }, [refresh, tabHidden]);
 
   const updateRule = useCallback(
-    async (input: CommandInput<"companion.notify.rule.update">) => {
-      const res = await runCommand(hostStore, "companion.notify.rule.update", input);
-      if (!res.error) void refresh();
+    async (mode: "inherit" | "silent_inbox") => {
+      if (!companionId || owner.current !== companionId) return;
+      const res = await runCommand(hostStore, "companion.notify.rule.update", { companionId, mode });
+      if (!res.error || res.transportUnknown) await refresh();
       return res;
     },
-    [hostStore, refresh],
+    [hostStore, companionId, refresh],
   );
 
   const testWebhook = useCallback(
-    async (input: CommandInput<"companion.notify.webhook.test">) => {
-      const res = await runCommand(hostStore, "companion.notify.webhook.test", input);
-      if (!res.error) void refresh();
+    async (ruleId: string) => {
+      if (!companionId || owner.current !== companionId) return;
+      const res = await runCommand(hostStore, "companion.notify.webhook.test", { companionId, ruleId });
+      if (!res.error) await refresh();
       return res;
     },
-    [hostStore, refresh],
+    [hostStore, companionId, refresh],
   );
 
-  return { rules, deliveries, loading, refresh, updateRule, testWebhook };
+  const current = read.owner === companionId ? read : null;
+  const loading = !!companionId && !current?.rules && !current?.error;
+  return { rules: current?.rules ?? [], deliveries, loading, error: current?.error, refresh, updateRule, testWebhook };
 }
 
 /** Companion directory file & content inspection hook (`GET /api/companions/:companionId/files`). */
@@ -2133,10 +2350,11 @@ export function visibleArtifactBlob(host: HostStore, companionId: string, artifa
 export function useCompanionArtifactUrl(
   companionId: string | null | undefined,
   artifactId: string | null | undefined,
-  options?: { variant?: "thumb" | "full"; priority?: MediaPriority; enabled?: boolean },
+  options?: { variant?: "thumb" | "full"; expectedSize?: number; priority?: MediaPriority; enabled?: boolean },
 ) {
   const hostStore = useHostStore();
   const variant = options?.variant ?? "thumb";
+  const expectedSize = variant === "full" ? options?.expectedSize : undefined;
   const priority: MediaPriority = options?.priority ?? (variant === "thumb" ? 2 : 0);
   const enabled = options?.enabled ?? true;
   const [url, setUrl] = useState<string | null>(null);
@@ -2155,7 +2373,7 @@ export function useCompanionArtifactUrl(
     const { scope, scopeKey, poolKey } = artifactCacheKeys(hostStore, companionId, artifactId, variant);
     if (retrySeq === 0) {
       const retained = mediaUrlPool.retain(scopeKey, poolKey);
-      if (retained) {
+      if (retained && (expectedSize === undefined || mediaUrlPool.leasedBlob(retained)?.size === expectedSize)) {
         setUrl(retained);
         setLoading(false);
         setError(null);
@@ -2163,6 +2381,7 @@ export function useCompanionArtifactUrl(
           mediaUrlPool.release(retained);
         };
       }
+      if (retained) mediaUrlPool.release(retained);
     }
 
     setUrl(null);
@@ -2177,6 +2396,7 @@ export function useCompanionArtifactUrl(
       void client
         .artifact(companionId, artifactId, {
           variant,
+          ...(expectedSize !== undefined ? { expectedSize } : {}),
           signal: controller.signal,
           ...(scheduler ? { scheduler } : {}),
           scope,
@@ -2201,7 +2421,7 @@ export function useCompanionArtifactUrl(
       controller.abort();
       if (acquired) mediaUrlPool.release(acquired);
     };
-  }, [artifactId, enabled, hostStore, companionId, priority, retrySeq, variant]);
+  }, [artifactId, enabled, hostStore, companionId, priority, retrySeq, variant, expectedSize]);
 
   return { url, blob: url ? mediaUrlPool.leasedBlob(url) : undefined, loading, error, retry };
 }
@@ -2334,7 +2554,11 @@ export function useCompanionActions() {
       }
       const outcome = await runCompanionCommand(api.host, type, input, options?.hostId);
       if (outcome.error && !options?.silent) {
-        api.overlays.toast(formatUserError(outcome.error, t), { kind: "err" });
+        const message =
+          type === "companion.turn.retry" || type === "companion.turn.check"
+            ? companionActionError(outcome, t)
+            : formatUserError(outcome.error, t);
+        api.overlays.toast(message, { kind: "err" });
       } else if (!outcome.error && options?.successToast) {
         api.overlays.toast(options.successToast, { kind: "ok" });
       }
@@ -2409,6 +2633,7 @@ export function useCompanionActions() {
       api.ui.getState().set((s) => ({
         selectedCompanionRef: ref,
         companionPeekRunId: sameCompanionRef(s.selectedCompanionRef, ref) ? s.companionPeekRunId : null,
+        ...(ref && s.sheet ? { sheet: false, browsing: null } : {}),
       }));
     },
     [api.ui],
@@ -2509,9 +2734,50 @@ export function useCompanionActions() {
     (companionId: string, turnId: string) => exec("companion.turn.retry", { companionId, turnId }),
     [exec],
   );
+  const confirmUnknownRetry = useCallback(
+    (ok: string) =>
+      api.overlays.confirm({
+        title: t("companion.failure.retryUnknownTitle"),
+        body: t("companion.failure.unknownBody"),
+        ok,
+        danger: true,
+        focusCancel: true,
+      }),
+    [api.overlays, t],
+  );
   const checkTurn = useCallback(
-    (companionId: string, turnId: string) => exec("companion.turn.check", { companionId, turnId }),
-    [exec],
+    async (companionId: string, turnId: string) => {
+      const checked = await exec("companion.turn.check", { companionId, turnId });
+      const { receipt } = checked;
+      if (checked.transportUnknown || receipt?.status !== "accepted" || receipt.result?.turnId !== turnId) {
+        if (!checked.error) api.overlays.toast(t("err.outcomeUnknown"), { kind: "err" });
+        return checked;
+      }
+      if (receipt.result.retryTurnId) {
+        api.overlays.toast(t("companion.failure.retryExists"), { kind: "info" });
+        return checked;
+      }
+      if (receipt.result.status !== "unknown") {
+        const status = receipt.result.status;
+        if (
+          status === "completed" ||
+          status === "running" ||
+          status === "queued" ||
+          status === "failed" ||
+          status === "cancelled"
+        ) {
+          api.overlays.toast(t(turnStatusKey(status)), { kind: "info" });
+        } else api.overlays.toast(t("err.outcomeUnknown"), { kind: "err" });
+        return checked;
+      }
+      if (receipt.result.checkedCompanionId !== rawCompanionId(companionId)) {
+        api.overlays.toast(t("recovery.stillUnknown"), { kind: "info" });
+        return checked;
+      }
+      if (!(await confirmUnknownRetry(t("companion.failure.action.retry")))) return checked;
+      return exec("companion.turn.retry", { companionId, turnId, confirmedCheckId: receipt.commandId });
+    },
+    [api.overlays, confirmUnknownRetry, exec, t],
   );
   const answerPermission = useCallback(
     (companionId: string, turnId: string, requestId: string, decision: "allow" | "allow_always" | "deny") =>
@@ -2519,16 +2785,52 @@ export function useCompanionActions() {
     [exec],
   );
 
-  const pauseCompanion = useCallback((companionId: string) => exec("companion.pause", { companionId }), [exec]);
-  const resumeCompanion = useCallback((companionId: string) => exec("companion.resume", { companionId }), [exec]);
+  const pauseCompanion = useCallback(
+    async (companionId: string) => {
+      const confirmed = await confirmCompanionChange(api, companionId, "pause");
+      if (!confirmed) return null;
+      const outcome = await exec(
+        "companion.pause",
+        { companionId },
+        { successToast: t(confirmed.interrupted ? "companion.cfg.pausedInterrupted" : "companion.status.paused") },
+      );
+      if (!outcome.error) rememberInterruptedRequest(api, confirmed.target, confirmed.interrupted);
+      return outcome;
+    },
+    [api, exec, t],
+  );
+  const resumeCompanion = useCallback(
+    async (companionId: string) => {
+      const outcome = await exec("companion.resume", { companionId });
+      if (!outcome.error) await showCompanionResumed(api, companionId, retryTurn);
+      return outcome;
+    },
+    [api, exec, retryTurn],
+  );
   const archiveCompanion = useCallback(
-    (companionId: string, archived = true) => exec("companion.archive", { companionId, archived }),
-    [exec],
+    async (companionId: string, archived = true) => {
+      if (archived && !(await confirmCompanionChange(api, companionId, "archive"))) return null;
+      return exec(
+        "companion.archive",
+        { companionId, archived },
+        {
+          successToast: t(archived ? "companion.cfg.archived" : "companion.cfg.unarchived"),
+        },
+      );
+    },
+    [api, exec, t],
   );
   const deleteCompanion = useCallback(
-    async (companionId: string, deleteFiles = false, options?: { successToast?: string }) => {
-      const outcome = await exec("companion.delete", { companionId, deleteFiles }, options);
+    async (companionId: string) => {
+      const confirmed = await confirmCompanionChange(api, companionId, "delete");
+      if (!confirmed) return null;
+      const outcome = await exec(
+        "companion.delete",
+        { companionId, deleteFiles: false },
+        { successToast: t("companion.dir.deleted", { name: confirmed.target.name }) },
+      );
       if (!outcome.error) {
+        rememberInterruptedRequest(api, confirmed.target, null);
         const hs = api.host.getState();
         const remaining = (hs.allCompanions ?? hs.companions ?? []).filter((p) => p.companionId !== companionId);
         const nextPrimaryId =
@@ -2565,7 +2867,7 @@ export function useCompanionActions() {
       }
       return outcome;
     },
-    [api.host, api.ui, exec],
+    [api, exec, t],
   );
 
   const bindDirectory = useCallback(
@@ -2615,6 +2917,7 @@ export function useCompanionActions() {
     markRead,
     retryTurn,
     checkTurn,
+    confirmUnknownRetry,
     answerPermission,
     pauseCompanion,
     resumeCompanion,

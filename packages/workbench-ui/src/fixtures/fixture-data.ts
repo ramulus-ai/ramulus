@@ -4316,6 +4316,10 @@ export function createFixtureState(now: number = Date.now()): FixtureState {
   };
 }
 
+export function fixtureArtifactSvg(artifactId: string) {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="22" fill="#2f6b55"/><rect x="24" y="24" width="592" height="272" rx="14" fill="#fcfcf9" fill-opacity="0.94"/><text x="48" y="84" font-family="system-ui,sans-serif" font-size="22" font-weight="600" fill="#1e2420">Companion Artifact · ${artifactId}</text><text x="48" y="122" font-family="system-ui,sans-serif" font-size="14" fill="#4f5953">Synthetic SVG preview served via Fixture CompanionClient</text></svg>`;
+}
+
 function fixtureCompanionEcosystem(
   now: number,
   primaryCompanion: CompanionInstanceConfig,
@@ -4345,6 +4349,9 @@ function fixtureCompanionEcosystem(
   const otterId = otterCompanion.companionId;
   const sha = "a".repeat(64);
 
+  const scrollReport = JSON.stringify({ messages: 1200, averageFrameMs: 4.2, memoryLeak: false }, null, 2);
+  const topology = fixtureArtifactSvg("art-ram-summary-svg");
+  const tabletMatter = "# Tablet ARM64 E2E 超时排查\n\n- Linked worker: `wrk-e2e-triage`\n- Viewport: 820 × 1180\n";
   const companionMessages: Record<string, CompanionPublicMessage[]> = {
     [ramId]: [
       {
@@ -4698,6 +4705,7 @@ function fixtureCompanionEcosystem(
     [ramId]: [
       {
         workerId: "wrk-e2e-triage",
+        workspaceRef: { workspaceId: "w-renderer", branch: "rebuild-desktop-renderer" },
         originMessageId: "pm-ram-2",
         companionId: ramId,
         taskId: "task-release-1",
@@ -4802,7 +4810,7 @@ function fixtureCompanionEcosystem(
           {
             name: "scroll-bench.json",
             mime: "application/json",
-            sizeBytes: 860,
+            sizeBytes: scrollReport.length,
             sha256: sha,
             immutableRelPath: "artifacts/scroll-bench.json",
           },
@@ -5344,6 +5352,13 @@ function fixtureCompanionEcosystem(
         size: 280,
         text: "# Matter: v2.0 发布巡检与视觉验收\n\n- Coordination: `coord-companion-release`\n- Linked Workers: `wrk-e2e-triage`, `wrk-diff-digest`\n",
       },
+      {
+        path: "matters/tablet-e2e-timeout/MATTER.md",
+        size: new TextEncoder().encode(tabletMatter).length,
+        text: tabletMatter,
+      },
+      { path: "artifacts/scroll-bench.json", size: scrollReport.length, text: scrollReport },
+      { path: "outputs/companion-v2-topology.svg", size: new TextEncoder().encode(topology).length, text: topology },
       {
         path: "triggers/morning-brief.yaml",
         size: 190,

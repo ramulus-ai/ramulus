@@ -13,24 +13,27 @@ export function useVideoTransfer(key: string | null) {
 // Subscribe here so progress updates never re-render the file or its player.
 export function VideoDownload({
   transfer,
-  fullscreen,
+  fullscreen = false,
+  inline = false,
   save,
 }: {
   transfer: MediaTransfer;
-  fullscreen: boolean;
-  save: (mode: SaveClientFileMode) => void;
+  fullscreen?: boolean;
+  inline?: boolean;
+  save?: (mode: SaveClientFileMode) => void;
 }) {
   const t = useT();
   const progress = useSyncExternalStore(transfer.subscribe, transfer.getSnapshot);
   if (!progress)
-    return fullscreen ? (
+    return save && (inline || fullscreen) ? (
       <button
-        className="preview-video-download preview-hud-btn"
+        className={inline ? "btn sm primary" : "preview-video-download preview-hud-btn"}
         type="button"
         aria-label={t("preview.download")}
         onClick={() => save("downloads")}
       >
-        <Icon name="download" />
+        <Icon name="download" cls={inline ? "sm" : ""} />
+        {inline ? t("preview.download") : null}
       </button>
     ) : null;
   const paused = progress.state === "paused" || progress.state === "interrupted";
@@ -43,15 +46,16 @@ export function VideoDownload({
   } as const;
   const label = t(status[progress.state]);
   const percent = Math.floor((100 * progress.received) / progress.size);
+  const actionClass = inline ? "ibtn" : "preview-hud-btn";
   return (
-    <div className="preview-video-download is-active">
+    <div className={inline ? "preview-inline-pager" : "preview-video-download is-active"}>
       <span className="num">
         {label} {percent}%
       </span>
       {progress.state !== "saving" ? (
         <>
           <button
-            className="preview-hud-btn"
+            className={actionClass}
             type="button"
             aria-label={t(paused ? "updater.resumeDownload" : "preview.pause")}
             onClick={() => (paused ? transfer.resume() : transfer.pause())}
@@ -59,7 +63,7 @@ export function VideoDownload({
             <Icon name={paused ? "play" : "pause"} />
           </button>
           <button
-            className="preview-hud-btn"
+            className={actionClass}
             type="button"
             aria-label={t("common.cancel")}
             onClick={() => transfer.cancel()}

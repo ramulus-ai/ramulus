@@ -65,7 +65,12 @@ export async function inspectStudio(
   };
 }
 
-function planSegments(cwd: string, timeline: StudioTimeline, takes: StudioTake[], speech?: StudioProject["speech"]) {
+export function planSegments(
+  cwd: string,
+  timeline: StudioTimeline,
+  takes: StudioTake[],
+  speech?: StudioProject["speech"],
+) {
   const captions = captionTrack(cwd, timeline, speech);
   const byId = new Map(takes.map((t) => [t.id, t]));
   // Quantize cumulative time, never the individual clip lengths. A long list

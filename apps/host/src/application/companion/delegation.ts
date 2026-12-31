@@ -67,6 +67,23 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function sameDelegation(a: CompanionDelegation, b: CompanionDelegation): boolean {
+  return (
+    a.delegationId === b.delegationId &&
+    a.transportMode === b.transportMode &&
+    a.fromCompanion.hostId === b.fromCompanion.hostId &&
+    a.fromCompanion.dataEpoch === b.fromCompanion.dataEpoch &&
+    a.fromCompanion.companionId === b.fromCompanion.companionId &&
+    a.toCompanion.hostId === b.toCompanion.hostId &&
+    a.toCompanion.dataEpoch === b.toCompanion.dataEpoch &&
+    a.toCompanion.companionId === b.toCompanion.companionId
+  );
+}
+
+function terminal(d: Pick<CompanionDelegation, "status">): boolean {
+  return d.status === "completed" || d.status === "failed" || d.status === "cancelled";
+}
+
 function sanitizeLeafName(name: string): string {
   const leaf = basename(name.trim()).replaceAll(/[\0/\\]/g, "_");
   if (!leaf || leaf === "." || leaf === "..") {
@@ -108,7 +125,8 @@ export class CompanionDelegationService {
   readonly #wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #retryAttempts = new Map<string, number>();
-  readonly #earlyCancelTombstones = new Set<string>();
+  readonly #syncing = new Set<string>();
+  readonly #reportedTurns = new Map<string, string>();
   readonly #peerCatalogCache = new Map<
     string,
     { defaults: HostCompanionDefaults; companions: CompanionSummary[]; updatedAt: number }
@@ -126,10 +144,18 @@ export class CompanionDelegationService {
     return this.#deps.peers ?? null;
   }
 
+  private owns(ref: CompanionDelegation["fromCompanion"], companionId: string): boolean {
+    return (
+      ref.hostId === this.#deps.hostId && ref.dataEpoch === this.#deps.dataEpoch && ref.companionId === companionId
+    );
+  }
+
   listDelegations(companionId: string): CompanionDelegation[] {
     const companion = this.#deps.registry.getCompanion(companionId);
     if (!companion) throw new CommandError("not_found", `Companion not found: ${companionId}`);
-    return this.#deps.repo.companionDelegations(companionId);
+    return this.#deps.repo
+      .companionDelegations(companionId)
+      .filter((d) => this.owns(d.fromCompanion, companionId) || this.owns(d.toCompanion, companionId));
   }
 
   async listTargets(): Promise<CompanionDelegationTarget[]> {
@@ -379,6 +405,8 @@ export class CompanionDelegationService {
     const defaults = this.#deps.getDefaults();
     let transportMode: "local" | "peer_direct" | "client_relay";
     if (isLocal) {
+      if (cmd.toCompanion.dataEpoch !== this.#deps.dataEpoch)
+        throw new CommandError("conflict", "Host data epoch changed");
       if (cmd.toCompanion.companionId === cmd.fromCompanionId) {
         throw new CommandError("invalid", "A Companion cannot delegate to itself");
       }
@@ -393,13 +421,16 @@ export class CompanionDelegationService {
       }
       transportMode = "local";
     } else {
-      if (!defaults.allowCrossHostDelegation) {
+      if (!defaults.allowCrossHostDelegation || principal?.allowCrossHostDelegation === false) {
         throw new CommandError("forbidden", "Cross-Host delegation is disabled on this Host");
       }
       const peers = this.getPeers();
       const peerRecord: PeerHostSummary | undefined = this.#deps.repo
         .peerHosts()
         .find((p) => p.hostId === cmd.toCompanion.hostId);
+      if (peerRecord && peerRecord.dataEpoch !== cmd.toCompanion.dataEpoch) {
+        throw new CommandError("conflict", "Target Host data epoch changed");
+      }
       const hasCompanionCap = peers
         ? peers.hasCompanionCapability(cmd.toCompanion.hostId)
         : Boolean(peerRecord?.capabilities.includes("operate"));
@@ -507,69 +538,82 @@ export class CompanionDelegationService {
     }
 
     if (transportMode === "peer_direct") {
-      await this.tryDeliverPeerDirect(delegation);
+      await this.syncPeerDirect(delegation);
     }
 
     return this.#deps.repo.companionDelegation(delegationId) ?? delegation;
   }
 
-  private async tryDeliverPeerDirect(delegation: CompanionDelegation): Promise<void> {
-    if (this.#closed) return;
-    const latest = this.#deps.repo.companionDelegation(delegation.delegationId);
-    if (!latest || latest.status !== "pending_delivery") return;
-    if (latest.cancelRequested) {
-      this.markCancelledLocal(latest);
-      return;
-    }
+  private livePeer(d: CompanionDelegation): PeerHostManager | null {
     const peers = this.getPeers();
-    if (!peers || !peers.hasCompanionCapability(latest.toCompanion.hostId)) {
-      this.schedulePeerRetry(latest.delegationId);
+    if (
+      this.#closed ||
+      d.transportMode !== "peer_direct" ||
+      !this.owns(d.fromCompanion, d.fromCompanion.companionId) ||
+      !peers?.hasCompanionCapability(d.toCompanion.hostId, d.toCompanion.dataEpoch)
+    )
+      return null;
+    const peer = this.#deps.repo.peerHost(d.toCompanion.hostId);
+    if (!peer?.enabled || peer.connection !== "live" || peer.dataEpoch !== d.toCompanion.dataEpoch) return null;
+    return peers;
+  }
+
+  private pendingCancelKey(d: CompanionDelegation): string {
+    return `companion.pendingCancel.${d.delegationId}`;
+  }
+
+  private async deliverPeerCancel(d: CompanionDelegation): Promise<void> {
+    const peers = this.livePeer(d);
+    if (!peers) return;
+    const remote = await peers.cancelPeerDelegation(d.toCompanion.hostId, d.delegationId);
+    if (
+      !this.livePeer(d) ||
+      remote.delegationId !== d.delegationId ||
+      ("fromCompanion" in remote && !sameDelegation(d, remote)) ||
+      !terminal(remote)
+    )
+      return;
+    this.#deps.repo.write(() => this.#deps.repo.deleteKv?.(this.pendingCancelKey(d)));
+  }
+
+  private async syncPeerDirect(d: CompanionDelegation): Promise<void> {
+    const peers = this.livePeer(d);
+    const { delegationId, toCompanion } = d;
+    if (!peers) return;
+    if (this.#syncing.has(delegationId)) {
+      this.schedulePeerRetry(delegationId);
       return;
     }
-
+    const latest = this.#deps.repo.companionDelegation(delegationId);
+    if (!latest || !sameDelegation(d, latest)) return;
+    this.#syncing.add(delegationId);
     try {
-      const attachments = this.loadRelayAttachmentPayloads(latest.fromCompanion.companionId, latest);
-      const remote = await peers.relayCompanionDelegation(latest.toCompanion.hostId, {
-        delegation: latest,
-        attachments,
-      });
-      this.#retryAttempts.delete(latest.delegationId);
-      const existingTimer = this.#retryTimers.get(latest.delegationId);
-      if (existingTimer) {
-        clearTimeout(existingTimer);
-        this.#retryTimers.delete(latest.delegationId);
+      if (latest.cancelRequested && this.#deps.repo.getKv?.(this.pendingCancelKey(latest))) {
+        await this.deliverPeerCancel(latest);
+      } else if (!terminal(latest) && this.#deps.getDefaults().allowCrossHostDelegation) {
+        // Only an undelivered request can be sent again. Recover an existing
+        // remote turn by reading its state, never by launching another turn.
+        const remote =
+          latest.status === "pending_delivery"
+            ? await peers.relayCompanionDelegation(toCompanion.hostId, {
+                delegation: latest,
+                attachments: this.loadRelayAttachmentPayloads(latest.fromCompanion.companionId, latest),
+              })
+            : await peers.getPeerDelegationStatus(toCompanion.hostId, delegationId);
+        if (!sameDelegation(latest, remote)) return;
+        await this.onPeerDelegationUpdate(toCompanion.hostId, remote);
       }
-      const after = this.#deps.repo.companionDelegation(latest.delegationId);
-      if (after?.cancelRequested && remote.status !== "cancelled") {
-        await peers.cancelPeerDelegation(latest.toCompanion.hostId, latest.delegationId).catch(() => {});
-        this.markCancelledLocal(after);
-        return;
-      }
-      // Do not overwrite a newer SSE completion/needs_input/terminal update with a stale HTTP response.
-      if (
-        after &&
-        (after.version > remote.version ||
-          after.status === "completed" ||
-          after.status === "failed" ||
-          after.status === "cancelled" ||
-          after.status === "needs_input")
-      ) {
-        return;
-      }
-      const base = after ?? latest;
-      const merged: CompanionDelegation = {
-        ...base,
-        status: remote.status,
-        version: Math.max(base.version, remote.version),
-        updatedAt: this.#now(),
-      };
-      this.#deps.repo.write(() => this.#deps.repo.saveCompanionDelegation(merged));
+      if (!this.#retryTimers.has(delegationId)) this.#retryAttempts.delete(delegationId);
     } catch (err) {
+      if (this.#closed) return;
+      const current = this.#deps.repo.companionDelegation(delegationId);
+      if (!current || !sameDelegation(current, latest) || !this.livePeer(current)) return;
       if (err instanceof CommandError && (err.code === "forbidden" || err.code === "not_found")) {
+        if (current.status !== "pending_delivery" || current.cancelRequested) return;
         const failed: CompanionDelegation = {
-          ...latest,
+          ...current,
           status: "failed",
-          version: latest.version + 1,
+          version: current.version + 1,
           resultSummary: err.message,
           updatedAt: this.#now(),
           endedAt: this.#now(),
@@ -578,7 +622,9 @@ export class CompanionDelegationService {
         this.scheduleBatchedPrivateWake(failed.fromCompanion.companionId);
         return;
       }
-      this.schedulePeerRetry(latest.delegationId);
+      this.schedulePeerRetry(delegationId);
+    } finally {
+      this.#syncing.delete(delegationId);
     }
   }
 
@@ -591,8 +637,8 @@ export class CompanionDelegationService {
       this.#retryTimers.delete(delegationId);
       try {
         const current = this.#deps.repo.companionDelegation(delegationId);
-        if (!current || current.status !== "pending_delivery") return;
-        void this.tryDeliverPeerDirect(current).catch((err) => {
+        if (!current) return;
+        void this.syncPeerDirect(current).catch((err) => {
           console.error(`[companion:delegation] peer retry failed (${delegationId}):`, err);
         });
       } catch (err) {
@@ -603,16 +649,23 @@ export class CompanionDelegationService {
     this.#retryTimers.set(delegationId, timer);
   }
 
-  /** Re-attempts any pending peer_direct delegations (e.g., on Peer reconnect or Host startup). */
+  /** Recover after a fresh peer snapshot, including changes before the new SSE cursor. */
   resyncPendingDeliveries(peerHostId?: string): void {
-    const seen = new Set<string>();
     for (const d of this.#deps.repo.companionDelegations()) {
-      if (seen.has(d.delegationId)) continue;
-      seen.add(d.delegationId);
-      if (d.status !== "pending_delivery" || d.transportMode !== "peer_direct") continue;
+      if (d.transportMode !== "peer_direct" || !this.owns(d.fromCompanion, d.fromCompanion.companionId)) continue;
       if (peerHostId && d.toCompanion.hostId !== peerHostId) continue;
-      void this.tryDeliverPeerDirect(d).catch((err) => {
-        console.error(`[companion:delegation] resync delivery failed (${d.delegationId}):`, err);
+      if (terminal(d) && !d.cancelRequested) {
+        if (
+          d.wakeDispatchedVersion < d.version &&
+          this.livePeer(d) &&
+          this.#deps.getDefaults().allowCrossHostDelegation
+        ) {
+          this.scheduleBatchedPrivateWake(d.fromCompanion.companionId);
+        }
+        continue;
+      }
+      void this.syncPeerDirect(d).catch((err) => {
+        console.error(`[companion:delegation] resync failed (${d.delegationId}):`, err);
       });
     }
   }
@@ -634,20 +687,17 @@ export class CompanionDelegationService {
   async cancel(cmd: CommandOf<"companion.delegate.cancel">): Promise<CompanionDelegation> {
     const existing = this.#deps.repo.companionDelegation(cmd.delegationId);
     if (!existing) throw new CommandError("not_found", `Delegation not found: ${cmd.delegationId}`);
-    if (
-      existing.fromCompanion.companionId !== cmd.companionId &&
-      existing.toCompanion.companionId !== cmd.companionId
-    ) {
+    if (!this.owns(existing.fromCompanion, cmd.companionId) && !this.owns(existing.toCompanion, cmd.companionId)) {
       throw new CommandError("forbidden", "Delegation does not belong to specified Companion");
     }
-    if (existing.status === "completed" || existing.status === "failed" || existing.status === "cancelled") {
+    if (terminal(existing)) {
       return existing;
     }
 
     const ts = this.#now();
     if (existing.toCompanion.hostId === this.#deps.hostId) {
-      await this.#deps.dispatcher.cancelDelegateTurns(existing.delegationId);
       const updated = this.markCancelledLocal(existing);
+      await this.#deps.dispatcher.cancelDelegateTurns(existing.delegationId);
       if (existing.fromCompanion.hostId === this.#deps.hostId) {
         this.scheduleBatchedPrivateWake(existing.fromCompanion.companionId);
       }
@@ -663,11 +713,12 @@ export class CompanionDelegationService {
       updatedAt: ts,
       endedAt: ts,
     };
-    this.#deps.repo.write(() => this.#deps.repo.saveCompanionDelegation(tombstoned));
-
+    this.#deps.repo.write(() => {
+      this.#deps.repo.saveCompanionDelegation(tombstoned);
+      if (existing.transportMode === "peer_direct") this.#deps.repo.setKv?.(this.pendingCancelKey(existing), true);
+    });
     if (existing.transportMode === "peer_direct") {
-      const peers = this.getPeers();
-      await peers?.cancelPeerDelegation(existing.toCompanion.hostId, existing.delegationId).catch(() => {});
+      await this.deliverPeerCancel(tombstoned).catch(() => this.schedulePeerRetry(existing.delegationId));
     }
     return tombstoned;
   }
@@ -675,10 +726,7 @@ export class CompanionDelegationService {
   async reply(cmd: CommandOf<"companion.delegate.reply">): Promise<CompanionDelegation> {
     const existing = this.#deps.repo.companionDelegation(cmd.delegationId);
     if (!existing) throw new CommandError("not_found", `Delegation not found: ${cmd.delegationId}`);
-    if (
-      existing.fromCompanion.companionId !== cmd.companionId &&
-      existing.toCompanion.companionId !== cmd.companionId
-    ) {
+    if (!this.owns(existing.fromCompanion, cmd.companionId) && !this.owns(existing.toCompanion, cmd.companionId)) {
       throw new CommandError("forbidden", "Delegation does not belong to specified Companion");
     }
     if (existing.status !== "needs_input") {
@@ -732,10 +780,13 @@ export class CompanionDelegationService {
     }
 
     if (existing.transportMode === "peer_direct") {
-      const peers = this.getPeers();
-      if (peers) {
-        await peers.replyPeerDelegation(existing.toCompanion.hostId, existing.delegationId, cmd.text);
-      }
+      const peers = this.livePeer(existing);
+      if (!peers || !this.#deps.getDefaults().allowCrossHostDelegation)
+        throw new CommandError("peer_unavailable", "Delegation peer unavailable");
+      const remote = await peers.replyPeerDelegation(existing.toCompanion.hostId, existing.delegationId, cmd.text);
+      if (!sameDelegation(existing, remote)) throw new CommandError("conflict", "Delegation identity changed");
+      await this.onPeerDelegationUpdate(existing.toCompanion.hostId, remote);
+      return this.#deps.repo.companionDelegation(existing.delegationId) ?? existing;
     }
     const updated: CompanionDelegation = {
       ...existing,
@@ -764,13 +815,14 @@ export class CompanionDelegationService {
 
     const existing = this.#deps.repo.companionDelegation(cmd.delegationId);
     if (!existing) throw new CommandError("not_found", `Delegation not found: ${cmd.delegationId}`);
-    if (existing.toCompanion.companionId !== cmd.companionId || existing.toCompanion.hostId !== this.#deps.hostId) {
+    if (!this.owns(existing.toCompanion, cmd.companionId)) {
       throw new CommandError("forbidden", "Delegation target does not match this Companion/Host");
     }
     if (existing.cancelRequested || existing.status === "cancelled") {
       return existing.status === "cancelled" ? existing : this.markCancelledLocal(existing);
     }
 
+    if (terminal(existing) || this.#reportedTurns.get(cmd.delegationId) === principal.turnId) return existing;
     const targetCompanion = this.#deps.registry.requireCompanion(cmd.companionId);
     const delivDir = companionDelegationDir(this.#deps.dataDir, cmd.companionId, cmd.delegationId);
     const companionRootDir = targetCompanion.workspacePath;
@@ -817,6 +869,7 @@ export class CompanionDelegationService {
 
     this.#deps.repo.write(() => this.#deps.repo.saveCompanionDelegation(updated));
 
+    this.#reportedTurns.set(existing.delegationId, principal.turnId);
     if (updated.fromCompanion.hostId === this.#deps.hostId) {
       this.scheduleBatchedPrivateWake(updated.fromCompanion.companionId);
     }
@@ -824,19 +877,62 @@ export class CompanionDelegationService {
   }
 
   /** Host B accepts a cross-Host delegation (via peer_direct HTTP or client_relay command). */
-  async relayAccept(cmd: CommandOf<"companion.delegate.relayAccept">): Promise<CompanionDelegation> {
+  async relayAccept(
+    cmd: CommandOf<"companion.delegate.relayAccept">,
+    authorityId: string | null = null,
+  ): Promise<CompanionDelegation> {
     const defaults = this.#deps.getDefaults();
     if (!defaults.allowCrossHostDelegation) {
       throw new CommandError("forbidden", "Cross-Host delegation is disabled on this target Host");
     }
 
     const incoming = cmd.delegation;
-    if (incoming.toCompanion.hostId !== this.#deps.hostId) {
-      throw new CommandError(
-        "invalid_input",
-        `Target hostId '${incoming.toCompanion.hostId}' does not match this Host`,
-      );
+    if (
+      incoming.toCompanion.hostId !== this.#deps.hostId ||
+      incoming.toCompanion.dataEpoch !== this.#deps.dataEpoch ||
+      incoming.fromCompanion.hostId === this.#deps.hostId ||
+      incoming.transportMode === "local"
+    )
+      throw new CommandError("invalid_input", "Invalid cross-Host delegation identity");
+
+    const existing = this.#deps.repo.companionDelegation(incoming.delegationId);
+    if (existing) {
+      if (!sameDelegation(existing, incoming)) throw new CommandError("conflict", "Delegation identity changed");
+      if (incoming.cancelRequested && !terminal(existing)) {
+        return this.cancel({
+          type: "companion.delegate.cancel",
+          commandId: cmd.commandId,
+          companionId: existing.toCompanion.companionId,
+          delegationId: existing.delegationId,
+        });
+      }
+      return existing;
     }
+
+    // A relay command and a direct HTTP cancellation both carry an authenticated
+    // actor. The legacy HTTP endpoint only knows the delegation ID before arrival.
+    const key = this.earlyCancelKey(incoming.delegationId, authorityId);
+    const early = this.#deps.repo.getKv?.<{ companionId: string | null }>(key);
+    if (early?.companionId && early.companionId !== incoming.toCompanion.companionId) {
+      throw new CommandError("conflict", "Delegation cancellation target changed");
+    }
+    if (early || incoming.cancelRequested || incoming.status === "cancelled") {
+      const ts = this.#now();
+      const cancelled: CompanionDelegation = {
+        ...incoming,
+        cancelRequested: true,
+        status: "cancelled",
+        version: incoming.version + 1,
+        updatedAt: ts,
+        endedAt: ts,
+      };
+      this.#deps.repo.write(() => {
+        this.#deps.repo.saveCompanionDelegation(cancelled, { direction: "inbound" });
+        if (early) this.#deps.repo.deleteKv?.(key);
+      });
+      return cancelled;
+    }
+
     const targetCompanion = this.#deps.registry.checkAvailability(incoming.toCompanion.companionId, {
       throwIfUnavailable: true,
     });
@@ -845,31 +941,6 @@ export class CompanionDelegationService {
         "invalid_state",
         `Target Companion is ${targetCompanion.status}: ${incoming.toCompanion.companionId}`,
       );
-    }
-
-    const existing = this.#deps.repo.companionDelegation(incoming.delegationId);
-    const earlyCancelled = this.#earlyCancelTombstones.delete(incoming.delegationId);
-    if (existing?.cancelRequested || existing?.status === "cancelled" || incoming.cancelRequested || earlyCancelled) {
-      const ts = this.#now();
-      const cancelled: CompanionDelegation = {
-        ...(existing ?? incoming),
-        cancelRequested: true,
-        status: "cancelled",
-        version: Math.max(existing?.version ?? 1, incoming.version) + 1,
-        updatedAt: ts,
-        endedAt: ts,
-      };
-      this.#deps.repo.write(() => this.#deps.repo.saveCompanionDelegation(cancelled, { direction: "inbound" }));
-      return cancelled;
-    }
-    if (
-      existing &&
-      (existing.status === "running" ||
-        existing.status === "needs_input" ||
-        existing.status === "completed" ||
-        existing.status === "failed")
-    ) {
-      return existing;
     }
 
     const delivDir = companionDelegationDir(this.#deps.dataDir, targetCompanion.companionId, incoming.delegationId);
@@ -942,50 +1013,47 @@ export class CompanionDelegationService {
       throw new CommandError("forbidden", "relayDeliverResult must target the originating Host");
     }
 
-    // Honor local cancelRequested tombstone without resurrecting completed output.
-    if (existing.cancelRequested || existing.status === "cancelled") {
-      return existing;
+    if (
+      existing.fromCompanion.dataEpoch !== this.#deps.dataEpoch ||
+      !this.#deps.getDefaults().allowCrossHostDelegation
+    ) {
+      throw new CommandError("forbidden", "Cross-Host delegation unavailable");
     }
-    if (cmd.version < existing.version) {
-      return existing;
-    }
-    if (cmd.version === existing.version && existing.status === cmd.status) {
-      return existing;
-    }
+    if (existing.cancelRequested || terminal(existing) || cmd.version <= existing.version) return existing;
 
-    const savedArtifacts: CompanionDelegationArtifact[] = [];
-    for (const art of cmd.resultArtifacts ?? []) {
-      if (!art.contentBase64) {
-        savedArtifacts.push({
-          name: sanitizeLeafName(art.name),
-          mime: art.mime,
-          sizeBytes: art.sizeBytes,
-          sha256: art.sha256,
-          immutableRelPath:
-            art.immutableRelPath ??
-            `state/companions/${existing.fromCompanion.companionId}/delegations/${existing.delegationId}/artifacts/${sanitizeLeafName(art.name)}`,
-        });
-        continue;
+    const files = (cmd.resultArtifacts ?? []).map((art) => {
+      const bytes = art.contentBase64 === undefined ? null : Buffer.from(art.contentBase64, "base64");
+      if (bytes && (bytes.byteLength !== art.sizeBytes || sha256Hex(bytes) !== art.sha256))
+        throw new CommandError("integrity_error", "Delegation artifact verification failed");
+      return { art, bytes };
+    });
+    if (existing.transportMode !== "client_relay")
+      throw new CommandError("forbidden", "Only client relay delegations accept relayed results");
+    const savedArtifacts = files.map(({ art, bytes }) => {
+      if (!bytes) {
+        // Older clients can refer to a file that was already delivered, never a remote path.
+        const previous = existing.resultArtifacts.find(
+          (a) => a.name === art.name && a.sha256 === art.sha256 && a.sizeBytes === art.sizeBytes,
+        );
+        if (!previous) throw new CommandError("integrity_error", "Missing delegation artifact payload");
+        return previous;
       }
-      const bytes = Buffer.from(art.contentBase64, "base64");
-      savedArtifacts.push(
-        this.writeArtifactToDelegation(
-          existing.fromCompanion.companionId,
-          existing.delegationId,
-          art.name,
-          art.mime,
-          bytes,
-          art.sha256,
-          art.sizeBytes,
-        ),
+      return this.writeArtifactToDelegation(
+        existing.fromCompanion.companionId,
+        existing.delegationId,
+        art.name,
+        art.mime,
+        bytes,
+        art.sha256,
+        art.sizeBytes,
       );
-    }
+    });
 
     const ts = this.#now();
     const updated: CompanionDelegation = {
       ...existing,
       status: cmd.status,
-      version: Math.max(existing.version + 1, cmd.version),
+      version: cmd.version,
       resultSummary: cmd.resultSummary ?? existing.resultSummary,
       needsInputPrompt: cmd.status === "needs_input" ? (cmd.needsInputPrompt ?? existing.needsInputPrompt) : null,
       resultArtifacts: savedArtifacts.length > 0 ? savedArtifacts : existing.resultArtifacts,
@@ -995,74 +1063,80 @@ export class CompanionDelegationService {
 
     this.#deps.repo.write(() => this.#deps.repo.saveCompanionDelegation(updated));
 
-    if (
-      updated.status === "completed" ||
-      updated.status === "failed" ||
-      updated.status === "needs_input" ||
-      updated.status === "cancelled"
-    ) {
-      this.scheduleBatchedPrivateWake(updated.fromCompanion.companionId);
-    }
+    this.scheduleBatchedPrivateWake(updated.fromCompanion.companionId);
     return updated;
   }
 
-  /** Called when Peer Host emits `companion.delegation.upserted` over Peer SSE (`peer_direct`). */
+  /** HTTP responses, reconnect reads and live SSE all use the same version check. */
   async onPeerDelegationUpdate(peerHostId: string, remote: CompanionDelegation): Promise<void> {
-    const existing = this.#deps.repo.companionDelegation(remote.delegationId);
-    if (!existing) return;
-    if (existing.fromCompanion.hostId !== this.#deps.hostId || existing.toCompanion.hostId !== peerHostId) return;
-
-    if (existing.cancelRequested && remote.status !== "cancelled") {
-      const peers = this.getPeers();
-      await peers?.cancelPeerDelegation(peerHostId, remote.delegationId).catch(() => {});
+    if (this.#closed || remote.toCompanion.hostId !== peerHostId) return;
+    const peers = this.livePeer(remote);
+    if (!peers) return;
+    const current = () => {
+      if (!this.livePeer(remote) || !this.#deps.getDefaults().allowCrossHostDelegation) return null;
+      const d = this.#deps.repo.companionDelegation(remote.delegationId);
+      return d && sameDelegation(d, remote) && !terminal(d) && !d.cancelRequested && remote.version > d.version
+        ? d
+        : null;
+    };
+    const initial = this.#deps.repo.companionDelegation(remote.delegationId);
+    if (!initial || !sameDelegation(initial, remote)) return;
+    if (initial.cancelRequested && !terminal(remote)) {
+      await this.deliverPeerCancel(initial).catch(() => this.schedulePeerRetry(initial.delegationId));
       return;
     }
-
-    if (remote.version <= existing.version && remote.status === existing.status) return;
-
-    const peers = this.getPeers();
-    const localArtifacts: CompanionDelegationArtifact[] = [];
-    if (peers && remote.resultArtifacts.length > 0) {
-      for (const art of remote.resultArtifacts) {
-        const downloaded = await peers
-          .downloadPeerDelegationArtifact(peerHostId, remote.delegationId, art.name)
-          .catch(() => null);
-        if (downloaded) {
-          localArtifacts.push(
-            this.writeArtifactToDelegation(
-              existing.fromCompanion.companionId,
-              existing.delegationId,
-              art.name,
-              art.mime,
-              downloaded.bytes,
-              art.sha256,
-              art.sizeBytes,
-            ),
-          );
-        } else {
-          localArtifacts.push(art);
-        }
-      }
+    if (
+      initial.status === "needs_input" &&
+      remote.status === "needs_input" &&
+      initial.version === remote.version &&
+      initial.wakeDispatchedVersion < initial.version &&
+      this.#deps.getDefaults().allowCrossHostDelegation
+    ) {
+      this.scheduleBatchedPrivateWake(initial.fromCompanion.companionId);
     }
+    if (!current()) return;
 
+    // Do not advance the version or publish a remote path if any download failed.
+    // Stage bytes before writes so a late response cannot overwrite a newer artifact.
+    const files: Array<{ art: CompanionDelegationArtifact; bytes: Uint8Array }> = [];
+    try {
+      for (const art of remote.resultArtifacts) {
+        const { bytes } = await peers.downloadPeerDelegationArtifact(peerHostId, remote.delegationId, art.name);
+        if (!current()) return;
+        if (bytes.byteLength !== art.sizeBytes || sha256Hex(bytes) !== art.sha256) {
+          throw new CommandError("integrity_error", "Delegation artifact verification failed");
+        }
+        files.push({ art, bytes });
+      }
+    } catch {
+      if (current()) this.schedulePeerRetry(remote.delegationId);
+      return;
+    }
+    const existing = current();
+    if (!existing) return;
+    const artifacts = files.map(({ art, bytes }) =>
+      this.writeArtifactToDelegation(
+        existing.fromCompanion.companionId,
+        existing.delegationId,
+        art.name,
+        art.mime,
+        bytes,
+        art.sha256,
+        art.sizeBytes,
+      ),
+    );
     const updated: CompanionDelegation = {
       ...existing,
       status: remote.status,
-      version: Math.max(existing.version, remote.version),
+      version: remote.version,
       resultSummary: remote.resultSummary,
       needsInputPrompt: remote.needsInputPrompt,
-      resultArtifacts: localArtifacts.length > 0 ? localArtifacts : existing.resultArtifacts,
+      resultArtifacts: artifacts.length > 0 ? artifacts : existing.resultArtifacts,
       updatedAt: this.#now(),
       endedAt: remote.endedAt,
     };
     this.#deps.repo.write(() => this.#deps.repo.saveCompanionDelegation(updated));
-
-    if (
-      updated.status === "completed" ||
-      updated.status === "failed" ||
-      updated.status === "needs_input" ||
-      updated.status === "cancelled"
-    ) {
+    if (terminal(updated) || updated.status === "needs_input") {
       this.scheduleBatchedPrivateWake(updated.fromCompanion.companionId);
     }
   }
@@ -1082,7 +1156,9 @@ export class CompanionDelegationService {
   }
 
   onDelegateTurnFinished(delegationId: string, status: CompanionTurn["status"], error: string | null): void {
-    if (this.#closed) return;
+    // Turns for one delegation are serialized. A fast reply can already be
+    // queued (status running) while the previous reporting turn tears down.
+    if (this.#closed || this.#reportedTurns.delete(delegationId)) return;
     const existing = this.#deps.repo.companionDelegation(delegationId);
     if (!existing) return;
     if (
@@ -1134,8 +1210,9 @@ export class CompanionDelegationService {
       .companionDelegations(fromCompanionId)
       .filter(
         (d) =>
-          d.fromCompanion.hostId === this.#deps.hostId &&
-          d.fromCompanion.companionId === fromCompanionId &&
+          this.owns(d.fromCompanion, fromCompanionId) &&
+          (d.transportMode === "local" || (!d.cancelRequested && this.#deps.getDefaults().allowCrossHostDelegation)) &&
+          (d.transportMode !== "peer_direct" || this.livePeer(d)) &&
           d.wakeDispatchedVersion < d.version &&
           (d.status === "completed" || d.status === "failed" || d.status === "needs_input" || d.status === "cancelled"),
       );
@@ -1185,17 +1262,33 @@ export class CompanionDelegationService {
 
   // ── HTTP / Relay Helpers ──────────────────────────────────────────────────────
 
+  private earlyCancelKey(delegationId: string, authorityId: string | null): string {
+    return `companion.earlyCancel.${JSON.stringify([this.#deps.hostId, this.#deps.dataEpoch, authorityId, delegationId])}`;
+  }
+
   async relayCancelDelegation(
     delegationId: string,
+    authorityId: string | null = null,
+    companionId: string | null = null,
   ): Promise<CompanionDelegation | { delegationId: string; cancelRequested: true; status: "cancelled" }> {
     const existing = this.#deps.repo.companionDelegation(delegationId);
     if (!existing) {
-      if (this.#earlyCancelTombstones.size >= 256) {
-        const oldest = this.#earlyCancelTombstones.values().next().value;
-        if (oldest !== undefined) this.#earlyCancelTombstones.delete(oldest);
-      }
-      this.#earlyCancelTombstones.add(delegationId);
+      if (companionId) this.#deps.registry.requireCompanion(companionId);
+      const key = this.earlyCancelKey(delegationId, authorityId);
+      this.#deps.repo.write(() => {
+        const pending = this.#deps.repo.getKv?.<{ companionId: string | null }>(key);
+        if (pending?.companionId && companionId && pending.companionId !== companionId) {
+          throw new CommandError("conflict", "Delegation cancellation target changed");
+        }
+        this.#deps.repo.setKv?.(key, { companionId: pending?.companionId ?? companionId }, this.#now());
+      });
       return { delegationId, cancelRequested: true, status: "cancelled" };
+    }
+    if (
+      existing.fromCompanion.hostId === this.#deps.hostId ||
+      !this.owns(existing.toCompanion, companionId ?? existing.toCompanion.companionId)
+    ) {
+      throw new CommandError("forbidden", "Relay cancellation must target an inbound delegation");
     }
     return await this.cancel({
       type: "companion.delegate.cancel",
@@ -1207,16 +1300,17 @@ export class CompanionDelegationService {
 
   getRelayDelegation(delegationId: string): CompanionDelegation {
     const existing = this.#deps.repo.companionDelegation(delegationId);
-    if (!existing) throw new CommandError("not_found", `Delegation not found: ${delegationId}`);
+    if (
+      !existing ||
+      existing.fromCompanion.hostId === this.#deps.hostId ||
+      !this.owns(existing.toCompanion, existing.toCompanion.companionId)
+    )
+      throw new CommandError("not_found", `Relay delegation not found: ${delegationId}`);
     return existing;
   }
 
   async relayUploadAttachment(delegationId: string, body: RelayAttachmentInput): Promise<{ ok: true }> {
-    const existing = this.#deps.repo.companionDelegation(delegationId);
-    if (!existing) throw new CommandError("not_found", `Delegation not found: ${delegationId}`);
-    if (existing.toCompanion.hostId !== this.#deps.hostId) {
-      throw new CommandError("forbidden", "Delegation target is not on this Host");
-    }
+    const existing = this.getRelayDelegation(delegationId);
     const safeName = sanitizeLeafName(body.name);
     const bytes = Buffer.from(body.contentBase64, "base64");
     this.writeAttachmentToDelegation(
@@ -1234,7 +1328,7 @@ export class CompanionDelegationService {
     name: string,
   ): { bytes: Buffer; mime: string; sha256: string } {
     const existing = this.#deps.repo.companionDelegation(delegationId);
-    if (!existing || existing.fromCompanion.companionId !== companionId) {
+    if (!existing || !this.owns(existing.fromCompanion, companionId)) {
       throw new CommandError("not_found", `Delegation attachment not found: ${delegationId}/${name}`);
     }
     const safeName = sanitizeLeafName(name);
@@ -1250,10 +1344,7 @@ export class CompanionDelegationService {
   }
 
   getRelayArtifact(delegationId: string, name: string): { bytes: Buffer; mime: string; sha256: string } {
-    const existing = this.#deps.repo.companionDelegation(delegationId);
-    if (!existing || existing.toCompanion.hostId !== this.#deps.hostId) {
-      throw new CommandError("not_found", `Relay delegation artifact not found: ${delegationId}/${name}`);
-    }
+    const existing = this.getRelayDelegation(delegationId);
     const safeName = sanitizeLeafName(name);
     const art = existing.resultArtifacts.find((a) => sanitizeLeafName(a.name) === safeName);
     if (!art) throw new CommandError("not_found", `Artifact '${safeName}' not found on delegation`);
@@ -1300,6 +1391,7 @@ export class CompanionDelegationService {
     this.#closed = true;
     for (const t of this.#wakeTimers.values()) clearTimeout(t);
     this.#wakeTimers.clear();
+    this.#reportedTurns.clear();
     for (const t of this.#retryTimers.values()) clearTimeout(t);
     this.#retryTimers.clear();
   }

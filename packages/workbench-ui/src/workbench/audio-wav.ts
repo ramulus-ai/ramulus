@@ -101,8 +101,32 @@ export interface WavRecorderStats {
   contextState: AudioContextState | "closed";
 }
 
+export interface RecordedWav {
+  readonly type: "audio/wav";
+  readonly size: number;
+  toBlob(): Blob;
+}
+
+// Streaming usually supplies the transcript. Retain just the PCM for recovery,
+// without keeping the recording callbacks alive or copying audio on Done.
+function recordedWav(chunks: PcmBlock[]): RecordedWav {
+  const size = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  let blob: Blob | undefined;
+  return {
+    type: "audio/wav",
+    size: size ? size + 44 : 0,
+    toBlob() {
+      if (!blob) {
+        blob = size ? wavFromPcm(chunks) : new Blob([], { type: "audio/wav" });
+        chunks.length = 0;
+      }
+      return blob;
+    },
+  };
+}
+
 export interface WavRecorderHandle {
-  stop(): Promise<Blob>;
+  stop(): Promise<RecordedWav>;
   abort(): void;
   getStats(): WavRecorderStats;
 }
@@ -188,6 +212,7 @@ export function startWavRecorder(stream: MediaStream, options: StartWavRecorderO
       Math.round((sampleRate * (options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS)) / 1000),
     );
     const chunks: PcmBlock[] = [];
+    let recording: RecordedWav | undefined;
     const encode = createPcmEncoder(sampleRate);
     let totalLen = 0;
     let peakLevel = 0;
@@ -294,16 +319,14 @@ export function startWavRecorder(stream: MediaStream, options: StartWavRecorderO
     };
 
     return {
-      async stop(): Promise<Blob> {
+      async stop(): Promise<RecordedWav> {
         teardown();
-        if (totalLen === 0) return new Blob([], { type: "audio/wav" });
-        const blob = wavFromPcm(chunks);
-        chunks.length = 0;
-        return blob;
+        recording ??= recordedWav(chunks);
+        return recording;
       },
       abort(): void {
         teardown();
-        chunks.length = 0;
+        if (!recording) chunks.length = 0;
       },
       getStats(): WavRecorderStats {
         return {

@@ -38,6 +38,14 @@ async function catalog(bucket, entry, ctx) {
 // OAuth provider routes or arbitrary requests into successful HTML responses.
 const navigation = /^\/(?:index\.html|auth\/(?:callback|device)|s\/[\w-]+|invite|app|remote|pair|demo)?\/?$/;
 const missing = () => new Response(null, { status: 404, headers: baseHeaders });
+const unavailablePage = `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ramulus Nightly · 503</title>
+<p>Ramulus Nightly is temporarily unavailable. Please try again in one minute.</p>
+<p lang="zh-CN">Ramulus Nightly 暂时不可用，请一分钟后重试。</p>
+</html>`;
 
 async function serve(request, bucket, ctx) {
   if (request.method !== "GET" && request.method !== "HEAD")
@@ -99,7 +107,10 @@ export default {
     try {
       return await serve(request, env.NIGHTLY_STORE ?? downloads, ctx);
     } catch {
-      return new Response(null, { status:503, headers:{...baseHeaders, "retry-after":"60"} });
+      const headers = { ...baseHeaders, "retry-after": "60" };
+      const page = navigation.test(new URL(request.url).pathname);
+      if (page) headers["content-type"] = webContentType("index.html");
+      return new Response(page && request.method === "GET" ? unavailablePage : null, { status: 503, headers });
     }
   },
 };

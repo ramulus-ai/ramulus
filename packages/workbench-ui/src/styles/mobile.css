@@ -4754,8 +4754,8 @@ button.mob-title-btn:active {
 }
 
 .pop.is-sheet.agent-picker .mi.opt.ap-row {
-  min-height: 52px;
-  padding: 9px 12px 9px 10px;
+  min-height: 48px;
+  padding: 7px 12px 7px 10px;
 }
 
 .pop.is-sheet.agent-picker .ap-foot-btn {
@@ -4769,8 +4769,8 @@ button.mob-title-btn:active {
 }
 
 .pop.is-sheet.perm-picker .mi.opt.pp-row {
-  min-height: 56px;
-  padding: 10px 12px 10px 10px;
+  min-height: 52px;
+  padding: 8px 12px 8px 10px;
 }
 
 .pop.is-sheet.perm-picker .pp-foot-btn {
@@ -4785,20 +4785,17 @@ button.mob-title-btn:active {
 }
 .pop.is-sheet.attach-pop .mi.opt {
   min-height: 48px;
-  padding: 10px;
-  gap: 12px;
+  padding: 8px 10px;
+  gap: 10px;
 }
 .pop.is-sheet.attach-pop .mi-icon-slot {
-  --mi-icon-slot-size: 36px;
+  --mi-icon-slot-size: 32px;
 }
 
 @media (max-height: 500px) {
   .pop.is-sheet.attach-pop .mi.opt {
     min-height: 44px;
     padding-block: 6px;
-  }
-  .pop.is-sheet.attach-pop .mi.opt > .mi-icon-slot {
-    --mi-icon-slot-size: 32px;
   }
 }
 
@@ -4864,8 +4861,8 @@ button.mob-title-btn:active {
 }
 
 .pop.is-sheet.target-picker .mi.opt.tpk-row {
-  min-height: 54px;
-  padding: 9px 12px 9px 10px;
+  min-height: 50px;
+  padding: 7px 12px 7px 10px;
 }
 
 .pop.is-sheet.target-picker .mi.opt.tpk-row.is-wt-child {
@@ -5303,11 +5300,6 @@ button.mob-title-btn:active {
     --composer-reserved: 130px;
   }
 }
-/* The welcome pane may be much shorter than the stage in a split. Reserve
-   space for the send row, attached tray and (when expanded) formatting bar. */
-.app[data-kb-open="true"] .new-agent-scroll {
-  container-type: size;
-}
 /* A stacked pane can still be short after dismissal. Leave room for the
    workspace picker and send row when the original divider returns. */
 .app:not([data-tier="mobile"]) :is(.split-col, .pane[data-split-col="true"]) .new-agent-scroll,
@@ -5525,65 +5517,12 @@ button.mob-title-btn:active {
   min-height: 36px;
 }
 
-/* Mobile active voice dictation: transform the composer cleanly into a calm, dedicated
-   single-capsule acoustic surface without the redundant bottom toolbar or competing Stop button. */
-.app[data-tier="mobile"]
-  .composer:is([data-voice-phase="starting"], [data-voice-phase="listening"], [data-voice-phase="transcribing"]):not(
-    [data-has-draft="true"],
-    [data-has-materials="true"]
-  ) {
-  margin-inline: 8px;
-  padding: 4px;
-  border-radius: var(--radius-pill);
+.app[data-tier="mobile"] .composer[data-voice-phase] > .voice-dock {
+  margin-top: 8px;
 }
-
-.app[data-tier="mobile"]
-  .composer:is([data-voice-phase="starting"], [data-voice-phase="listening"], [data-voice-phase="transcribing"]):is(
-    [data-has-draft="true"],
-    [data-has-materials="true"],
-    :has(.voice-dock-caption)
-  ) {
-  margin-inline: 4px;
-  padding: 10px 9px 8px;
-  border-radius: var(--radius-composer);
-}
-
-.app[data-tier="mobile"]
-  .composer:is([data-voice-phase="starting"], [data-voice-phase="listening"], [data-voice-phase="transcribing"])
-  > .cbar {
-  display: none;
-}
-
-.app[data-tier="mobile"]
-  .composer:is([data-voice-phase="starting"], [data-voice-phase="listening"], [data-voice-phase="transcribing"]):not(
-    [data-has-draft="true"]
-  )
-  > :is(.composer-editor-wrap, textarea) {
-  display: none;
-}
-
-.app[data-tier="mobile"]
-  .composer:is([data-voice-phase="listening"], [data-voice-phase="transcribing"])[data-has-draft="true"]
-  > .composer-editor-wrap {
-  margin-bottom: 8px;
-  padding-inline: 4px;
-  max-height: 76px;
-  overflow: auto;
-  opacity: 0.84;
-}
-
-.app[data-tier="mobile"] .composer[data-voice-phase] > .composer-voice-status.voice-dock {
-  margin: 0;
-}
-
-.app[data-tier="mobile"]
-  .composer:is([data-voice-phase="starting"], [data-voice-phase="listening"], [data-voice-phase="transcribing"]):not(
-    [data-has-draft="true"],
-    [data-has-materials="true"],
-    :has(.voice-dock-caption)
-  )
-  > .composer-voice-status.voice-dock.is-mobile-stage {
-  border-color: transparent;
+.app[data-tier="mobile"] .composer .cbar .chip.icon:is(.voice-btn, .voice-undo) {
+  width: 44px;
+  height: 44px;
 }
 
 .app[data-tier="mobile"] .composer .cbar > .l {

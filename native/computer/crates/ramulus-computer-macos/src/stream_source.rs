@@ -18,8 +18,11 @@
 //!   on static scenes and 250ms lossless static sharpen / ROI crops (`capture_lossless`) work
 //!   without opening a second stream or waiting for screen damage.
 
+mod pipeline_trace;
 mod startup;
 mod unchanged;
+
+pub mod emulator;
 
 use std::ffi::c_void;
 use std::io::Cursor;
@@ -28,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use self::pipeline_trace::PipelineTrace;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use image::{
@@ -569,6 +573,9 @@ fn resolve_stream_blackout_regions(state: &CapturePrivacy, pb_w: u32, pb_h: u32)
 // ── VideoToolbox Encoder Session ──────────────────────────────────────────────
 
 struct PendingFrameMeta {
+    // Emulator capture reserves space before converting pixels. Desktop capture
+    // still makes its nonblocking delivery decision in the output callback.
+    output_slot: Option<mpsc::OwnedPermit<EncodedUnit>>,
     width: u16,
     height: u16,
     capture_ts_us: u64,
@@ -583,6 +590,15 @@ struct PipelineState {
     submitted: AtomicU64,
     encoded: Mutex<(u64, u64)>,
     force_idr: AtomicBool,
+    trace: Option<Arc<PipelineTrace>>,
+}
+
+impl PipelineState {
+    fn trace(&self, kind: u8, capture_ts_us: u64, value: u64) {
+        if let Some(trace) = &self.trace {
+            trace.record(kind, capture_ts_us, value);
+        }
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -841,6 +857,31 @@ impl VtEncoder {
         unit_tx: mpsc::Sender<EncodedUnit>,
         pipeline: Arc<PipelineState>,
     ) -> Result<Self> {
+        Self::new_with_speed_priority(
+            width,
+            height,
+            codec,
+            bitrate_bps,
+            max_fps,
+            hevc_high_chroma,
+            false,
+            unit_tx,
+            pipeline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_speed_priority(
+        width: u32,
+        height: u32,
+        codec: EncodedCodec,
+        bitrate_bps: u32,
+        max_fps: u32,
+        hevc_high_chroma: bool,
+        prioritize_encoding_speed: bool,
+        unit_tx: mpsc::Sender<EncodedUnit>,
+        pipeline: Arc<PipelineState>,
+    ) -> Result<Self> {
         let normalized_codec = match codec {
             EncodedCodec::HevcAnnexB => EncodedCodec::HevcAnnexB,
             _ => EncodedCodec::H264AnnexB,
@@ -884,12 +925,17 @@ impl VtEncoder {
             }
 
             let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue as CFTypeRef);
-            // Keep encoding quality high on Apple Silicon hardware media engines;
-            // setting speed-over-quality softens UI text edges unnecessarily.
+            // Keep ordinary desktop streams quality-first. Emulator previews use
+            // the opt-in speed path because their 60 Hz source has no spare
+            // refresh when an encoder callback arrives near the display boundary.
             let _ = VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                kCFBooleanFalse as CFTypeRef,
+                if prioritize_encoding_speed {
+                    kCFBooleanTrue as CFTypeRef
+                } else {
+                    kCFBooleanFalse as CFTypeRef
+                },
             );
             // Zero frame delay: emit frame N immediately without holding it in a
             // compression reorder window (prevents Chromium hardware VideoDecoder
@@ -1091,6 +1137,8 @@ impl VtEncoder {
         meta: PendingFrameMeta,
     ) -> Result<()> {
         self._ctx.pipeline.submitted.fetch_add(1, Ordering::Relaxed);
+        let capture_ts_us = meta.capture_ts_us;
+        self._ctx.pipeline.trace(5, capture_ts_us, 0);
         let pts = CMTime {
             value: pts_us as i64,
             timescale: 1_000_000,
@@ -1130,11 +1178,13 @@ impl VtEncoder {
             st
         };
         if status != 0 {
+            self._ctx.pipeline.trace(6, capture_ts_us, status as u32 as u64);
             unsafe {
                 drop(Box::from_raw(meta_ptr as *mut PendingFrameMeta));
             }
             return Err(anyhow!("VTCompressionSessionEncodeFrame failed: OSStatus {status}"));
         }
+        self._ctx.pipeline.trace(6, capture_ts_us, 0);
         Ok(())
     }
 
@@ -1256,10 +1306,11 @@ unsafe extern "C" fn vt_output_callback(
         );
         return;
     }
-    let Some(meta) = meta else {
+    let Some(mut meta) = meta else {
         return;
     };
     let encode_us = meta.submitted_at.elapsed().as_micros() as u64;
+    ctx.pipeline.trace(7, meta.capture_ts_us, encode_us);
     {
         let mut encoded = ctx.pipeline.encoded.lock().unwrap_or_else(|p| p.into_inner());
         encoded.0 += 1;
@@ -1271,9 +1322,14 @@ unsafe extern "C" fn vt_output_callback(
     output.pending_config_change |= meta.is_config_change;
     // Skip Annex-B conversion when there is no room for the result. A dropped
     // encoded frame breaks the prediction chain before the stream assigns sequences.
-    let permit = match ctx.unit_tx.try_reserve() {
+    let permit = match meta
+        .output_slot
+        .take()
+        .map_or_else(|| ctx.unit_tx.clone().try_reserve_owned(), Ok)
+    {
         Ok(permit) => permit,
         Err(mpsc::error::TrySendError::Full(_)) => {
+            ctx.pipeline.trace(11, meta.capture_ts_us, 0);
             if is_keyframe || output.recovery == EncoderOutputRecovery::Continuous {
                 output.recovery = EncoderOutputRecovery::WaitingForCapacity;
             }
@@ -1358,6 +1414,7 @@ unsafe extern "C" fn vt_output_callback(
         geometry_epoch: meta.geometry_epoch,
         data: annex_b,
     });
+    ctx.pipeline.trace(8, meta.capture_ts_us, encode_us);
     output.recovery = EncoderOutputRecovery::Continuous;
 }
 
@@ -2724,6 +2781,7 @@ fn submit_buffer_to_encoder(
             capture_ts_us,
             geometry_epoch: epoch,
             is_config_change,
+            output_slot: None,
             submitted_at: Instant::now(),
         },
     ) {
@@ -2754,6 +2812,7 @@ fn submit_observer(state: &StreamSharedState, sample: &WindowSample, pts_us: u64
                         capture_ts_us,
                         geometry_epoch: sample.geometry_epoch,
                         is_config_change: false,
+                        output_slot: None,
                         submitted_at: Instant::now(),
                     },
                 );
@@ -3360,6 +3419,7 @@ fn encode_cached_keyframe(shared: &StreamSharedState) {
             capture_ts_us,
             geometry_epoch: sample.geometry_epoch,
             is_config_change: false,
+            output_slot: None,
             submitted_at: Instant::now(),
         },
     );
@@ -3503,6 +3563,7 @@ mod tests {
                         capture_ts_us: 16_667,
                         geometry_epoch: 1,
                         is_config_change: false,
+                        output_slot: None,
                         submitted_at: Instant::now(),
                     },
                 )
@@ -3546,6 +3607,7 @@ mod tests {
                         capture_ts_us: timestamp,
                         geometry_epoch: 1,
                         is_config_change,
+                        output_slot: None,
                         submitted_at: Instant::now(),
                     },
                 )
@@ -3978,6 +4040,7 @@ mod tests {
                     capture_ts_us: 16_667,
                     geometry_epoch: 1,
                     is_config_change: false,
+                    output_slot: None,
                     submitted_at: Instant::now(),
                 },
             )

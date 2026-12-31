@@ -276,6 +276,23 @@ export function useComputerFleet({ probe = true }: { probe?: boolean } = {}) {
     }
   }, [api.host, liveKeySig, probe, probeHost]);
 
+  // Only poll while the Host has a live, newly launched driver. Other consumers share the same probe.
+  useEffect(() => {
+    if (!probe) return;
+    const pending = sources.filter((source) => {
+      const snap = hostSnapshots[source.key];
+      return snap?.status?.starting && !snap.loading && !snap.status.ready && !snap.status.startupBlocker;
+    });
+    if (!pending.length) return;
+    const timer = setTimeout(() => {
+      for (const source of pending) {
+        const snap = hostSnapshots[source.key];
+        if (useComputerDestStore.getState().hostSnapshots[source.key] === snap) void probeHost(source);
+      }
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [hostSnapshots, probe, probeHost, sources]);
+
   // Re-probe any non-ready Host (e.g. permissions-required) when the user switches back from System Settings.
   const focusRecheckAtRef = useRef(0);
   useEffect(() => {

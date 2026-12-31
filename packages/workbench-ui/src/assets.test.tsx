@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { createHostStore } from "@ramulus/client";
+import { act, cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import ramulusMarkSvgRaw from "./assets/brand/ramulus-mark.svg?raw";
 import { agentLogo, fileIcon, fileIconSources } from "./assets.ts";
 import {
@@ -11,7 +12,9 @@ import {
   BRAND_MARK_VIEWBOX,
   PALETTE_BRAND_MARK_COLORS,
 } from "./brand-mark.ts";
-import { BrandMark, ExecLogo, FileIcon } from "./icons.tsx";
+import { createFixtureClient } from "./fixtures/fixture-client.ts";
+import { HostProvider } from "./host.tsx";
+import { BrandMark, ExecLogo, FileIcon, syncCustomExecutorIcons } from "./icons.tsx";
 import { PALETTES } from "./state/ui-store.ts";
 
 const palettesCssRaw = readFileSync(resolve(import.meta.dirname, "styles/palettes.css"), "utf8");
@@ -134,6 +137,59 @@ describe("agent logo assets and resolution", () => {
 
     const unknown = render(<ExecLogo executor="nonexistent-agent" />);
     expect(unknown.container.querySelector(".logo.ext.mono svg.i")).toBeTruthy();
+  });
+
+  it("only watches the Host for unresolved logos and refreshes a recycled custom icon", () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const subscribe = vi.spyOn(store, store.subscribeTree ? "subscribeTree" : "subscribe");
+    const logo = (executor: string) => (
+      <HostProvider store={store}>
+        <ExecLogo executor={executor} />
+      </HostProvider>
+    );
+    try {
+      const view = render(logo("remote~codex"));
+      expect(subscribe).not.toHaveBeenCalled();
+      view.rerender(logo("test-custom-logo"));
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(view.container.querySelector(".logo svg.i")).toBeTruthy();
+      const id = "test-custom-logo";
+      act(() =>
+        syncCustomExecutorIcons(
+          [
+            {
+              id,
+              manifest: {
+                id,
+                name: id,
+                tagline: "",
+                icon: "copilot",
+                category: "custom",
+                tier: "custom",
+                homepage: null,
+                docsUrl: null,
+                authTopology: "single-account",
+                supportsIsolatedProfiles: false,
+                nativeConfigPaths: [],
+                tags: [],
+              },
+            },
+          ],
+          "logo-test",
+        ),
+      );
+      expect(view.container.querySelector(".logo img")?.getAttribute("src")).toBe(agentLogo("copilot")?.src);
+      view.rerender(logo("codex"));
+      expect(view.container.querySelector(".logo img")?.getAttribute("src")).toBe(agentLogo("codex")?.src);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      syncCustomExecutorIcons([], "logo-test");
+      subscribe.mockRestore();
+      store.stop();
+      client.dispose();
+    }
   });
 });
 

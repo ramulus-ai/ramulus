@@ -447,32 +447,48 @@ where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
+    run_capture_worker(gate, "ScreenCaptureKit", timeout, work)
+}
+
+// SkyLight can synchronously wait on ScreenCaptureKit's proxy in replayd.
+// Give it the same bounded worker lifecycle but its own slot: a stalled
+// screenshot must not also reserve the fallback (or vice versa).
+fn run_capture_worker<T, F>(
+    gate: &'static NativeCaptureGate,
+    backend: &'static str,
+    timeout: Duration,
+    work: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
     let permit = gate.try_acquire().map_err(|held| match held {
         NativeCaptureState::Stalled { since, .. } => anyhow::anyhow!(
-            "a timed-out ScreenCaptureKit worker is still blocked after {} ms",
+            "a timed-out {backend} worker is still blocked after {} ms",
             since.elapsed().as_millis()
         ),
-        _ => anyhow::anyhow!("ScreenCaptureKit capture already in flight"),
+        _ => anyhow::anyhow!("{backend} capture already in flight"),
     })?;
     let ticket = permit.ticket;
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
-        .name("cua-sck-window-capture".into())
+        .name(format!("ramulus-{backend}-capture"))
         .spawn(move || {
             let result = autoreleasepool(|_| work());
             drop(permit);
             let _ = sender.send(result);
         })
-        .map_err(|error| anyhow::anyhow!("failed to start ScreenCaptureKit worker: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("failed to start {backend} worker: {error}"))?;
 
     match receiver.recv_timeout(timeout) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             gate.mark_stalled(ticket);
-            anyhow::bail!("ScreenCaptureKit capture timed out after {} ms", timeout.as_millis())
+            anyhow::bail!("{backend} capture timed out after {} ms", timeout.as_millis())
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            anyhow::bail!("ScreenCaptureKit worker ended without a result")
+            anyhow::bail!("{backend} worker ended without a result")
         }
     }
 }
@@ -1052,9 +1068,26 @@ where
 
 /// Off-Space capture through `SLSHWCaptureWindowList` (see module docs).
 fn screenshot_window_bytes_skylight(window_id: u32) -> anyhow::Result<CapturedImage> {
-    let image = crate::input::skylight::hw_capture_window(window_id)
-        .ok_or_else(|| anyhow::anyhow!("SLSHWCaptureWindowList returned no image for window {window_id}"))?;
-    core_cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)
+    static GATE: NativeCaptureGate = NativeCaptureGate::new();
+    let identity = current_window_capture_identity(window_id)?;
+    run_capture_worker(&GATE, "SkyLight", WINDOW_CAPTURE_NATIVE_TIMEOUT, move || {
+        let result = capture_then_validate_identity(
+            identity,
+            || {
+                let image = crate::input::skylight::hw_capture_window(window_id).ok_or_else(|| {
+                    anyhow::anyhow!("SLSHWCaptureWindowList returned no image for window {window_id}")
+                })?;
+                core_cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)
+            },
+            || current_window_capture_identity(window_id),
+        )?;
+        match result {
+            CaptureIdentityValidation::Matched(image) => Ok(image),
+            CaptureIdentityValidation::Changed(_) => {
+                anyhow::bail!("window {window_id} changed during SkyLight capture")
+            }
+        }
+    })
 }
 
 /// Read a CoreGraphics image of any pixel layout as straight-alpha RGBA8.
@@ -1972,6 +2005,36 @@ mod tests {
         let err: anyhow::Result<u8> =
             run_native_capture_worker(&GATE, Duration::from_secs(5), || Err(anyhow::anyhow!("boom")));
         assert!(err.expect_err("work error flows through").to_string().contains("boom"));
+    }
+
+    #[test]
+    fn stalled_skylight_fallback_cannot_hold_up_a_new_public_capture() {
+        static PUBLIC: NativeCaptureGate = NativeCaptureGate::new();
+        static FALLBACK: NativeCaptureGate = NativeCaptureGate::new();
+        let (release, wait) = mpsc::channel();
+        let failed = capture_window_with_space_route(
+            7,
+            false,
+            |_| anyhow::bail!("screen capture unavailable"),
+            |_| {
+                run_capture_worker(&FALLBACK, "SkyLight", Duration::from_millis(15), move || {
+                    wait.recv().expect("test releases the worker");
+                    Ok(png(vec![1]))
+                })
+            },
+        )
+        .expect_err("the fallback has its own deadline");
+        assert!(failed.to_string().contains("SkyLight capture timed out"));
+        let next = capture_window_with_space_route(
+            7,
+            true,
+            |_| run_native_capture_worker(&PUBLIC, Duration::from_secs(2), || Ok(png(vec![2]))),
+            |_| run_capture_worker(&FALLBACK, "SkyLight", Duration::from_secs(2), || Ok(png(vec![3]))),
+        )
+        .expect("a blocked fallback leaves public capture available");
+        assert_eq!(next, png(vec![2]));
+        assert!(matches!(*FALLBACK.lock(), NativeCaptureState::Stalled { .. }));
+        release.send(()).expect("release original capture");
     }
 
     #[test]

@@ -1951,6 +1951,13 @@ button.inline-material:active {
 .prose-a ol {
   padding-left: 22px;
 }
+.md .md-task-mark {
+  font-family: var(--font-mono);
+  white-space: pre;
+}
+.md ul > li:has(> .md-task-mark:first-child, > p:first-child > .md-task-mark:first-child) {
+  list-style: none;
+}
 .prose-a li + li {
   margin-top: 4px;
 }
@@ -2354,7 +2361,7 @@ button.compact-pill:active {
   animation: act-row-in var(--motion-sheet) var(--ease-soft) both;
 }
 /* A new summary replaces one row in place. Keep its full height from the first frame. */
-.turn-group[data-fresh="true"] > .work-head {
+.turn-group[data-fresh="true"]:where(:not([data-work-summary])) > .work-head {
   animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
 }
 @keyframes act-row-in {
@@ -2439,6 +2446,51 @@ button.compact-pill:active {
   transition:
     grid-template-rows var(--motion-sheet) var(--ease-theme),
     opacity var(--motion-overlay) var(--ease-standard);
+}
+.turn-group > .proc-auto-closing {
+  opacity: 0;
+  transition-timing-function: var(--ease-theme), var(--ease-theme);
+}
+/* The answer keeps its own layout. Outgoing rows paint above the new
+   history without expanding the scrollable area or handling input. */
+.turn-group > .work-exit {
+  opacity: 1;
+  pointer-events: none;
+}
+.work-exit-rows {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  user-select: none;
+}
+.work-exit-rows[data-pinned] {
+  mask-image: linear-gradient(transparent var(--work-cover), #000 calc(var(--work-cover) + 1lh));
+  mask-size: 100% calc(100% + var(--work-cover));
+  mask-repeat: no-repeat;
+}
+.work-exit[data-replaces-text] .work-exit-rows > :first-child {
+  animation: work-fade-out var(--motion-feedback) var(--ease-theme) both;
+}
+@keyframes work-fade-out {
+  to {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+/* If a paragraph led the run, wait for its first line to clear the title. */
+.turn-group:has(> .work-exit[data-replaces-text]) > .work-head {
+  animation: work-title-in var(--motion-sheet) var(--ease-standard) both;
+}
+@keyframes work-title-in {
+  0%,
+  35% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .turn-group[data-work-summary][data-fresh] > .work-head :is(.work-dur, .work-digest) {
+    animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
+  }
 }
 .turn-group > .act-collapse:not([data-settled]) {
   overflow: clip;
@@ -2583,6 +2635,16 @@ button.compact-pill:active {
   .m.prose[data-stream-start="true"] {
     animation: stream-start var(--motion-overlay) var(--ease-theme);
   }
+  /* Only the transition from one live row to an automatically open group moves the first row. */
+  .turn-group[data-promoting] > .work-head {
+    animation: group-arrive var(--motion-sheet) var(--ease-theme);
+  }
+  .turn-group[data-promoting] .proc-body {
+    animation: group-indent var(--motion-sheet) var(--ease-theme);
+  }
+  .turn-group:not([data-work-summary]):has(> .proc-auto-closing) > .work-head :is(.act-ico, .work-digest) {
+    animation: fold-settle var(--motion-sheet) var(--ease-standard);
+  }
 }
 /* Let the Markdown ink own opacity. The row just makes room for it. */
 @keyframes stream-start {
@@ -2607,6 +2669,29 @@ button.compact-pill:active {
   }
   to {
     grid-template-rows: minmax(0, 1fr);
+    overflow-y: clip;
+    opacity: 1;
+  }
+}
+@keyframes group-indent {
+  from {
+    margin-block: 0;
+    gap: 0;
+    transform: translateX(-22px);
+    border-color: transparent;
+  }
+}
+@keyframes group-arrive {
+  from {
+    min-height: 0;
+    padding-block: 0;
+    height: 0;
+    overflow-y: clip;
+    opacity: 0;
+  }
+  to {
+    min-height: 0;
+    height: 32px;
     overflow-y: clip;
     opacity: 1;
   }
@@ -3862,7 +3947,8 @@ button.compact-pill:active {
   display: inline-flex;
   align-items: baseline;
   gap: 7px;
-  flex: 0 1 auto;
+  /* Keep the counters at the trailing edge as the current action changes. */
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -3876,10 +3962,10 @@ section[data-activity="closing"] {
   --live-animation: none;
 }
 /* A cached tool or reasoning row may still carry its last live status. */
-.conv[data-executing="false"] .shine > [data-label],
 .conv[data-executing="false"] .activity-stack[data-live="true"] > .m.tight:not(:last-child)::before {
   display: none;
 }
+.conv[data-executing="false"] .shine,
 .conv[data-executing="false"] .ti.is-live,
 .conv[data-executing="false"] .ti.is-live > .ti-layer,
 .conv[data-executing="false"] .cm-st.is-running::after,
@@ -3910,6 +3996,7 @@ section[data-activity="closing"] {
   /* Truncate the current action before clipping step counts or diff badges. */
   flex: none;
   font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
   color: var(--secondary);
   white-space: nowrap;
 }
@@ -4972,6 +5059,8 @@ section[data-activity="closing"] {
   --shelf-row: 28px;
   --shelf-action: 44px;
   --shelf-button: 24px;
+  --shelf-action-gap: 0px;
+  --shelf-clear-shift: calc((var(--shelf-action) - var(--shelf-button)) / 2);
   --shelf-gap: 5px;
   --shelf-font: calc((var(--text-meta) + var(--text-caption)) / 2);
   --shelf-start: 8px;
@@ -5007,7 +5096,7 @@ section[data-activity="closing"] {
     height: 18px;
     margin-inline-end: calc(var(--shelf-label-gap) - var(--shelf-gap));
   }
-  & :is(.goal-summary .goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
+  & :is(.goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
     width: 1em;
     height: 1em;
   }
@@ -5035,8 +5124,34 @@ section[data-activity="closing"] {
     text-align: center;
     background: transparent;
   }
-  /* Center the readings in one column. Let a lone row use its full
-     width, and keep the Plan hit area intact above the composer's rim. */
+  /* The first action's hit padding already separates its icon from the timer. */
+  & .goal-timer:has(+ .goal-icon-acts:not(:empty)) {
+    margin-inline-end: calc(-1 * var(--shelf-gap));
+  }
+  /* Keep the two 44px targets side by side. Move Clear to the inner edge
+     of its target and leave 4px between the two 24px buttons. */
+  @container goal (max-width: 680px) {
+    & .goal-timer {
+      min-inline-size: 0;
+    }
+    & .goal-icon-btn .i {
+      width: var(--icon-sm);
+      height: var(--icon-sm);
+    }
+    & .goal-icon-btn:has(+ [data-goal-action="clear"]) {
+      --button-shift: calc(var(--shelf-clear-shift) - 4px);
+    }
+    & .goal-icon-btn + [data-goal-action="clear"] {
+      --button-shift: calc(-1 * var(--shelf-clear-shift));
+    }
+  }
+  @container plan-dock (max-width: 680px) {
+    & .goal-dock:has(.goal-icon-btn + [data-goal-action="clear"]) + .plan-dock .plan-dock-chev-slot {
+      position: relative;
+      inset-inline-end: var(--shelf-clear-shift);
+    }
+  }
+  /* Center the readings in one column and keep the Plan hit area intact. */
   & .goal-dock:has(+ .plan-dock) .goal-timer,
   & .goal-dock + .plan-dock .plan-dock-count {
     min-inline-size: 3.75em;
@@ -5076,6 +5191,9 @@ section[data-activity="closing"] {
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head) {
   position: relative;
 }
+.dock-in .goal-icon-btn {
+  inset-inline-start: var(--button-shift, 0px);
+}
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head)::after {
   content: "";
   position: absolute;
@@ -5083,13 +5201,14 @@ section[data-activity="closing"] {
   height: var(--shelf-action);
 }
 .dock-in .goal-icon-btn::after {
-  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2);
+  width: var(--shelf-action);
+  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2 - var(--button-shift, 0px)) auto;
   bottom: calc((var(--shelf-button) - var(--shelf-row)) / 2);
 }
-/* A resting capsule has 36px controls. Limit their upper hit padding to its
-   4px inset so tapping the bottom of the summary cannot stop a running turn. */
+/* Keep the resting capsule's hit padding within its 4px inset so it can't
+   intercept taps along the bottom of Goal or Plan. */
 .dock-in > :is(.goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
-  & :is(.send, .stopb)::after,
+  & :is(.voice-btn, .send, .stopb)::after,
   & .chip.icon[data-composer-add]::before {
     top: -4px;
   }
@@ -7203,6 +7322,9 @@ section[data-activity] {
 }
 
 /* new-agent empty state */
+.new-agent-scroll {
+  container-type: size;
+}
 /* One centered column for the identity, workspace, composer and suggestions. */
 .newwrap {
   --new-measure: 600px;
@@ -7709,8 +7831,8 @@ section[data-activity] {
 .target-picker .mi.opt.tpk-row {
   position: relative;
   align-items: center;
-  gap: 10px;
-  padding: 5.5px 9px 5.5px 7px;
+  gap: 8px;
+  padding: 4px 9px 4px 7px;
   border-radius: var(--radius-nav);
   min-height: 44px;
   text-align: left;
@@ -8081,7 +8203,7 @@ section[data-activity] {
   .m.prose[data-fresh="true"],
   .m.tight[data-fresh="true"]:not(.turn-group),
   .think-wrap[data-fresh="true"],
-  .turn-group[data-fresh="true"] > .work-head,
+  .turn-group[data-fresh="true"]:where(:not([data-work-summary])) > .work-head,
   .turn-foot[data-fresh-foot="true"],
   .tool-wrap[data-fresh="true"],
   .tool-diff[data-fresh="true"],
@@ -9458,10 +9580,10 @@ button.fv-wt-pill:active {
 }
 .agent-picker .mi.opt.ap-row {
   align-items: center;
-  gap: 10px;
-  padding: 7px 9px 7px 8px;
+  gap: 8px;
+  padding: 5px 9px 5px 8px;
   border-radius: var(--radius-nav);
-  min-height: 48px;
+  min-height: 44px;
   text-align: left;
   transition:
     background var(--motion-feedback) var(--ease-standard),
@@ -9826,16 +9948,16 @@ button.fv-wt-pill:active {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  gap: 4px;
+  gap: 2px;
   padding: 1px 0;
   scrollbar-width: thin;
 }
 .perm-picker .mi.opt.pp-row {
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px 8px 8px;
+  gap: 8px;
+  padding: 6px 10px 6px 8px;
   border-radius: var(--radius-nav);
-  min-height: 52px;
+  min-height: 48px;
   text-align: left;
   transition:
     background var(--motion-feedback) var(--ease-standard),
@@ -10065,7 +10187,6 @@ button.fv-wt-pill:active {
   }
 }
 .pop.attach-pop {
-  width: min(260px, calc(var(--vp-w) - 24px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -10080,7 +10201,7 @@ button.fv-wt-pill:active {
   outline: none;
 }
 .att-view .mi.opt {
-  padding: 7px 10px;
+  padding-block: 5px;
   text-align: start;
 }
 .att-view .mi.opt .ot {
@@ -10553,7 +10674,7 @@ button.fv-wt-pill:active {
 }
 .model-view .mi.opt.mv-row {
   align-items: center;
-  padding: 7px 9px 7px 10px;
+  padding-block: 5px;
   border-radius: var(--radius-nav);
   text-align: left;
   transition: background var(--motion-feedback) var(--ease-standard);

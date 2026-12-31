@@ -272,28 +272,63 @@ function countVisibleText(text: string): number {
   return n;
 }
 
+function findTagEnd(src: string, start: number): number {
+  let quote: string | undefined;
+  for (let i = start; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === quote) quote = undefined;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === ">") return i;
+  }
+  return -1;
+}
+
 function findRawTextClose(
   src: string,
   fromIdx: number,
   tagLower: string,
 ): { contentEnd: number; afterClose: number } | null {
-  const needle = `</${tagLower}`;
-  const lower = src.toLowerCase();
   let pos = fromIdx;
   while (pos < src.length) {
-    const hit = lower.indexOf(needle, pos);
+    const hit = src.indexOf("</", pos);
     if (hit < 0) return null;
-    const afterName = hit + needle.length;
+    pos = hit + 2;
+    const afterName = pos + tagLower.length;
+    if (src.slice(pos, afterName).toLowerCase() !== tagLower) continue;
     const boundary = src[afterName];
     if (boundary === undefined) return null;
-    if (boundary === ">" || /\s/.test(boundary)) {
-      const closeGt = src.indexOf(">", afterName);
+    if (boundary === ">" || boundary === "/" || /\s/.test(boundary)) {
+      const closeGt = findTagEnd(src, afterName);
       if (closeGt < 0) return null;
       return { contentEnd: hit, afterClose: closeGt + 1 };
     }
-    pos = afterName;
   }
   return null;
+}
+
+/** Walk complete raw-text blocks once. Never retry an unterminated body at each apparent opener. */
+export function* genuiRawBlocks(src: string) {
+  const opening = /<!--|<(script|style)(?=[\s/>])/gi;
+  for (let match = opening.exec(src); match; match = opening.exec(src)) {
+    const start = match.index;
+    if (!match[1]) {
+      const close = /--!?>/g;
+      close.lastIndex = opening.lastIndex;
+      if (!close.test(src)) return;
+      opening.lastIndex = close.lastIndex;
+      yield { tag: "comment" as const, start, end: close.lastIndex, attrs: "", body: "" };
+      continue;
+    }
+    const tag = match[1].toLowerCase() === "script" ? "script" : "style";
+    const gt = findTagEnd(src, opening.lastIndex);
+    if (gt < 0) return;
+    const close = findRawTextClose(src, gt + 1, tag);
+    if (!close) return;
+    const attrs = src.slice(opening.lastIndex, gt);
+    opening.lastIndex = close.afterClose;
+    yield { tag, start, end: close.afterClose, attrs, body: src.slice(gt + 1, close.contentEnd) } as const;
+  }
 }
 
 interface OpenStackEntry {
@@ -492,24 +527,7 @@ export function stabilizeStreamingHtml(
     const rawTag = src.slice(i + 1, j);
     const tagLower = rawTag.toLowerCase();
 
-    // Scan attributes respecting single/double quotes until unquoted `>`.
-    let quote: '"' | "'" | null = null;
-    let gt = -1;
-    for (let k = j; k < len; k++) {
-      const c = src[k];
-      if (quote) {
-        if (c === quote) quote = null;
-        continue;
-      }
-      if (c === '"' || c === "'") {
-        quote = c;
-        continue;
-      }
-      if (c === ">") {
-        gt = k;
-        break;
-      }
-    }
+    const gt = findTagEnd(src, j);
     if (gt < 0) {
       truncatedTag = true;
       break;
@@ -956,7 +974,6 @@ function hasTruncatedPlainJsScript(code: string): boolean {
   );
 }
 
-const SCRIPT_BLOCK_SCAN_RE = /<script\b([^>]*)>([\s\S]*?)<\/script[^>]*>/gi;
 const SCRIPT_TYPE_ATTR_RE = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
 const JSX_LIKE_RE =
   /(?:\breturn(?:[ \t]*\([ \t]*|[ \t]+)|=>(?:[ \t]*\([ \t]*|[ \t]+)|\.render[ \t]*\([ \t]*)(?:<[A-Za-z][A-Za-z0-9._-]*[\s/>]|<>)/;
@@ -1042,9 +1059,8 @@ export function checkGenuiCompleteness(
 
   // Check closed plain-JS `<script>` blocks for obvious syntax truncation.
   if (!stabilized.insideScript && stabilized.hasScripts) {
-    for (const m of raw.matchAll(SCRIPT_BLOCK_SCAN_RE)) {
-      const attrs = m[1] ?? "";
-      const body = m[2] ?? "";
+    for (const { tag, attrs, body } of genuiRawBlocks(raw)) {
+      if (tag !== "script") continue;
       const typeMatch = SCRIPT_TYPE_ATTR_RE.exec(attrs);
       const rawType = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "").trim().toLowerCase();
       if (rawType && rawType !== "text/javascript" && rawType !== "application/javascript" && rawType !== "module") {

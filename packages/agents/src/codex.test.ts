@@ -857,6 +857,23 @@ rl.on("line", (line) => {
     expect(events.of("question.requested")[1]?.requestId).not.toBe(request.requestId);
   });
 
+  it.each(["no active turn to steer", "turn mismatch", "unknown outcome: no active turn to steer"])(
+    "distinguishes an explicit native steering refusal from other errors (%s)",
+    async (message) => {
+      const { session, events, fx } = await open({ FAKE_STEER_REFUSAL: message });
+      await session.send(text("hang"));
+      await events.waitFor("permission.requested");
+      const onTurnUnavailable = vi.fn();
+      await expect(session.steer!(text("Update"), { inputItemId: "revision", onTurnUnavailable })).rejects.toThrow(
+        message,
+      );
+      expect(onTurnUnavailable).toHaveBeenCalledTimes(message === "no active turn to steer" ? 1 : 0);
+      expect(fx.inbound().filter((f) => f.method === "turn/steer")).toHaveLength(1);
+      await session.cancel();
+      await events.waitFor("turn.done");
+    },
+  );
+
   it.each(["FAKE_STEER_BOUNDARY", "FAKE_STEER_CONTENT"])(
     "attaches passive images to the active Codex turn without claiming an operator echo (%s)",
     async (echo) => {
@@ -883,6 +900,50 @@ rl.on("line", (line) => {
       expect(await session.observeLive!(view)).toBe(false);
     },
   );
+
+  it.each(["result", "passive", "timeout"])(
+    "joins only an opening Host action result in turn/start (%s)",
+    async (state) => {
+      const { session, fx } = await open();
+      const receipt = vi.fn(async () =>
+        state === "timeout"
+          ? undefined
+          : {
+              hasActionResult: state === "result",
+              text: "Protected result",
+              image: { mimeType: "image/png" as const, data: "AQID" },
+            },
+      );
+      await session.send(text("Scroll"), undefined, receipt);
+      expect(receipt).toHaveBeenCalledOnce();
+      const frames = fx.inbound().filter((f) => f.method === "turn/start" || f.method === "turn/steer");
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({
+        method: "turn/start",
+        params: {
+          input: [
+            { type: "text", text: "Scroll" },
+            ...(state === "result"
+              ? [
+                  { type: "text", text: "Protected result" },
+                  { type: "image", url: "data:image/png;base64,AQID" },
+                ]
+              : []),
+          ],
+        },
+      });
+    },
+  );
+
+  it("stops before turn/start on cancellation during the opening observation", async () => {
+    const { session, fx, events } = await open();
+    await session.send(text("Scroll"), undefined, async () => {
+      await session.cancel();
+      return undefined;
+    });
+    await events.waitFor("turn.done");
+    expect(fx.inbound().some((f) => f.method === "turn/start")).toBe(false);
+  });
 
   it("coalesces Codex observations while preserving explicit steering", async () => {
     const { session, events, fx } = await open();

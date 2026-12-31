@@ -201,7 +201,15 @@ export class BundleInstallations {
    * delivered, fully verified text Skill bundle can switch automatically. */
   #restorePrevious(head: BundleHead, now: number) {
     const { name } = head.record;
-    if (head.record.recovery || !head.members.length || pendingFor(this.#repo, name).length) return false;
+    // Native commands live in Library settings, outside the Skill members.
+    // Never change their ownership or approval by rolling back a Skill.
+    if (
+      head.record.counts.commands ||
+      head.record.recovery ||
+      !head.members.length ||
+      pendingFor(this.#repo, name).length
+    )
+      return false;
     try {
       const seen = new Set([head.digest]);
       for (const candidate of this.#repo.plugins.deliveredBundles(name, head.generation)) {
@@ -227,6 +235,7 @@ export class BundleInstallations {
     assertCompatible(head.record, candidate.record);
     if (
       candidate.removed ||
+      candidate.record.counts.commands ||
       candidate.record.name !== head.record.name ||
       candidate.record.installedAt !== head.record.installedAt ||
       candidate.members.length !== head.members.length

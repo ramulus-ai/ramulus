@@ -3,6 +3,7 @@ import type { AgentSoftwareExecutor, AgentSoftwareRequest, AgentSoftwareStatus, 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../../errors.ts";
 import type { PlatformKind } from "../../platform.ts";
+import { isItemRejection } from "../use-install-batch.ts";
 
 export function canManageAgentSoftware(
   platform: PlatformKind,
@@ -150,7 +151,10 @@ interface SoftwareSession {
   refresh(force?: boolean): Promise<void>;
   checkAll(): Promise<void>;
   updateAll(targets: readonly AgentSoftwareStatus[]): Promise<void>;
-  request(executor: AgentSoftwareExecutor, request: AgentSoftwareRequest): Promise<void>;
+  request(
+    executor: AgentSoftwareExecutor,
+    request: AgentSoftwareRequest,
+  ): Promise<AgentSoftwareStatus | null | undefined>;
 }
 
 export interface UseAgentSoftwareOptions {
@@ -218,7 +222,7 @@ export function useAgentSoftware(
     };
 
     const refresh = async (force = false) => {
-      if (read || lifetime.signal.aborted) return;
+      if (read || current.pending.size || lifetime.signal.aborted) return;
       clearTimeout(timer);
       const controller = new AbortController();
       const streamAtRead = force ? streamRef.current : undefined;
@@ -286,6 +290,7 @@ export function useAgentSoftware(
         clearTimeout(timer);
         read?.abort();
         read = null;
+        const streamBefore = streamRef.current?.find((item) => item.executor === executor);
         const nextPending = new Set(current.pending);
         nextPending.add(executor);
         const newOperation = request.action !== "cancel" && current.batch?.targets.some((s) => s.executor === executor);
@@ -303,19 +308,26 @@ export function useAgentSoftware(
             ? prev.map((item) => (item.executor === executor ? result : item))
             : [...prev, result];
           primeCache(statuses);
-          publish({ statuses });
+          // Ignore the pre-admission event for this executor only. Other parallel
+          // installers may have emitted newer events while the request was in flight.
+          const streamAtRead = current.streamAtRead?.filter((item) => item.executor !== executor) ?? [];
+          if (streamBefore) streamAtRead.push(streamBefore);
+          publish({ statuses, streamAtRead });
+          return result;
         } catch (error) {
           if (lifetime.signal.aborted) return;
+          const rejected = isItemRejection(error);
           publish({
             errors: { ...current.errors, [executor]: formatUserError(error) },
-            reconciling: true,
+            reconciling: current.reconciling || !rejected,
           });
+          if (rejected) return null;
         } finally {
           if (!lifetime.signal.aborted) {
             const cleaned = new Set(current.pending);
             cleaned.delete(executor);
             publish({ pending: cleaned });
-            void refresh(true);
+            if (!cleaned.size) void refresh(true);
           }
         }
       },

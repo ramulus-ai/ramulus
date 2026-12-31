@@ -360,6 +360,7 @@ export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Comma
     return false;
   }
   if (
+    cmd.type === "library.importCommand" ||
     cmd.type === "library.switchInstructionSet" ||
     cmd.type === "library.settings.update" ||
     cmd.type === "library.setOffHere" ||

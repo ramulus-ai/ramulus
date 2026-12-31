@@ -1,8 +1,8 @@
 import type { PluginInstallation } from "@ramulus/core";
 import { type RefObject, useEffect, useRef, useState } from "react";
+import { cadenceText } from "../destinations/plan-time.ts";
 import { useVisibleHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { cadenceText } from "../model/schedule-cadence.ts";
 import { useOverlays } from "../ui/overlays.tsx";
 import {
   WizardFacts,

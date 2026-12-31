@@ -58,7 +58,7 @@ Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版
 
 自动恢复采用指数退避（`RAMULUS_HOST_CRASH_RETRY_BASE_MS`，默认 1 秒）。每个滑动窗口（`RAMULUS_HOST_CRASH_WINDOW_MS`，默认 5 分钟）最多允许看门狗主动关停一次，自动重启最多尝试四次（`RAMULUS_HOST_MAX_AUTO_RESTARTS`）。替代实例沿用同一监督进程的额度。显式停机后会抑制自动启动，自动升级期间的早期失败保留各自的恢复状态。
 
-本机状态响应按 UTF-8 编码后的字节数限制在 4096 字节内。必要时省略末尾的任务摘要，保留完整的身份与活动计数。状态检查临时超时会重置连续空闲计数，保留已排队的重启。确认操作时会重新检查 Agent 和后台任务的活动量。若 Host 在确认期间崩溃，旧操作不会作用于替代实例。自动恢复会核对原 Host 身份。即便进程成功释放了资源，运行时致命故障仍触发恢复。
+本机状态响应按 UTF-8 编码后的字节数限制在 4096 字节内。必要时省略末尾的任务摘要，保留完整的身份与活动计数。状态检查临时超时会重置连续空闲计数，保留已排队的重启。仅出现超时时，诊断报告 `unresponsive`，受管 Host 继续运行。收到重置请求后，客户端会在停止监督进程前重新核对诊断结果。确认操作时会重新检查 Agent 和后台任务的活动量。若 Host 在确认期间崩溃，旧操作不会作用于替代实例。自动恢复会核对原 Host 身份。即便进程成功释放了资源，运行时致命故障仍触发恢复。
 
 在 macOS 上，桌面端与监督进程通过系统自带的 JavaScript 自动化桥接调用 Security.framework 的 `SessionGetInfo`。监督进程将十六进制审计会话标识写入 `control.json`。查询异步执行，有超时限制，不依赖 `SECURITYSESSIONID`。只有能访问 Aqua 启动管理器的本地图形客户端才可发起会话交接。旧版本记录缺少标识时可交接。若记录显式写入 null，表示原生探测失败，自动会话恢复会保留当前监督进程。
 
@@ -68,7 +68,11 @@ Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版
 
 `@ramulus/host-service/ipc-endpoint` 实现跨 POSIX Unix Domain Socket 与 Windows Named Pipe 的本机 IPC 端点原子发布协议：服务端先 bind 私有同级 `.p<hex>` 临时路径，再通过独占 `link()` 或经实连探活确认已死后的单次 `rename()` 发布（仅 `ECONNREFUSED`/`ENOENT`/`ENOTSOCK` 判死，绝不把超时或 `EPERM` 误判为已死），且 `close()` 退出时绝不删除规范路径。外部守护启动器则使用 `reclaimDeadUnixSocket()` 防止误删活跃或不可判定端点。
 
+在同时设置了 `PROOT_LOADER` 和 `PROOT_TMP_DIR` 的 Linux 环境中，模拟硬链接可能导致套接字路径超出内核限制。即使产品主目录较短，Agent CLI 和两个托管进程也会使用 `/tmp` 下已有的用户专属短路径目录。密钥仍保存在产品主目录。切换长短路径前，请先完成正在进行的工作并等旧托管进程退出。新托管进程无法接管另一端点上的进程。
+
 `@ramulus/host-service/pty-holder` 与 `@ramulus/host-service/pty-vt` 定义独立 PTY Execution Holder 的版本化本机 IPC 协议、按主目录 `0o600` 密钥双向 HMAC-SHA256 认证、`(hostId, dataEpoch)` 时间线绑定，以及纯 Node VT 模式追踪/重水化与重放期设备查询序列清理。
+
+`TerminalScrollback.replayChunks` 在原始 PTY 流中记录每一帧的位置。恢复模式的控制序列不占游标长度，被过滤的设备查询仍计入游标，从而在帧间断线后从正确的字符续读。PTY 重启后，如果回放游标超出新缓冲区的末尾，就重置终端模式并回放保留的输出。游标恰好位于末尾时仍不返回数据。
 
 `@ramulus/host-service/agent-relay` 定义 Phase 2 外部 Agent 进程中继协议与 `RelayedAgentAckCursor` / `JsonLineItemAckFloor`，支持 stdio Agent 子进程跨 Host 重启存活并从 `keepFrom` 完整重放未闭合流式条目。
 

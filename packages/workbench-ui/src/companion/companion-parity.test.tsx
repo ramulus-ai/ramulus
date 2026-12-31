@@ -39,6 +39,8 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
     expect(classifyCompanionArtifactPreview({ name: "deck.pptx", mime: "application/octet-stream" })).toBe("pptx");
     expect(classifyCompanionArtifactPreview({ name: "metrics.csv", mime: "text/csv" })).toBe("csv");
     expect(classifyCompanionArtifactPreview({ name: "config.json", mime: "application/json" })).toBe("json");
+    expect(classifyCompanionArtifactPreview({ name: "logs.jsonl", mime: "application/json" })).toBe("code");
+    expect(classifyCompanionArtifactPreview({ name: "events", mime: "application/x-ndjson" })).toBe("code");
     expect(classifyCompanionArtifactPreview({ name: "index.ts", mime: "text/plain" })).toBe("code");
     expect(classifyCompanionArtifactPreview({ name: "archive.bin", mime: "application/octet-stream" })).toBe("binary");
 
@@ -60,7 +62,7 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
 
     const unknownView = buildCompanionFailureView({ status: "unknown", errorText: "Host restarted" });
     expect(unknownView.canCheck).toBe(true);
-    expect(unknownView.canRetry).toBe(true);
+    expect(unknownView.canRetry).toBe(false);
   });
 
   it("finds in-conversation search matches across text, artifacts, and refs", () => {
@@ -188,9 +190,9 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
       /\.dock\.companion-composer-dock\s*>\s*\.dock-in\s*\{[^}]*align-items:\s*stretch;/,
     );
 
-    // Desktop uses the Companion capsule. Phones use the shared compact composer.
+    // Phones always use the shared compact composer. Tablets fold by height.
     expect(companionComposerTsx).toContain('data-companion-capsule={companionCapsuleEnabled ? "true" : undefined}');
-    expect(companionComposerTsx).toContain("alwaysCompact: true");
+    expect(companionComposerTsx).toContain("alwaysCompact: isMobile");
     expect(companionComposerTsx).toContain("expandOnFocus: false");
     expect(companionComposerTsx).toContain("overflowTarget.scrollWidth > overflowTarget.clientWidth + 1");
     expect(companionStreamCss).toContain(

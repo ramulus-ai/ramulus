@@ -1,23 +1,13 @@
 import { type Agent, agentArchiveHasActiveWork, type CompanionSummary } from "@ramulus/core";
 import { formatRelativeShort } from "@ramulus/i18n/runtime";
-import {
-  type CSSProperties,
-  type DragEvent,
-  memo,
-  type RefObject,
-  useCallback,
-  useDeferredValue,
-  useLayoutEffect,
-  useRef,
-} from "react";
+import { type DragEvent, memo, useCallback, useLayoutEffect, useRef } from "react";
 import { shallow } from "zustand/vanilla/shallow";
 import { openCompanionViewTab } from "../companion/keys.ts";
 import { type T, useLocale } from "../i18n.tsx";
 import { AgentMark, ExecLogo, Icon } from "../icons.tsx";
 import { agentForList } from "../model/tree.ts";
 import { useShell } from "../shell/context.ts";
-import { type AncestorGuide, buildRowRails, TREE_CAP } from "../shell/rails.ts";
-import { treeRowKeyDown } from "../shell/TreeRow.tsx";
+import { type AncestorGuide, buildRowRails } from "../shell/rails.ts";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { agentMenuItems, forkLineageLabel } from "./actions.tsx";
@@ -48,6 +38,8 @@ interface AgentRowActions {
 
 interface AgentRowProps {
   agent: Agent;
+  position?: number | undefined;
+  total?: number | undefined;
   displayTitle?: string | undefined;
   location?: string | undefined;
   thread?: "hover" | "inline" | undefined;
@@ -84,12 +76,7 @@ interface AgentRowProps {
   moveAgent: (dir: "up" | "down") => void;
 }
 
-export function SidebarAgentRow({ deferDetails, ...props }: AgentRowProps & { deferDetails: boolean }) {
-  // Yield the rest of a long branch after the first screen. This only affects
-  // the initial mount. An existing row never loses its controls on reorder.
-  const ready = useDeferredValue(true, deferDetails ? false : undefined);
-  const pending = deferDetails && !ready;
-  const restoreFocus = useRef<HTMLElement | null>(null);
+export const SidebarAgentRow = memo(function SidebarAgentRow(props: AgentRowProps) {
   const { toggle, moveAgent, ancestors, collapsedSessions } = props;
   // Move commands must use the committed sibling order, even during a deferred render.
   const committed = useRef({ toggle, moveAgent, ancestors, collapsedSessions });
@@ -108,92 +95,35 @@ export function SidebarAgentRow({ deferDetails, ...props }: AgentRowProps & { de
       : ancestors;
   useLayoutEffect(() => {
     committed.current = { toggle, moveAgent, ancestors: guides, collapsedSessions: badge };
-    // Arrow navigation can reach a title before its buttons have mounted.
-    if (restoreFocus.current && !pending) {
-      const row = restoreFocus.current.querySelector<HTMLElement>(":scope > .row");
-      restoreFocus.current = null;
-      if (row && document.activeElement === document.body) {
-        row.tabIndex = 0;
-        row.focus({ preventScroll: true });
-      }
-    }
   });
   const onToggle = useCallback((id: string) => committed.current.toggle(id), []);
   const onMove = useCallback((dir: "up" | "down") => committed.current.moveAgent(dir), []);
-  if (pending)
-    return (
-      <PendingLeaf
-        agent={props.agent}
-        displayTitle={props.displayTitle}
-        d={props.d}
-        actions={props.actions}
-        attentionCount={props.attentionCount}
-        moveAgent={onMove}
-        restoreFocus={restoreFocus}
-      />
-    );
   return <AgentRowView {...props} collapsedSessions={badge} ancestors={guides} toggle={onToggle} moveAgent={onMove} />;
-}
+});
 
-// Preserve the row pitch, accessible name and keyboard position without
-// constructing the preview, tree rails, status artwork or action buttons.
-function PendingLeaf({
-  agent,
-  displayTitle,
-  d,
-  actions,
-  attentionCount,
-  moveAgent,
-  restoreFocus,
-}: Pick<AgentRowProps, "agent" | "displayTitle" | "d" | "actions" | "attentionCount" | "moveAgent"> & {
-  restoreFocus: RefObject<HTMLElement | null>;
-}) {
-  const api = useShell();
-  const open = () => api.openTab(agentKey(agent.id), { dest: "workbench" });
-  return (
-    <div
-      role="treeitem"
-      className={`row agent${d >= 3 ? " is-child" : ""}${d >= 4 ? " is-deep" : ""}`}
-      tabIndex={-1}
-      data-d={d}
-      data-node={`a:${agent.id}`}
-      data-leaf=""
-      aria-level={d + 1}
-      aria-label={actions.label.row(agentForList(agent), attentionCount)}
-      style={{ "--d": Math.min(d, TREE_CAP) } as CSSProperties}
-      onFocus={(event) => {
-        restoreFocus.current = event.currentTarget.parentElement;
-      }}
-      onBlur={() => {
-        restoreFocus.current = null;
-      }}
-      onClick={open}
-      onContextMenu={(event) => {
-        event.preventDefault();
-        api.overlays.menu(event.currentTarget, agentMenuItems(api, agent), {
-          point: { x: event.clientX, y: event.clientY },
-        });
-      }}
-      onKeyDown={(event) => treeRowKeyDown(event, { onMove: moveAgent, onOpen: open })}
-    >
-      <span className="row-pill">
-        <span className="idtw" aria-hidden="true" />
-        <span className="lbl">
-          <span className="t">{displayTitle ?? agent.title}</span>
-        </span>
-      </span>
-    </div>
-  );
-}
-
-function ThreadTime({ at }: { at: number }) {
+const ThreadTime = memo(function ThreadTime({ at }: { at: number }) {
   const locale = useLocale();
   const now = useNow(true, 60_000);
   return <time className="num">{formatRelativeShort(at, locale, now)}</time>;
-}
+});
+
+// A recycled row usually keeps its location and the same action icons.
+const Location = memo(function Location({ name }: { name: string }) {
+  return (
+    <span className="sb-agent-location ell" data-tip={name}>
+      <Icon name="branch" cls="xs" />
+      <span className="ell">{name}</span>
+    </span>
+  );
+});
+const archiveIcon = <Icon name="archive" />;
+const restoreIcon = <Icon name="reset" />;
+const moreIcon = <Icon name="more" />;
 
 const AgentRowView = memo(function AgentRowView({
   thread,
+  position,
+  total,
   agent,
   displayTitle,
   location,
@@ -289,12 +219,7 @@ const AgentRowView = memo(function AgentRowView({
     : archiveLabel;
   const sub = (
     <>
-      {location ? (
-        <span className="sb-agent-location ell" data-tip={location}>
-          <Icon name="branch" cls="xs" />
-          <span className="ell">{location}</span>
-        </span>
-      ) : null}
+      {location ? <Location name={location} /> : null}
       {parentTitle !== undefined ? <span className="apath">← {parentTitle}</span> : null}
       {showSubRole ? (
         <span className="sb-subagent-pill mono" data-tip={t("orch.subagent.badge")}>
@@ -412,6 +337,8 @@ const AgentRowView = memo(function AgentRowView({
     <SidebarPreviewRow
       d={d}
       leaf
+      position={position}
+      total={total}
       rails={rowRails}
       title={agent.title}
       displayTitle={displayTitle}
@@ -522,7 +449,7 @@ const AgentRowView = memo(function AgentRowView({
               archive(agent);
             }}
           >
-            {archiving ? <span className="spin" /> : <Icon name={agent.archived ? "reset" : "archive"} />}
+            {archiving ? <span className="spin" /> : agent.archived ? restoreIcon : archiveIcon}
           </button>
           <button
             type="button"
@@ -538,7 +465,7 @@ const AgentRowView = memo(function AgentRowView({
               })
             }
           >
-            <Icon name="more" />
+            {moreIcon}
           </button>
         </>
       }

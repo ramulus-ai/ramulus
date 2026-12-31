@@ -152,6 +152,10 @@ describe("Account routing eligibility and consent", () => {
     policy.paidFallbacks = [{ credentialId: key.id, revision: key.configRevision! }];
     first.rateLimits = second.rateLimits = quota(0);
     expect(pick()).toBe("K");
+    key.baseUrl = `https://api.openai.com/v1${"/".repeat(16_384)}`;
+    expect(pick()).toBe("K");
+    key.baseUrl += "other";
+    expect(pick()).toBeUndefined();
     key.baseUrl = "https://gateway.invalid/v1";
     expect(pick()).toBeUndefined();
     key.baseUrl = null;

@@ -34,11 +34,6 @@ export function WelcomeHeroArt({
   compact = false,
   railVisible = false,
 }: {
-  appearance?: CompanionAppearance;
-  showCompanion?: boolean;
-  patted?: boolean;
-  bubble?: string | null;
-  onPat?: () => void;
   executors: ExecutorInfo[];
   profile?: OnboardingProfile;
   compact?: boolean;

@@ -362,6 +362,7 @@ export default function SourcePreview({
   const emittedDirtyRef = useRef(dirty);
   const suppressChangeRef = useRef(false);
   const lastEmittedTextRef = useRef<string>(text);
+  const lineBreakRef = useRef("\n");
   const lastSyncSeqRef = useRef<number>(syncSeq);
   const pendingDraftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -459,19 +460,23 @@ export default function SourcePreview({
     [t],
   );
 
-  const flushPendingDraft = useCallback(() => {
-    if (pendingDraftTimerRef.current !== null) {
-      clearTimeout(pendingDraftTimerRef.current);
-      pendingDraftTimerRef.current = null;
-    }
-    const view = viewRef.current;
-    if (!view || suppressChangeRef.current) return;
-    const next = view.state.doc.toString();
-    if (next !== lastEmittedTextRef.current) {
-      lastEmittedTextRef.current = next;
-      onChangeRef.current?.(next);
-    }
+  const emitDraft = useCallback((view: EditorView) => {
+    const { doc } = view.state;
+    const next = doc.sliceString(0, doc.length, lineBreakRef.current);
+    if (next === lastEmittedTextRef.current) return;
+    lastEmittedTextRef.current = next;
+    emittedDirtyRef.current = true;
+    onChangeRef.current?.(next);
   }, []);
+
+  const flushPendingDraft = useCallback(() => {
+    // CodeMirror normalizes line breaks on input, so a blur alone is never an edit.
+    if (pendingDraftTimerRef.current === null) return;
+    clearTimeout(pendingDraftTimerRef.current);
+    pendingDraftTimerRef.current = null;
+    const view = viewRef.current;
+    if (view && !suppressChangeRef.current) emitDraft(view);
+  }, [emitDraft]);
 
   const jumpToLine = useCallback((rawLine: number, rawCol = 1, rawEndLine?: number) => {
     const view = viewRef.current;
@@ -618,6 +623,7 @@ export default function SourcePreview({
     if (!parent) return;
     const initial = mountConfigRef.current;
     lastEmittedTextRef.current = initial.text;
+    lineBreakRef.current = initial.text.match(/\r\n?|\n/)?.[0] ?? "\n";
     lastSyncSeqRef.current = initial.syncSeq;
     const initialSpec = indentSpec(detectIndent(initial.text, editorIndentChoice(initial.editorPrefs.indent)));
     const syncSupport = getLoadedLanguageForPath(path);
@@ -692,24 +698,13 @@ export default function SourcePreview({
             if (!transitioningToDirty && docLen >= DRAFT_COALESCE_THRESHOLD) {
               const delayMs = docLen >= LARGE_DRAFT_COALESCE_THRESHOLD ? LARGE_DRAFT_COALESCE_MS : DRAFT_COALESCE_MS;
               if (pendingDraftTimerRef.current !== null) clearTimeout(pendingDraftTimerRef.current);
-              pendingDraftTimerRef.current = setTimeout(() => {
-                pendingDraftTimerRef.current = null;
-                if (viewRef.current === update.view) {
-                  const next = update.view.state.doc.toString();
-                  lastEmittedTextRef.current = next;
-                  emittedDirtyRef.current = true;
-                  onChangeRef.current?.(next);
-                }
-              }, delayMs);
+              pendingDraftTimerRef.current = setTimeout(flushPendingDraft, delayMs);
             } else {
               if (pendingDraftTimerRef.current !== null) {
                 clearTimeout(pendingDraftTimerRef.current);
                 pendingDraftTimerRef.current = null;
               }
-              const next = update.state.doc.toString();
-              lastEmittedTextRef.current = next;
-              emittedDirtyRef.current = true;
-              onChangeRef.current?.(next);
+              emitDraft(update.view);
             }
           }
           if (update.docChanged || update.selectionSet) {
@@ -838,7 +833,7 @@ export default function SourcePreview({
       viewRef.current = null;
       view.destroy();
     };
-  }, [path, syncMetricsNow, scheduleMetricsSync, flushPendingDraft, measureSelectionRect]);
+  }, [path, syncMetricsNow, scheduleMetricsSync, emitDraft, flushPendingDraft, measureSelectionRect]);
 
   // Synchronize external document reloads / discards / formatting into the mounted EditorView.
   // Skips echo updates from our own typing so keystrokes never trigger an extra O(N) doc.toString().
@@ -851,20 +846,21 @@ export default function SourcePreview({
     lastSyncSeqRef.current = syncSeq;
     // Initial FileSession hydration transitions syncSeq 0 -> 1 with identical text; skip O(N) doc.toString().
     if (prevSeq === 0 && syncSeq === 1 && text === lastEmittedTextRef.current) return;
-    const current = view.state.doc.toString();
+    const next = view.state.toText(text);
+    lineBreakRef.current = text.match(/\r\n?|\n/)?.[0] ?? "\n";
     lastEmittedTextRef.current = text;
-    if (current === text) return;
     if (pendingDraftTimerRef.current !== null) {
       clearTimeout(pendingDraftTimerRef.current);
       pendingDraftTimerRef.current = null;
     }
+    if (view.state.doc.eq(next)) return;
     suppressChangeRef.current = true;
     try {
       const sel = view.state.selection.main;
-      const nextAnchor = Math.min(sel.anchor, text.length);
-      const nextHead = Math.min(sel.head, text.length);
+      const nextAnchor = Math.min(sel.anchor, next.length);
+      const nextHead = Math.min(sel.head, next.length);
       view.dispatch({
-        changes: { from: 0, to: current.length, insert: text },
+        changes: { from: 0, to: view.state.doc.length, insert: next },
         selection: EditorSelection.range(nextAnchor, nextHead),
       });
       syncMetricsNow(view);

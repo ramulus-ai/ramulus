@@ -156,6 +156,20 @@ describe("Host automatic disconnect & restart resume", () => {
     const agentId = created.result?.agentId ?? "";
     const session = await first.adapter.waitForSend(1);
     session.emit({ type: "session.ref", ref: { executor: "fake", nativeId: "native-backfill-1" } });
+    await executeCommand(first.host, {
+      type: "agent.send",
+      commandId: "backfill-follow-up",
+      agentId,
+      text: "Check before resending",
+      mentions: [],
+      mode: "queue",
+    });
+    await executeCommand(first.host, {
+      type: "agent.followUp.pause",
+      commandId: "backfill-hold",
+      agentId,
+      paused: true,
+    });
     await first.close();
 
     // Native session actually finished before Host died.
@@ -175,6 +189,9 @@ describe("Host automatic disconnect & restart resume", () => {
       expect.objectContaining({ kind: "agent_message", text: "Here is the complete summary." }),
     );
     expect(reopened.host.repo.agent(agentId)?.autoResumeState?.reason).toBe("recovered_from_native_history");
+    expect(reopened.host.repo.pendingFollowUps(agentId)).toMatchObject([
+      { text: "Check before resending", afterTurnId: null },
+    ]);
   });
 
   it("never auto-resumes explicit user_stop or turns awaiting human approval", async () => {

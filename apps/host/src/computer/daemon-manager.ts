@@ -61,6 +61,7 @@ export interface HostComputerDaemonManager {
   readonly mediaSocketPath: string;
   readonly binaryPath: string | null;
   isOwnedByHost(): boolean;
+  isStarting(): boolean;
   setSessionLauncher(launcher: ComputerProcessLauncher | undefined, sessionId?: string): void;
   ensureRunning(signal?: AbortSignal): Promise<boolean>;
   stop(timeoutMs?: number): Promise<void>;
@@ -276,6 +277,7 @@ export function createHostComputerDaemonManager(
   const resolveBinary = () => resolveExecutableComputerBinary(env, platform, options.binaryCandidates);
   let cachedBinary = resolveBinary();
   let child: ComputerDaemonProcessHandle | null = null;
+  let startupDeadline = 0;
   let sessionLauncher: ComputerProcessLauncher | undefined = options.sessionLauncher;
   let activeSessionId: string | null = null;
   let childSessionId: string | null = null;
@@ -346,6 +348,7 @@ export function createHostComputerDaemonManager(
   async function ensureRunningInternal(): Promise<boolean> {
     if (closed) return false;
     if (await probeSocketConnectable(socketPath, 200)) {
+      startupDeadline = 0;
       consecutiveFailures = 0;
       nextAllowedSpawnAt = 0;
       return true;
@@ -363,7 +366,9 @@ export function createHostComputerDaemonManager(
     if (!binaryPath) return false;
 
     if (isChildAlive(child)) {
-      return waitUntilListening(Date.now() + 2_000);
+      const listening = await waitUntilListening(Date.now() + 2_000);
+      if (listening) startupDeadline = 0;
+      return listening;
     }
 
     if (Date.now() < nextAllowedSpawnAt) {
@@ -451,6 +456,8 @@ export function createHostComputerDaemonManager(
     spawned.once("close", onChildGone);
     spawned.once("error", onChildGone);
     child = spawned;
+    // X11 and AT-SPI initialization can outlast a status request on a busy Linux desktop.
+    startupDeadline = platform === "linux" ? Date.now() + 45_000 : 0;
     childSessionId = launchSessionId;
 
     const ok = await waitUntilListening(Date.now() + 4_000);
@@ -462,6 +469,7 @@ export function createHostComputerDaemonManager(
       return false;
     }
     if (ok) {
+      startupDeadline = 0;
       consecutiveFailures = 0;
       nextAllowedSpawnAt = 0;
     } else {
@@ -545,6 +553,7 @@ export function createHostComputerDaemonManager(
       return cachedBinary;
     },
     isOwnedByHost: () => isChildAlive(child),
+    isStarting: () => !closed && isChildAlive(child) && Date.now() < startupDeadline,
     setSessionLauncher,
     ensureRunning,
     stop,

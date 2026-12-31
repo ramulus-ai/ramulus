@@ -702,8 +702,10 @@ function StudioDialog({
   const home = !current && step === "recent";
   const shelfVisible = home && !minimized;
   const listed = useRef<{ client: typeof client; workspace: string } | null>(null);
+  // Abort the shelf read in the same commit that reveals the editor. A late
+  // response can otherwise replace project cards or capabilities before cleanup.
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly invalidates the project list.
-  useEffect(() => {
+  useLayoutEffect(() => {
     // Other clients can import, record or render while this editor is open.
     // Refresh cached cards on return, but only restore a session on first load.
     const opening = listed.current?.client !== client || listed.current.workspace !== workspace;

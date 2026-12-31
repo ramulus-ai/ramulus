@@ -411,7 +411,12 @@ export function BuiltinSkillsPopover(p: BuiltinSkillsPopoverProps) {
                 <Icon name="reset" cls="xs" />
               </button>
               {management.remote && !management.trust?.domains.includes("defaults") ? (
-                <button className="builtin-foot-default" type="button" onClick={() => openManagement(api)}>
+                <button
+                  className="builtin-foot-default"
+                  type="button"
+                  aria-haspopup="dialog"
+                  onClick={() => openManagement(api, { focus: "defaults" })}
+                >
                   {t("management.access")}
                 </button>
               ) : hostStore ? (

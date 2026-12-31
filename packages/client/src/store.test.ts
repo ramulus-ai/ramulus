@@ -1767,8 +1767,8 @@ describe("store", () => {
     store.start();
     await waitForState(store, (s) => s.connection === "live");
     await store.loadConversation("a1");
-    expect(queries[0]?.get("limit")).toBe("10");
-    expect(queries[0]?.get("maxBytes")).toBe(String(512 * 1024));
+    expect(queries[0]?.get("limit")).toBe("6");
+    expect(queries[0]?.get("maxBytes")).toBe(String(64 * 1024));
   });
 
   it("reports a failed adjacent page and consumes a prefetched page only when requested", async () => {
@@ -2147,6 +2147,27 @@ describe("store", () => {
     ];
     const rows = () => store.getState().library;
     const original = rows();
+    const repeat = store.command(
+      "library.assign",
+      { entryId: "a", workspaceId: null, revision: 1, changes: [{ executor: "codex", enabled: true }] },
+      "repeat-assign",
+    );
+    expect(rows()[0]).toBe(original[0]);
+    await reject("repeat-assign", repeat);
+    const latest = store.command(
+      "library.target",
+      { entryId: "a", target: { workspaceId: "w1", executor: "codex", pinnedRevision: 0 }, enabled: true, revision: 1 },
+      "explicit-latest",
+    );
+    expect(rows()[0]?.targets).toEqual([
+      ...original[0]!.targets,
+      { workspaceId: "w1", executor: "codex", pinnedRevision: 0 },
+    ]);
+    await reject("explicit-latest", latest);
+    expect(rows()).toEqual(original);
+    const stale = store.command("library.setDisabled", { entryId: "a", revision: 9, disabled: true }, "stale-pause");
+    expect(rows()[0]).toBe(original[0]);
+    await reject("stale-pause", stale);
     const pendingTargets = store.command(
       "library.targetBatch",
       { entryIds: ["a", "b"], executor: "codex", workspaceId: null, enabled: true, revisions: { a: 1, b: 1 } },
@@ -2188,6 +2209,98 @@ describe("store", () => {
     expect(rows().map((e) => e.group)).toEqual(["authoritative", "pending", undefined]);
     await reject("group", group);
     expect(rows().map((e) => e.group)).toEqual(["authoritative", undefined, undefined]);
+  });
+
+  it("keeps a stale built-in catalog refresh alive through assignments and rechecks shadowed names", async () => {
+    const stream = eventStream();
+    const resource = { kind: "skill", name: "guide", description: "Guide", text: "Read" } as const;
+    const entry = { id: "guide", revision: 1, resource, createdAt: 1, targets: [] };
+    const store = makeStore(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/snapshot") return Response.json({ ...snapshot, library: [entry] });
+      if (path === "/api/events") return stream.response();
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (state) => state.connection === "live");
+    const key = "library:builtinSkills";
+    const pending = deferred<string[]>();
+    const fetchCatalog = vi.fn((_signal: AbortSignal) => pending.promise);
+    store.resources.prime(key, ["old"], { staleTimeMs: 0 });
+    store.resources.prime("library:skills", []);
+    await expect(store.resources.read(key, fetchCatalog, { staleTimeMs: 0 })).resolves.toEqual(["old"]);
+    const target = { workspaceId: "w1", executor: "codex", pinnedRevision: 1 };
+    stream.send({ seq: 4, type: "library.upserted", entry: { ...entry, targets: [target], revision: 2 } });
+    await waitForState(store, (state) => state.seq >= 4);
+    expect(store.resources.peek("library:skills")?.stale).toBe(true);
+    expect(fetchCatalog.mock.calls[0]?.[0].aborted).toBe(false);
+    await store.resources.read(key, fetchCatalog, { staleTimeMs: 0 });
+    expect(fetchCatalog).toHaveBeenCalledOnce();
+    pending.resolve(["new"]);
+    await pending.promise;
+    expect(store.resources.peek(key)?.data).toEqual(["new"]);
+
+    let seq = 4;
+    const renamed = { ...entry, resource: { ...resource, name: "other" } };
+    for (const [next, stale] of [
+      [renamed, true],
+      [{ ...renamed, disabled: true }, true],
+      [{ ...renamed, offHere: true }, false], // Still hidden.
+      [renamed, true],
+      [{ ...renamed, resource: { ...renamed.resource, source: "builtin" } }, true],
+    ] as const) {
+      store.resources.prime(key, []);
+      seq++;
+      stream.send({ seq, type: "library.upserted", entry: { ...next, revision: seq - 2 } });
+      await waitForState(store, (state) => state.seq >= seq);
+      expect(store.resources.peek(key)?.stale).toBe(stale);
+    }
+    store.resources.prime(key, []);
+    seq++;
+    stream.send({ seq, type: "library.removed", entryId: entry.id });
+    await waitForState(store, (state) => state.seq >= seq);
+    expect(store.resources.peek(key)?.stale).toBe(true);
+  });
+
+  it("refreshes the affected catalog and handles removals before the deferred Library arrives", async () => {
+    const stream = eventStream();
+    const store = makeStore(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/snapshot") return Response.json(snapshot);
+      if (path === "/api/events") return stream.response();
+      return new Response(null, { status: 404 });
+    });
+    await waitForState(store, (state) => state.connection === "live");
+    const keys = ["library:profiles", "library:suites", "library:builtinSkills", "library:skills"];
+    const check = async (event: HostEvent, stale: string[]) => {
+      for (const key of keys) store.resources.prime(key, []);
+      stream.send(event);
+      await waitForState(store, (state) => state.seq >= event.seq);
+      expect(keys.filter((key) => store.resources.peek(key)?.stale)).toEqual(stale);
+    };
+    const profile = { kind: "profile", name: "writer", description: "Writer", text: "Write" } as const;
+    const entry = { id: "writer", createdAt: 1, revision: 1, resource: profile, targets: [] };
+    await check({ seq: 4, type: "library.upserted", entry }, ["library:profiles"]);
+    await check({ seq: 5, type: "library.removed", entryId: entry.id }, ["library:profiles"]);
+    const suite = {
+      kind: "suite" as const,
+      name: "writing",
+      description: "Writing",
+      text: "Draft",
+      profiles: [profile],
+      orchestration: {
+        schemaVersion: 1 as const,
+        mode: "single" as const,
+        entryProfile: "writer",
+        worktreePolicy: "optional" as const,
+        delegationRules: [],
+        acceptanceGates: [],
+      },
+    };
+    await check({ seq: 6, type: "library.upserted", entry: { ...entry, id: "team", resource: suite } }, [
+      "library:suites",
+    ]);
+    await check({ seq: 7, type: "library.removed", entryId: "team" }, ["library:suites"]);
+    await check({ seq: 8, type: "library.removed", entryId: "not-yet-loaded" }, keys);
   });
 
   it("invalidates cached native tool declarations when Skills change or disappear", async () => {
@@ -3542,10 +3655,10 @@ describe("store", () => {
     store.start();
     await waitForState(store, (s) => s.connection === "live");
 
-    // 1. Initial load over Tailscale uses LAN budgets (15 turns, 1 MiB) and compact=1.
+    // 1. An uncached tail over Tailscale uses the smaller LAN window and compact=1.
     await store.loadConversation("a1");
-    expect(convQueries[0]?.get("limit")).toBe("15");
-    expect(convQueries[0]?.get("maxBytes")).toBe(String(1024 * 1024));
+    expect(convQueries[0]?.get("limit")).toBe("10");
+    expect(convQueries[0]?.get("maxBytes")).toBe(String(128 * 1024));
     expect(convQueries[0]?.get("compact")).toBe("1");
 
     // 2. Concurrent loadConversationItem calls deduplicate to 1 HTTP request and hydrate in place.
@@ -3601,6 +3714,105 @@ describe("store", () => {
     { id: "m-2", label: "M2", efforts: ["medium"], defaultEffort: "medium", isDefault: false },
     { id: "m-3", label: "M3", efforts: [], defaultEffort: null, isDefault: false },
   ];
+
+  it("shares setup reads and accepts only a matching revision without replacing account or model state", async () => {
+    const info = {
+      ...compactExec,
+      deferredSetup: "new",
+      auth: {
+        state: "authenticated" as const,
+        topology: "single-account" as const,
+        accounts: [],
+        activeAccountId: "current",
+        canSwitchAccount: false,
+        canLogout: true,
+        supportsIsolatedProfiles: false,
+        methods: [],
+        manualCommand: null,
+        lastCheckedAt: 100,
+      },
+    };
+    const method = {
+      id: "login",
+      channel: "protocol_oauth",
+      label: "Sign in",
+      description: null,
+      provider: null,
+      remoteCompatible: false,
+      fields: [],
+    };
+    const calls: string[] = [];
+    const client = createHostClient({
+      baseUrl: "https://host.test",
+      fetch: async (input) => {
+        calls.push(new URL(String(input)).search);
+        return Response.json([{ id: info.id, revision: calls.length === 1 ? "old" : "new", methods: [method] }]);
+      },
+    });
+    const store = createHostStore(client, { cachedTree: { ...snapshot, executors: [info] } });
+    await Promise.all([store.ensureExecutorSetup?.("local"), store.ensureExecutorSetup?.("local")]);
+    expect(store.getState().executors[0]).toMatchObject({ deferredSetup: "new", auth: { methods: [] } });
+    await store.ensureExecutorSetup?.("local");
+    await store.ensureExecutorSetup?.("local");
+    expect(calls).toEqual(["?groups=setup", "?groups=setup"]);
+    expect(store.getState().executors[0]?.deferredSetup).toBeUndefined();
+    expect(store.getState().executors[0]).toMatchObject({
+      readiness: info.readiness,
+      auth: { ...info.auth, methods: [method] },
+    });
+    store.dispose?.();
+  });
+
+  it.each(["v1", "v2"])(
+    "reuses setup through a compact refresh only for an unchanged revision (%s)",
+    async (revision) => {
+      const sse = eventStream();
+      let reads = 0;
+      const client = createHostClient({
+        baseUrl: "https://host.test",
+        fetch: async (input) => {
+          const url = new URL(String(input));
+          if (url.pathname === "/api/events") return sse.response();
+          if (url.pathname === "/api/snapshot")
+            return Response.json({
+              ...snapshot,
+              deferredSlices: true,
+              executors: [{ ...compactExec, deferredSetup: revision }],
+            });
+          if (url.searchParams.get("groups") !== "setup") throw Error("unexpected read");
+          reads++;
+          return Response.json([{ id: "codex", revision: reads === 1 ? "v1" : revision, methods: [] }]);
+        },
+      });
+      const store = createHostStore(client, {
+        cachedTree: { ...snapshot, executors: [{ ...compactExec, deferredSetup: "v1" }] },
+      });
+      stores.add(store);
+      await store.ensureExecutorSetup?.("local");
+      store.start();
+      await waitForState(store, (state) => state.connection === "live");
+      expect(store.getState().executors[0]?.deferredSetup).toEqual(revision === "v1" ? undefined : revision);
+      await store.ensureExecutorSetup?.("local");
+      expect(reads).toBe(revision === "v1" ? 1 : 2);
+    },
+  );
+
+  it("drops pending setup details when their grant is revoked", async () => {
+    const response = deferred<Response>();
+    const client = createHostClient({ baseUrl: "https://host.test", fetch: () => response.promise });
+    const store = createHostStore(client, {
+      cachedTree: {
+        ...snapshot,
+        executors: [{ ...compactExec, deferredSetup: "v1" }],
+      },
+    });
+    const read = store.ensureExecutorSetup?.("local");
+    store.invalidate?.("revoked");
+    response.resolve(Response.json([{ id: "codex", revision: "v1", methods: [] }]));
+    await read;
+    expect(store.getState().executors).toEqual([]);
+    store.dispose?.();
+  });
 
   it("reopens a catalog without a request only for the same grant and model revision", async () => {
     const cache = createClientCacheStorage({ disableIdb: true });
@@ -3798,7 +4010,7 @@ describe("store", () => {
           const headers = new Headers(init?.headers);
           if (url.pathname === "/api/snapshot") {
             expect(url.searchParams.get("compact")).toBe("1");
-            expect(url.searchParams.get("archivedLimit")).toBe("30");
+            expect(url.searchParams.get("archivedLimit")).toBe("15");
             if (headers.get("if-none-match") === 'W/"struct-etag-1"') {
               snapshot304s++;
               return new Response(null, {

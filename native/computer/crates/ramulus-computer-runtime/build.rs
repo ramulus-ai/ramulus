@@ -3,17 +3,9 @@
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libramulus_computer_runtime.dylib");
-
-        // ScreenCaptureKit's Swift bridge links libswift_Concurrency through
-        // @rpath. Linker arguments emitted by a transitive dependency do not
-        // reach this final cdylib, so make the released SDK independently
-        // loadable by Python, Node, and other hosts. @loader_path also permits
-        // a future package to colocate a back-deployed Swift runtime without
-        // changing the public ABI or loader contract.
-        // rustc-link-arg applies to both the cdylib and unit-test executable.
-        // The enclosing workspace may already supply the Swift path via
-        // rustflags (for example cua-spacesd); avoid emitting it twice.
+        // This crate builds an rlib. Its test executables need the Swift
+        // runtime for ScreenCaptureKit, even when a dependency sets its own
+        // rpath. Avoid duplicating a path already supplied by the workspace.
         let rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
         if !rustflags
             .split('\x1f')

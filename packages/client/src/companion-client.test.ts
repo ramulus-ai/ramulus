@@ -29,6 +29,7 @@ import {
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  type CompanionMessagesPage,
   createHostClient,
   createSilentReconnectGraceTracker,
   HostRequestError,
@@ -44,7 +45,7 @@ import {
   MediaFetchScheduler,
   reconcileCompanionOutboxItem,
 } from "./local-cache.ts";
-import { createHostStore } from "./store.ts";
+import { applyEvent, createHostStore } from "./store.ts";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -810,6 +811,41 @@ describe("Companion Outbox offline queue and unconfirmed receipt reconciliation"
 // ── 3. HostClient Companion Routes, MediaScheduler, SSE Phase, Grace & 410 Resync
 
 describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase, silent grace, 410 resync, and 12 durable events", () => {
+  it("rejects partial full-asset responses for delegated files and avatar assets", async () => {
+    const fetch = vi.fn(async () => new Response("part", { headers: { "content-range": "bytes 0-3/8" } }));
+    const companion = createHostClient({ baseUrl: "http://host.local", fetch }).companion!;
+    const partial = { code: "invalid_preview" };
+    await expect(companion.delegationAttachment("p1", "d1", "report.html")).rejects.toMatchObject(partial);
+    await expect(companion.relayDelegationArtifact("d1", "report.html")).rejects.toMatchObject(partial);
+    await expect(companion.avatarAsset!("p1", "a1", "thumb")).rejects.toMatchObject(partial);
+    await expect(companion.exportAvatar!("p1")).rejects.toMatchObject(partial);
+  });
+
+  it("keeps partial artifacts out of the ETag cache and retries against a bad persisted copy", async () => {
+    const headers = { etag: '"art1"' };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("part", { headers, status: 206 }))
+      .mockResolvedValueOnce(new Response("part", { headers: { ...headers, "content-length": "8" } }))
+      .mockResolvedValueOnce(new Response("part", { headers }))
+      .mockResolvedValueOnce(new Response("complete", { headers }));
+    const client = createHostClient({ baseUrl: "http://host.local", fetch });
+    const load = () => client.companion!.artifact("p1", "art1", { expectedSize: 8 });
+    for (let i = 0; i < 3; i++) await expect(load()).rejects.toMatchObject({ code: "invalid_preview" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    try {
+      const scheduler = new MediaFetchScheduler(cache);
+      const scope = { hostId: "host", dataEpoch: "epoch", grantId: "client" };
+      const read = vi.spyOn(cache, "getMedia").mockResolvedValueOnce(new Blob(["part"]));
+      const blob = await client.companion!.artifact("p1", "art1", { scheduler, scope, expectedSize: 8 });
+      expect(read).toHaveBeenCalledOnce();
+      expect(await blob.text()).toBe("complete");
+      for (const [, init] of fetch.mock.calls) expect(new Headers(init?.headers).has("if-none-match")).toBe(false);
+    } finally {
+      cache.close();
+    }
+  });
+
   it("calls all CompanionRoutes cleanly with query params, ETag 304, and MediaFetchScheduler priority throttling", async () => {
     const requests: Array<{ url: string; headers: Headers; method: string }> = [];
     const fetchMock: typeof globalThis.fetch = async (input, init) => {
@@ -1563,6 +1599,290 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     expect(messageFetchUrls[1]).toContain("afterSeq=10");
 
     store.dispose!();
+  });
+});
+
+it("keeps the retried Companion config when the cancelled read finishes late", async () => {
+  const client = createHostClient({ baseUrl: "https://a.invalid" });
+  const store = createHostStore(client);
+  const stale = makeCompanionConfig("h1", "p1");
+  const fresh = { ...stale, memoryRevision: "new" };
+  let release!: (config: CompanionInstanceConfig) => void;
+  const reads = vi
+    .spyOn(client.companion!, "get")
+    .mockImplementationOnce(
+      () =>
+        new Promise<CompanionInstanceConfig>((resolve) => {
+          release = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(fresh);
+  try {
+    const first = store.loadCompanionConfig!("p1");
+    await expect(store.loadCompanionConfig!("p1")).resolves.toBe(fresh);
+    expect(reads.mock.calls[0]![1]?.aborted).toBe(true);
+    release(stale);
+    await first;
+    expect(store.getState().companionConfigs?.p1).toBe(fresh);
+  } finally {
+    store.dispose!();
+  }
+});
+
+describe("Companion message window ownership", () => {
+  const id = "companion-h";
+  const page = (matterId: string | null, first: number, count = 2): CompanionMessagesPage => ({
+    messages: Array.from({ length: count }, (_, n) => makeCompanionMessage(id, "h", first + n, { matterId })),
+    oldestSeq: first,
+    newestSeq: first + count - 1,
+    hasMore: first > 1,
+    hasNewer: false,
+    seq: 20,
+  });
+
+  it.each([
+    ["A", "B"],
+    [null, "B"],
+    ["A", null],
+  ] as const)("supersedes a delayed %s read with %s and ignores a response after abort", async (first, second) => {
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    let release!: (value: CompanionMessagesPage) => void;
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockImplementationOnce(
+        () =>
+          new Promise<CompanionMessagesPage>((resolve) => {
+            release = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(page(second, 51, 50));
+    const store = createHostStore(client);
+    try {
+      const old = store.loadCompanionMessages!(id, { matterId: first });
+      expect(store.loadCompanionMessages!(id, { matterId: first, silent: true })).toBe(old);
+      await Promise.resolve();
+      const selected = store.loadCompanionMessages!(id, { matterId: second });
+      expect(selected).not.toBe(old);
+      expect(store.getCompanionConversation!(id)).toMatchObject({ status: "loading", matterId: second, messages: [] });
+      await selected;
+      expect(reads.mock.calls.map(([, query]) => query?.matterId ?? null)).toEqual([first, second]);
+      expect(reads.mock.calls[0]![1]?.signal?.aborted).toBe(true);
+      release(page(first, 1, 50));
+      await old;
+      expect(store.getCompanionConversation!(id)).toMatchObject({
+        status: "ready",
+        matterId: second,
+        ...page(second, 51, 50),
+      });
+    } finally {
+      store.dispose?.();
+    }
+  });
+
+  it("isolates both page directions, sizes and scroll anchors across matter changes", async () => {
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    const finish: ((value: CompanionMessagesPage) => void)[] = [];
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce({ ...page("A", 10), hasNewer: true })
+      .mockImplementation(
+        () =>
+          new Promise<CompanionMessagesPage>((resolve) => {
+            finish.push(resolve);
+          }),
+      );
+    const store = createHostStore(client);
+    try {
+      await store.loadCompanionMessages!(id, { matterId: "A" });
+      store.setCompanionScrollAnchor!(id, 10);
+      const older = store.loadOlderCompanionMessages!(id, 2);
+      const newer = store.loadNewerCompanionMessages!(id, 3);
+      expect(store.loadOlderCompanionMessages!(id, 2)).toBe(older);
+      expect(store.loadNewerCompanionMessages!(id, 3)).toBe(newer);
+      await Promise.resolve();
+      expect(reads.mock.calls[1]![1]).toMatchObject({ matterId: "A", beforeSeq: 10, limit: 2 });
+      expect(reads.mock.calls[2]![1]).toMatchObject({ matterId: "A", afterSeq: 11, limit: 3 });
+      const more = store.loadOlderCompanionMessages!(id, 4);
+      await Promise.resolve();
+      expect(reads.mock.calls[1]![1]?.signal?.aborted).toBe(true);
+      expect(reads.mock.calls[2]![1]?.signal?.aborted).toBe(false);
+      const small = store.loadCompanionMessages!(id, { matterId: "B", limit: 1 });
+      await Promise.resolve();
+      const larger = store.loadCompanionMessages!(id, { matterId: "B", limit: 2 });
+      await Promise.resolve();
+      expect(store.getCompanionScrollAnchor!(id)).toBeNull();
+      expect(reads.mock.calls.slice(1, 5).every(([, query]) => query?.signal?.aborted)).toBe(true);
+      expect(reads.mock.calls[5]![1]).toMatchObject({ matterId: "B", limit: 2 });
+      finish[4]!(page("B", 30));
+      await larger;
+      finish[3]!(page("B", 31, 1));
+      finish[2]!(page("A", 6, 4));
+      finish[1]!(page("A", 12, 3));
+      finish[0]!(page("A", 8));
+      await Promise.all([small, more, older, newer]);
+      expect(store.getCompanionConversation!(id)).toMatchObject({
+        ...page("B", 30),
+        matterId: "B",
+        loadingOlder: false,
+        loadingNewer: false,
+      });
+    } finally {
+      store.dispose?.();
+    }
+  });
+
+  it("merges opposite directions in completion order and drops a page if its cursor was replaced", async () => {
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    let release!: (page: CompanionMessagesPage) => void;
+    const delayed = () =>
+      new Promise<CompanionMessagesPage>((resolve) => {
+        release = resolve;
+      });
+    vi.spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce({ ...page("A", 10), hasNewer: true })
+      .mockImplementationOnce(delayed)
+      .mockResolvedValueOnce(page("A", 12))
+      .mockImplementationOnce(delayed)
+      .mockResolvedValueOnce(page("A", 30));
+    const store = createHostStore(client);
+    try {
+      await store.loadCompanionMessages!(id, { matterId: "A" });
+      const before = store.loadOlderCompanionMessages!(id);
+      await store.loadNewerCompanionMessages!(id);
+      expect(store.getCompanionConversation!(id)).toMatchObject({
+        ...page("A", 10, 4),
+        loadingNewer: false,
+        loadingOlder: true,
+      });
+      release(page("A", 8));
+      await before;
+      expect(store.getCompanionConversation!(id)).toMatchObject({ ...page("A", 8, 6), loadingOlder: false });
+
+      const stale = store.loadOlderCompanionMessages!(id);
+      await store.loadCompanionMessages!(id, { matterId: "A" });
+      expect(store.getCompanionConversation!(id)).toMatchObject({ ...page("A", 30), loadingOlder: true });
+      release(page("A", 6));
+      await stale;
+      expect(store.getCompanionConversation!(id)).toMatchObject({ ...page("A", 30), loadingOlder: false });
+    } finally {
+      store.dispose?.();
+    }
+  });
+
+  it("keeps removals and matter moves when older and newer pages both arrive late", async () => {
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    }
+    const events = deferred<void>();
+    const older = deferred<CompanionMessagesPage>();
+    const newer = deferred<CompanionMessagesPage>();
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce({ ...page("A", 10), seq: 10, hasNewer: true })
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+    const store = createHostStore({
+      ...client,
+      snapshot: async () => makeSnapshot("h"),
+      async *observe(_since, signal, open) {
+        open?.();
+        await events.promise;
+        for (const [index, seq] of [8, 9, 12, 13].entries()) {
+          const message = makeCompanionMessage(id, "h", seq, { matterId: "B" });
+          if (index % 2 === 0) {
+            yield { type: "companion.message.removed", seq: 11 + index, companionId: id, messageId: message.messageId };
+          } else {
+            yield { type: "companion.message.upserted", seq: 11 + index, message };
+          }
+        }
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    });
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      await store.loadCompanionMessages!(id, { matterId: "A" });
+      const pending = Promise.all([store.loadOlderCompanionMessages!(id), store.loadNewerCompanionMessages!(id)]);
+      await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(3));
+      events.resolve();
+      await vi.waitFor(() => expect(store.getState().seq).toBe(14));
+      older.resolve({ ...page("A", 7, 3), seq: 10 });
+      newer.resolve({ ...page("A", 12, 3), seq: 10 });
+      await pending;
+      expect(store.getCompanionConversation!(id)?.messages.map((m) => m.seq)).toEqual([7, 10, 11, 14]);
+    } finally {
+      store.dispose?.();
+    }
+  });
+
+  it("keeps the all-matters cache and cursors separate from filtered pages and live events", async () => {
+    const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const writes = vi.spyOn(cache, "putCompanionMessages");
+    const tail = page(null, 2);
+    tail.messages[0]!.matterId = "A";
+    const reads = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce(page("A", 4))
+      .mockResolvedValueOnce(page("B", 6))
+      .mockResolvedValueOnce(page(null, 1));
+    const store = createHostStore(
+      {
+        ...client,
+        snapshot: async () => makeSnapshot("h"),
+        async *observe(_since, signal, open) {
+          open?.();
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache },
+    );
+    try {
+      store.start();
+      await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+      await store.loadCompanionMessages!(id);
+      const filtered = store.loadCompanionMessages!(id, { matterId: "A" });
+      expect(store.getCompanionConversation!(id)).toMatchObject({
+        cached: true,
+        messages: [tail.messages[0]],
+        matterId: "A",
+        oldestSeq: 2,
+        newestSeq: 2,
+      });
+      expect(store.getCompanionConversation!(id)?.seq).toBeUndefined();
+      await filtered;
+      expect(store.getCompanionConversation!(id)).toMatchObject(page("A", 4));
+      await store.loadCompanionMessages!(id, { matterId: "B" });
+      expect(store.getCompanionConversation!(id)).toMatchObject(page("B", 6));
+      const live = applyEvent(store.getState(), {
+        type: "companion.message.upserted",
+        seq: 21,
+        message: makeCompanionMessage(id, "h", 9, { matterId: "A" }),
+      });
+      expect(live.companionConversations?.[id]).toMatchObject(page("B", 6));
+      const moved = applyEvent(live, {
+        type: "companion.message.upserted",
+        seq: 22,
+        message: makeCompanionMessage(id, "h", 6, { matterId: "A" }),
+      });
+      expect(moved.companionConversations?.[id]).toMatchObject({ messages: page("B", 7, 1).messages, oldestSeq: 7 });
+      expect(writes).toHaveBeenCalledTimes(1);
+      const all = store.loadCompanionMessages!(id, { matterId: null });
+      expect(store.getCompanionConversation!(id)).toMatchObject({ cached: true, messages: tail.messages });
+      await all;
+      expect(reads.mock.calls.map(([, query]) => query?.matterId)).toEqual([undefined, "A", "B", undefined]);
+      expect(reads.mock.calls.slice(0, 3).every(([, query]) => query?.sinceSeq === undefined)).toBe(true);
+      expect(store.getCompanionConversation!(id)).toMatchObject({ cached: false, ...page(null, 1) });
+    } finally {
+      store.dispose?.();
+      cache.close();
+    }
   });
 });
 

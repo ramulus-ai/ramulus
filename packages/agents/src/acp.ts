@@ -1487,6 +1487,10 @@ export function normalizeAcpPromptUsage(rawUsage: unknown, executor?: string): N
   };
 }
 
+function grokTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 const GEMINI_DOTENV_LAUNCH_KEYS = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -1711,6 +1715,11 @@ function addHermesGatewayGoal({ commands }: ParsedAcpCommands, raw: unknown[]) {
   });
 }
 
+interface AgyCompaction {
+  usage?: { used: number; size: number | null; costUsd: number | null };
+  boundary?: { summary: string | null; before: number | null; after: number | null };
+}
+
 interface AcpCatalogDiscovery {
   models: ModelOption[];
   /** Some CLIs offer plan only in newer versions. Older builds use manual approval. */
@@ -1761,6 +1770,9 @@ class AcpSession implements AgentSession {
   #taskFiles?: TaskFiles;
   #grokTasks: GrokTasks | null = null;
   #grokTurnUsage: NormalizedAcpPromptUsage | null = null;
+  #grokWindows?: Map<string, number>;
+  #grokWindowModel = "";
+  #grokCompact: { method: string; before: number | null; after?: number | null } | null = null;
   readonly #env: NodeJS.ProcessEnv;
   #cancelling = false;
   #startedTools = new Set<string>();
@@ -1858,16 +1870,18 @@ class AcpSession implements AgentSession {
   #compactions = new Map<string, { summary: string; error: string; terminal: boolean }>();
   #compacting: {
     pendingId: string | null;
+    agy: AgyCompaction | null;
     completed: boolean;
     tokensBefore: number | null;
     tokensAfter: number | null;
     textParts: string[];
     failure: AgentError | null;
+    grokResult: { summary: string | null } | null;
   } | null = null;
   /** Wake command discovery only after a non-empty snapshot for the new session. */
   #commandsListener: ((sessionId: string) => void) | null = null;
   /** First-turn compact instructions + staged skills fallback (and post-compaction reminder) for ACP agents without native config flags. */
-  #pendingPromptContext: string | null = null;
+  #pendingPromptContext: (() => string | null) | null = null;
   /** True when the session uses native systemPrompt injection (ACP `systemPrompt`, agy `_meta`, grok `_meta.rules`, or CLI `--append-system-prompt`). */
   #usesNativeSystemPrompt = false;
   /** Suppresses premature intermediate `session.mode` / `session.model` notifications pushed while Ramulus is applying a multi-step config sequence (e.g. model + effort). */
@@ -2014,21 +2028,22 @@ class AcpSession implements AgentSession {
       ) {
         this.#grokTasks.update(obj(msg.params));
       }
-      if (msg.method === "_x.ai/session/update" && msg.id === undefined) {
+      if (this.executor === "grok" && msg.id === undefined && !this.#core.closing) {
         const params = obj(msg.params);
-        const upd = obj(params.update);
-        const kind = str(upd.sessionUpdate);
-        if (kind === "turn_completed") {
-          const normalized = normalizeAcpPromptUsage(upd.usage, this.executor);
-          if (normalized) this.#grokTurnUsage = normalized;
-        } else if (kind === "goal_updated") {
-          const sid = str(params.sessionId) || this.#sessionId;
-          if (sid) {
-            const parsed = parseGrokGoalUpdate(upd, sid, this.#goal ?? null);
-            if (parsed !== undefined) this.#recordNativeGoal(sid, parsed);
+        if (msg.method === "_x.ai/models/update") {
+          if (
+            !this.#replaying &&
+            this.#sessionId &&
+            (params.sessionId === undefined || params.sessionId === this.#sessionId)
+          ) {
+            this.#readGrokWindows(params);
           }
+          return;
         }
-        return;
+        if (msg.method === "_x.ai/session/update" || msg.method === "_x.ai/session_notification") {
+          this.#onGrokNotificationUpdate(msg.method, params);
+          return;
+        }
       }
       controller.enqueue(message);
     };
@@ -2788,15 +2803,13 @@ class AcpSession implements AgentSession {
         !usesCliNativeLibrary &&
         this.#options.library
       ) {
-        if (this.#config.id === "copilot") {
-          const instr = this.#options.library.instructions.trim();
-          this.#pendingPromptContext = instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
-        } else {
-          this.#pendingPromptContext = buildGenericAcpPromptContext(
-            this.#options.library,
-            join(this.#options.library.directory, "skills"),
-          );
-        }
+        const library = this.#options.library;
+        this.#pendingPromptContext = () => {
+          if (this.#config.id !== "copilot")
+            return buildGenericAcpPromptContext(library, join(library.directory, "skills"));
+          const instr = library.instructions.trim();
+          return instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
+        };
       } else {
         this.#pendingPromptContext = null;
       }
@@ -2954,6 +2967,10 @@ class AcpSession implements AgentSession {
       }
       this.#configOptions = configOptions ?? [];
       this.#legacyModels = models;
+      if (this.executor === "grok") {
+        if (init.modelState) this.#readGrokWindows(init.modelState);
+        this.#readGrokWindows(models);
+      }
       const advertisedModes = (modes?.availableModes ?? []).map((m) => m.id);
       if (advertisedModes.length > 0) {
         this.#modes = advertisedModes;
@@ -3424,6 +3441,12 @@ class AcpSession implements AgentSession {
         }
       }
     }
+
+    if (this.executor === "grok") {
+      const current =
+        selectConfig(this.#configOptions, "model")?.currentValue ?? str(this.#legacyModels.currentModelId);
+      if (current) this.#selectGrokWindow(current);
+    }
   }
 
   async #setBooleanConfig(
@@ -3504,6 +3527,7 @@ class AcpSession implements AgentSession {
     this.#turnContextUsed = null;
     this.#turnUsageCostUsd = null;
     this.#grokTurnUsage = null;
+    this.#grokCompact = null;
     this.#turn++;
     this.#startedTools.clear();
     this.#toolMeta.clear();
@@ -3554,7 +3578,7 @@ class AcpSession implements AgentSession {
       const normalized = normalizePromptComparisonText(baseText);
       if (normalized) this.#firstUserPrompt = normalized;
     }
-    const pendingContext = isCommand ? null : this.#pendingPromptContext;
+    const pendingContext = isCommand ? null : this.#pendingPromptContext?.();
     if (!isCommand) this.#pendingPromptContext = null;
     // Place user text ahead of fallback `<ramulus-library-context>` / `<ramulus-env-reminder>` so
     // ACP agents that derive titles from the opening of Turn 1 never surface injected guidance.
@@ -3587,12 +3611,15 @@ class AcpSession implements AgentSession {
     const commandText = trimmed ? `${compactCmd} ${trimmed}` : compactCmd;
     const state = {
       pendingId: null as string | null,
+      agy: this.executor === "agy" ? ({} as AgyCompaction) : null,
       completed: false,
       tokensBefore: this.#lastContextUsed,
       tokensAfter: null as number | null,
       textParts: [] as string[],
       failure: null as AgentError | null,
+      grokResult: null as { summary: string | null } | null,
     };
+    this.#grokCompact = null;
     this.#compacting = state;
     try {
       const result = await withTimeout(
@@ -3617,6 +3644,22 @@ class AcpSession implements AgentSession {
           defaultMessage: `${this.#config.name} failed to compact context`,
         });
       }
+      if (state.grokResult) {
+        // A notification can precede a cancelled or rejected prompt. Publish
+        // manual completion only after the matching response has succeeded.
+        const meta = obj(rawResult._meta);
+        if (
+          stopReason !== "end_turn" ||
+          rawResult.error ||
+          meta.error ||
+          meta.errorMessage ||
+          (meta.sessionId !== undefined && meta.sessionId !== this.#sessionId)
+        ) {
+          throw new AgentError("protocol_error", `${this.#config.name} did not confirm context compaction`);
+        }
+        this.#recordCompaction(state.grokResult.summary, state.tokensBefore, state.tokensAfter);
+        return;
+      }
       if (
         !state.completed &&
         text &&
@@ -3625,6 +3668,49 @@ class AcpSession implements AgentSession {
         )
       ) {
         throw new AgentError("invalid_request", text);
+      }
+      if (state.agy) {
+        const { boundary, usage } = state.agy;
+        const request = obj(rawResult.usage);
+        const meta = obj(rawResult._meta);
+        // A silent end_turn may report the summarizer's own request as usage.
+        // Only a matching, non-empty result can confirm it without a native boundary.
+        const summarizer = usage && usage.used === num(request.totalTokens);
+        const silentSummary = summarizer && !text && (num(request.outputTokens) ?? 0) > 0;
+        const sample = summarizer ? undefined : usage;
+        const reduced = sample && state.tokensBefore !== null && sample.used < state.tokensBefore;
+        if (
+          stopReason !== "end_turn" ||
+          rawResult.error ||
+          meta.error ||
+          meta.errorMessage ||
+          (!boundary && (state.pendingId || (!reduced && !silentSummary)))
+        ) {
+          throw new AgentError("protocol_error", `${this.#config.name} did not confirm context compaction`);
+        }
+
+        // A native count supersedes earlier samples. Only a later usage_update can follow it.
+        if (boundary?.after != null) this.#recordCompaction(boundary.summary, boundary.before, boundary.after);
+        if (sample) {
+          this.#lastContextUsed = sample.used;
+          this.#lastContextWindow = sample.size ?? this.#lastContextWindow;
+          this.#core.emit({
+            type: "usage",
+            scope: "context",
+            inputTokens: sample.used,
+            outputTokens: 0,
+            contextTokens: sample.used,
+            contextWindow: this.#lastContextWindow,
+            ...(sample.costUsd !== null ? { costUsd: sample.costUsd } : {}),
+          });
+        }
+        if (boundary?.after == null) {
+          // Keep the boundary last so the Host retains it even when usage arrived first.
+          this.#lastContextUsed = sample?.used ?? null;
+          const summary = boundary ? boundary.summary : silentSummary ? null : compactSubagentSummary(text);
+          this.#recordCompaction(summary, boundary?.before ?? state.tokensBefore, this.#lastContextUsed);
+        }
+        return;
       }
       if (!state.completed) {
         // Some slash implementations emit only usage_update. A normal prompt
@@ -3824,6 +3910,25 @@ class AcpSession implements AgentSession {
     const promptUsage =
       normalizeAcpPromptUsage(rawResult.usage ?? obj(rawResult._meta).usage, this.executor) ?? this.#grokTurnUsage;
     this.#grokTurnUsage = null;
+    if (this.executor === "grok") {
+      // The turn may include multiple model calls. Only the final request measures occupancy.
+      const meta = obj(rawResult._meta);
+      const used = grokTokenCount(meta.totalTokens ?? meta.total_tokens);
+      if (used !== null && (meta.sessionId === undefined || meta.sessionId === this.#sessionId)) {
+        this.#lastContextUsed = used;
+        this.#turnContextUsed = used;
+        if (!promptUsage) {
+          this.#core.emit({
+            type: "usage",
+            scope: "context",
+            inputTokens: used,
+            outputTokens: 0,
+            contextTokens: used,
+            contextWindow: this.#lastContextWindow,
+          });
+        }
+      }
+    }
     if (promptUsage) {
       const costUsd = promptUsage.costUsd ?? this.#turnUsageCostUsd;
       const contextTokens =
@@ -4839,6 +4944,88 @@ class AcpSession implements AgentSession {
     );
   }
 
+  // Window notifications can be partial. They must never replace the session's model selector.
+  #readGrokWindows(models: JsonObject): void {
+    this.#grokWindows ??= new Map();
+    for (const entry of arr(models.availableModels)) {
+      const model = obj(entry);
+      const id = str(model.modelId).trim();
+      const size = grokTokenCount(obj(model._meta).totalContextTokens);
+      if (id && size !== null) this.#grokWindows.set(id, size);
+    }
+    this.#selectGrokWindow(str(models.currentModelId).trim() || this.#grokWindowModel);
+  }
+
+  #selectGrokWindow(model: string): void {
+    this.#grokWindowModel = model;
+    this.#lastContextWindow = this.#grokWindows?.get(model) ?? null;
+  }
+
+  #onGrokNotificationUpdate(method: string, params: JsonObject): void {
+    const upd = obj(params.update);
+    const kind = str(upd.sessionUpdate);
+    if (kind === "goal_updated" && method === "_x.ai/session/update") {
+      const sid = str(params.sessionId) || this.#sessionId;
+      if (sid) {
+        const parsed = parseGrokGoalUpdate(upd, sid, this.#goal ?? null);
+        if (parsed !== undefined) this.#recordNativeGoal(sid, parsed);
+      }
+      return;
+    }
+    if (!this.#sessionId || this.#replaying || params.sessionId !== this.#sessionId) return;
+    if (kind === "turn_completed" && this.#core.turnActive) {
+      const normalized = normalizeAcpPromptUsage(upd.usage, this.executor);
+      if (normalized) this.#grokTurnUsage = normalized;
+      return;
+    }
+    if ((!this.#core.turnActive && !this.#compacting) || this.#compacting?.completed || this.#compacting?.failure)
+      return;
+    const last = this.#grokCompact;
+    if (kind === "auto_compact_started") {
+      const tokens = grokTokenCount(upd.tokens_used ?? upd.tokensUsed);
+      // Grok can mirror an entire lifecycle on the other method after it finished.
+      // A new start on the original method still begins a distinct compaction.
+      if (last && (last.after === undefined || (last.method !== method && last.before === tokens))) return;
+      this.#grokCompact = { method, before: tokens };
+      const window = grokTokenCount(upd.context_window ?? upd.contextWindow);
+      if (window !== null) this.#lastContextWindow = window;
+      if (tokens !== null) {
+        this.#lastContextUsed = tokens;
+        if (this.#core.turnActive) this.#turnContextUsed = tokens;
+        if (this.#compacting) this.#compacting.tokensBefore = tokens;
+        this.#core.emit({
+          type: "usage",
+          scope: "context",
+          inputTokens: tokens,
+          outputTokens: 0,
+          contextTokens: tokens,
+          contextWindow: this.#lastContextWindow,
+        });
+      }
+      return;
+    }
+    if (kind === "auto_compact_completed") {
+      const before = upd.tokens_before ?? upd.tokensBefore;
+      const after = upd.tokens_after ?? upd.tokensAfter;
+      const tokensBefore = grokTokenCount(before) ?? this.#compacting?.tokensBefore ?? this.#lastContextUsed;
+      const tokensAfter = after === 0 ? 0 : grokTokenCount(after);
+      if ((before != null && grokTokenCount(before) === null) || (after != null && tokensAfter === null) || upd.error)
+        return;
+      if ((!last || last.after !== undefined) && tokensAfter === null) return;
+      if (last && last.after === tokensAfter && (before == null || last.before === tokensBefore)) return;
+      this.#grokCompact = { method, before: tokensBefore, after: tokensAfter };
+      const summary = str(upd.summary_preview ?? upd.summaryPreview).trim() || null;
+      if (this.#compacting) {
+        this.#compacting.completed = true;
+        if (tokensBefore !== null) this.#compacting.tokensBefore = tokensBefore;
+        this.#compacting.tokensAfter = tokensAfter;
+        this.#compacting.grokResult = { summary };
+        return;
+      }
+      this.#recordCompaction(summary, tokensBefore, tokensAfter);
+    }
+  }
+
   #publishCommands({ commands, discoveredSkills }: ParsedAcpCommands) {
     this.#discoveredSkills = discoveredSkills;
     const compactCmd = findCompactSlashCommand(commands);
@@ -4863,10 +5050,10 @@ class AcpSession implements AgentSession {
       this.executor !== "codebuddy" &&
       this.#options.library
     ) {
-      this.#pendingPromptContext = buildGenericAcpCompactionReminder(
-        this.#options.library,
-        join(this.#options.library.directory, "skills"),
-      );
+      // The Host can refresh trusted Companion guidance between compaction
+      // and the next non-command prompt. Do not capture an obsolete snapshot.
+      const library = this.#options.library;
+      this.#pendingPromptContext = () => buildGenericAcpCompactionReminder(library, join(library.directory, "skills"));
     }
     this.#core.emit({ type: "context.compacted", summary, tokensBefore, tokensAfter });
   }
@@ -4876,6 +5063,16 @@ class AcpSession implements AgentSession {
     const active = this.#compacting;
     const before = num(update.tokensBefore) ?? active?.tokensBefore ?? null;
     const after = num(update.tokensAfter) ?? active?.tokensAfter ?? null;
+    const complete = (summary: string | null, manual: typeof active) => {
+      if (manual) manual.completed = true;
+      if (manual?.agy) {
+        // Wait for the prompt response to distinguish request usage from occupancy.
+        manual.agy.boundary = { summary, before, after };
+        if (after !== null) delete manual.agy.usage;
+        return;
+      }
+      this.#recordCompaction(summary, before, after);
+    };
     if (!id) {
       // Some agents report a single token boundary without the ACP lifecycle.
       if (
@@ -4889,8 +5086,7 @@ class AcpSession implements AgentSession {
         num(update.tokensAfter) === null
       )
         return;
-      if (active) active.completed = true;
-      this.#recordCompaction(extractAcpContentText(update.summary) || null, before, after);
+      complete(extractAcpContentText(update.summary) || null, active);
       return;
     }
     const entry = this.#compactions.get(id) ?? { summary: "", error: "", terminal: false };
@@ -4913,8 +5109,7 @@ class AcpSession implements AgentSession {
     entry.terminal = true;
     const manual = active?.pendingId === id ? active : null;
     if (status === "completed") {
-      if (manual) manual.completed = true;
-      this.#recordCompaction(entry.summary || null, before, after);
+      complete(entry.summary || null, manual);
     } else if (manual) {
       manual.failure = new AgentError("internal", entry.error || `${this.#config.name} context compaction ${status}`);
     }
@@ -5152,6 +5347,9 @@ class AcpSession implements AgentSession {
               this.#core.emit({ type: "session.mode", mode: nextPerm });
             }
             const nextModel = extractConfigModelSnapshot(nextOptions);
+            if (this.executor === "grok" && nextModel.model !== prevModel.model) {
+              this.#selectGrokWindow(nextModel.model ?? "");
+            }
             if (
               nextModel.model !== prevModel.model ||
               nextModel.effort !== prevModel.effort ||
@@ -5503,6 +5701,12 @@ class AcpSession implements AgentSession {
         const size = Number.isFinite(uu.size) && Math.trunc(uu.size) > 0 ? Math.trunc(uu.size) : null;
         const costObj = obj(rawUpdate.cost);
         const costUsd = num(costObj.amount);
+        if (this.#compacting?.agy) {
+          // Stage the sample until the prompt succeeds. Never publish request
+          // usage or let a cancelled command change the next turn's baseline.
+          if (Number.isSafeInteger(uu.used) && used > 0) this.#compacting.agy.usage = { used, size, costUsd };
+          return;
+        }
         if (size !== null) this.#lastContextWindow = size;
         if (used > 0 || this.#core.turnActive || this.#compacting) this.#lastContextUsed = used;
         if (this.#compacting && used > 0) this.#compacting.tokensAfter = used;

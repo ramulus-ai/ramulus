@@ -407,7 +407,7 @@ pub fn perform_action_observed(element: &cache::CachedElement) -> Result<(String
     let Some(object_ref) = element.object_ref.as_ref() else {
         return Err(native::CachedElementGone("observed element has no D-Bus address".into()).into());
     };
-    native::perform_action_ref(object_ref)
+    native::perform_action_ref_with_role(object_ref, Some(&element.role))
 }
 
 /// Whether the exact object a snapshot observed is on screen right now
@@ -463,7 +463,7 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo> {
 /// `Ok(Some(action))` when an element was actuated, `Ok(None)` when no
 /// actionable element covers the point (caller falls back to the X11 path).
 pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Option<AtPointHit>> {
-    perform_action_at_point_in(pid, 0, win_x, win_y, false)
+    perform_action_at_point_in(pid, 0, win_x, win_y, true)
 }
 
 pub use native::is_focus_taking_role;
@@ -475,10 +475,9 @@ pub use native::AtPointHit;
 /// 2. the toolkit's own `Component.GetAccessibleAtPoint` descent (O(depth));
 /// 3. the historical bounded full-walk hit-test (last resort, short budget).
 ///
-/// `skip_focus_roles`: the caller has a real pointer route to fall back to, so
-/// an entry / spin button / table cell under the point (whose `doAction` does
-/// not give it the keyboard focus a following `type_text` needs) is left
-/// alone and `Ok(None)` is returned; see [`is_focus_taking_role`].
+/// Set `skip_focus_roles` for background clicks, even on displays without
+/// a real pointer. A hit on a [focus-taking role](is_focus_taking_role)
+/// returns `Ok(None)` so the caller can use a pointer or decline the click.
 pub fn perform_action_at_point_in(
     pid: u32,
     xid: u64,
@@ -517,12 +516,12 @@ pub fn perform_action_at_point_in(
                         "cached hit-test element {idx} (pid {pid}) is a {} container; skipping",
                         element.role
                     );
-                } else if let Some(object_ref) = element.object_ref {
-                    match native::perform_action_ref(&object_ref) {
+                } else if let Some(object_ref) = &element.object_ref {
+                    match perform_action_observed(&element) {
                         Ok((action, _, _)) => {
                             return Ok(Some(AtPointHit::fired(
                                 action,
-                                element.role.clone(),
+                                element.role,
                                 String::new(),
                                 object_ref.path.clone(),
                             )))

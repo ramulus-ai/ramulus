@@ -25,7 +25,6 @@ use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType, StartCastOptions, Streams,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use ashpd::enumflags2::BitFlags;
 use libspa::buffer::{ChunkFlags, Data};
 use libspa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use libspa::param::video::{VideoFormat, VideoInfoRaw};
@@ -69,11 +68,7 @@ impl ScreencastSession {
     /// Open a ScreenCast session for `sources`. When `restore` is given, the
     /// persisted token is offered so the desktop can skip its consent dialog,
     /// and the token the portal returns is persisted for the next session.
-    pub fn open(
-        sources: BitFlags<SourceType>,
-        restore: Option<RestoreToken>,
-        consent_timeout: Duration,
-    ) -> anyhow::Result<Self> {
+    pub fn open(sources: SourceType, restore: Option<RestoreToken>, consent_timeout: Duration) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -97,7 +92,7 @@ impl ScreencastSession {
                 let mut select_opts = SelectSourcesOptions::default()
                     .set_sources(sources)
                     .set_multiple(false)
-                    .set_cursor_mode(CursorMode::Embedded)
+                    .set_cursor_mode(CursorMode::EMBEDDED)
                     .set_persist_mode(PersistMode::ExplicitlyRevoked);
                 if let Some(token) = saved_token.as_deref() {
                     select_opts = select_opts.set_restore_token(Some(token));

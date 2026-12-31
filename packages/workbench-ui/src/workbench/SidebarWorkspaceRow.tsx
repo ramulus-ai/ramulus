@@ -211,9 +211,9 @@ const WorkspaceRowView = memo(function WorkspaceRowView({
           <button
             type="button"
             className="ibtn"
-            data-tip={`${t("wb.view.start")} · ${name}`}
+            data-tip={t("ws.newAgentIn", { name })}
             data-kbd={newAgentKbd}
-            aria-label={`${t("wb.view.start")} · ${name}`}
+            aria-label={t("ws.newAgentIn", { name })}
             onClick={() => api.actions.newAgent(ws.id)}
           >
             <Icon name="plus" />

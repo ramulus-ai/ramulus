@@ -1231,6 +1231,8 @@ onFrames((frame) => {
         status: params.turnId === activeTurn && !process.env.FAKE_ENDED_TURN ? "applied" : "targetUnavailable",
       });
     case "turn/steer":
+      if (process.env.FAKE_STEER_REFUSAL)
+        return send({ id, error: { code: -32600, message: process.env.FAKE_STEER_REFUSAL } });
       if (process.env.FAKE_STEER_CONTENT)
         notify("item/started", {
           threadId,

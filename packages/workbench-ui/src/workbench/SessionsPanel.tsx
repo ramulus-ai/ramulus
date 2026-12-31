@@ -4,6 +4,7 @@
 import "./sessions-panel.css";
 import type { Agent, BrowserDiscoveredServer, Workspace } from "@ramulus/core";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { endSession as endComputerSession } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -415,9 +416,7 @@ export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }:
           .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
         return;
       }
-      void api.host.client.computer
-        ?.closeSession(item.id)
-        .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
+      if (item.computer) void endComputerSession(api, item.computer);
     },
     [api, t],
   );

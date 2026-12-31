@@ -64,7 +64,7 @@ function timestamp(value: string, vtt: boolean) {
 const layout =
   /^(?:align:(?:start|center|middle|end|left|right)|(?:position|size|line):(?:100|\d{1,2})(?:\.\d{1,3})?%|line:-?\d{1,4})$/;
 const metadata = /^(?:NOTE|REGION|STYLE|WEBVTT)(?:\s|$)|^X-TIMESTAMP-MAP/i;
-const markup = /<\/?[a-zA-Z!?]|<\d+:|\{\\|-->/;
+const markup = /<\/?[a-zA-Z!?]|<\d+:|\{\\|--!?>/;
 
 export function parseStudioSubtitles(text: string, take: string, durationMs: number): StudioSpeech[] {
   const duration = Math.floor(durationMs);

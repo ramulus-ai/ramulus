@@ -1715,13 +1715,17 @@ mod tests {
         std::fs::set_permissions(&socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let endpoint_identity = capture_endpoint_identity(socket_path.to_str().unwrap()).unwrap();
 
-        let mut child = Command::new("/bin/sh");
-        child
-            .args(["-c", "while :; do sleep 1; done"])
+        // The guard kills a single PID. A shell loop would leave its current
+        // sleep process holding the test runner's output pipes after cancellation.
+        let mut child = Command::new("sleep")
+            .arg("30")
             .stdin(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = child.spawn().unwrap();
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         let liveness = child.stdin.take();
+        let mut output = child.stdout.take().unwrap();
         let generation = "cancelled-stop-generation".to_owned();
         let running = RunningProcess {
             connection: EmbeddedDriverConnection {
@@ -1756,21 +1760,12 @@ mod tests {
 
         assert_eq!(host.state(), EmbeddedDriverHostState::Stopped);
         assert!(!socket_path.exists());
-    }
-
-    /// Counts wakes and unparks the thread that drives the future.
-    #[cfg(unix)]
-    struct WakeCounter {
-        driver: std::thread::Thread,
-        wakes: std::sync::atomic::AtomicUsize,
-    }
-
-    #[cfg(unix)]
-    impl std::task::Wake for WakeCounter {
-        fn wake(self: Arc<Self>) {
-            self.wakes.fetch_add(1, Ordering::SeqCst);
-            self.driver.unpark();
-        }
+        // Also observe the stand-in exiting, independently of the host state.
+        let bytes = tokio::time::timeout(Duration::from_secs(5), output.read(&mut [0]))
+            .await
+            .expect("cancelled stop left the stand-in running")
+            .unwrap();
+        assert_eq!(bytes, 0);
     }
 
     /// Puts `host` in `Ready` on a stand-in daemon that exits with status 7

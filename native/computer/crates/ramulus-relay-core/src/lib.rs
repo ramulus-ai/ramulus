@@ -11,7 +11,11 @@
 pub mod client;
 pub mod mux;
 pub mod noise;
+mod pacing;
+mod registration;
 pub mod scheduler;
+
+pub use registration::RegistrationStats;
 
 pub use client::{
     RelayHostConfig, RelayHostEvent, RelayHostRuntime, RelayHostStatus, RelayMediaSubscribeFn, RelayPublicHook,
