@@ -26,6 +26,7 @@ import {
 import { DEFAULT_LOCALE_PREFERENCE, isLocalePreference, type LocalePreference } from "@ramulus/i18n/runtime";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { createStore, type StoreApi, useStore } from "zustand";
+import { pluginPreview } from "../plugins/channel.ts";
 import {
   CORNER_FIT_DEFAULT,
   GLASS_DARK_DEFAULT,
@@ -86,8 +87,9 @@ import {
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
 
-export const DESTS = ["workbench", "computer", "history", "plans", "spec", "library", "plugins"] as const;
-export type RailDest = (typeof DESTS)[number];
+const RAIL_DESTINATIONS = ["workbench", "computer", "history", "plans", "spec", "library", "plugins"] as const;
+export type RailDest = (typeof RAIL_DESTINATIONS)[number];
+export const DESTS = RAIL_DESTINATIONS.filter((id) => id !== "plugins" || pluginPreview);
 export type DestId = RailDest | "companion";
 export const PALETTES = ["ramulus", "paper", "rose", "iris", "slate", "neutral"] as const;
 export type Palette = (typeof PALETTES)[number];
@@ -176,7 +178,7 @@ export const RAIL_PRESETS = ["full", "focused", "none"] as const;
 export type RailPresetId = (typeof RAIL_PRESETS)[number];
 
 /** Essential destinations kept visible in the Focused rail preset (`workbench` stays pinned). */
-const RAIL_FOCUSED_DESTS: readonly RailDest[] = ["workbench", "history", "plans", "library", "plugins"];
+const RAIL_FOCUSED_DESTS = DESTS.filter((id) => id !== "computer" && id !== "spec");
 
 export interface RailPrefs {
   /** Whether the vertical destination rail is shown on desktop & tablet (`false` switches to header navigation). */
@@ -2084,8 +2086,8 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   for (const [key, value] of Object.entries(rawComp)) {
     if (!value || typeof value !== "object") continue;
     const row = value as Partial<ComposerPrefs>;
-    const edit = restrictedPluginBuild ? undefined : row.pluginEdit;
-    const creation = restrictedPluginBuild || edit ? undefined : row.pluginCreation;
+    const edit = !pluginPreview || restrictedPluginBuild ? undefined : row.pluginEdit;
+    const creation = !pluginPreview || restrictedPluginBuild || edit ? undefined : row.pluginCreation;
     const reference =
       edit &&
       key.startsWith("new:") &&

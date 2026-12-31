@@ -79,6 +79,7 @@ import {
   type AgentSort,
   type CornerFit,
   composerOf,
+  DESTS,
   type DestId,
   type MobileTabId,
   mobileTabForDest,
@@ -152,7 +153,7 @@ import { useFullscreenAction } from "./window-actions.ts";
 const MORE_DESTS: { id: DestId; desc: MessageKey }[] = [
   { id: "spec", desc: "mobile.destDesc.spec" },
   { id: "library", desc: "mobile.destDesc.library" },
-  { id: "plugins", desc: "mobile.destDesc.plugins" },
+  ...(DESTS.includes("plugins") ? [{ id: "plugins", desc: "mobile.destDesc.plugins" } as const] : []),
 ];
 
 const MOBILE_TEXT_SCALES: readonly { id: TextScale; label: MessageKey }[] = [

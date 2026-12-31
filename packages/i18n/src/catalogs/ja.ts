@@ -13370,6 +13370,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "plugins.reviewStale": "プラグインが変更されました。もう一度確認してください。",
   "plugins.reviewSync": "ネイティブ同期が有効です。接続中のツールにも変更が反映されます。",
   "plugins.ranking": "変更行数ランキング",
+  "plugins.experimental": "試験機能",
+  "plugins.builtinOnly": "ここでは組み込みプラグインのみ利用できます。",
   "plugins.workspace": "この Host のプラグイン",
   "plugins.fromTemplate": "テンプレートから作成",
   "plugins.withAgent": "Agent とプラグインを作成",

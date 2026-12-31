@@ -121,6 +121,38 @@ it("keeps the conversation draft without restoring its private plugin attachment
   }
 });
 
+it("restores ordinary drafts without Nightly plugin navigation or shortcuts in a regular build", async () => {
+  const pluginEdit = savedPluginEdit();
+  const { tab } = pluginEdit;
+  const comp = { [tab]: { workspaceId: "demo", pluginEdit } };
+  const state = { dest: "plugins", comp, drafts: { [tab]: "My edits" } };
+  localStorage.setItem(key, JSON.stringify({ state, version: 1 }));
+  vi.resetModules();
+  vi.doMock("../plugins/channel.ts", () => ({ pluginPreview: false, storeBuild: false }));
+  try {
+    const ui = await import("./ui-store.ts");
+    const shortcuts = await import("./shortcuts.ts");
+    const store = ui.createUiStore(key);
+    try {
+      const restored = store.getState();
+      expect(restored.dest).toBe("workbench");
+      expect(restored.comp[tab]?.pluginEdit).toBeUndefined();
+      expect(restored.drafts[tab]).toBe("My edits");
+      expect(ui.DESTS).not.toContain("plugins");
+      expect(ui.sanitizeRailPrefs({ order: ["plugins", "history"] }).order).not.toContain("plugins");
+      expect(ui.detectRailPreset(ui.applyRailPreset("focused"))).toBe("focused");
+      expect(shortcuts.SHORTCUTS.some((def) => def.id === "go-plugins")).toBe(false);
+      const prefs = shortcuts.sanitizeShortcutPrefs({ bindings: { "go-plugins": ["⌘8"] } });
+      expect(prefs.bindings["go-plugins"]).toBeUndefined();
+    } finally {
+      store.dispose();
+    }
+  } finally {
+    vi.doUnmock("../plugins/channel.ts");
+    vi.resetModules();
+  }
+});
+
 describe("diff layout", () => {
   it.each([
     [null, "unified"],

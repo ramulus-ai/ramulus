@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+Nightly 插件预览用 `plugins.experimental` 标识实验性功能，仅可使用内置工具时显示 `plugins.builtinOnly`。原有的 Agent 插件包继续使用 `library.plugins.*`。
+
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · `team.*` 在 `device-messages.ts` 和 `zh-CN.ts` 中提供团队目录、Host 共享控制与对话署名文案。
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 受信管理使用 `management.*` 消息键。简体中文维护独立文案，其他语言可逐项覆盖 `device-messages.ts` 中的英文默认文案。

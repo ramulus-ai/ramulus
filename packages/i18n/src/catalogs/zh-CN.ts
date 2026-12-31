@@ -13834,6 +13834,8 @@ export const zhCN = {
   "plugins.reviewStale": "插件内容已变化，请重新查看后再确认。",
   "plugins.reviewSync": "原生同步已开启，变更也会应用到已连接的工具。",
   "plugins.ranking": "改动排行",
+  "plugins.experimental": "实验性",
+  "plugins.builtinOnly": "当前仅可使用内置插件。",
   "plugins.workspace": "此 Host 上的插件",
   "plugins.fromTemplate": "从模板创建",
   "plugins.withAgent": "用 Agent 创建插件",

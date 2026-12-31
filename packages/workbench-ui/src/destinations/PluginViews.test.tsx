@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ConnectionTag } from "../host/ConnectionControls.tsx";
 import { HostContext } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
+import * as channel from "../plugins/channel.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
@@ -102,6 +103,17 @@ function commandWorkspace({ ui, host }: ShellApi) {
     ),
   }).result;
 }
+
+it("makes no catalog requests from a regular client even with a plugin-capable Host", () => {
+  const gate = vi.spyOn(channel, "pluginPreview", "get").mockReturnValue(false);
+  try {
+    const { local, paired } = directory([{ id: "a~same" }, { id: "b~same" }]);
+    expect(local).not.toHaveBeenCalled();
+    expect(paired).not.toHaveBeenCalled();
+  } finally {
+    gate.mockRestore();
+  }
+});
 
 it("targets plugin commands at the selected Host only while in Plugins", async () => {
   const { api, view } = directory([{ id: "a~same" }, { id: "b~same" }, { id: "b~focused" }]);

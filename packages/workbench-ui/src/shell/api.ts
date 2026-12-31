@@ -12,6 +12,7 @@ import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
 import { isVirtualFileRoot } from "../model/file-reference.ts";
 import type { WorkbenchPlatform } from "../platform.ts";
+import { pluginPreview } from "../plugins/channel.ts";
 import type { SettingPageId } from "../settings/registry.ts";
 import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
 import { revokeDraftMaterialUrls } from "../state/draft-store.ts";
@@ -734,6 +735,7 @@ export function createShellApi(o: {
       });
     },
     go(dest) {
+      if (dest === "plugins" && !pluginPreview) return;
       if (dest === "companion" && !get().companionPreviewAccepted) {
         return api.requestCompanionPreview(() => api.go(dest));
       }
@@ -1267,6 +1269,7 @@ export function createShellApi(o: {
           patch.mobileReturnTab = null;
           patch.mobileView = tab === "more" ? "detail" : "hub";
         }
+        if (to.dest === "plugins" && !pluginPreview) valid = false;
         if (valid && !dests[to.dest].Single) {
           const g = group({ ...s, ...patch }, to.dest);
           const p = to.paneId ? findPane(g, to.paneId) : focusedPane(g);

@@ -14,7 +14,7 @@ import { useHostStore, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
-import { storeBuild } from "../../plugins/channel.ts";
+import { pluginPreview, storeBuild } from "../../plugins/channel.ts";
 import { useShell } from "../../shell/context.ts";
 import { CloneProgressCard } from "../../ui/CloneProgressCard.tsx";
 import { useOverlays } from "../../ui/overlays.tsx";
@@ -491,6 +491,7 @@ export function LibraryPluginLink() {
   const api = useShell();
   const t = useT();
   const { primary } = useLibraryOwner();
+  if (!pluginPreview) return null;
   return (
     <button type="button" className="btn sm" onClick={() => openLibraryPluginCatalog(api, primary)}>
       <Icon name="puzzle" cls="sm" /> {t("plugins.workspace")} <Icon name="arrowR" cls="sm" />

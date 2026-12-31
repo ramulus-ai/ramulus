@@ -12,6 +12,7 @@ import {
   type PluginTarget,
   samePluginEditor,
   sendPlugin,
+  useDraftSupport,
   usePluginMutation,
   usePluginProjection,
   usePluginTarget,
@@ -51,30 +52,9 @@ import {
 
 type ConversationDrafts = { agentId?: string | undefined; followUp?: ((prompt: string) => void) | undefined };
 type Props = { target: PluginTarget; initial?: string } & ConversationDrafts;
-function useDraftSupport(target: PluginTarget) {
-  const [attempt, retry] = useState(0);
-  const [response, setResponse] = useState<{ attempt: number; session: AbortSignal; value: PluginSupport | null }>();
-  useEffect(() => {
-    if (!target.online) return;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([target.session, controller.signal]);
-    const finish = (value: PluginSupport | null) => {
-      if (!signal.aborted) setResponse({ attempt, session: target.session, value });
-    };
-    void target.api.capabilities(signal).then(finish, () => finish(null));
-    return () => controller.abort();
-  }, [target.api, target.session, target.online, attempt]);
-  const result = response?.attempt === attempt && response.session === target.session ? response.value : undefined;
-  return {
-    support: result ?? null,
-    loading: result === undefined,
-    failed: result === null,
-    retry: () => retry((n) => n + 1),
-  };
-}
-
 export function StartDraft({
   hub = false,
+  hubSupport,
   target,
   draftId,
   title,
@@ -83,6 +63,7 @@ export function StartDraft({
   refresh,
 }: {
   hub?: boolean;
+  hubSupport?: PluginSupport;
   target: PluginTarget;
   draftId?: string;
   title?: string;
@@ -95,7 +76,8 @@ export function StartDraft({
   const [format, setFormat] = useState<SourceFormat>("TS");
   const [starter, setStarter] = useState<Starter>("dedupe");
   const [allTemplates, setAllTemplates] = useState(!hub);
-  const { support, loading, failed, retry } = useDraftSupport(target);
+  const { support: localSupport, loading, failed, retry } = useDraftSupport(hubSupport ? null : target);
+  const support = hubSupport ?? localSupport;
   const scripts = support?.entries.includes("script");
   const platform = getActivePlatform();
   const interactive =
@@ -190,7 +172,7 @@ export function StartDraft({
           />
         </label>
       ) : null}
-      {loading && !offline ? <span role="status">{t("common.loading")}</span> : null}
+      {!hubSupport && loading && !offline ? <span role="status">{t("common.loading")}</span> : null}
       {failed ? <PluginProblem reason="unavailable" refresh={retry} /> : null}
       {support && !scripts ? <span className="plugin-caption">{t("plugins.unsupportedScript")}</span> : null}
       {scripts ? (
@@ -395,6 +377,7 @@ export function PluginDrafts(props: Props) {
 
 export function DraftIndex({
   hub = false,
+  sync = false,
   target,
   agentId,
   followUp,
@@ -403,6 +386,7 @@ export function DraftIndex({
   setSelected,
 }: {
   hub?: boolean;
+  sync?: boolean;
   target: PluginTarget;
   askAgent?: ((draft: PluginDraft) => void) | undefined;
   selected: string | null;
@@ -541,8 +525,10 @@ export function DraftIndex({
           {!agentId && !hub ? (
             <DraftStarter target={target} select={setSelected} offline={offline || busy} refresh={refresh} />
           ) : null}
-          {hub && !storeBuild && !agentId && target.operator && !target.remoteName ? (
-            <DraftSync target={target} disabled={busy || offline} select={setSelected} refresh={refresh} />
+          {hub && sync && !storeBuild && !agentId && target.operator && !target.remoteName ? (
+            <div className="plugin-hub-sync">
+              <PersonalSync target={target} disabled={busy || offline} select={setSelected} refresh={refresh} />
+            </div>
           ) : null}
         </>
       )}
@@ -558,13 +544,4 @@ function DraftStarter(props: Parameters<typeof StartDraft>[0]) {
       {expanded ? <StartDraft {...props} /> : null}
     </Disclosure>
   );
-}
-
-function DraftSync(props: Parameters<typeof PersonalSync>[0]) {
-  const { support } = useDraftSupport(props.target);
-  return support?.features.includes("personal-github") ? (
-    <div className="plugin-hub-sync">
-      <PersonalSync {...props} />
-    </div>
-  ) : null;
 }

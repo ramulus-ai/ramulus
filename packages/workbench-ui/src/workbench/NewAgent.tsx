@@ -37,7 +37,7 @@ import { updateComposerMemory, useComposerMemory } from "../model/host-composer-
 import { permissionHostKey, useHostPermissionPrefs } from "../model/host-permission-settings.ts";
 import { isRemote } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
-import { storeBuild } from "../plugins/channel.ts";
+import { pluginPreview, storeBuild } from "../plugins/channel.ts";
 import { rememberCreation } from "../plugins/creation.ts";
 import { accountStatus } from "../settings/accounts/account-quotas.ts";
 import { useAccountClock } from "../settings/accounts/use-account-clock.ts";
@@ -392,7 +392,7 @@ export function NewAgentDraft({
   const openCreatedConversation = useCallback(
     (agentId: string) => {
       const key = agentKey(agentId);
-      const creation = !storeBuild && api.ui.getState().comp[tabKey]?.pluginCreation;
+      const creation = pluginPreview && !storeBuild && api.ui.getState().comp[tabKey]?.pluginCreation;
       if (creation && creation.tab === tabKey) rememberCreation(api.host, creation, agentId);
       if (isMobileHub) {
         // A late receipt must not pull the user back from a different screen.
@@ -1463,9 +1463,12 @@ export function NewAgentDraft({
       </>
     ) : null;
 
-  const pluginEdit = !storeBuild && !openingPrompt && prefs.pluginEdit?.tab === tabKey ? prefs.pluginEdit : undefined;
+  const pluginEdit =
+    pluginPreview && !storeBuild && !openingPrompt && prefs.pluginEdit?.tab === tabKey ? prefs.pluginEdit : undefined;
   const creation =
-    !storeBuild && !openingPrompt && prefs.pluginCreation?.tab === tabKey ? prefs.pluginCreation : undefined;
+    pluginPreview && !storeBuild && !openingPrompt && prefs.pluginCreation?.tab === tabKey
+      ? prefs.pluginCreation
+      : undefined;
   const pluginRequest = pluginEdit ?? creation;
   const origin = pluginEdit?.reference ?? creation;
   const scopedHost = source?.host ?? host;

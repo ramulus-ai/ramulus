@@ -1,8 +1,15 @@
 import { type HostClient, newCommandId, observePlugins, type PluginClient } from "@ramulus/client";
-import { type CommandInput, type PluginChanges, type PluginCommand, splitHostScope } from "@ramulus/core";
+import {
+  type CommandInput,
+  type PluginChanges,
+  type PluginCommand,
+  type PluginSupport,
+  splitHostScope,
+} from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useTabHidden } from "../shell/context.ts";
+import { pluginPreview } from "./channel.ts";
 
 export type PluginTarget = {
   id: string;
@@ -31,7 +38,8 @@ export function usePluginTarget(workspaceId: string | null) {
   const operator = !source?.capabilities;
   const online = connection === "live";
   const activityHints = !!info?.compatibility?.features.includes("plugin-activity-hints-v1");
-  const supported = info?.compatibility?.features.includes("plugins-v1") && connection !== "unauthorized";
+  const supported =
+    pluginPreview && info?.compatibility?.features.includes("plugins-v1") && connection !== "unauthorized";
   const workspaceName = useVisibleHostTree((state) => state.workspaces.find((item) => item.id === workspaceId)?.name);
   const remoteName = source
     ? source.local
@@ -43,7 +51,7 @@ export function usePluginTarget(workspaceId: string | null) {
       ? location.host
       : undefined;
   const key = info ? `${info.id}/${info.dataEpoch}/${workspaceId}/${source?.authorization?.device ?? ""}` : "";
-  const api = client?.plugins;
+  const api = supported ? client?.plugins : undefined;
   const current = api?.session;
   const session = useSyncExternalStore(
     useCallback(
@@ -92,6 +100,29 @@ export function usePluginTarget(workspaceId: string | null) {
     info?.id,
     info?.dataEpoch,
   ]);
+}
+
+export function useDraftSupport(target: PluginTarget | null) {
+  const [attempt, retry] = useState(0);
+  const [response, setResponse] = useState<{ attempt: number; session: AbortSignal; value: PluginSupport | null }>();
+  useEffect(() => {
+    if (!target?.online) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([target.session, target.editingSession, controller.signal]);
+    const finish = (value: PluginSupport | null) => {
+      if (!signal.aborted) setResponse({ attempt, session: target.editingSession, value });
+    };
+    void target.api.capabilities(signal).then(finish, () => finish(null));
+    return () => controller.abort();
+  }, [target?.api, target?.session, target?.editingSession, target?.online, attempt]);
+  const result =
+    response?.attempt === attempt && response.session === target?.editingSession ? response.value : undefined;
+  return {
+    support: result ?? null,
+    loading: result === undefined,
+    failed: result === null,
+    retry: () => retry((n) => n + 1),
+  };
 }
 
 /** Allows a new authorized read of a private draft. Never reuse run handles. */

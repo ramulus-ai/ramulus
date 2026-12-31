@@ -76,7 +76,6 @@ async function setup(mode: "offline" | "edited" | "clean" | "live" | "access" = 
   const prepareRegistry = vi.fn().mockResolvedValue({ bundle: next, origin, ticket });
   const exportSource = vi.fn(async (_workspace, _draft, revision) => (revision === 1 ? base : local));
   const releaseSource = vi.fn().mockResolvedValue(true);
-  const capabilities = async () => ({ features: ["private-source-bundle", "static-registry", "draft-watch"] });
   const command = vi.fn(async (_type, input: { replace?: unknown }, commandId) => ({
     commandId,
     status: "accepted",
@@ -109,7 +108,6 @@ async function setup(mode: "offline" | "edited" | "clean" | "live" | "access" = 
     session,
     api: {
       ...(mode === "live" ? { events, session } : {}),
-      capabilities,
       registry,
       draft,
       prepareRegistry,
@@ -136,7 +134,13 @@ async function setup(mode: "offline" | "edited" | "clean" | "live" | "access" = 
   const view = render(
     <I18nProvider i18n={i18n}>
       <OverlayProvider>
-        <OpenPlugins target={target} installed={installed} select={select} manage={manage} />
+        <OpenPlugins
+          target={target}
+          features={["private-source-bundle", "static-registry", "draft-watch"]}
+          installed={installed}
+          select={select}
+          manage={manage}
+        />
       </OverlayProvider>
     </I18nProvider>,
   );

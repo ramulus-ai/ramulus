@@ -13660,6 +13660,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "plugins.reviewSync":
     "La sincronización nativa está activa. Los cambios también se aplicarán a las herramientas conectadas.",
   "plugins.ranking": "Cambios por número de líneas",
+  "plugins.experimental": "Experimental",
+  "plugins.builtinOnly": "Aquí solo están disponibles los complementos integrados.",
   "plugins.workspace": "Plugins de este Host",
   "plugins.fromTemplate": "Usar una plantilla",
   "plugins.withAgent": "Crear un plugin con un agente",

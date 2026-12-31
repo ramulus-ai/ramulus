@@ -13174,6 +13174,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "plugins.reviewStale": "플러그인이 변경되었습니다. 다시 검토해 주세요.",
   "plugins.reviewSync": "기본 동기화가 켜져 있습니다. 연결된 도구에도 변경 사항이 적용됩니다.",
   "plugins.ranking": "변경 줄 수 순위",
+  "plugins.experimental": "실험적 기능",
+  "plugins.builtinOnly": "여기서는 내장 플러그인만 사용할 수 있습니다.",
   "plugins.workspace": "이 Host의 플러그인",
   "plugins.fromTemplate": "템플릿으로 만들기",
   "plugins.withAgent": "Agent와 함께 플러그인 만들기",

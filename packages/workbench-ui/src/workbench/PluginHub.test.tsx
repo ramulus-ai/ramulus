@@ -21,8 +21,19 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function setup({ store = false, paused = false, offline = false, operator = true, workspaceId = "w" } = {}) {
-  const capabilities = vi.fn(async () => ({ entries: ["script", "toolRef"], features: [], capabilities: [] }));
+function setup({
+  store = false,
+  paused = false,
+  offline = false,
+  operator = true,
+  workspaceId = "w",
+  scripts = true,
+} = {}) {
+  const capabilities = vi.fn(async () => ({
+    entries: scripts ? ["script", "toolRef"] : ["builtin"],
+    features: [],
+    capabilities: [],
+  }));
   const command = vi.fn();
   const target = {
     id: "local",
@@ -81,20 +92,33 @@ it("keeps the next batch reachable when a search has no loaded matches", () => {
   expect(more.hasAttribute("disabled")).toBe(true);
 });
 
-it("keeps management available without a workspace and omits the Agent action", () => {
+it("keeps the experimental catalog useful on a Host without script support", async () => {
+  const { view, capabilities, command } = setup({ scripts: false });
+  expect(view.getByText("Experimental")).toBeTruthy();
+  expect(await view.findByText("Only built-in plugins are available here.")).toBeTruthy();
+  for (const label of ["Discover", "My drafts", "Use a template", "Create a plugin with an Agent"]) {
+    expect(view.queryByText(label)).toBeNull();
+  }
+  expect(view.queryByRole("textbox")).toBeNull();
+  expect(view.queryByRole("button", { name: "Safe mode" })).toBeNull();
+  expect(command).not.toHaveBeenCalled();
+  expect(capabilities).toHaveBeenCalledOnce();
+});
+
+it("keeps management available without a workspace and omits the Agent action", async () => {
   const { view, command } = setup({ workspaceId: PLUGIN_HOME });
-  expect(view.getByText("Use a template")).toBeTruthy();
+  expect(await view.findByText("Use a template")).toBeTruthy();
   expect(view.getByText("My drafts")).toBeTruthy();
   expect(view.queryByRole("textbox")).toBeNull();
   expect(view.queryByText(PLUGIN_HOME)).toBeNull();
   expect(command).not.toHaveBeenCalled();
 });
 
-it("carries an idea to a new editable Agent draft for this workspace without sending it", () => {
+it("carries an idea to a new editable Agent draft for this workspace without sending it", async () => {
   const create = vi.spyOn(actions, "openAgentDraftWithContext").mockReturnValue("new:w:plugin");
   vi.spyOn(actions, "focusComposerForTarget").mockImplementation(() => {});
   const { view, api, command, openTab } = setup();
-  fireEvent.change(view.getByRole("textbox"), { target: { value: "  Sort my notes  " } });
+  fireEvent.change(await view.findByRole("textbox"), { target: { value: "  Sort my notes  " } });
   fireEvent.click(view.getByRole("button", { name: "Continue in a new conversation" }));
   expect(create).toHaveBeenCalledExactlyOnceWith(
     api,
@@ -108,9 +132,9 @@ it("carries an idea to a new editable Agent draft for this workspace without sen
   expect(command).not.toHaveBeenCalled();
 });
 
-it("keeps an idea across navigation, clearing it on a new editing authorization", () => {
+it("keeps an idea across navigation, clearing it on a new editing authorization", async () => {
   const { view, scope, target, redraw } = setup();
-  fireEvent.change(view.getByRole("textbox"), { target: { value: "unfinished" } });
+  fireEvent.change(await view.findByRole("textbox"), { target: { value: "unfinished" } });
   scope.mockReturnValue(null);
   redraw();
   expect(view.queryByRole("textbox")).toBeNull();
@@ -125,9 +149,9 @@ it("keeps an idea across navigation, clearing it on a new editing authorization"
 
 it("waits to load starters until requested and never installs on selection", async () => {
   const { view, command, capabilities } = setup();
-  expect(capabilities).not.toHaveBeenCalled();
-  fireEvent.click(view.getByText("Use a template"));
+  fireEvent.click(await view.findByText("Use a template"));
   expect(await view.findByRole("radio", { name: "Remove duplicate lines" })).toBeTruthy();
+  expect(capabilities).toHaveBeenCalledOnce();
   fireEvent.click(view.getByText("Installed"));
   expect(view.queryByRole("radio")).toBeNull();
   expect(command).not.toHaveBeenCalled();
@@ -143,8 +167,12 @@ it.each([{ store: true }, { paused: true }])("hides entry points for private plu
   expect(capabilities).not.toHaveBeenCalled();
 });
 
-it("disables Host actions offline, leaving the idea editable", () => {
-  const { view, command } = setup({ offline: true });
+it("disables Host actions offline, leaving the idea editable", async () => {
+  const { view, data, command, scope, target, redraw } = setup();
+  await view.findByRole("textbox");
+  vi.mocked(connection.usePluginProjection).mockReturnValue({ data, offline: true, refresh: vi.fn() });
+  scope.mockReturnValue({ ...target, online: false });
+  redraw();
   expect(view.getByText("Disconnected")).toBeTruthy();
   fireEvent.change(view.getByRole("textbox"), { target: { value: "save this" } });
   expect(view.getByDisplayValue("save this")).toBeTruthy();
@@ -168,8 +196,9 @@ it("shows the access decision when the live catalog read is rejected", () => {
   expect(view.queryByText("Use a template")).toBeNull();
 });
 
-it("keeps operator-only discovery and new Agent conversations out of delegated views", () => {
+it("keeps operator-only discovery and new Agent conversations out of delegated views", async () => {
   const { view } = setup({ operator: false });
+  await view.findByText("My drafts");
   expect(view.queryByText("Discover")).toBeNull();
   expect(view.queryByRole("textbox")).toBeNull();
   expect(view.getByText("My drafts")).toBeTruthy();
@@ -442,7 +471,7 @@ function retainedCopy(id: string, agentId?: string): NonNullable<PluginCatalog["
   };
 }
 
-function withRetainedDrafts() {
+async function withRetainedDrafts() {
   const { view, data, command, redraw } = setup();
   data.retained = [retainedCopy("11112222"), retainedCopy("33334444", "author")];
   const activity = (id: string, title: string) => ({
@@ -475,11 +504,12 @@ function withRetainedDrafts() {
     refresh: vi.fn(),
   }));
   redraw();
+  await view.findByText("My drafts");
   return { view, command };
 }
 
 it("opens the exact retained personal draft for review and returns to the same list position", async () => {
-  const { view, command } = withRetainedDrafts();
+  const { view, command } = await withRetainedDrafts();
   const hub = view.container.querySelector<HTMLDivElement>(".plugin-hub")!;
   hub.scrollTop = 186;
   fireEvent.click(view.getByRole("button", { name: "Open original draft · Revision 5 · Text Stamp · 11112222" }));
@@ -494,7 +524,7 @@ it("opens the exact retained personal draft for review and returns to the same l
 });
 
 it("reviews the retained Agent copy in its own conversation without activating it", async () => {
-  const { view, command } = withRetainedDrafts();
+  const { view, command } = await withRetainedDrafts();
   fireEvent.click(view.getByRole("button", { name: "Open original draft · Revision 5 · Text Stamp · 33334444" }));
   const dialog = await view.findByRole("dialog");
   expect(dialog.textContent).toContain("Original conversation draft");
@@ -514,11 +544,11 @@ it.each([{ operator: false }, { store: true }, { paused: true }, { offline: true
   },
 );
 
-it("hides retained draft review when the operator loses management access", () => {
+it("hides retained draft review when the operator loses management access", async () => {
   const { view, data, redraw } = setup();
   data.retained = [retainedCopy("11112222")];
   redraw();
-  expect(view.getByRole("button", { name: /Open original draft/ })).toBeTruthy();
+  expect(await view.findByRole("button", { name: /Open original draft/ })).toBeTruthy();
   data.canManage = false;
   redraw();
   expect(view.queryByRole("button", { name: /Open original draft/ })).toBeNull();

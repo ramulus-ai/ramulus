@@ -4,7 +4,7 @@ import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { pluginCopyId, pluginSourceLabel } from "../plugins/change-routes.ts";
 import { storeBuild } from "../plugins/channel.ts";
-import { sendPlugin, usePluginMutation } from "../plugins/connection.ts";
+import { sendPlugin, useDraftSupport, usePluginMutation } from "../plugins/connection.ts";
 import { InstallationDetails } from "../plugins/InstallationDetails.tsx";
 import { PinChangeView } from "../plugins/PinnedChangeView.tsx";
 import { DraftIndex, PluginDrafts, StartDraft } from "../plugins/PluginDrafts.tsx";
@@ -133,9 +133,16 @@ export function PluginHub({
   useLayoutEffect(() => {
     if (section === "installed" && data && !details.current) restorePosition();
   }, [section, data, restorePosition]);
+  const safety = data?.safeMode;
+  const manage = !storeBuild && data?.canManage;
+  const probe = manage && !safety?.enabled && !blocked;
+  const { support, loading, failed, retry } = useDraftSupport(probe ? target : null);
   const title = (
     <div className="plugin-hub-title">
-      <h1>{t("library.section.plugins")}</h1>
+      <div className="plugin-line">
+        <h1>{t("library.section.plugins")}</h1>
+        <span className="pill brand">{t("plugins.experimental")}</span>
+      </div>
       {hostPicker}
     </div>
   );
@@ -151,10 +158,9 @@ export function PluginHub({
       </div>
     );
   const hasExecutionTarget = target.workspaceId !== PLUGIN_HOME;
-  const safety = data?.safeMode;
-  const manage = !storeBuild && data?.canManage;
-  const author = manage && !safety?.enabled;
+  const author = probe && support?.entries.includes("script");
   const browse = author && target.operator;
+  const builtinsOnly = data?.items.every((item) => item.origin === "builtin") && !data.retained?.length;
   const activeSection = author && (section !== "discover" || browse) ? section : "installed";
   const select = (next: Section, id: string | null = null, returnPosition: number | null = null) => {
     focusInstallation.current = null;
@@ -247,7 +253,7 @@ export function PluginHub({
                 {t("plugins.fromTemplate")}
               </button>
             ) : null}
-            {!storeBuild && safety && !safety.enabled && manage ? (
+            {!storeBuild && safety && !safety.enabled && manage && (author || !builtinsOnly) ? (
               <button
                 type="button"
                 disabled={busy || offline}
@@ -290,7 +296,11 @@ export function PluginHub({
             ) : null}
           </div>
         ) : null}
-        {!data && !offline ? <span role="status">{t("common.loading")}</span> : null}
+        {(!data || (probe && loading)) && !offline ? <span role="status">{t("common.loading")}</span> : null}
+        {probe && failed && !offline ? <PluginProblem reason="unavailable" refresh={retry} /> : null}
+        {builtinsOnly && !offline && !safety?.enabled && (storeBuild || !manage || (support && !author)) ? (
+          <span className="plugin-caption">{t("plugins.builtinOnly")}</span>
+        ) : null}
         {offline || failure ? (
           <PluginProblem
             reason={readFailure ?? (offline ? "offline" : (failure ?? ""))}
@@ -304,9 +314,10 @@ export function PluginHub({
             }
           />
         ) : null}
-        {!storeBuild && activeSection === "discover" ? (
+        {!storeBuild && activeSection === "discover" && support ? (
           <OpenPlugins
             target={target}
+            features={support.features}
             select={openDraft}
             installed={data?.items}
             manage={(id) => {
@@ -316,15 +327,23 @@ export function PluginHub({
               focusInstallation.current = id;
             }}
           />
-        ) : !storeBuild && activeSection === "create" ? (
+        ) : !storeBuild && activeSection === "create" && support ? (
           <div className="plugin-hub-new plugin-stack">
             <h2>{t("plugins.template")}</h2>
-            <StartDraft target={target} hub select={openDraft} offline={offline} refresh={refresh} />
+            <StartDraft
+              target={target}
+              hub
+              hubSupport={support}
+              select={openDraft}
+              offline={offline}
+              refresh={refresh}
+            />
           </div>
         ) : !storeBuild && activeSection === "drafts" ? (
           <DraftIndex
             target={target}
             hub
+            sync={support?.features.includes("personal-github") === true}
             askAgent={hasExecutionTarget && target.operator && target.sourceHost ? askAgent : undefined}
             selected={draft}
             setSelected={(id) =>

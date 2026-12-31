@@ -5,11 +5,12 @@ import {
   type PluginRegistryEntry,
   type PluginRegistryReview,
   type PluginSourceBundle,
+  type PluginSupport,
   pluginFileTitle,
   pluginSourceArchiveFiles,
   verifyPluginBundle,
 } from "@ramulus/core";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { saveClientFileDetailed } from "../platform-io.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -29,67 +30,31 @@ import { SourceDependencies } from "./VersionChanges.tsx";
 type Props = { target: PluginTarget; disabled: boolean };
 type SelectDraft = { target: PluginTarget } & RegistryNavigation;
 
-export function OpenPlugins({ target, ...navigation }: SelectDraft) {
+export function OpenPlugins({
+  target,
+  features,
+  ...navigation
+}: SelectDraft & { features: PluginSupport["features"] }) {
   const t = useT();
-
-  const [checked, setChecked] = useState<{
-    target: PluginTarget;
-    retry: number;
-    directory?: boolean;
-    github?: boolean;
-    registry?: boolean;
-    compare?: boolean;
-    status: "supported" | "unsupported" | "error";
-  }>();
-  const [retry, setRetry] = useState(0);
-  const support = checked?.target === target && checked.retry === retry ? checked.status : "loading";
-  useEffect(() => {
-    if (storeBuild || !target.online || !target.operator) return;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([target.session, controller.signal]);
-    void target.api.capabilities(signal).then(
-      (result) => {
-        if (!signal.aborted)
-          setChecked({
-            target,
-            retry,
-            compare: !!target.sourceHost && result.features.includes("draft-watch"),
-            registry: result.features.includes("static-registry"),
-            directory: result.features.includes("private-directory"),
-            github: result.features.includes("github-source"),
-            status: result.features.includes("private-source-bundle") ? "supported" : "unsupported",
-          });
-      },
-      () => {
-        if (!signal.aborted) setChecked({ target, retry, status: "error" });
-      },
-    );
-    return () => controller.abort();
-  }, [target, retry]);
   if (storeBuild || !target.operator) return null;
+  const supported = features.includes("private-source-bundle");
   return (
     <div className="plugin-stack plugin-dialog">
       <span className="plugin-caption">{t("plugins.openGuide")}</span>
       {!target.online ? (
         <span role="status">{t("conn.reconnecting")}</span>
-      ) : support === "loading" ? (
-        <span role="status">{t("common.loading")}</span>
-      ) : support === "unsupported" ? (
+      ) : !supported ? (
         <span role="status">{t("plugins.importUnsupported")}</span>
-      ) : support === "error" ? (
-        <button type="button" className="btn sm" onClick={() => setRetry((n) => n + 1)}>
-          {t("right.refresh")}
-        </button>
       ) : null}
       <ImportSource
         gallery
-        registry={!!checked?.registry && support === "supported"}
-        directory={!!checked?.directory && support === "supported"}
-        github={!!checked?.github && support === "supported"}
+        registry={supported && features.includes("static-registry")}
+        directory={supported && features.includes("private-directory")}
+        github={supported && features.includes("github-source")}
         target={target}
-        disabled={!target.online || support !== "supported"}
+        disabled={!target.online || !supported}
         {...navigation}
-        compare={!!checked?.compare}
+        compare={!!target.sourceHost && features.includes("draft-watch")}
       />
     </div>
   );

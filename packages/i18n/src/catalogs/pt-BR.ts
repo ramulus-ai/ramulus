@@ -13549,6 +13549,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.reviewSync":
     "A sincronização nativa está ativa. As mudanças também serão aplicadas às ferramentas conectadas.",
   "plugins.ranking": "Mudanças por número de linhas",
+  "plugins.experimental": "Experimental",
+  "plugins.builtinOnly": "Apenas plugins integrados estão disponíveis aqui.",
   "plugins.workspace": "Plugins deste Host",
   "plugins.fromTemplate": "Usar um modelo",
   "plugins.withAgent": "Criar um plugin com um agente",
