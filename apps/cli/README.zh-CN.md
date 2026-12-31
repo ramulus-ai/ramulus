@@ -145,6 +145,8 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 
 ## 插件
 
+顶层 `plugin` 命令在 Nightly、开发构建和私有预览版中以实验功能提供。连接 Nightly Host 后可用 `ramulus-nightly plugin list` 查看插件。可用操作由所选 Host 决定。稳定版和 Beta 版保留 `library plugin` 命令，用于管理 Agent 原生插件包。
+
 每个 Host 的各工作区共用一份目录，按调用者筛选可见内容。没有活动工作区时，操作者也可运行 `ramulus plugin list` 和管理草稿。`--workspace <id>` 指定读取、外部操作和授权的执行上下文，不会产生另一份安装。原生 Agent 插件包使用 `ramulus library plugin` 管理。
 
 从其他终端连接运行中的 [Mac 插件试用版](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)时，请仅为本次命令设置 `RAMULUS_HOME` 为试用版数据目录的绝对路径，并设置 `RAMULUS_HOST_PORT=15323`。此操作仅指定连接目标，不转移目录归属。

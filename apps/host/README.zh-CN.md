@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+Ramulus 插件在 Nightly、开发构建和私有预览版中以实验功能提供。稳定版和 Beta 版关闭插件发现、读取接口、事件订阅、命令和任务自动恢复。更换客户端或启动环境无法开启这些功能。所有渠道的资源库都保留原有的 Agent 原生插件包管理。
+
 [插件目录](src/application/plugins/catalog.ts)核实安装版对应的修订后，根据可编辑原稿当前的 `sourceOrigin` 生成 `authoring.update`。Host 检查所有权、写入权限、安全模式及来源支持情况。团队目录配置必须与保存的来源标识一致。读取详情时只查询本地元数据，不检查上游。副本可保留署名，不继承更新关联。
 
 Host 在共用运行时探测结束后再次核对调用者。[个人同步](src/application/plugins/sync.ts)在返回私有信息、保存绑定或导入源码前还会复核 GitHub CLI 凭据。写请求发出后若切换登录，结果记为未知，再次操作前应先核对远端历史。
@@ -194,7 +196,7 @@ Host 管道异常关闭时，[Bun 工作进程](src/plugins/bun-worker.ts)按设
 
 macOS 上的 `computer.window` 可在隐私同步后测量用户已在观察的窗口。[协调器](src/computer/coordinator.ts)两次核对身份和焦点，只返回获准读取的一项尺寸。插件无法发起观察。
 
-[私有独立入口](src/standalone-plugins.ts)脱离工作树后沿用相同的诊断和启动检查。[构建本地目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)后，用 `node start.mjs plugin-bun` 查看或主动修复运行时。普通发行包不包含此入口。Host 重启后，操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
+[独立插件入口](src/standalone-plugins.ts)脱离工作树后沿用相同的诊断和启动检查。[构建本地目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)后，用 `node start.mjs plugin-bun` 查看或主动修复运行时。面向 Apple 芯片的 Nightly 独立 Host 也提供此入口。使用 `serve --plugin-scripts` 为本次启动开启脚本。普通启动或隔离检查未通过时，内置插件仍可用。Host 重启后，操作者可用原始样例恢复文本预览。Host 核对失效的运行、修订、摘要和动作，将保留操作绑定到新运行。
 
 [本地桌面入口](src/desktop-plugins.ts)复用相同的隔离检查，校验随包 Node 旁的 Bun，不查询 Shell 或运行时缓存。可用[试用配置目录](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)里的 `plugin-directory.json` 指定只读私有来源。缺少 Bun 时仍可使用隔离动作。沙箱校验失败时，核心 Host 和内置功能仍然可用。
 

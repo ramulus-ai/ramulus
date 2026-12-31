@@ -287,6 +287,7 @@ import {
 } from "./application/library/native-sync/explicit-instructions.ts";
 import { previewProjectMcp } from "./application/library/native-sync/project-mcp-preview.ts";
 import { inspectSkillStorage } from "./application/library/skill-storage.ts";
+import { pluginPreview, unavailablePluginCommand } from "./application/plugins/preview.ts";
 import { settingsConnections } from "./application/settings.ts";
 import { UsageError } from "./application/usage.ts";
 import { LEGACY_SESSION_COOKIE, SESSION_MAX_AGE } from "./auth.ts";
@@ -3095,7 +3096,8 @@ export function createApp(
       binding &&
       (binding.authorityId === authorityId ||
         authorityId === "local-operator" ||
-        (authorityId?.startsWith("agent:") &&
+        (pluginPreview &&
+          authorityId?.startsWith("agent:") &&
           host.pluginService.acceptsAgentReceipt(authorityId, binding.authorityId))) &&
       repo.receipt(id);
     c.header("cache-control", "no-store");
@@ -5092,6 +5094,12 @@ export function createApp(
       return fail(c, 400, "project_import_failed", err instanceof Error ? err.message : String(err));
     }
   });
+
+  const pluginUnavailable = (c: Context<HostEnv>) => {
+    c.header("cache-control", "no-store");
+    return fail(c, 404, "unsupported_channel", "Plugin request could not be completed");
+  };
+  if (!pluginPreview) app.all("/api/plugins/*", pluginUnavailable);
 
   // Resolving by Agent ID alone after an await could attach an old request
   // to a newly opened native session for the same Agent.
@@ -8810,6 +8818,7 @@ export function createApp(
     if (!parsed.success)
       return fail(c, 400, "invalid_command", formatZodIssue(parsed.error, "Invalid command parameters"));
     const access = c.get("access");
+    if (unavailablePluginCommand(parsed.data)) return pluginUnavailable(c);
     if (isPluginCommand(parsed.data)) {
       if (!access || access.externalPrincipal || !allowedWorkspace(c, host, parsed.data.workspaceId))
         return fail(c, 403, "forbidden", "Workspace unavailable");
@@ -9772,6 +9781,7 @@ export function createApp(
   app.get(Routes.events, async (c) => {
     // Plugin cursors are independent of the base stream. Old subscriptions receive no new event types.
     if (c.req.query("plugins") === "1" && c.req.query("stream") === "plugins") {
+      if (!pluginPreview) return pluginUnavailable(c);
       const { id, workspace } = pluginReader(c, "changes");
       let since = Number(c.req.query("since") ?? "0");
       if (!Number.isSafeInteger(since) || since < 0) return fail(c, 400, "invalid", "Invalid plugin cursor");
@@ -10024,6 +10034,7 @@ export function createApp(
         const unwatch = grant ? host.devices.watch(grant, abort) : undefined;
         const access = c.get("access");
         const unsubscribeAuthoring =
+          pluginPreview &&
           !isScoped &&
           !access?.externalPrincipal &&
           (access?.actorKind === "local-operator" || access?.actorKind === "browser") &&

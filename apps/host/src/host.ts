@@ -98,6 +98,7 @@ import { SkillStoreService } from "./application/library/skill-store.ts";
 import { SkillsSourceService } from "./application/library/skills-source.ts";
 import { NotificationService, type RecordNotificationInput } from "./application/notifications.ts";
 import { agentPluginSource, resolvePluginFollowUp } from "./application/plugins/agent-source.ts";
+import { pluginPreview } from "./application/plugins/preview.ts";
 import { PluginService } from "./application/plugins/service.ts";
 import type { GitCloneRunner, WorkspaceDirectory } from "./application/ports.ts";
 import { Scheduler, type SchedulerOptions } from "./application/scheduling/scheduler.ts";
@@ -572,15 +573,17 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   }
   const workspaceMetaCache = createWorkspaceMetadataCache(15_000, options.runtime?.now, 1_500);
   const repo = new Repo(db, workspaceMetaCache.read, reportCorruptRow, workspaceMetaCache.invalidate);
-  repo.plugins.protectRestores(hostId, config.dataDir, () =>
-    health.record({
-      subsystem: "storage",
-      code: "plugin_deletion_uncertain",
-      severity: "warn",
-      repaired: false,
-      detail: "Saved plugin values are locked. Keep the Host database and its plugin deletion markers together.",
-    }),
-  );
+  if (pluginPreview) {
+    repo.plugins.protectRestores(hostId, config.dataDir, () =>
+      health.record({
+        subsystem: "storage",
+        code: "plugin_deletion_uncertain",
+        severity: "warn",
+        repaired: false,
+        detail: "Saved plugin values are locked. Keep the Host database and its plugin deletion markers together.",
+      }),
+    );
+  }
   repo.migrateLegacyPermissionSettings();
 
   // O(1) RAM scope cache for SSE event filtering & cache invalidation without SQLite/.git I/O.
@@ -1859,8 +1862,12 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     };
   };
   const pluginOptions: PluginOptions = {
-    scheduling: schedulingRepo,
-    isolateTurnHook: (task) => health.runIsolated("plugins", "turn_hook_changed", task),
+    ...(pluginPreview
+      ? {
+          scheduling: schedulingRepo,
+          isolateTurnHook: (task: () => void) => health.runIsolated("plugins", "turn_hook_changed", task),
+        }
+      : {}),
     repo,
     hostId,
     dataEpoch,
@@ -1881,9 +1888,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         detail: "Could not verify a private plugin installation during startup.",
       }),
     verifySource: verifyPluginSource,
-    ...pluginAdapters(options),
+    ...pluginAdapters(pluginPreview ? options : {}),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     resolve(id, workspace) {
+      if (!pluginPreview) return null;
       if (workspace !== PLUGIN_HOME) {
         const ws = repo.workspace(workspace);
         if (!ws || ws.hostId !== hostId || ws.archived) return null;
@@ -1952,7 +1960,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     },
   };
   const load = options.loadPrivatePlugins;
-  if (load && !options.pluginScripts) {
+  if (pluginPreview && load && !options.pluginScripts) {
     pluginOptions.prepareRuntime = async (signal) => {
       try {
         const adapters = await load(signal);
@@ -1973,7 +1981,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     };
   }
   const pluginService = new PluginService(pluginOptions);
-  pluginService.recover();
+  if (pluginPreview) pluginService.recover();
   const scheduler = new Scheduler(
     schedulingRepo,
     {
@@ -2050,9 +2058,11 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         companion.onScheduleTriggerFire?.(companionId, triggerId, scheduledAt),
       ...options.scheduling,
       onAutomaticCompletion: (runId) => {
+        if (!pluginPreview) return;
         health.runIsolated("plugins", "plan_completed", () => pluginService.automations.completed(runId));
       },
       onScheduleChanged: (workspace, schedule) => {
+        if (!pluginPreview) return;
         health.runIsolated("plugins", "plan_changed", () => pluginService.automations.changed(workspace, schedule));
       },
     },
@@ -2508,7 +2518,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       repo.delta(slashCommands.recordLive(agent, commands));
     },
     onFollowUpAdmission: (agentId, itemId, mode, command) => {
-      resolvePluginFollowUp(repo, agentId, itemId, mode, command, (id) => agentAccess.liveSessionId(id));
+      if (pluginPreview)
+        resolvePluginFollowUp(repo, agentId, itemId, mode, command, (id) => agentAccess.liveSessionId(id));
       if (mode !== "remove") repo.afterCommit(() => agentAccess.sessionChanged(agentId));
     },
     onTurnStarted: (agentId) => {
@@ -2516,6 +2527,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       orchestration.onTurnStarted(agentId);
     },
     onTurnSuccess: (agentId, turnId) => {
+      if (!pluginPreview) return;
       health.runIsolated("plugins", "turn_completed", () => pluginService.automations.turnEnded(agentId, turnId));
     },
     onTurnFinished: (agentId, turn) => {
@@ -3020,7 +3032,12 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     compatibility: {
       protocol: 1,
       minClientProtocol: 1,
-      features: ["preferences-v1", "companion-model-pins-v1", "settings-v1", "plugins-v1", "plugin-activity-hints-v1"],
+      features: [
+        "preferences-v1",
+        "companion-model-pins-v1",
+        "settings-v1",
+        ...(pluginPreview ? ["plugins-v1", "plugin-activity-hints-v1"] : []),
+      ],
     },
     ...(config.buildSha ? { buildSha: config.buildSha } : {}),
   };
@@ -3145,6 +3162,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     libraryPlugins,
     pluginService,
     bindPluginWorkspace(handlers) {
+      if (!pluginPreview) return;
       activeWorkspaceHandlers = handlers;
       if (handlers.fileOps) pluginOptions.fileOps = handlers.fileOps;
     },

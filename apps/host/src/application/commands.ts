@@ -59,6 +59,7 @@ import { composeInstructionSets } from "./library/native-sync/instruction-set-pr
 import { changeLibrary } from "./library.ts";
 import type { NotificationService } from "./notifications.ts";
 import { bindPluginInput } from "./plugins/agent-source.ts";
+import { pluginPreview, unavailablePluginCommand } from "./plugins/preview.ts";
 import type { CommandStore, CompanionHostModule, WorkspaceDirectory } from "./ports.ts";
 import type { Scheduler } from "./scheduling/scheduler.ts";
 import type { SpecCommand, SpecService } from "./spec/service.ts";
@@ -167,6 +168,16 @@ function conflict(commandId: string, at: number): Receipt {
 }
 
 export function executeCommand(ctx: CommandContext, cmd: Command): Promise<Receipt> {
+  // Refuse before checking a receipt, preparing a runtime or starting a conversation.
+  if (unavailablePluginCommand(cmd)) {
+    return Promise.resolve({
+      commandId: cmd.commandId,
+      status: "rejected",
+      result: null,
+      error: { code: "unsupported_channel", message: "Plugin request could not be completed" },
+      at: (ctx.now ?? Date.now)(),
+    });
+  }
   // A device may lose operate access while a delivery is pending or retained.
   const actor = ctx.authority;
   if (
@@ -916,7 +927,7 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
           throw new CommandError("permission_denied", "No conversation for this plugin draft");
         ctx.pluginService.startDraftCopy(actor ?? "local-operator", cmd.pluginDraft, result.agentId, commandId);
       }
-      if (ctx.pluginService) {
+      if (pluginPreview && ctx.pluginService) {
         const changed = bindPluginInput(
           repo,
           cmd,

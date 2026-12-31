@@ -145,6 +145,8 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 
 ## Plugins
 
+The top-level `plugin` commands are experimental in Nightly, development and private preview builds. Use `ramulus-nightly plugin list` with a Nightly Host. The selected Host determines which actions are available. Stable and Beta keep `library plugin` for managing native Agent bundles.
+
 A Host has one catalog across workspaces, filtered by caller. Operators can run `ramulus plugin list` and manage drafts without an active workspace. `--workspace <id>` sets the execution context for reads, effects and grants. It does not create a second installation. Native Agent packages use `ramulus library plugin`.
 
 To connect to the running [Mac plugin preview](../../docs/en/engineering/plugin-distribution.md#local-mac-app) from another terminal, set `RAMULUS_HOME` to the preview’s absolute data directory and `RAMULUS_HOST_PORT=15323` for that command. This targets the preview without transferring ownership to another Host.
