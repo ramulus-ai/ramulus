@@ -308,6 +308,7 @@ export function ImportCredentialWizardBody({
   const [rawPayload, setRawPayload] = useState("");
   const [preview, setPreview] = useState<ProfileImportPreviewResponse | null>(null);
   const [profileName, setProfileName] = useState("");
+  const [approvedVersion, setApprovedVersion] = useState<string | null>(null);
   const [forceOverwrite, setForceOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -330,6 +331,7 @@ export function ImportCredentialWizardBody({
     const file = ev.target.files?.[0];
     if (!file) return;
     try {
+      setBusy(true);
       const text = await file.text();
       setRawPayload(text);
       setPreview(null);
@@ -337,6 +339,7 @@ export function ImportCredentialWizardBody({
     } catch (err) {
       setError(formatUserError(err, t));
     } finally {
+      setBusy(false);
       ev.target.value = "";
     }
   };
@@ -357,6 +360,11 @@ export function ImportCredentialWizardBody({
         setError(res.errorMessage ?? formatUserError(new Error(res.errorCode ?? "Invalid credential"), t));
         return;
       }
+      if (targetProfileId && (!res.overwriteReview || res.matchedProfileId !== targetProfileId)) {
+        setError(t("accounts.profileAction.hostUpdate"));
+        return;
+      }
+      setApprovedVersion(null);
       setPreview(res);
       const target = managedForExecutor.find((profile) => profile.id === targetProfileId);
       setProfileName(target?.name ?? initialTargetName ?? res.suggestedName);
@@ -369,8 +377,10 @@ export function ImportCredentialWizardBody({
     }
   };
 
+  const review = targetProfileId && preview?.matchedProfileId === targetProfileId ? preview.overwriteReview : null;
+  const needsApproval = !!targetProfileId && (!review || approvedVersion !== review.version);
   const handleImport = async () => {
-    if (!preview || busy) return;
+    if (!preview || busy || needsApproval) return;
     setBusy(true);
     setError(null);
     try {
@@ -381,10 +391,13 @@ export function ImportCredentialWizardBody({
         rawPayload,
         name: profileName.trim() || preview.suggestedName,
         targetProfileId,
+        ...(review ? { overwriteVersion: review.version } : {}),
         forceOverwrite,
         cloneBaseConfig: true,
         skipProbe: false,
       });
+      setRawPayload("");
+      setPreview(null);
       setResult(res);
       setStep(2);
       onImported?.(res);
@@ -453,6 +466,7 @@ export function ImportCredentialWizardBody({
                   <WizardOptionCard
                     key={item.id}
                     compact
+                    disabled={busy}
                     selected={executor === item.id}
                     leading={
                       <span className="acct-preset-logo">
@@ -477,6 +491,7 @@ export function ImportCredentialWizardBody({
               <label htmlFor="acct-import-target">{t("accounts.importTargetLabel")}</label>
               <select
                 id="acct-import-target"
+                disabled={busy}
                 className="input"
                 value={targetProfileId ?? ""}
                 onChange={(e) => {
@@ -497,7 +512,12 @@ export function ImportCredentialWizardBody({
           <div className="field">
             <div className="acct-import-field-head">
               <label htmlFor="acct-import-payload">{t("accounts.importPayloadLabel")}</label>
-              <button type="button" className="btn xs ghost" onClick={() => fileInputRef.current?.click()}>
+              <button
+                type="button"
+                className="btn xs ghost"
+                disabled={busy}
+                onClick={() => fileInputRef.current?.click()}
+              >
                 <Icon name="folder" cls="xs" />
                 {t("accounts.importPickFile")}
               </button>
@@ -511,6 +531,7 @@ export function ImportCredentialWizardBody({
             </div>
             <textarea
               id="acct-import-payload"
+              disabled={busy}
               className="input mono acct-import-textarea"
               rows={5}
               autoComplete="off"
@@ -568,7 +589,25 @@ export function ImportCredentialWizardBody({
             </div>
           ) : null}
 
-          {preview.isOlderThanExisting ? (
+          {review && targetProfileId ? (
+            <WizardToggleList cls="acct-import-toggles">
+              <WizardToggleRow
+                icon="lock"
+                title={t("accounts.profileAction.overwrite", {
+                  profile: preview.matchedProfileName ?? initialTargetName ?? targetProfileId,
+                })}
+                description={t("accounts.profileAction.impact", {
+                  bindings: review.bindings,
+                  pools: review.pools,
+                  conversations: review.conversations,
+                })}
+                checked={approvedVersion === review.version}
+                onChange={(checked) => setApprovedVersion(checked ? review.version : null)}
+              />
+            </WizardToggleList>
+          ) : null}
+
+          {targetProfileId && preview.isOlderThanExisting ? (
             <>
               <div className="notice err" role="alert" style={{ marginTop: 10 }}>
                 <Icon name="info" cls="sm" />
@@ -603,7 +642,12 @@ export function ImportCredentialWizardBody({
             cancelDisabled={busy}
             primaryType="button"
             primaryLabel={t("accounts.importConfirmBtn")}
-            primaryDisabled={busy || !profileName.trim() || (preview.isOlderThanExisting && !forceOverwrite)}
+            primaryDisabled={
+              busy ||
+              needsApproval ||
+              !profileName.trim() ||
+              (!!targetProfileId && preview.isOlderThanExisting && !forceOverwrite)
+            }
             onPrimary={() => void handleImport()}
           />
         </WizardStep>

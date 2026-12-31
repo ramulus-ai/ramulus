@@ -17,21 +17,6 @@
   overflow-wrap: anywhere;
 }
 
-:is(.newwrap, .mob-create-stage) .blocked-note > .link-btn {
-  margin-inline-start: auto;
-  flex-shrink: 0;
-  max-width: 50%;
-  font-size: var(--text-control);
-  text-align: center;
-  text-wrap: balance;
-}
-@media (pointer: coarse) {
-  :is(.newwrap, .mob-create-stage) .blocked-note > .link-btn {
-    min-height: 44px;
-    padding-inline: 10px;
-    background: var(--hover);
-  }
-}
 @media (max-height: 500px) {
   .newwrap:has(> .new-account-notice) > .newwrap-mascot {
     display: none;

@@ -160,6 +160,11 @@ describe("Host agent wiring parity regressions", () => {
       diffs: [{ path: "a.ts", changeKind: "edit", oldText: "const x = 1;", newText: "const x = 2;" }],
     });
 
+    // Settle both tools so the final turn has no unconfirmed side effects.
+    for (const callId of ["c-dup", "c-edit"]) {
+      session.emit({ type: "tool.done", callId, status: "completed", output: null, exitCode: 0, diffs: null });
+    }
+
     // 3. tool.done preserves non-empty cur.title when details.title is "" and clears stale spill truncation when final output is short
     session.emit({
       type: "tool.started",

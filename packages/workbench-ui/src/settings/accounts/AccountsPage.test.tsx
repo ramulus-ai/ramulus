@@ -1,17 +1,31 @@
 import {
   type AgentAuthClient,
   type AgentProfilesClient,
+  CommandOutcomeUnknownError,
+  createClientCacheStorage,
   createHostStore,
   type ExecutorBindingsClient,
   HostRequestError,
   type VaultClient,
 } from "@ramulus/client";
-import type { AgentProfile, ExecutorBinding, HostCredential, HostEvent } from "@ramulus/core";
+import {
+  type AccountImpact,
+  type AgentProfile,
+  displayedLogin,
+  type ExecutorBinding,
+  type HostCredential,
+  type HostEvent,
+  supportsTargetedLogin,
+  UsageExecutorQuota,
+} from "@ramulus/core";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../../fixtures/index.ts";
+import { useHostResource } from "../../model/use-host-resource.ts";
+import { webPlatform } from "../../platform.ts";
 import { Workbench } from "../../Workbench.tsx";
-import { accountDraftScope } from "../../workbench/model/account-choice.ts";
+import { accountChoiceExecutor, accountDraftScope } from "../../workbench/model/account-choice.ts";
+import { accountChatWorkspace } from "./AccountsPage.tsx";
 import { accountRows } from "./account-center.ts";
 import { accountQuotaResource, quotaNativeAccount, quotaProfile } from "./account-quotas.ts";
 import { useAccountClock } from "./use-account-clock.ts";
@@ -21,6 +35,494 @@ afterEach(() => {
 });
 
 describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles", () => {
+  it.each([false, true])(
+    "counts saved logins in the avatar menu, ignoring unconfigured tools (expired: %s)",
+    async (expired) => {
+      const base = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await base.snapshot();
+      const codex = snapshot.executors.find((entry) => entry.id === "codex")!;
+      const login = codex.auth!.accounts[0]!;
+      const profile = snapshot.agentProfiles![0]!;
+      for (const executor of snapshot.executors) {
+        if (executor.kind !== "external") continue;
+        executor.readiness.status = "needs-login";
+        if (executor.auth) executor.auth.accounts = [];
+      }
+      snapshot.agentProfiles = [];
+      if (expired) {
+        codex.readiness.status = "ready";
+        codex.auth!.accounts = [
+          { ...login, expiresAt: Date.now() - 1 },
+          { ...login, id: "limited", status: "rate_limited", expiresAt: null },
+          { ...login, id: "key", authKind: "api_key", status: "invalid" },
+        ];
+        snapshot.agentProfiles = [
+          { ...profile, lastAccountSummary: { ...profile.lastAccountSummary!, status: "invalid" } },
+          { ...profile, id: "pending", loginUnconfirmed: true },
+        ];
+      }
+      const store = createHostStore({ ...base, snapshot: async () => snapshot }, { treeCacheKey: null });
+      const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        fireEvent.click(view.container.querySelector<HTMLButtonElement>("button.avatar")!);
+        const item = await screen.findByRole("menuitem", { name: /账号与模型/ });
+        if (expired) expect(within(item).getByRole("img", { name: "2 个账号需要重新登录" }).textContent).toBe("2");
+        else expect(within(item).queryByRole("img")).toBeNull();
+      } finally {
+        view.unmount();
+        store.stop();
+        base.dispose();
+      }
+    },
+  );
+
+  it("revalidates interrupted account reads on reconnect once, only in the current authorized scope", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { treeCacheKey: null });
+    const read = vi.fn(async () => "current");
+    read.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const options = accountQuotaResource();
+    const view = renderHook(
+      ({ scope }) => [useHostResource(store, scope, read, options), useHostResource(store, scope, read, options)],
+      { initialProps: { scope: "accountQuotas:one" } },
+    );
+    const online = () =>
+      act(async () => {
+        window.dispatchEvent(new Event("online"));
+        await Promise.resolve();
+      });
+    try {
+      await waitFor(() => expect(view.result.current.every((s) => s.error)).toBe(true));
+      expect(read).toHaveBeenCalledTimes(1);
+      await online();
+      await waitFor(() => expect(view.result.current.every((s) => s.data === "current" && !s.error)).toBe(true));
+      await online();
+      expect(read).toHaveBeenCalledTimes(2);
+      read.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      view.rerender({ scope: "accountQuotas:two" });
+      await waitFor(() => expect(view.result.current.every((s) => s.error)).toBe(true));
+      read.mockRejectedValueOnce(new HostRequestError(403, "forbidden", "Denied"));
+      view.rerender({ scope: "accountQuotas:three" });
+      await waitFor(() => expect(view.result.current.every((s) => s.errorCode === "forbidden")).toBe(true));
+      await online();
+      expect(read).toHaveBeenCalledTimes(4);
+      expect(view.result.current.every((s) => s.data === null)).toBe(true);
+    } finally {
+      view.unmount();
+      client.dispose();
+    }
+  });
+
+  it("returns focus to the account list row and search result on phone back navigation", async () => {
+    const size = { innerWidth: window.innerWidth, innerHeight: window.innerHeight };
+    Object.assign(window, { innerWidth: 390, innerHeight: 844 });
+    window.dispatchEvent(new Event("resize"));
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { treeCacheKey: null });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(screen.getByRole("button", { name: "更多" }));
+      fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+      const dialog = await screen.findByRole("dialog", { name: "设置" }, { timeout: 5_000 });
+      const list = dialog.querySelector<HTMLElement>(".set-root")!;
+      const accounts = within(list).getByRole("button", { name: /账号与模型/ });
+      const back = dialog.querySelector<HTMLButtonElement>(".set-back")!;
+      list.scrollTop = 180;
+      fireEvent.scroll(list);
+      fireEvent.click(accounts);
+      await waitFor(() => expect(document.activeElement).toBe(back));
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(document.activeElement).toBe(accounts);
+      expect(list.scrollTop).toBe(180);
+      expect(dialog.dataset.titled).toBe("true");
+
+      const search = list.querySelector<HTMLInputElement>("input")!;
+      fireEvent.change(search, { target: { value: "账号" } });
+      const hit = list.querySelector<HTMLButtonElement>(".set-row.hit")!;
+      fireEvent.click(hit);
+      expect(dialog.dataset.root).toBe("false");
+      fireEvent.click(back);
+      expect(search.value).toBe("账号");
+      expect(document.activeElement).toBe(hit);
+    } finally {
+      try {
+        cleanup();
+        store.stop();
+        client.dispose();
+      } finally {
+        Object.assign(window, size);
+        window.dispatchEvent(new Event("resize"));
+      }
+    }
+  });
+
+  it("prefers the current usable workspace and falls back only to a usable conversation workspace", () => {
+    const first = { id: "first", role: null, unavailable: null, archived: false };
+    const current = { ...first, id: "current" };
+    const excluded = [
+      { ...current, unavailable: "Folder offline" },
+      { ...first, id: "old", archived: true },
+      { ...first, id: "private", role: "companion" as const },
+    ];
+    expect(accountChatWorkspace([first, current], current.id, "local")).toBe(current.id);
+    for (const item of excluded) {
+      expect(accountChatWorkspace([...excluded, first], item.id, "local")).toBe(first.id);
+      expect(accountChatWorkspace(excluded, item.id, "local")).toBeUndefined();
+    }
+    expect(accountChatWorkspace([], null, "local")).toBeUndefined();
+  });
+
+  it("keeps the selected Host's scoped ID even when another Host has the same workspace ID", () => {
+    const other = { id: "east~one", role: null, unavailable: null, archived: false };
+    const offline = { ...other, id: "west~one", unavailable: "Folder offline" };
+    const fallback = { ...other, id: "west~two" };
+    const sources = new Map([
+      [other.id, { key: "east" }],
+      [offline.id, { key: "west" }],
+      [fallback.id, { key: "west" }],
+    ]);
+    const source = (id: string) => sources.get(id);
+    const rows = [other, { ...other, id: "unknown" }, offline];
+    expect(accountChatWorkspace(rows, other.id, "west", source)).toBeUndefined();
+    expect(accountChatWorkspace([...rows, fallback], offline.id, "west", source)).toBe(fallback.id);
+    expect(accountChatWorkspace([...rows, fallback], other.id, "west", source)).toBe(fallback.id);
+    expect(accountChatWorkspace([...rows, fallback], fallback.id, "east", source)).toBe(other.id);
+  });
+
+  it("blocks new chats while keeping unavailable workspaces in the default binding menu", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await base.snapshot();
+    const profile = snapshot.agentProfiles![0]!;
+    const store = createHostStore(
+      {
+        ...base,
+        bindings: {
+          ...base.bindings!,
+          review: vi.fn<NonNullable<ExecutorBindingsClient["review"]>>(),
+          recoverReview: vi.fn(),
+        },
+        snapshot: async () => ({
+          ...snapshot,
+          host: { ...snapshot.host, dataEpoch: "offline-bindings-test" },
+          executors: snapshot.executors.map((item) => ({
+            ...item,
+            accountLifecycle: { ...item.accountLifecycle, reviewedBindings: true },
+          })),
+          workspaces: snapshot.workspaces.map((workspace) => ({ ...workspace, unavailable: "Folder offline" })),
+        }),
+      },
+      { treeCacheKey: null, cache: createClientCacheStorage({ disableIdb: true }) },
+    );
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      await screen.findByRole("dialog", { name: "设置" }, { timeout: 5_000 });
+      const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
+      fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
+      await vi.dynamicImportSettled();
+      const article = await screen.findByRole("article", { name: profile.name }, { timeout: 5_000 });
+      const row = within(article);
+      expect(row.getByRole<HTMLButtonElement>("button", { name: "去对话" }).disabled).toBe(true);
+      const center = within(view.container.querySelector<HTMLElement>(".account-center")!);
+      expect(center.getByText("工作区均暂不可用")).toBeTruthy();
+      const command = vi.spyOn(store, "command");
+      fireEvent.click(row.getByRole("button", { name: "选择工作区" }));
+      const picker = within(await screen.findByRole("dialog", { name: "选择工作区" }));
+      expect(picker.getByText(`档案 · ${profile.name} · Codex`)).toBeTruthy();
+      const offline = picker.getAllByRole<HTMLButtonElement>("radio");
+      expect(offline.every((item) => item.disabled)).toBe(true);
+      expect(picker.getByRole<HTMLButtonElement>("button", { name: "去对话" }).disabled).toBe(true);
+      fireEvent.click(picker.getByRole("button", { name: "添加工作区" }));
+      await vi.dynamicImportSettled();
+      const add = await screen.findByRole("dialog", { name: "打开文件夹" });
+      fireEvent.click(within(add).getByRole("button", { name: "取消" }));
+      expect(picker.getByRole<HTMLButtonElement>("button", { name: "去对话" }).disabled).toBe(true);
+      fireEvent.click(picker.getByRole("button", { name: "取消" }));
+      expect(command).not.toHaveBeenCalled();
+      expect(row.getByRole<HTMLButtonElement>("button", { name: "去对话" }).disabled).toBe(true);
+      fireEvent.click(row.getByRole("button", { name: "更多操作" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "管理默认账号" }));
+      const target = snapshot.workspaces.find((item) => !item.archived && item.role !== "companion")!;
+      const options = await screen.findAllByRole("menuitem");
+      expect(options.some((item) => item.textContent?.includes(`工作区 · ${target.name}`))).toBe(true);
+    } finally {
+      view.unmount();
+      store.stop();
+      base.dispose();
+    }
+  });
+
+  it("keeps archived workspace bindings removable once, from their own profile only", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await base.snapshot();
+    const profile = snapshot.agentProfiles![0]!;
+    const workspace = { ...snapshot.workspaces[0]!, id: "archive-target", name: "Winter archive", archived: true };
+    const binding: ExecutorBinding = {
+      id: "binding-archive",
+      scope: { kind: "workspace", workspaceId: workspace.id },
+      executor: profile.executor,
+      target: { kind: "isolated_profile", profileId: profile.id },
+      envOverrides: {},
+      customBinary: null,
+      updatedAt: 117,
+    };
+    const preview: AccountImpact = {
+      action: "unbind",
+      executor: profile.executor,
+      status: "preview",
+      reviewProtocol: 1,
+      version: "4".repeat(64),
+      binding: {
+        id: binding.id,
+        scope: binding.scope,
+        target: binding.target,
+        updatedAt: binding.updatedAt,
+        customBinary: false,
+        environmentKeys: [],
+      },
+      inherited: null,
+      poolId: null,
+      affectedBindings: [binding.id],
+      affectedWorkspaces: [workspace.id],
+      affectedSessions: [],
+      leasedSessions: [],
+    };
+    const review = vi
+      .fn<NonNullable<ExecutorBindingsClient["review"]>>()
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ ...preview, status: "applied" });
+    const store = createHostStore(
+      {
+        ...base,
+        bindings: { ...base.bindings!, review, recoverReview: vi.fn() },
+        snapshot: async () => ({
+          ...snapshot,
+          host: { ...snapshot.host, dataEpoch: "archived-scope-test" },
+          executors: snapshot.executors.map((e) => ({
+            ...e,
+            accountLifecycle: { ...e.accountLifecycle, reviewedBindings: true },
+          })),
+          executorBindings: [binding],
+          workspaces: [...snapshot.workspaces, workspace],
+          agentProfiles: [
+            {
+              ...profile,
+              lastAccountSummary: { ...profile.lastAccountSummary!, email: null, displayName: profile.name },
+              authCredentialHint: null,
+            },
+          ],
+        }),
+      },
+      { treeCacheKey: null, cache: createClientCacheStorage({ disableIdb: true }) },
+    );
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
+      fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
+      await vi.dynamicImportSettled();
+      const settings = within(await screen.findByRole("region", { name: "账号与订阅" }));
+      const item = await settings.findByRole("article", { name: profile.name });
+      expect(item.querySelector(".acct-profile-id")?.textContent).not.toContain(profile.name);
+      const action = settings.getByRole("button", { name: "移除 · Winter archive" });
+      expect(item.contains(action)).toBe(true);
+      await act(async () => fireEvent.click(action));
+      const reset = await screen.findByRole("button", { name: "恢复继承" });
+      expect(reset.closest("[role=dialog]")?.textContent).toContain(workspace.name);
+      await act(async () => fireEvent.click(reset));
+      expect(review).toHaveBeenCalledTimes(2);
+      expect(review).toHaveBeenLastCalledWith(
+        { action: "unbind", id: binding.id, expectedRevision: binding.updatedAt, version: preview.version },
+        undefined,
+        expect.stringMatching(/^account-c-/),
+      );
+    } finally {
+      view.unmount();
+      store.stop();
+      base.dispose();
+    }
+  });
+
+  it.each(["single", "multiple", "empty", "register", "legacy"] as const)(
+    "opens only the explicitly targeted credential draft (%s)",
+    async (scenario) => {
+      const base = createFixtureClient({ script: false, latencyMs: 0 });
+      const snapshot = await base.snapshot();
+      const credential = {
+        ...snapshot.vaultCredentials![0]!,
+        id: "route-choice",
+        label: "Gateway route",
+        provider: "magpie",
+        configRevision: "route-1",
+      };
+      const codex = snapshot.executors.find((item) => item.id === "codex")!;
+      const claude = snapshot.executors.find((item) => item.id === "claude")!;
+      const store = createHostStore(
+        {
+          ...base,
+          getUsageQuotas: async () => [],
+          snapshot: async () => ({
+            ...snapshot,
+            workspaces: scenario === "empty" || scenario === "register" ? [] : snapshot.workspaces,
+            vaultCredentials: [credential],
+            executors: [codex, claude].map((item) => ({
+              ...item,
+              accountLifecycle: {
+                ...item.accountLifecycle,
+                reviewedBindings: scenario === "multiple" || (scenario !== "legacy" && item.id === "claude"),
+              },
+            })),
+          }),
+        },
+        { treeCacheKey: null },
+      );
+      const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+        await vi.dynamicImportSettled();
+        await screen.findByRole("dialog", { name: "设置" }, { timeout: 5_000 });
+        const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
+        fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
+        await vi.dynamicImportSettled();
+        const row = within(await screen.findByRole("article", { name: credential.label }, { timeout: 5_000 }));
+        const chat = row.getByRole<HTMLButtonElement>("button", { name: "去对话" });
+        const command = vi.spyOn(store, "command");
+        const draftName = `账号 · 凭据 · ${credential.label}`;
+        if (scenario === "legacy") {
+          expect(chat.disabled).toBe(true);
+          expect(row.queryByRole("button", { name: "选择工作区" })).toBeNull();
+          const upgrade = screen.getByText("请先升级主机再修改账号设置");
+          expect(chat.getAttribute("aria-describedby")?.split(" ")).toContain(upgrade.id);
+          return;
+        }
+        if (scenario === "empty" || scenario === "register") {
+          expect(chat.disabled).toBe(true);
+          fireEvent.click(row.getByRole("button", { name: "选择工作区" }));
+          const picker = within(await screen.findByRole("dialog", { name: "选择工作区" }));
+          expect(picker.getByText("还没有可用的工作区")).toBeTruthy();
+          expect(picker.getByRole("button", { name: "添加工作区" })).toBeTruthy();
+          expect(command).not.toHaveBeenCalled();
+          if (scenario === "register") {
+            fireEvent.click(picker.getByRole("button", { name: "添加工作区" }));
+            await vi.dynamicImportSettled();
+            const add = within(await screen.findByRole("dialog", { name: "打开文件夹" }));
+            fireEvent.change(add.getByRole("textbox", { name: "手动输入路径" }), { target: { value: "/demo/Second" } });
+            fireEvent.click(add.getByRole("button", { name: "下一步" }));
+            fireEvent.click(add.getByRole("button", { name: "添加工作区" }));
+            await add.findByText("工作区已就绪");
+            expect(command.mock.calls.map(([type]) => type)).toEqual(["workspace.add"]);
+            command.mockClear();
+            fireEvent.click(add.getByRole("button", { name: "完成" }));
+            await waitFor(() => expect(screen.queryByRole("dialog", { name: "打开文件夹" })).toBeNull());
+            expect(screen.queryByRole("button", { name: draftName })).toBeNull();
+          } else {
+            // Another view registers two folders while the picker is open. Neither becomes an implicit choice.
+            await act(async () => {
+              for (const name of ["First", "Second"]) {
+                await base.command("workspace.add", { projectId: null, path: `/demo/${name}`, name });
+              }
+            });
+          }
+          const second = await picker.findByRole("radio", { name: /Second/ });
+          const confirm = picker.getByRole<HTMLButtonElement>("button", { name: "去对话" });
+          expect(confirm.disabled).toBe(true);
+          fireEvent.click(second);
+          expect(second.getAttribute("aria-checked")).toBe("true");
+          expect(confirm.disabled).toBe(false);
+          fireEvent.click(confirm);
+        } else {
+          expect(chat.disabled).toBe(false);
+          fireEvent.click(chat);
+          if (scenario === "multiple") {
+            const menu = within(await screen.findByRole("menu"));
+            expect(menu.getByRole("menuitem", { name: /Codex/ })).toBeTruthy();
+            expect(screen.queryByRole("button", { name: draftName })).toBeNull();
+            fireEvent.click(menu.getByRole("menuitem", { name: /Claude Code/ }));
+          } else {
+            expect(screen.queryByRole("menuitem")).toBeNull();
+          }
+        }
+        await vi.dynamicImportSettled();
+        const badge = await screen.findByRole("button", { name: draftName }, { timeout: 5_000 });
+        expect(badge.classList.contains("is-active")).toBe(true);
+        const draft = badge.closest<HTMLElement>(".newwrap")!;
+        expect(within(draft).getByRole("button", { name: "执行器：Claude Code" })).toBeTruthy();
+        if (scenario === "empty" || scenario === "register")
+          expect(draft.querySelector(".new-target-seg.is-workspace")?.textContent).toContain("Second");
+        expect(command).not.toHaveBeenCalled();
+      } finally {
+        view.unmount();
+        store.stop();
+        base.dispose();
+      }
+    },
+    15_000,
+  );
+
+  it("only targets the displayed, verified profile on a capable Host", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0 });
+    try {
+      const original = (await base.snapshot()).agentProfiles![0]!;
+      const account = {
+        ...original.lastAccountSummary!,
+        stableIdentity: true,
+        workspaceAccountId: "team",
+        isActive: true,
+      };
+      const profile = { ...original, lastAccountSummary: account, configRevision: "profile-2" };
+      const binding: ExecutorBinding = {
+        executor: profile.executor,
+        id: "default",
+        scope: { kind: "executor_default" },
+        target: { kind: "isolated_profile", profileId: profile.id },
+        envOverrides: {},
+        customBinary: null,
+        updatedAt: 17,
+      };
+      expect(supportsTargetedLogin({ id: profile.executor })).toBe(false);
+      expect(supportsTargetedLogin({ id: profile.executor, accountLifecycle: { targetedLogin: false } })).toBe(false);
+      expect(supportsTargetedLogin({ id: profile.executor, accountLifecycle: { targetedLogin: true } })).toBe(true);
+      expect(displayedLogin(account, binding, [profile], [])).toMatchObject({
+        profile: { id: profile.id },
+        localOnly: false,
+        review: {
+          expectedBindingRevision: 17,
+          expectedProfileRevision: "profile-2",
+          activeAccountId: account.id,
+          activeProvider: account.provider,
+          workspaceAccountId: "team",
+        },
+      });
+      expect(displayedLogin(account, binding, [], [])).toBeNull();
+      expect(displayedLogin({ ...account, workspaceAccountId: "personal" }, binding, [profile], [])).toBeNull();
+      expect(displayedLogin(account, binding, [{ ...profile, loginUnconfirmed: true }], [])).toBeNull();
+      expect(displayedLogin({ ...account, source: "native_store" }, undefined, [], [])?.profile).toBeUndefined();
+    } finally {
+      base.dispose();
+    }
+  });
+
+  it("does not mark a saved key in a disabled pool as an active login", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0 });
+    try {
+      const key = (await base.snapshot()).vaultCredentials![0]!;
+      const cred = {
+        ...key,
+        usedBy: [{ kind: "builtin_engine" as const, dependency: "pool" as const, id: "backup", label: "Backup" }],
+      };
+      expect(accountRows([], [], [cred], [])[0]?.active).toBe(false);
+    } finally {
+      base.dispose();
+    }
+  });
+
   it("flags expired credentials, partial quota resets and explicit denials using the latest profile observation", async () => {
     const base = createFixtureClient({ script: false, latencyMs: 0 });
     try {
@@ -74,6 +576,348 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
+      base.dispose();
+    }
+  });
+
+  it("checks a changed login from its row and explains missing readings without probing on open", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await base.snapshot();
+    const profile = snapshot.agentProfiles![0]!;
+    const account = { ...profile.lastAccountSummary!, authKind: "subscription_oauth" as const };
+    const pending = {
+      ...profile,
+      loginUnconfirmed: true,
+      lastAccountSummary: { ...account, email: "detected@example.invalid" },
+    };
+    const unread = {
+      ...profile,
+      id: "profile-unread",
+      name: "Unread profile",
+      loginUnconfirmed: false,
+      lastAccountSummary: { ...account, id: "unread", displayName: "Current login", email: null, rateLimits: null },
+    };
+    const probe = vi.fn(async () => ({ state: "unknown" as const, account: null }));
+    const store = createHostStore(
+      {
+        ...base,
+        snapshot: async () => ({ ...snapshot, agentProfiles: [pending, unread] }),
+        getUsageQuotas: async () => [
+          UsageExecutorQuota.parse({
+            id: "empty-window-list",
+            profileId: unread.id,
+            executor: unread.executor,
+            executorLabel: "Codex",
+            source: "isolated_profile",
+            windows: [],
+          }),
+        ],
+        profiles: { ...base.profiles!, probe },
+      },
+      { treeCacheKey: null, cache: createClientCacheStorage({ disableIdb: true }) },
+    );
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      const settings = within(await screen.findByRole("dialog", { name: "设置" }, { timeout: 10_000 }));
+      fireEvent.click(await settings.findByRole("button", { name: "账号与模型" }, { timeout: 10_000 }));
+      await vi.dynamicImportSettled();
+      const changed = within(await settings.findByRole("article", { name: pending.name }, { timeout: 10_000 }));
+      const missing = within(await screen.findByRole("article", { name: unread.name }));
+      await missing.findByText("当前登录暂无额度读数");
+      expect(missing.queryByText("额度未知")).toBeNull();
+      expect(changed.queryByText("使用前请先核对登录状态。")).toBeNull();
+      expect(missing.getByRole("button", { name: "去对话", description: /Current login/ })).toBeTruthy();
+      expect(changed.queryByRole("button", { name: "去对话" })).toBeNull();
+      expect(changed.queryByRole("meter")).toBeNull();
+      expect(probe).not.toHaveBeenCalled();
+      const check = changed.getByRole("button", {
+        name: "检测状态",
+        description: /detected@example.invalid.*还没确认登录/,
+      });
+      check.focus();
+      await act(async () => fireEvent.click(check));
+      expect(probe).toHaveBeenCalledWith(pending.id);
+      await waitFor(() => expect(document.activeElement).toBe(check));
+      expect(changed.queryByRole("button", { name: "去对话" })).toBeNull();
+      await act(async () => fireEvent.click(missing.getByRole("button", { name: "检测状态" })));
+      expect(probe).toHaveBeenLastCalledWith(unread.id);
+      expect(probe).toHaveBeenCalledTimes(2);
+      const search = view.container.querySelector<HTMLInputElement>(".account-center-search input")!;
+      search.focus();
+      fireEvent.change(search, { target: { value: "Current login" } });
+      expect(screen.getByRole("article", { name: unread.name })).toBeTruthy();
+      expect(screen.queryByRole("article", { name: pending.name })).toBeNull();
+
+      fireEvent.change(search, { target: { value: "" } });
+      fireEvent.click(screen.getByRole("button", { name: "需处理" }));
+      const pendingRow = within(screen.getByRole("article", { name: pending.name }));
+      const retry = pendingRow.getByRole("button", { name: "检测状态" });
+      retry.focus();
+      await act(async () => fireEvent.click(retry));
+      expect(probe).toHaveBeenCalledTimes(3);
+      // The confirmed fixture profile arrives in a later profiles.updated event.
+      await act(async () => {
+        await base.profiles!.update(profile.id, { name: profile.name });
+      });
+      await waitFor(() => expect(screen.queryByRole("article", { name: profile.name })).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(search));
+    } finally {
+      view.unmount();
+      store.stop();
+      base.dispose();
+    }
+  });
+
+  it("explains recovery for an expired alternative without switching or starting a login", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0, accountList: "study" });
+    const snapshot = await base.snapshot();
+    const codex = snapshot.executors.find((entry) => entry.id === "codex")!;
+    const auth = codex.auth!;
+    const active = { ...auth.accounts[0]!, stableIdentity: true, isActive: true, source: "native_store" as const };
+    codex.auth = {
+      ...auth,
+      state: "authenticated",
+      canSwitchAccount: true,
+      accounts: [
+        {
+          ...active,
+          email: "same@example.invalid",
+          orgOrWorkspace: "Studio",
+          organizationId: "first-org",
+          authKind: "api_key",
+          status: "rate_limited",
+        },
+        {
+          ...active,
+          email: "same@example.invalid",
+          orgOrWorkspace: "Studio",
+          organizationId: "other-org",
+          id: "expired-alt",
+          authKind: "subscription_oauth",
+          status: "expired",
+          isActive: false,
+        },
+        {
+          ...active,
+          email: "former@example.invalid",
+          id: "invalid-alt",
+          authKind: "subscription_oauth",
+          status: "invalid",
+          expiresAt: null,
+          isActive: false,
+        },
+      ],
+      activeAccountId: active.id,
+      canLogout: true,
+      methods: [auth.methods.find((method) => method.channel === "protocol_device_code")!],
+    };
+    snapshot.executorBindings = [];
+    const start = vi.spyOn(base.agentAuth!, "start");
+    const change = vi.spyOn(base.agentAuth!, "switchAccount");
+    const store = createHostStore(
+      { ...base, getUsageQuotas: async () => [], snapshot: async () => snapshot },
+      { treeCacheKey: null },
+    );
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      const settings = within(await screen.findByRole("dialog", { name: "设置" }, { timeout: 10_000 }));
+      fireEvent.click(await settings.findByRole("button", { name: "账号与模型" }, { timeout: 10_000 }));
+      await vi.dynamicImportSettled();
+      const row = within(await settings.findByRole("article", { name: codex.name }, { timeout: 10_000 }));
+      expect(row.getByText(/first-org/)).toBeTruthy();
+      expect(row.getByText(/other-org/)).toBeTruthy();
+      expect(row.getByText(/已过期/)).toBeTruthy();
+      expect(row.getByText(/登录已失效/)).toBeTruthy();
+      const search = view.container.querySelector<HTMLInputElement>(".account-center-search input")!;
+      fireEvent.change(search, { target: { value: "former@" } });
+      expect(row.queryByText(/other-org/)).toBeNull();
+      expect(row.getByText(/first-org/)).toBeTruthy();
+      expect(row.getByText(/登录时选这个账号/)).toBeTruthy();
+      expect(row.getByText(/登录已失效/)).toBeTruthy();
+      expect(row.queryByText("可用")).toBeNull();
+      expect(row.getAllByText(/可能按量计费/)).toHaveLength(1);
+      fireEvent.click(row.getByRole("button", { name: "登录方式" }));
+      const dialog = within(await screen.findByRole("dialog", { name: /登录 Codex/ }));
+      expect(dialog.getByText(/命令行工具/)).toBeTruthy();
+      fireEvent.click(dialog.getByRole("button", { name: "取消" }));
+      expect(start).not.toHaveBeenCalled();
+      expect(change).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      store.stop();
+      base.dispose();
+    }
+  });
+
+  it("opens the matching sign-in scope without starting auth, even with a single shared method", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0, accountList: "study" });
+    const snapshot = await base.snapshot();
+    const codex = snapshot.executors.find((entry) => entry.id === "codex")!;
+    const auth = codex.auth!;
+    const active = { ...auth.accounts[0]!, stableIdentity: true, isActive: true, source: "native_store" as const };
+    codex.auth = {
+      ...auth,
+      state: "authenticated",
+      accounts: [active],
+      activeAccountId: active.id,
+      canLogout: true,
+      methods: [auth.methods.find((method) => method.channel === "protocol_device_code")!],
+    };
+    snapshot.executorBindings = [];
+    const expired = snapshot.agentProfiles![0]!;
+    expired.lastAccountSummary = { ...expired.lastAccountSummary!, status: "expired", authKind: "subscription_oauth" };
+    const start = vi.spyOn(base.agentAuth!, "start");
+    const logout = vi.spyOn(base.agentAuth!, "logout");
+    const store = createHostStore({ ...base, snapshot: async () => snapshot }, { treeCacheKey: null });
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      const settings = within(await screen.findByRole("dialog", { name: "设置" }, { timeout: 10_000 }));
+      fireEvent.click(await settings.findByRole("button", { name: "账号与模型" }, { timeout: 10_000 }));
+      await vi.dynamicImportSettled();
+      const row = within(await settings.findByRole("article", { name: codex.name }, { timeout: 10_000 }));
+      expect(row.queryByRole("button", { name: /重新登录|退出登录/ })).toBeNull();
+      const menu = row.getByRole("button", { name: "更多操作" });
+      menu.focus();
+      fireEvent.click(menu);
+      expect(await screen.findByRole("menuitem", { name: "退出登录" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: "选择登录方式" }));
+      const shared = within(await screen.findByRole("dialog", { name: /登录 Codex/ }));
+      expect(shared.getByText(/命令行工具/)).toBeTruthy();
+      expect(shared.getByText("选择登录方式")).toBeTruthy();
+      fireEvent.click(shared.getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(document.activeElement).toBe(menu));
+      const study = within(screen.getByRole("article", { name: /02 · Acme/ }));
+      expect(study.getByRole<HTMLButtonElement>("button", { name: "去对话" }).disabled).toBe(false);
+      const profile = within(screen.getByRole("article", { name: expired.name }));
+      expect(profile.queryByRole("button", { name: "去对话" })).toBeNull();
+      const recover = profile.getByRole("button", { name: "重新登录" });
+      recover.focus();
+      fireEvent.click(recover);
+      const isolated = within(await screen.findByRole("dialog", { name: /登录 Codex/ }));
+      expect(isolated.getByText(/独立档案：01 · Acme/)).toBeTruthy();
+      expect(isolated.queryByText(/命令行工具/)).toBeNull();
+      fireEvent.click(isolated.getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(document.activeElement).toBe(recover));
+      expect(start).not.toHaveBeenCalled();
+      expect(logout).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      store.stop();
+      base.dispose();
+    }
+  });
+
+  it("uses the newest matching quota expiry for both the login badge and recovery action", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0, accountList: "study" });
+    const snapshot = await base.snapshot();
+    const codex = snapshot.executors.find((e) => e.id === "codex")!;
+    const auth = codex.auth!;
+    const active = {
+      ...auth.accounts[0]!,
+      stableIdentity: true,
+      isActive: true,
+      status: "active" as const,
+      authKind: "subscription_oauth" as const,
+      source: "native_store" as const,
+      expiresAt: null,
+      rateLimits: { windows: [], ordinaryUsageAllowed: true, spendControlReached: false, updatedAt: Date.now() },
+    };
+    codex.auth = { ...auth, state: "authenticated", accounts: [active], activeAccountId: active.id, canLogout: true };
+    snapshot.executorBindings = [];
+    const quota = UsageExecutorQuota.parse({
+      id: "observed-expiry",
+      executor: codex.id,
+      executorLabel: codex.name,
+      source: "native_account",
+      nativeAccountId: active.id,
+      provider: active.provider,
+      organizationId: active.organizationId,
+      workspaceAccountId: active.workspaceAccountId,
+      windows: [],
+      status: "expired",
+      updatedAt: active.rateLimits.updatedAt + 1,
+    });
+    const getUsageQuotas = vi
+      .fn()
+      .mockResolvedValueOnce([quota])
+      .mockResolvedValue([{ ...quota, updatedAt: active.rateLimits.updatedAt - 1 }]);
+    const store = createHostStore({ ...base, getUsageQuotas, snapshot: async () => snapshot }, { treeCacheKey: null });
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      const settings = within(await screen.findByRole("dialog", { name: "设置" }, { timeout: 10_000 }));
+      fireEvent.click(await settings.findByRole("button", { name: "账号与模型" }, { timeout: 10_000 }));
+      await vi.dynamicImportSettled();
+      const row = within(await settings.findByRole("article", { name: codex.name }, { timeout: 10_000 }));
+      expect(await row.findByRole("button", { name: "重新登录" })).toBeTruthy();
+      expect(row.getAllByText("已过期")).toHaveLength(1);
+      expect(row.queryByText("可用")).toBeNull();
+      expect(row.queryByRole("button", { name: "去对话" })).toBeNull();
+      fireEvent.click(view.container.querySelector(".account-center-refresh")!);
+      await waitFor(() => expect(row.queryByText("已过期")).toBeNull());
+      expect(row.queryByRole("button", { name: "重新登录" })).toBeNull();
+      expect(getUsageQuotas).toHaveBeenCalledTimes(2);
+    } finally {
+      view.unmount();
+      store.stop();
+      base.dispose();
+    }
+  });
+
+  it("hides saved profile percentages and detail windows on refusal until a new read succeeds", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0, accountList: "study" });
+    const getUsageQuotas = vi.fn(async (): Promise<UsageExecutorQuota[]> => []);
+    const store = createHostStore({ ...base, getUsageQuotas }, { treeCacheKey: null });
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      await screen.findByRole("dialog", { name: "设置" }, { timeout: 5_000 });
+      const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
+      fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
+      await vi.dynamicImportSettled();
+      await screen.findByRole("article", { name: /02 · Acme/ });
+      const refresh = view.container.querySelector<HTMLButtonElement>(".account-center-refresh")!;
+      expect(screen.queryByRole("button", { name: "全部" })).toBeNull();
+      const activeFilter = screen.getByRole("button", { name: "正在使用" });
+      fireEvent.click(activeFilter);
+      expect(activeFilter.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(activeFilter);
+      expect(activeFilter.getAttribute("aria-pressed")).toBe("false");
+      const article = await screen.findByRole("article", { name: /02 · Acme/ });
+      const row = within(article);
+      const checkSummary = async () => {
+        expect((await row.findByRole("meter")).getAttribute("aria-valuetext")).toContain("剩余 64%");
+        expect(row.getByText(/7 天窗口 · 剩余 72%/)).toBeTruthy();
+        await waitFor(() => expect(refresh.disabled).toBe(false));
+      };
+      await checkSummary();
+      for (const code of [401, 403]) {
+        getUsageQuotas.mockRejectedValueOnce(new HostRequestError(code, "forbidden", "Denied"));
+        fireEvent.click(refresh);
+        await row.findByText(/没有读取额度的权限/);
+        expect(row.queryByRole("meter")).toBeNull();
+        expect(article.textContent).not.toMatch(/64%|72%/);
+        await waitFor(() => expect(refresh.disabled).toBe(false));
+        fireEvent.click(refresh);
+        await checkSummary();
+      }
+      expect(getUsageQuotas).toHaveBeenCalledTimes(5);
+    } finally {
+      view.unmount();
+      store.stop();
       base.dispose();
     }
   });
@@ -162,11 +1006,11 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
       fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
       await vi.dynamicImportSettled();
-      const center = within(await screen.findByRole("region", { name: "按服务管理" }));
+      const center = within(await screen.findByRole("region", { name: "账号与订阅" }));
       const open = await center.findByRole("button", { name: "前往 Magpie" });
-      const error = within(center.getByRole("article", { name: "Transient" }));
+      const error = within(center.getByRole("article", { name: /Transient/ }));
       expect(error.getByText("异常")).toBeTruthy();
-      expect(error.getByRole("button", { name: "重新检查" })).toBeTruthy();
+      expect(error.getByRole("button", { name: "重读快照" })).toBeTruthy();
       expect(error.queryByText(/重新授权/)).toBeNull();
       const local = within(open.closest("article")!);
       expect(local.getByText(/127\.0\.0\.1:3425/)).toBeTruthy();
@@ -177,22 +1021,66 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       expect(magpieApp.mock.calls).toEqual([["check"], ["open"]]);
       expect(openExternal).not.toHaveBeenCalled();
       expect(getUsageQuotas).toHaveBeenCalledTimes(1);
-      expect(local.getByText("已过期")).toBeTruthy();
-      await act(async () => fireEvent.click(local.getByRole("button", { name: "重新检查" })));
+      expect(local.getByText("需重新登录")).toBeTruthy();
+      await act(async () => fireEvent.click(local.getByRole("button", { name: "重读快照" })));
       expect(getUsageQuotas).toHaveBeenCalledTimes(2);
-      expect(local.getByText("已过期")).toBeTruthy();
+      expect(local.getByText("需重新登录")).toBeTruthy();
       getUsageQuotas.mockResolvedValueOnce([{ ...quota, status: "active" }, remote, legacy, failed]);
-      const recheck = local.getByRole("button", { name: "重新检查" });
+      const recheck = local.getByRole("button", { name: "重读快照" });
       recheck.focus();
-      const article = recheck.closest("article")!;
       await act(async () => fireEvent.click(recheck));
-      await waitFor(() => expect(local.queryByText("已过期")).toBeNull());
+      await waitFor(() => expect(local.queryByText("需重新登录")).toBeNull());
       expect(local.queryByRole("button", { name: "前往 Magpie" })).toBeNull();
       expect(local.queryByRole("button", { name: "去对话" })).toBeNull();
-      expect(document.activeElement).toBe(article);
+      expect(document.activeElement).toBe(local.getByRole("button", { name: "重读快照" }));
     } finally {
       view.unmount();
       store.stop();
+      base.dispose();
+    }
+  });
+
+  it("keeps a profile's CLI roster out of shared login choices even on older Hosts", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0 });
+    try {
+      const executor = (await base.snapshot()).executors.find((item) => item.id === "codex")!;
+      const login = { ...executor.auth!.accounts[0]!, source: "native_store" as const };
+      const auth = {
+        ...executor.auth!,
+        accounts: [login],
+        activeAccountId: login.id,
+        canSwitchAccount: true,
+        canPinAccount: true,
+      };
+      const binding: ExecutorBinding = {
+        id: "selected",
+        executor: "codex",
+        scope: { kind: "executor_default" },
+        target: { kind: "isolated_profile", profileId: "profile" },
+        updatedAt: 1,
+        envOverrides: {},
+        customBinary: null,
+      };
+      const legacy = { ...executor, auth };
+      const scoped = { ...legacy, auth: { ...auth, accounts: [{ ...login, source: "isolated_profile" as const }] } };
+      for (const view of [accountChoiceExecutor(legacy, [binding], []), accountChoiceExecutor(scoped, [], [])]) {
+        expect(view.auth).toMatchObject({
+          accounts: [],
+          activeAccountId: null,
+          canSwitchAccount: false,
+          canPinAccount: false,
+        });
+        expect(accountRows([view], [], [], [])).toEqual([]);
+      }
+      expect(legacy.auth.accounts).toEqual([login]);
+      const local = accountChoiceExecutor(
+        legacy,
+        [{ ...binding, scope: { kind: "workspace", workspaceId: "work" } }],
+        [],
+      );
+      expect(local).toBe(legacy);
+      expect(accountRows([local], [], [], [])).toHaveLength(1);
+    } finally {
       base.dispose();
     }
   });
@@ -276,6 +1164,19 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     const auth = base.agentAuth!;
     const store = createHostStore({
       ...base,
+      snapshot: async (signal) => {
+        const snap = await base.snapshot(signal);
+        return {
+          ...snap,
+          executors: snap.executors.map((item) => ({
+            ...item,
+            accountLifecycle: {
+              ...("accountLifecycle" in item && typeof item.accountLifecycle === "object" ? item.accountLifecycle : {}),
+              targetedLogin: true,
+            },
+          })),
+        };
+      },
       agentAuth: {
         ...auth,
         async *events(id) {
@@ -310,10 +1211,52 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const meter = within(row).getByRole("meter", { name: /32 · Acme/ });
       expect(meter.getAttribute("aria-valuetext")).toContain("剩余 <1%");
       expect(within(row).getByRole("button", { name: "去对话", description: /32 · Acme.*剩余 <1%/ })).toBeTruthy();
-      fireEvent.click(row.querySelector("summary")!);
       const weekly = within(row).getByText(/7 天窗口 · 剩余 72% · 已用 28% · .*重置/);
       expect(weekly.childNodes).toHaveLength(1);
-      fireEvent.click(within(row).getByRole("button", { name: "重新登录" }));
+      expect(row.querySelector("details")).toBeNull();
+      expect(within(row).getByRole("button", { name: "更多操作" })).toBeTruthy();
+      expect(within(row).queryByRole("button", { name: "重新登录" })).toBeNull();
+      within(row).getByRole("button", { name: "更多操作" }).focus();
+      expect(view.container.querySelector(".account-center-row")).toBeNull();
+      const scroll = vi.spyOn(row, "scrollIntoView");
+      input.focus();
+      fireEvent.keyDown(input, { key: "Escape" });
+      await waitFor(() => expect(document.activeElement).toBe(row));
+      expect(input.value).toBe("");
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest", behavior: "instant" });
+      expect(view.container.querySelectorAll(".acct-profile-row").length).toBeGreaterThan(31);
+      input.focus();
+      fireEvent.change(input, { target: { value: "team-32" } });
+      const login = within(row).getByRole("button", { name: "更多操作" });
+      const pane = vi.spyOn(login.closest(".set-main")!, "getBoundingClientRect");
+      pane.mockReturnValue(new DOMRect(0, 60, 820, 800));
+      const bounds = vi.spyOn(login, "getBoundingClientRect").mockReturnValue(new DOMRect(580, 573, 120, 44));
+      const reveal = vi.spyOn(login, "scrollIntoView");
+      login.focus();
+      expect(reveal).not.toHaveBeenCalled();
+      fireEvent.click(login);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "选择登录方式" }));
+      const first = await screen.findByRole("dialog", { name: /登录 Codex/ });
+      expect(within(first).getByText(/换用其他账号会影响使用此档案的对话和账号池/)).toBeTruthy();
+      pane.mockReturnValue(new DOMRect(0, 60, 820, 540));
+      fireEvent.click(within(first).getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(document.activeElement).toBe(login));
+      expect(reveal).toHaveBeenCalledWith({ block: "center", inline: "nearest", behavior: "instant" });
+      expect(input.value).toBe("team-32");
+      expect(openExternal).not.toHaveBeenCalled();
+      input.focus();
+      reveal.mockClear();
+      const header = vi.spyOn(login.closest(".set-veil")!.querySelector(".set-hd")!, "getBoundingClientRect");
+      header.mockReturnValue(new DOMRect(0, 0, 844, 44));
+      pane.mockReturnValue(new DOMRect(0, 0, 844, 390));
+      bounds.mockReturnValue(new DOMRect(725, 37, 90, 44));
+      login.focus();
+      expect(reveal).toHaveBeenCalledTimes(1);
+      header.mockRestore();
+      bounds.mockRestore();
+      pane.mockRestore();
+      fireEvent.click(login);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "选择登录方式" }));
       const dialog = await screen.findByRole("dialog", { name: /登录 Codex/ });
       expect(within(dialog).getByText("ChatGPT 账号")).toBeTruthy();
       expect(within(dialog).getByText("ChatGPT 设备码")).toBeTruthy();
@@ -358,12 +1301,11 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const nav = within(view.container.querySelector<HTMLElement>(".set-nav")!);
       fireEvent.click(nav.getByRole("button", { name: "账号与模型" }));
       await vi.dynamicImportSettled();
-      await screen.findByText("账号与订阅", {}, { timeout: 5_000 });
-      fireEvent.click(await screen.findByRole("button", { name: "高级管理" }));
+      await screen.findByRole("region", { name: "账号与订阅" }, { timeout: 5_000 });
       const overview = within(view.container.querySelector<HTMLElement>('[data-setting="accounts.overview"]')!);
       expect((await overview.findByRole("alert")).textContent).toContain("Quota read interrupted");
       fireEvent.click(overview.getByRole("button", { name: "重试" }));
-      const cards = await overview.findAllByRole("article");
+      const cards = await overview.findAllByRole("article", { name: /Studio/ });
       expect(cards).toHaveLength(2);
       expect(cards[0]?.textContent).toContain("work@example.org · Studio");
       expect(cards[0]?.textContent).toContain("Pro");
@@ -371,7 +1313,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       expect(cards[1]?.textContent).toContain("Free");
       expect(overview.getByRole("tab", { name: /全部/ }).getAttribute("aria-selected")).toBe("true");
       fireEvent.click(overview.getByRole("tab", { name: /需重新登录/ }));
-      expect(overview.getAllByRole("article")).toHaveLength(1);
+      expect(overview.getAllByRole("article", { name: /Studio/ })).toHaveLength(1);
       expect(getUsageQuotas).toHaveBeenCalledTimes(2);
       expect(getUsageSummary).not.toHaveBeenCalled();
     } finally {
@@ -384,6 +1326,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     let credentials: HostCredential[] = [
       {
         id: "cred-magpie",
+        referenceVersion: "f".repeat(64),
         label: "Magpie 本地网关",
         kind: "custom_gateway",
         provider: "magpie",
@@ -523,26 +1466,50 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       }),
     };
 
+    const review = vi.fn<NonNullable<ExecutorBindingsClient["review"]>>(async (change) => {
+      if (change.action !== "bind" && change.action !== "unbind") throw new Error("Unexpected action");
+      if (change.version) {
+        const { inheritAuth: _inherit, ...prior } = bindings[0]!;
+        bindings = [
+          {
+            ...prior,
+            ...(change.action === "bind"
+              ? { target: change.input.target }
+              : { target: { kind: "native_default" as const }, inheritAuth: true as const }),
+            updatedAt: prior.updatedAt + 1,
+          },
+        ];
+        emitEvent({ type: "bindings.updated", bindings });
+      }
+      const row = bindings[0]!;
+      return {
+        action: change.action,
+        executor: row.executor,
+        status: change.version ? "applied" : "preview",
+        reviewProtocol: 1,
+        version: change.version ?? "1".repeat(64),
+        binding: {
+          id: row.id,
+          scope: row.scope,
+          target: row.target,
+          updatedAt: row.updatedAt,
+          customBinary: !!row.customBinary,
+          environmentKeys: Object.keys(row.envOverrides),
+        },
+        inherited: null,
+        poolId: null,
+        affectedBindings: [row.id],
+        affectedWorkspaces: [],
+        affectedSessions: [],
+        leasedSessions: [],
+      };
+    });
     const bindingsClient: ExecutorBindingsClient = {
       list: vi.fn(async () => bindings),
-      upsert: vi.fn(async (input) => {
-        const next: ExecutorBinding = {
-          id: "bind-codex-proxy",
-          executor: input.executor,
-          scope: input.scope,
-          target: input.target,
-          envOverrides: input.envOverrides ?? {},
-          customBinary: input.customBinary ?? null,
-          updatedAt: 220,
-        };
-        bindings = [...bindings.filter((b) => b.executor !== input.executor), next];
-        emitEvent({ type: "bindings.updated", bindings });
-        return next;
-      }),
-      remove: vi.fn(async (id) => {
-        bindings = bindings.filter((b) => b.id !== id);
-        emitEvent({ type: "bindings.updated", bindings });
-      }),
+      review,
+      recoverReview: vi.fn(),
+      upsert: vi.fn(),
+      remove: vi.fn(),
     };
 
     const profilesClient: AgentProfilesClient = {
@@ -619,54 +1586,73 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     };
 
     const base = createFixtureClient({ latencyMs: 0, script: false });
-    const store = createHostStore({
-      ...base,
-      baseUrl: "http://127.0.0.1:4317",
-      snapshot: async (signal) => {
-        const snap = await base.snapshot(signal);
-        seq = Math.max(seq, snap.seq);
-        return {
-          ...snap,
-          host: { ...snap.host, kind: "local" },
-          vaultCredentials: credentials,
-          agentProfiles: profiles,
-          executorBindings: bindings,
-        };
-      },
-      observe: async function* (_since, signal, onOpen) {
-        const queue: HostEvent[] = [];
-        let wake: (() => void) | null = null;
-        const onEv = (ev: HostEvent) => {
-          queue.push(ev);
-          wake?.();
-          wake = null;
-        };
-        listeners.add(onEv);
-        const onAbort = () => {
-          wake?.();
-          wake = null;
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        onOpen?.();
-        try {
-          while (!signal.aborted) {
-            if (queue.length > 0) {
-              yield queue.shift()!;
-            } else {
-              await new Promise<void>((resolve) => {
-                wake = resolve;
-              });
+    const store = createHostStore(
+      {
+        ...base,
+        baseUrl: "http://127.0.0.1:4317",
+        snapshot: async (signal) => {
+          const snapshot = await base.snapshot(signal);
+          const snap = {
+            ...snapshot,
+            executors: snapshot.executors.map((item) => ({
+              ...item,
+              accountLifecycle: { ...item.accountLifecycle, reviewedBindings: true },
+            })),
+          };
+          seq = Math.max(seq, snap.seq);
+          return {
+            ...snap,
+            host: { ...snap.host, kind: "local", dataEpoch: "binding-review-test" },
+            executors: snap.executors.map((item) => ({
+              ...item,
+              accountLifecycle: {
+                ...("accountLifecycle" in item && typeof item.accountLifecycle === "object"
+                  ? item.accountLifecycle
+                  : {}),
+                targetedLogin: true,
+              },
+            })),
+            vaultCredentials: credentials,
+            agentProfiles: profiles,
+            executorBindings: bindings,
+          };
+        },
+        observe: async function* (_since, signal, onOpen) {
+          const queue: HostEvent[] = [];
+          let wake: (() => void) | null = null;
+          const onEv = (ev: HostEvent) => {
+            queue.push(ev);
+            wake?.();
+            wake = null;
+          };
+          listeners.add(onEv);
+          const onAbort = () => {
+            wake?.();
+            wake = null;
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          onOpen?.();
+          try {
+            while (!signal.aborted) {
+              if (queue.length > 0) {
+                yield queue.shift()!;
+              } else {
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+              }
             }
+          } finally {
+            listeners.delete(onEv);
           }
-        } finally {
-          listeners.delete(onEv);
-        }
+        },
+        vault,
+        bindings: bindingsClient,
+        profiles: profilesClient,
+        agentAuth,
       },
-      vault,
-      bindings: bindingsClient,
-      profiles: profilesClient,
-      agentAuth,
-    });
+      { cache: createClientCacheStorage({ disableIdb: true }) },
+    );
 
     const revealPath = vi.fn(async () => true);
     const view = render(<Workbench store={store} platform={{ kind: "desktop", revealPath }} storageKey={null} />);
@@ -678,26 +1664,28 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const nav = view.container.querySelector<HTMLElement>(".set-nav");
       if (!nav) throw new Error("Missing Settings nav");
       fireEvent.click(within(nav).getByRole("button", { name: "账号与模型" }));
-      fireEvent.click(await screen.findByRole("button", { name: "高级管理" }));
       await vi.dynamicImportSettled();
 
-      // 1. Section order places Native CLI sign-ins first, Local AI Services & Model Gateways below it,
-      // Isolated Profiles after gateways, and Accounts & subscriptions at the very bottom.
+      // Search filters the settings in place. Each login and profile appears only in its own section.
       const discoveryBanner = await screen.findByRole("region", { name: "发现本机 AI 服务" }, { timeout: 5_000 });
       expect(within(discoveryBanner).getByText("Ollama 本地模型")).toBeTruthy();
       expect(within(discoveryBanner).queryByText("Magpie Local Gateway")).toBeNull();
       expect(await screen.findByText("系统钥匙串保护")).toBeTruthy();
 
       const accountsPanel = discoveryBanner.closest<HTMLElement>("[data-keep-alive-panel]") ?? view.container;
-      await within(accountsPanel).findByText("账号与订阅");
-      const sectionOrder = [...accountsPanel.querySelectorAll<HTMLElement>(".set-section[data-setting]")].map(
+      const overview = within(accountsPanel).getByRole("region", { name: "账号与订阅" });
+      expect(within(accountsPanel).queryByRole("button", { name: "高级管理" })).toBeNull();
+      expect(overview.closest("details")).toBeNull();
+      expect(accountsPanel.querySelectorAll('[data-od-id="profile.prof-work"]')).toHaveLength(1);
+      const order = [...accountsPanel.querySelectorAll<HTMLElement>('[data-setting^="accounts."]')].map(
         (el) => el.dataset.setting,
       );
-      expect(sectionOrder).toEqual([
+      expect(order).toEqual([
+        "accounts.overview",
         "accounts.nativeSection",
         "accounts.vaultSection",
         "accounts.profilesSection",
-        "accounts.overview",
+        "accounts.poolsSection",
       ]);
       const nativeSection = accountsPanel.querySelector<HTMLElement>('[data-setting="accounts.nativeSection"]')!;
       const vaultSection = accountsPanel.querySelector<HTMLElement>('[data-setting="accounts.vaultSection"]')!;
@@ -721,36 +1709,59 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const magpieRow = view.container.querySelector<HTMLElement>('[data-od-id="vault.cred-magpie"]');
       if (!magpieRow) throw new Error("Missing magpie vault row");
       expect(within(magpieRow).getByText("运行中 · 已连通")).toBeTruthy();
+      expect(magpieRow.tabIndex).toBe(-1);
+      expect(magpieRow.hasAttribute("tabindex")).toBe(true);
+      expect(within(magpieRow).getByText(/由网关分配 · 费用未知/)).toBeTruthy();
 
       // Expand discovered models drawer (zero Built-in Engine label)
       expect(within(magpieRow).queryByText(/内置引擎/)).toBeNull();
       fireEvent.click(within(magpieRow).getByRole("button", { name: /2 个模型/ }));
       expect(within(magpieRow).getByRole("button", { name: /codex\/gpt-6-luna/ })).toBeTruthy();
 
-      // Toggle external Agent assignment switch for Codex — must preserve existing envOverrides & customBinary
+      // Only the authentication target crosses the review boundary.
       fireEvent.click(within(magpieRow).getByRole("button", { name: "分配给外部 Agent" }));
       const codexSwitch = within(magpieRow).getByRole("switch", { name: "Magpie 本地网关 · Codex" });
       await act(async () => fireEvent.click(codexSwitch));
-      expect(bindingsClient.upsert).toHaveBeenCalledWith(
-        expect.objectContaining({
-          executor: "codex",
-          scope: { kind: "executor_default" },
-          target: { kind: "host_credential", credentialId: "cred-magpie" },
-          envOverrides: { HTTPS_PROXY: "http://127.0.0.1:7890" },
-          customBinary: "/opt/bin/codex",
-        }),
+      const bind = await screen.findByRole("dialog", { name: /本机默认登录态 → Magpie 本地网关/ });
+      expect(bind.textContent).toContain("保留现有的可执行文件和环境变量设置");
+      expect(review).toHaveBeenCalledTimes(1);
+      await act(async () => fireEvent.click(within(bind).getByRole("button", { name: "保存" })));
+      await waitFor(() => expect(codexSwitch.getAttribute("aria-checked")).toBe("true"));
+      expect(review).toHaveBeenLastCalledWith(
+        {
+          action: "bind",
+          version: "1".repeat(64),
+          input: {
+            executor: "codex",
+            expectedRevision: 90,
+            scope: { kind: "executor_default" },
+            target: { kind: "host_credential", credentialId: "cred-magpie" },
+          },
+        },
+        undefined,
+        expect.stringMatching(/^account-c-/),
       );
-
-      // Toggling Codex OFF reverts to native_default while keeping proxy & customBinary intact
       await act(async () => fireEvent.click(codexSwitch));
-      expect(bindingsClient.upsert).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          executor: "codex",
-          target: { kind: "native_default" },
-          envOverrides: { HTTPS_PROXY: "http://127.0.0.1:7890" },
-          customBinary: "/opt/bin/codex",
-        }),
+      const unbind = await screen.findByRole("dialog", { name: /Magpie 本地网关 → 本机默认登录态/ });
+      await act(async () => fireEvent.click(within(unbind).getByRole("button", { name: "恢复继承" })));
+      expect(review).toHaveBeenLastCalledWith(
+        {
+          action: "unbind",
+          id: "bind-codex-proxy",
+          expectedRevision: 91,
+          version: "1".repeat(64),
+        },
+        undefined,
+        expect.stringMatching(/^account-c-/),
       );
+      expect(bindings[0]).toMatchObject({
+        inheritAuth: true,
+        updatedAt: 92,
+        customBinary: "/opt/bin/codex",
+        envOverrides: { HTTPS_PROXY: "http://127.0.0.1:7890" },
+      });
+      expect(bindingsClient.upsert).not.toHaveBeenCalled();
+      expect(bindingsClient.remove).not.toHaveBeenCalled();
 
       // 3. Verify + Overflow Menu (Edit / Rotate & 409 Force Delete)
       await act(async () => fireEvent.click(within(magpieRow).getByRole("button", { name: "测连通" })));
@@ -771,7 +1782,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const confirmForce = await screen.findByRole("dialog", { name: "凭据仍被以下配置引用" });
       expect(within(confirmForce).getByText(/Codex/)).toBeTruthy();
       await act(async () => fireEvent.click(within(confirmForce).getByRole("button", { name: "解除引用并强制删除" })));
-      expect(vault.remove).toHaveBeenLastCalledWith("cred-magpie", { force: true });
+      expect(vault.remove).toHaveBeenLastCalledWith("cred-magpie", { force: true, referenceVersion: "f".repeat(64) });
 
       // 4. Isolated profile renders, supports revealPath via overflow menu, and creating a new managed profile with cloneBaseConfig=true
       const profileRow = view.container.querySelector<HTMLElement>('[data-od-id="profile.prof-work"]');
@@ -886,7 +1897,6 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const nav = view.container.querySelector<HTMLElement>(".set-nav");
       if (!nav) throw new Error("Missing Settings nav");
       fireEvent.click(within(nav).getByRole("button", { name: "账号与模型" }));
-      fireEvent.click(await screen.findByRole("button", { name: "高级管理" }));
       await vi.dynamicImportSettled();
 
       // Auth-required local gateway prompts with "填密钥并接入" and opens prefilled wizard instead of calling vault.create immediately
@@ -1032,7 +2042,6 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const nav = view.container.querySelector<HTMLElement>(".set-nav");
       if (!nav) throw new Error("Missing Settings nav");
       fireEvent.click(within(nav).getByRole("button", { name: "账号与模型" }));
-      fireEvent.click(await screen.findByRole("button", { name: "高级管理" }));
 
       // Silent auto-discovery runs automatically and shows discovery banner
       const banner = await screen.findByTestId("accounts-discover-banner");
@@ -1079,6 +2088,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     const now = Date.now();
     const profA: AgentProfile = {
       id: "prof-codex-a",
+      configRevision: "main-login-1",
       executor: "codex",
       name: "Codex Main",
       mode: "managed",
@@ -1087,6 +2097,7 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       envOverrides: {},
       lastAccountSummary: {
         id: "acct-a",
+        stableIdentity: true,
         provider: "openai",
         source: "isolated_profile",
         authKind: "subscription_oauth",
@@ -1172,22 +2183,77 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
     };
     const probeSpy = vi.spyOn(base.pools!, "probe").mockResolvedValue(coolingPool);
     const clearSpy = vi.spyOn(base.pools!, "clearCooldown").mockResolvedValue({ ...coolingPool, health: {} });
-    const createSpy = vi.spyOn(base.pools!, "create");
-    const bindSpy = vi.spyOn(base.bindings!, "upsert");
-
-    const store = createHostStore({
-      ...base,
-      baseUrl: "http://127.0.0.1:4317",
-      snapshot: async (signal) => {
-        const snap = await base.snapshot(signal);
-        return {
-          ...snap,
-          host: { ...snap.host, kind: "local" },
-          agentProfiles: [profA, profB],
-          accountPools: [coolingPool],
-        };
-      },
+    const createPool = base.pools!.create.bind(base.pools);
+    const { host } = await base.snapshot();
+    const createSpy = vi.spyOn(base.pools!, "create").mockImplementation(async (input, commandId, options) => {
+      if (!commandId || !options) throw Error("Missing creation review");
+      await options.register({
+        commandId,
+        executor: input.executor,
+        hostId: host.id,
+        dataEpoch: "pool-review-test",
+        digest: "2".repeat(64),
+      });
+      return createPool(input);
     });
+    const bindSpy = vi.spyOn(base.bindings!, "upsert");
+    const preview: AccountImpact = {
+      action: "bind",
+      executor: "codex",
+      status: "preview",
+      reviewProtocol: 1,
+      version: "1".repeat(64),
+      binding: null,
+      inherited: null,
+      poolId: null,
+      affectedBindings: [],
+      affectedWorkspaces: [],
+      affectedSessions: [],
+      leasedSessions: [],
+    };
+    const review = vi
+      .fn<NonNullable<ExecutorBindingsClient["review"]>>()
+      .mockRejectedValueOnce(new HostRequestError(503, "unavailable", "Unavailable"))
+      .mockResolvedValueOnce(preview)
+      .mockImplementationOnce(async (_request, _signal, id) => {
+        throw new CommandOutcomeUnknownError(id!, null);
+      });
+    const recoverReview = vi
+      .fn<NonNullable<ExecutorBindingsClient["recoverReview"]>>()
+      .mockRejectedValueOnce(new CommandOutcomeUnknownError("account-pool", null))
+      .mockResolvedValue({ ...preview, status: "applied" });
+
+    const cache = createClientCacheStorage({ disableIdb: true });
+    const records = new Map<string, readonly unknown[]>();
+    cache.updateBindingReviews = async (scope, authority, update) => {
+      const key = JSON.stringify([scope, authority]);
+      const previous = records.get(key) ?? [];
+      const next = update?.(previous);
+      if (next) records.set(key, structuredClone(next));
+      return next ?? previous;
+    };
+    const store = createHostStore(
+      {
+        ...base,
+        bindings: { ...base.bindings!, review, recoverReview },
+        pools: { ...base.pools!, confirmCreate: vi.fn() },
+        baseUrl: "http://127.0.0.1:4317",
+        snapshot: async (signal) => {
+          const snap = await base.snapshot(signal);
+          return {
+            ...snap,
+            host: { ...snap.host, kind: "local", dataEpoch: "pool-review-test" },
+            executors: snap.executors.map((item) => ({
+              ...item,
+              accountLifecycle: { ...item.accountLifecycle, reviewedBindings: true, poolCreateReceipt: true },
+            })),
+            agentProfiles: [profA, profB],
+            accountPools: [coolingPool],
+          };
+        },
+      },
+      { cache },
+    );
 
     const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
     try {
@@ -1197,17 +2263,17 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       const nav = view.container.querySelector<HTMLElement>(".set-nav");
       if (!nav) throw new Error("Missing Settings nav");
       fireEvent.click(within(nav).getByRole("button", { name: "账号与模型" }));
-      fireEvent.click(await screen.findByRole("button", { name: "高级管理" }));
 
       const poolsSection = await screen.findByTestId("accounts-pools-section");
       expect(poolsSection.textContent).toContain("Primary Codex Pool");
       expect(poolsSection.textContent).toContain("Codex Main");
       expect(poolsSection.textContent).toContain("60%");
       expect(poolsSection.textContent).toContain("冷却中");
-      // Verified profile row shows ready status + secondary relogin action, and pool quota bar fill matches remaining %
+      // A ready profile shows chat directly, without a recovery prompt.
       const profRow = view.container.querySelector<HTMLElement>('[data-od-id="profile.prof-codex-a"]');
       expect(profRow?.textContent).toContain("可用");
-      expect(within(profRow!).getByRole("button", { name: "重新登录" })).toBeTruthy();
+      expect(within(profRow!).queryByRole("button", { name: "重新登录" })).toBeNull();
+      expect(within(profRow!).getByRole("button", { name: "去对话" })).toBeTruthy();
       const quotaFill = poolsSection.querySelector<HTMLElement>(".acct-pool-quota-fill");
       expect(quotaFill?.style.width).toBe("60%");
 
@@ -1252,10 +2318,12 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
           members: [expect.objectContaining({ target: { kind: "isolated_profile", profileId: profA.id } })],
           strategy: "priority",
         }),
+        expect.any(String),
+        expect.objectContaining({ register: expect.any(Function) }),
       );
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建账号池" })).toBeNull());
       expect(bindSpy).not.toHaveBeenCalled();
-      bindSpy.mockRejectedValueOnce(new HostRequestError(503, "unavailable", "Unavailable"));
+      expect(review).not.toHaveBeenCalled();
       fireEvent.click(screen.getByTestId("accounts-pools-new-btn"));
       const retryWizard = await screen.findByRole("dialog", { name: "新建账号池" });
       const controls = within(retryWizard);
@@ -1269,13 +2337,30 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       await controls.findByText(/账号池已保存，绑定未更改/);
       expect(createSpy).toHaveBeenCalledTimes(2);
       const savedPool = await createSpy.mock.results[1]!.value;
-      expect(bindSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ target: { kind: "account_pool", poolId: savedPool.id } }),
-      );
+      expect(review).toHaveBeenCalledWith({
+        action: "bind",
+        input: expect.objectContaining({ target: { kind: "account_pool", poolId: savedPool.id } }),
+      });
       await act(async () => fireEvent.click(controls.getByRole("button", { name: "重试绑定" })));
+      const confirm = await screen.findByRole("dialog", { name: /→ Codex 账号池/ });
+      await act(async () => fireEvent.click(within(confirm).getByRole("button", { name: "保存" })));
+      expect(review.mock.calls[1]).toEqual(review.mock.calls[0]);
+      expect(review.mock.calls[2]?.[0]).toEqual({ ...review.mock.calls[0]![0], version: preview.version });
+      const commandId = review.mock.calls[2]![2]!;
+      expect(commandId).toMatch(/^account-c-/);
+      expect(await controls.findByText(new RegExp(`核对原回执 ${commandId}`))).toBeTruthy();
+      await act(async () => fireEvent.click(controls.getByRole("button", { name: "核对结果" })));
+      expect(view.container.querySelector(".account-center")?.textContent).toContain(`核对原回执 ${commandId}`);
+      expect(controls.queryByRole("button", { name: "重试绑定" })).toBeNull();
+      await act(async () => fireEvent.click(controls.getByRole("button", { name: "核对结果" })));
+      expect(recoverReview.mock.calls).toEqual([
+        [commandId, review.mock.calls[2]![0]],
+        [commandId, review.mock.calls[2]![0]],
+      ]);
+      expect(view.container.querySelector(".account-center")?.textContent).not.toContain(`核对原回执 ${commandId}`);
       expect(createSpy).toHaveBeenCalledTimes(2);
-      expect(bindSpy).toHaveBeenCalledTimes(2);
-      expect(bindSpy.mock.calls[1]).toEqual(bindSpy.mock.calls[0]);
+      expect(review).toHaveBeenCalledTimes(3);
+      expect(bindSpy).not.toHaveBeenCalled();
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建账号池" })).toBeNull());
     } finally {
       view.unmount();

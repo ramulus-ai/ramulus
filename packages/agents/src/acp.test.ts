@@ -3900,7 +3900,9 @@ rl.on("line", (line) => {
       expect(diskReport.state).toBe("ready");
       expect(diskReport.auth?.accounts).toHaveLength(2);
       expect(diskReport.auth?.canSwitchAccount).toBe(false);
-      expect(diskReport.auth?.canLogout).toBe(true);
+      expect(diskReport.auth?.canLogout).toBe(false);
+      expect(diskReport.auth?.activeAccountId).toBeNull();
+      expect(diskReport.auth?.accounts.every((a) => a.stableIdentity === false)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

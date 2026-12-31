@@ -1,18 +1,24 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Traditional Chinese (zh-TW) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const zhTW: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -8246,6 +8252,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "7 天視窗",
   "usage.quotasWindow30d": "30 天視窗",
   "usage.quotasSourceLive": "即時偵測",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "透過 {gateway} 即時讀取",
   "usage.quotasSourceNative": "原生 CLI",
   "usage.quotasSourceProfile": "隔離 Profile",
@@ -10083,6 +10090,15 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "原生帳號（切換目前使用的 CLI 帳號）",
   "accountChoice.find": "搜尋帳號或服務",
   "accountChoice.unchanged": "以下範圍仍使用各自的預設帳號：{scopes}",
+  "accountPoolRecovery.manual": "請向服務商確認額度",
+  "accountPoolRecovery.previewModel": "預覽 · {model}",
+  "accountPoolRecovery.ordinary": "一般額度",
+  "accountPoolRecovery.initial": "可初次分配 · {count, number}",
+  "accountPoolRecovery.possible": "啟用後可接手 · {count, number}",
+  "accountPoolRecovery.first": "第一個備用 · {name}",
+  "accountPoolRecovery.pending": "待複查",
+  "accountPoolRecovery.paidPaused": "訂閱狀態待確認，暫停按量計費",
+  "accountPoolRecovery.unconfirmed": "仍無法確認可用，請重新檢查。",
   "accountChoice.backups": "可自動切換的備用帳號 {count} 個",
   "accountChoice.endsOnLimit": "額度用盡時暫停",
   "accountChoice.predicted": "預計分配給 {name}",
@@ -10106,7 +10122,16 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "已提交",
   "accountChoice.complete": "已完成",
   "accountChoice.sharedLogin": "共用登入",
+  ...accountActionMessages,
   "accountChoice.newChat": "新增空白對話",
+  "accountChoice.otherHost": "原帳號屬於另一台主機。請在目前的主機重新選擇帳號。",
+  "accountChoice.otherWorkspace": "原先在工作區「{workspace}」選擇了{account}。請為目前的工作區重新選擇帳號。",
+  "accountChoice.otherExecutor": "先前為 {executor} 選擇了{account}。請為目前的執行器重新選擇帳號。",
+  "accountChoice.savedReading": "帳號 {n, number}",
+  "accountChoice.noOfflineReadings": "沒有可用的離線額度記錄。重新連線後即可查看帳號。",
+  "accountChoice.none": "還沒有帳號。新增帳號即可開始使用。",
+  "accountChoice.messageNotSent": "訊息未送出",
+  "accountChoice.historyChanged": "帳號或隨訊息傳送的歷史記錄已變更。請重新確認帳號和訊息。",
   "accountChoice.drift": "帳號範圍或身分已變，請確認後重新選擇。",
   "accountChoice.scheduleReview": "任務尚未送出。請在對話中切回原帳號，或確認交接並手動傳送一則訊息，再回來繼續任務。",
   "accountChoice.services": "依服務管理",
@@ -10128,11 +10153,15 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "所有服務",
   "accountChoice.scope": "選擇授權範圍",
   "accountChoice.duplicate": "身分重複",
+  "accountChoice.noBillingProof": "無法核實計費主體，暫不支援自動接手。",
   "accountChoice.billing": "費用未知",
   "accountChoice.exhausted": "額度已用盡",
   "accountChoice.upgrade": "請先升級主機再修改帳號設定",
   "accountChoice.backup": "設定備用",
-  "accountChoice.policyBody": "此範圍內的對話可在所選帳號間傳遞訊息、檔案摘要與工具結果。",
+  "accountChoice.policyBody": "在此範圍內傳遞訊息。其他內容需分別取得交接雙方的許可。",
+  "accountChoice.transfer.attachments": "附件與檔案摘要",
+  "accountChoice.transfer.tools": "工具呼叫與結果",
+  "accountChoice.transfer.orchestration": "委派任務與報告",
   "accountChoice.retryBinding": "重試綁定",
   "accountChoice.gateway": "由閘道分配 · 費用未知",
   "accountChoice.hidden": "實際帳號不可見",

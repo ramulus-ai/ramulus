@@ -30,7 +30,7 @@ pnpm ramulus agents logout codex
 
 - **系统钥匙串保护**：主密钥存放于操作系统原生凭据库（macOS Keychain `dev.ramulus.host.vault`、Windows 凭据管理器或 Linux Secret Service）。
 - **全链路脱敏不打印明文**：CLI 通过 `--secret-stdin` 安全读入密钥，支持在线连通性校验，并自动注册到 Host 全局脱敏器，确保密钥绝不泄漏到日志、输出、历史搜索索引或推送通知中。
-- **引用保护**：若某凭据正被 Profile 或 MCP Server 引用，删除时会返回 `409` 冲突保护，需显式传入 `--force` 才强制移除。
+- **引用保护**。移除前先用 `vault list` 查看引用。强制移除需要提供复核过的 `--review-version`，只能解除符合条件的绑定。先处理 MCP 账号、回调、账号池和活动会话等受保护的引用。已有启动设置会保留。
 
 ```sh
 # 查看 SecretVault 保护等级与本机发现的 AI 服务
@@ -47,6 +47,8 @@ pnpm ramulus vault list
 pnpm ramulus vault verify <credential-id>
 pnpm ramulus vault remove <credential-id>
 ```
+
+凭据库不可用时，保留原始文件并检查主机的密钥存储。通过 `pnpm ramulus vault recheck` 复查状态。主机提供匹配的加密备份时，可用 `pnpm ramulus vault restore` 恢复该版本。用 `vault list` 核实结果，再继续依赖该库的会话。
 
 ## 多账号隔离配置档（Isolated Profiles）
 

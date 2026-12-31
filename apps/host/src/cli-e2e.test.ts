@@ -20,6 +20,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHost } from "./host.ts";
 import { createApp } from "./server.ts";
 import { createControlledAdapter, fullCaps } from "./testing/controlled-adapter.ts";
+import { createHandoffAdapter } from "./testing/handoff-account.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = resolve(new URL("../../../apps/cli/src/main.ts", import.meta.url).pathname);
@@ -614,7 +615,7 @@ describe("Live CLI-to-Host E2E & anti-abuse invariants", () => {
     git(repoDir, ["add", "."]);
     git(repoDir, ["commit", "-m", "init"]);
 
-    const adapter = createControlledAdapter();
+    const adapter = createHandoffAdapter();
     const host = createHost(
       {
         host: "127.0.0.1",

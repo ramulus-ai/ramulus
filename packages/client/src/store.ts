@@ -97,6 +97,7 @@ import {
   type StreamProfile,
   type TerminalInfo,
   type Turn,
+  type UsageExecutorQuota,
   type UserPreferencesDocument,
   type WorkRun,
   type Workspace,
@@ -106,6 +107,7 @@ import {
 import { recordRowEdits, withRow } from "./conversation-rows.ts";
 import { formatClientErrorMessage, HostProtocolDecodeError } from "./errors.ts";
 import {
+  CommandOutcomeUnknownError,
   type ConditionalBody,
   createSilentReconnectGraceTracker,
   type HostClient,
@@ -139,6 +141,7 @@ import {
 import { clientPerfEnd, clientPerfStart } from "./perf-instrumentation.ts";
 import { isTransientHostReadError } from "./remote-host.ts";
 import { createResourceCache, type ResourceCache, type ResourceInvalidationOptions } from "./resource-cache.ts";
+import { resourceCursor } from "./resource-cursor.ts";
 import {
   createSharedSseSession,
   SharedSseCatchupError,
@@ -146,6 +149,12 @@ import {
   type SharedSseSession,
   scopedStreamKey,
 } from "./shared-sse.ts";
+import {
+  type AccountReadings,
+  applyQuotaEvent,
+  invalidateQuotaScope,
+  summarizeAccountReadings,
+} from "./usage-reads.ts";
 import {
   createWorkspaceFileIndex,
   type WorkspaceFileIndex,
@@ -265,6 +274,8 @@ export interface HostState {
   agents: Agent[];
   archivedAgentTotal?: number;
   library: LibraryEntry[];
+  /** Index aligned with library. Lets a scoped reader select IDs before accessing record contents. */
+  libraryIndex?: readonly Pick<LibraryEntry, "id" | "revision">[];
   librarySettings?: LibrarySettings;
   userPreferences?: UserPreferencesDocument | null;
   userPreferencesByHost?: Readonly<Record<string, UserPreferencesDocument | null>>;
@@ -317,6 +328,8 @@ export interface HostState {
   computerSettings?: ComputerSettings;
   vaultCredentials?: HostCredential[];
   agentProfiles?: AgentProfile[];
+  /** Presentation only, discarded as soon as the live Host replaces the cached tree. */
+  offlineAccountReadings?: AccountReadings | undefined;
   executorBindings?: ExecutorBinding[];
   accountPools?: AccountPool[];
   agentSoftware?: AgentSoftwareStatus[];
@@ -328,6 +341,8 @@ export interface HostState {
   notifications?: NotificationRecord[];
   /** True once secondary heavy slices (`library`, `reports`, `runs`, `specs`, etc.) are hydrated. */
   deferredSlicesHydrated?: boolean;
+  /** This Host's account group has loaded, including a confirmed empty result, independently of other groups. */
+  accountsHydrated?: boolean;
   /** Compact pending approval/question previews keyed by agentId for zero-N+1 Mobile Hub actions. */
   pendingPreviews?: Readonly<Record<string, AgentPendingPreview>>;
   conversations: Readonly<Record<string, ConversationState>>;
@@ -373,6 +388,8 @@ export interface HostStore {
   readonly directory?: HostDirectory;
   readonly cache?: ClientCacheStorage;
   readonly resources: ResourceCache;
+  /** Remember the current, authorized account page without retaining the response or any account handles. */
+  rememberAccountReadings?(hostKey: string, audience: string, quotas: readonly UsageExecutorQuota[]): void;
   readonly mediaScheduler?: MediaFetchScheduler;
   /** Resolve the exact cache scope `(hostId, dataEpoch, grantId)` owning a workspace/agent/attachment ID. */
   scopeForResource?(resourceId?: string): CacheScope | null;
@@ -382,7 +399,8 @@ export interface HostStore {
   isLocalResource?(resourceId?: string): boolean;
   /** Returns the active route kind (`"lan" | "tailscale" | "relay"`) for the Host owning `resourceId`, or `null` on loopback. */
   routeKindForResource?(resourceId?: string): RouteKind | null;
-  recoverReceipt?(command: Command, signal?: AbortSignal): Promise<Receipt | null>;
+  /** For a restored local submission provide the saved scope after checking its key. */
+  recoverReceipt?(command: Command, signal?: AbortSignal, original?: CacheScope): Promise<Receipt | null>;
   connectionForWorkspace?(id: string): ConnectionStatus;
   executorsForWorkspace?(id: string): ExecutorInfo[];
   isLocalWorkspace?(id: string): boolean;
@@ -633,6 +651,7 @@ const initial: HostState = {
   agentProfiles: [],
   executorBindings: [],
   accountPools: [],
+  accountsHydrated: false,
   agentSoftware: [],
   agentSoftwareLogs: {},
   mcpOAuthEvent: null,
@@ -3093,7 +3112,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     };
   };
+  let accountReadings: AccountReadings | undefined;
+  // This proof belongs only to the live response, never to a restored offline tree.
+  let readingsCursor: number | undefined;
   let lastSavedTreeRef: {
+    accountReadings: AccountReadings | undefined;
     host: Host | null;
     executors: ExecutorInfo[];
     projects: Project[];
@@ -3155,12 +3178,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     for (const overlay of optimisticOverlays.values()) {
       projected = overlay.apply(projected);
     }
-    return projected;
+    return indexLibrary(projected);
   };
 
   const currentScope = (): CacheScope | null =>
     state.host?.id
-      ? { hostId: state.host.id, dataEpoch: state.host.dataEpoch ?? "", grantId: options.grantId ?? null }
+      ? {
+          hostId: state.host.id,
+          dataEpoch: state.host.dataEpoch ?? "",
+          grantId: options.grantId ?? client.observedIdentity?.().grantId ?? null,
+        }
       : scopeHint;
 
   const invalidateResource = (prefixOrTag: string, invOptions?: ResourceInvalidationOptions) => {
@@ -3345,9 +3372,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     republishNow(opts);
   };
 
+  const indexLibrary = (next: HostState) =>
+    next.library === state.library
+      ? next
+      : { ...next, libraryIndex: next.library.map(({ id, revision }) => ({ id, revision })) };
+
   const set = (next: HostState, opts?: PublishOpts) => {
     if (next === state) return;
-    state = next;
+    state = indexLibrary(next);
     republish(opts);
   };
 
@@ -3361,7 +3393,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       set(next, opts);
       return;
     }
-    state = next;
+    state = indexLibrary(next);
     mergePendingPublish(opts);
     schedulePendingPublish();
   };
@@ -3421,6 +3453,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const { host, executors, projects, workspaces, agents } = state;
     if (
       lastSavedTreeRef &&
+      lastSavedTreeRef.accountReadings === accountReadings &&
       lastSavedTreeRef.host === host &&
       lastSavedTreeRef.executors === executors &&
       lastSavedTreeRef.projects === projects &&
@@ -3446,6 +3479,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         agents: state.agents,
       };
       lastSavedTreeRef = {
+        accountReadings,
         snapshotMeta: persistedSnapshotMeta,
         host: state.host,
         executors: state.executors,
@@ -3471,6 +3505,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           observedAt: Date.now(),
           grantId: options.grantId ?? "local",
           tree: snapshotTree,
+          ...(accountReadings && { accountReadings }),
         },
         snapExtra ?? {},
       );
@@ -4905,6 +4940,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     clearPendingPublish();
     cancelPendingTreePersist();
     lastSavedTreeRef = null;
+    accountReadings = undefined;
     persistedSnapshotMeta = null;
     cancelDeferredReads();
     executorMutationSeq = 0;
@@ -4945,6 +4981,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       cancelPendingTreePersist();
       persistedSnapshotMeta = null;
       lastSavedTreeRef = null;
+      accountReadings = undefined;
       client.clearConditionalCaches?.();
       cancelConversationReads();
       cancelCompanionReads();
@@ -4965,10 +5002,31 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           ...Object.keys(state.companionMemoryUpdates ?? {}),
         ]),
       ];
-      if (touched.length > 0 || touchedCompanions.length > 0 || Object.keys(state.changesByWorkspace).length > 0) {
+      const clearAccounts =
+        hydratedGroups.delete("accounts") ||
+        Boolean(state.offlineAccountReadings) ||
+        state.vaultCredentials?.length ||
+        state.agentProfiles?.length ||
+        state.executorBindings?.length ||
+        state.accountPools?.length;
+      if (
+        clearAccounts ||
+        touched.length > 0 ||
+        touchedCompanions.length > 0 ||
+        Object.keys(state.changesByWorkspace).length > 0
+      ) {
         set(
           {
             ...state,
+            ...(clearAccounts && {
+              vaultCredentials: [],
+              agentProfiles: [],
+              offlineAccountReadings: undefined,
+              executorBindings: [],
+              accountPools: [],
+              accountsHydrated: false,
+              deferredSlicesHydrated: false,
+            }),
             conversations: {},
             companionConversations: {},
             companionOutbox: {},
@@ -5332,13 +5390,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
       case "vault.updated":
         invalidateResource("vault:status");
-        invalidateResource("accountQuotas:");
         invalidateResource("slashCommands");
         break;
       case "executors.updated":
       case "profiles.updated":
       case "pools.updated":
-        invalidateResource("accountQuotas:");
         invalidateResource("slashCommands");
         break;
       case "library.upserted":
@@ -5957,9 +6013,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       // A foreground probe can finish behind the active SSE stream. Reject the whole
       // response, including its cache validator. A reset or a new epoch may start lower.
       if (sameTree && !isResync && snap.seq < state.seq) return;
+      const skippedEvents = sameTree && state.host != null && (isResync || state.seq !== snap.seq);
       cacheReadGeneration++;
       cancelDeferredReads();
       if (!sameTree || !snap.deferredSlices) hydratedGroups.clear();
+      // A cursor gap may have skipped account changes. A slim resync cannot confirm the old group.
+      else if (skippedEvents) hydratedGroups.delete("accounts");
       if (!sameTree || !snap.deferredSlices || options.isCurrentCacheScope?.() === false) setupById.clear();
       if (!snap.deferredSlices) for (const group of SNAPSHOT_GROUPS) hydratedGroups.add(group);
       if (!sameTree || isResync) for (const group of SNAPSHOT_GROUPS) deferredMutationSeq[group] = 0;
@@ -5984,8 +6043,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       } else {
         persistedSnapshotMeta = null;
       }
-      // A replacement snapshot can absorb spec events across a cursor gap. Refresh displayed specs.
-      if (sameTree && state.host && (isResync || state.seq !== snap.seq)) invalidateResource("spec:");
+      // A replacement tree does not carry the independent HTTP projections. A skipped
+      // account change can leave their keys unchanged even when the login is different.
+      if (!sameTree || skippedEvents) accountReadings = undefined;
+      if (skippedEvents) {
+        invalidateQuotaScope(client, snap.seq);
+        invalidateResource("spec:");
+        invalidateResource("accountQuotas:", { hard: true });
+        invalidateResource("vault:status", { hard: true });
+        invalidateResource("usageSummary:", { hard: true });
+      }
       if (!sameTree || isResync) {
         cancelConversationReads();
       }
@@ -6069,7 +6136,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         workspaces: snap.workspaces,
         agents: snap.agents,
         ...(snap.archivedAgentTotal !== undefined ? { archivedAgentTotal: snap.archivedAgentTotal } : {}),
-        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : snap.library,
+        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : (snap.library ?? []),
         librarySettings: snap.librarySettings ?? DEFAULT_LIBRARY_SETTINGS,
         userPreferences: snap.userPreferences ?? null,
         permissionSettings: snap.permissionSettings,
@@ -6094,11 +6161,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         browserSessions: snap.browserSessions ?? [],
         computerSettings: snap.computerSettings ?? DEFAULT_COMPUTER_SETTINGS,
         vaultCredentials: keepAccounts ? (state.vaultCredentials ?? []) : (snap.vaultCredentials ?? []),
+        offlineAccountReadings: undefined,
         agentProfiles: keepAccounts ? (state.agentProfiles ?? []) : (snap.agentProfiles ?? []),
         executorBindings: keepAccounts ? (state.executorBindings ?? []) : (snap.executorBindings ?? []),
         accountPools: keepAccounts ? (state.accountPools ?? []) : (snap.accountPools ?? []),
         specs: keepActivity ? (state.specs ?? []) : (snap.specs ?? []),
         notifications: mergedNotifications,
+        accountsHydrated: hydratedGroups.has("accounts"),
         deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
         pendingPreviews: snap.pendingPreviews ?? {},
       });
@@ -6241,7 +6310,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           snapshot.host.instanceId === host.instanceId
         )
           persistedSnapshotMeta = { snapshot, etag, snapshotPath };
-        if (!state.host) set({ ...state, ...tree.tree });
+        if (
+          state.host &&
+          (state.host.id !== host.id ||
+            state.host.dataEpoch !== host.dataEpoch ||
+            state.host.instanceId !== host.instanceId ||
+            state.connection === "live")
+        )
+          return;
+        if (!state.host || tree.accountReadings) {
+          set({ ...state, ...(!state.host && tree.tree), offlineAccountReadings: tree.accountReadings });
+        }
       };
       if (syncRec) hydrateTree(syncRec);
       else {
@@ -6435,6 +6514,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               else if (e.type === "turn.usage.updated") flushDeltaBuffer(e.usage.agentId);
               else if (e.type === "project.deleted" || e.type === "workspace.deleted") flushDeltaBuffer();
               if (e.seq <= state.seq) continue;
+              // Shared SSE followers receive events without calling this client's observe().
+              const quotaInvalidation = applyQuotaEvent(client, e);
               // A filtered body advances the cursor explicitly or leaves a gap
               // before the next visible event. Contiguous notifications and
               // read markers alone do not warrant another conversation GET.
@@ -6725,6 +6806,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 e.type === "agent.upserted"
               ) {
                 scheduleTreePersist(false);
+              }
+              if (quotaInvalidation) {
+                // A refresh can finish over HTTP before the same observation arrives over SSE.
+                // Always clear on login or configuration changes, regardless of the cursor.
+                const covered =
+                  quotaInvalidation.observedSeq !== undefined &&
+                  readingsCursor !== undefined &&
+                  readingsCursor >= quotaInvalidation.observedSeq;
+                if (accountReadings && !covered) {
+                  accountReadings = undefined;
+                  scheduleTreePersist(true);
+                }
+                invalidateResource("accountQuotas:", quotaInvalidation);
               }
               applyEventInvalidations(e, next, prevState);
             } else if (e.type === "companion.phase") {
@@ -8473,6 +8567,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                   accountPools: slices.accountPools ?? state.accountPools ?? [],
                 }
               : {}),
+            accountsHydrated: hydratedGroups.has("accounts"),
             deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
           },
           { treeChanged: true },
@@ -8808,7 +8903,15 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     cache,
     resources,
     mediaScheduler,
-    scopeForResource: () => currentScope(),
+    rememberAccountReadings(_hostKey, audience, quotas) {
+      if (!treeCacheKey || disposed || state.connection !== "live" || options.isCurrentCacheScope?.() === false) return;
+      const next = summarizeAccountReadings(audience, quotas, state.agentProfiles ?? []);
+      readingsCursor = resourceCursor(quotas);
+      if (JSON.stringify(next) === JSON.stringify(accountReadings)) return;
+      accountReadings = next;
+      scheduleTreePersist();
+    },
+    scopeForResource: () => (disposed || options.isCurrentCacheScope?.() === false ? null : currentScope()),
     mediaSchedulerForResource: () => mediaScheduler,
     // A loopback Host (127.0.0.1 / localhost / ::1) remains a local loopback Host even during
     // transient CPU/RTT spikes; decoupling from `currentProfile` prevents upload/media fallback
@@ -8818,9 +8921,25 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     connectionForWorkspace: () => publishedState.connection,
     lastActivityAt: () => lastEventAt,
     activeConversationProgressAt,
-    ...(client.getReceipt && {
-      recoverReceipt: (command: Command, signal?: AbortSignal) =>
-        client.getReceipt?.(command.commandId, signal) ?? Promise.resolve(null),
+    ...((client.getReceipt || client.recoverSubmission) && {
+      async recoverReceipt(command: Command, signal?: AbortSignal, original?: CacheScope) {
+        if (command.type === "agent.send" || command.type === "agent.create") {
+          if (!client.recoverSubmission) throw new CommandOutcomeUnknownError(command.commandId, null);
+          const before = currentScope();
+          const key = before && cacheScopeKey(before);
+          if (original && key !== cacheScopeKey(original))
+            throw new CommandOutcomeUnknownError(command.commandId, null);
+          // A caller that has no saved scope must rely on the SDK's fixed device
+          // binding. Never substitute a newly observed timeline for the original.
+          const receipt = await client.recoverSubmission(command, signal, original);
+          const after = currentScope();
+          if (signal?.aborted || state.connection === "unauthorized" || key !== (after && cacheScopeKey(after)))
+            throw new CommandOutcomeUnknownError(command.commandId, null);
+          return receipt;
+        }
+        if (!client.getReceipt) throw new CommandOutcomeUnknownError(command.commandId, null);
+        return client.getReceipt(command.commandId, signal);
+      },
     }),
     getState: () => publishedState,
     subscribe(l) {
@@ -9450,6 +9569,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     },
     async command(type, input, commandId) {
       const cid = commandId ?? newCommandId();
+      const original = type === "agent.create" || type === "agent.send" ? currentScope() : null;
+      const ownsSubmission = () => {
+        if (!original) return true;
+        const scope = currentScope();
+        const observed = client.observedIdentity?.();
+        return Boolean(
+          scope &&
+            cacheScopeKey(scope) === cacheScopeKey(original) &&
+            (!observed?.hostId || observed.hostId === original.hostId) &&
+            (!observed?.dataEpoch || !original.dataEpoch || observed.dataEpoch === original.dataEpoch) &&
+            (!observed?.grantId || observed.grantId === original.grantId),
+        );
+      };
       const question =
         type === "agent.answer" ? trackQuestionAnswer(input as unknown as CommandInput<"agent.answer">) : null;
       const unreadAgent =
@@ -9475,7 +9607,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       const releaseInteractive = enterInteractiveTraffic();
       let receipt: Receipt | undefined;
       try {
+        // A different request can observe a new timeline before the Store receives its snapshot.
+        if (!ownsSubmission())
+          throw new HostRequestError(409, "host_resource_missing", "The original submission scope has changed");
         receipt = await client.command(type, input, cid);
+        if (!ownsSubmission()) throw new CommandOutcomeUnknownError(cid, null);
         if (
           unreadAgent &&
           receipt.status === "accepted" &&

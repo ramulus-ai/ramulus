@@ -74,10 +74,14 @@ it("retains agy's terminal login and rejects a stale profile even when a token f
   const env = { ...fx.env, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" };
   const result = await adapter.probe(undefined, env, { extraArgs });
   expect(result.status).toBe("needs-login");
+  expect(result.auth).toMatchObject({ state: "unauthenticated", accounts: [], activeAccountId: null });
   expect(result.auth?.methods[0]).toMatchObject({ id: "auth_pty", recommendedForLocal: true });
   expect(result.auth?.methods[0]?.terminalArgs).toBeUndefined();
   expect(result.auth?.methods.find((m) => m.id === "oauth-personal")).toMatchObject({ recommendedForLocal: false });
-  expect(await adapter.auth!.probeProfile!(env, extraArgs)).toEqual({ state: "unauthenticated", account: null });
+  // Passive discovery sees only a token file. It cannot certify a principal or launch another session.
+  const frames = fx.inbound().length;
+  expect(await adapter.auth!.probeProfile!(env, extraArgs)).toEqual({ state: "unknown", account: null });
+  expect(fx.inbound()).toHaveLength(frames);
 });
 
 it("keeps the macOS login home for native agy discovery while redirecting session data", async () => {

@@ -25,7 +25,8 @@ import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { AccountQuotaList, relativeTimeLabel } from "./accounts/AccountQuotaList.tsx";
-import { accountQuotaResource } from "./accounts/account-quotas.ts";
+import { accountQuotaResource, accountQuotasFromReport } from "./accounts/account-quotas.ts";
+import { useGatewayQuotaRecheck } from "./accounts/use-gateway-quota-recheck.ts";
 import { HostPicker, PageHead, Row, SetSection } from "./controls.tsx";
 import type { SettingPageId } from "./registry.ts";
 
@@ -214,6 +215,7 @@ export function UsagePage({
   const locale = useLocale();
   const hostSources = useHostTree((s) => s.hostSources);
   const defaultHostKind = useHostTree((s) => s.host?.kind);
+  const defaultConnected = useHostTree((s) => s.connection === "live");
   const activeHost = hostSources?.find((s) => s.key === hostKey) ?? (!hostKey ? hostSources?.[0] : undefined);
   const effectiveHostKey = activeHost?.key ?? (hostKey || "local");
   const isLocalHost = activeHost ? activeHost.local : true;
@@ -234,12 +236,25 @@ export function UsagePage({
   const scope = activeHost?.reference ?? effectiveHostKey;
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
   const prefix = `usageSummary:${scope}:`;
-  const quotaResource = accountQuotaResource(activeHost);
+  const quotaResource = accountQuotaResource(activeHost, api.host);
   const key = `${prefix}${quotaResource.key}:${range}:${source}:${tzOffsetMinutes}:${localDayKeyFromMs(Date.now())}`;
-  const summaryPolicy = { staleTimeMs: 30_000, gcTimeMs: 30 * 60_000, tags: [scope] };
-  const clearOtherReports = () =>
-    api.host.resources.invalidateWhere((other) => other !== key && other.startsWith(prefix), { hard: true });
   const separateQuotas = source === "ramulus" && !!targetClient.getUsageQuotas;
+  // Combined reports carry account data and expire with it. Totals-only reports can stay warm.
+  const quotaTag = api.host.directory ? `accountQuotas:${scope}` : "accountQuotas:";
+  const summaryPolicy = {
+    staleTimeMs: 30_000,
+    retryOnReconnect: true,
+    gcTimeMs: 30 * 60_000,
+    tags: separateQuotas ? [scope] : [scope, quotaTag],
+  };
+  const clearOtherReports = () =>
+    api.host.resources.invalidateWhere(
+      (other) =>
+        other !== key &&
+        other.startsWith(prefix) &&
+        (!other.startsWith(`${prefix}accountQuotas:`) || other.startsWith(`${prefix}${quotaResource.key}:`)),
+      { hard: true },
+    );
   const manualKey = useRef<string | null>(null);
   const summary = useHostResource(
     api.host,
@@ -249,8 +264,16 @@ export function UsagePage({
       const refresh = manualKey.current === key;
       manualKey.current = null;
       const split = separateQuotas && !refresh;
+      // A legacy Host can include quotas even on a totals-only request. Never
+      // let that late response replace a newer read or undo a login change.
+      let canPrime = split;
+      const stop = split
+        ? api.host.resources.subscribe(quotaResource.key, () => {
+            canPrime = false;
+          })
+        : undefined;
       try {
-        const next = await targetClient.getUsageSummary(
+        const pending = targetClient.getUsageSummary(
           {
             range,
             source,
@@ -260,9 +283,31 @@ export function UsagePage({
           },
           signal,
         );
+        if (separateQuotas && refresh) {
+          // The combined report owns both reads. Register before waiting so
+          // its quota events cannot start a second GET in the other panel.
+          void api.host.resources
+            .read(
+              quotaResource.key,
+              async (quotaSignal) => {
+                const report = await pending;
+                quotaSignal.throwIfAborted();
+                if (report.quotaReadFailed) throw new Error("quota_read_failed");
+                return accountQuotasFromReport(source, report.quotas);
+              },
+              { ...quotaResource, signal, force: true },
+            )
+            .catch(() => {
+              // The summary below reports transport and partial-read errors.
+              // A superseding account change owns its own revalidation.
+            });
+        }
+        const next = await pending;
         signal.throwIfAborted();
-        // Older Hosts return the combined report even when asked for totals only.
-        if (!split || next.quotas.length) api.host.resources.prime(quotaResource.key, next.quotas, quotaResource);
+        if (((canPrime && next.quotas.length > 0) || !separateQuotas) && !next.quotaReadFailed) {
+          const accountQuotas = accountQuotasFromReport(source, next.quotas);
+          if (accountQuotas) api.host.resources.prime(quotaResource.key, accountQuotas, quotaResource);
+        }
         // Keep the account cache authoritative if access changes after a combined read.
         return separateQuotas && next.quotas.length ? { ...next, quotas: [] } : next;
       } catch (err) {
@@ -271,11 +316,20 @@ export function UsagePage({
         clearOtherReports();
         api.host.resources.invalidate(quotaResource.key, { hard: true, exact: true });
         return "forbidden" as const;
+      } finally {
+        stop?.();
       }
     },
     { ...summaryPolicy, enabled: visible },
   );
   const readOnly = !canRead || summary.data === "forbidden";
+  const connected = activeHost ? activeHost.connection === "live" : defaultConnected;
+  const upstream = useGatewayQuotaRecheck(
+    targetClient,
+    activeHost,
+    effectiveHostKey,
+    visible && connected && available && !readOnly,
+  );
   const quotas = useHostResource(
     api.host,
     available && !readOnly && separateQuotas ? quotaResource.key : null,
@@ -283,7 +337,11 @@ export function UsagePage({
       try {
         return (await targetClient.getUsageQuotas?.(signal)) ?? null;
       } catch (err) {
-        if (isForbidden(err)) return null;
+        signal.throwIfAborted();
+        if (isForbidden(err)) {
+          clearOtherReports();
+          return null;
+        }
         throw err;
       }
     },
@@ -497,6 +555,11 @@ export function UsagePage({
 
   const liveQuotas = ((separateQuotas ? quotas.data : report?.quotas) ?? []).filter(
     (q) =>
+      q.readDeferred ||
+      q.source === "gateway_live" ||
+      q.readError ||
+      q.creditsPool ||
+      q.sharedBalance ||
       q.windows.length > 0 ||
       Boolean(q.balanceDisplay) ||
       q.resetCreditsAvailable != null ||
@@ -593,6 +656,21 @@ export function UsagePage({
         <DelayedUsageSkeleton label={t("usage.loading")} />
       ) : report ? (
         <>
+          {(report.nativeScanFailed || report.quotaReadFailed) && (
+            <div role="status" className="set-note err voice-error-row usage-state-notice">
+              <span>
+                {[
+                  report.nativeScanFailed && t("quotaObservation.partialLogs"),
+                  report.quotaReadFailed && t("quotaObservation.partialQuotas"),
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              </span>
+              <button type="button" className="btn sm" disabled={refreshing} onClick={refreshUsage}>
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
           {/* Monthly Soft Budget Alert Banner (calendar-month scope) */}
           {report.budgetAlert === "exceeded" && budgetLimit != null ? (
             <div className="notice err usage-alert-banner" role="alert">
@@ -1007,7 +1085,7 @@ export function UsagePage({
           </SetSection>
 
           {/* Quota probes can finish later without moving the chart or filters. */}
-          {quotas.error && !liveQuotas.length ? (
+          {quotas.error ? (
             <div role="status" className="set-note usage-state-notice">
               {t("usage.quotasSection")} · {quotas.error}
               <button type="button" className="btn sm ghost" onClick={() => void quotas.refresh()}>
@@ -1037,7 +1115,8 @@ export function UsagePage({
                   local:
                     available && (activeHost?.local ?? (effectiveHostKey === "local" && defaultHostKind === "local")),
                   recheck: refreshUsage,
-                  refreshing,
+                  upstream,
+                  refreshing: refreshing || quotas.refreshing,
                 }}
               />
             </SetSection>

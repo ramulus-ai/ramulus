@@ -1,3 +1,12 @@
+.account-review-copy {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.account-review-pending {
+  overflow-wrap: anywhere;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .account-center {
   container: account-center / inline-size;
   display: grid;
@@ -5,6 +14,7 @@
   gap: 12px;
   margin: 12px 0 20px;
 }
+.account-center-tabs,
 .account-center-tools,
 .account-center-actions,
 .account-center-search {
@@ -49,26 +59,13 @@
   background: transparent;
   font: inherit;
 }
-.account-center-list {
-  background: var(--raised);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-}
-.account-center-row,
 .account-center-empty {
-  padding: 16px 18px 12px;
+  padding: 16px 18px;
   overflow-wrap: anywhere;
-}
-.account-center-row + .account-center-row {
-  border-top: 1px solid var(--hairline, var(--border));
-}
-.account-center-row:focus-visible {
-  border-radius: var(--radius-card);
-  outline-offset: calc(-1 * var(--focus-ring-width));
 }
 .account-center-main {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1.2fr) minmax(130px, 1fr) 116px;
+  grid-template-columns: 34px minmax(0, 1.3fr) minmax(130px, 1fr) minmax(110px, auto);
   align-items: center;
   gap: 12px;
 }
@@ -119,26 +116,31 @@
   margin: 6px 0 0 46px;
 }
 .account-center-actions {
+  max-width: 216px;
   justify-content: flex-end;
 }
-.account-center-actions:empty {
+.account-center-filters:empty {
   display: none;
 }
-.account-center-row > .usage-quota-actions {
-  margin-top: 10px;
-  gap: 8px;
+.account-center-service span {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.account-center-row > .usage-quota-actions > span {
-  flex: 1 1 270px;
-  font-size: var(--text-meta);
-  line-height: 1.5;
+.account-login-status > span:first-child {
+  flex: 1 1 155px;
 }
-.account-center-refresh {
-  margin-inline-start: auto;
+.account-login-status {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--raised);
+  border: 1px solid var(--border);
 }
-.account-center-info {
-  padding: 8px 0;
-  gap: 8px;
+.account-login-status .btn {
+  flex-shrink: 0;
+}
+.account-center-tabs .btn {
+  padding-inline: 10px;
 }
 .account-center > .btn {
   justify-self: start;
@@ -148,7 +150,123 @@
   max-width: 100%;
   height: auto;
 }
-@container account-center (max-width: 570px) {
+.account-settings-sections {
+  min-width: 0;
+}
+.account-settings-sections > .set-section:first-child {
+  margin-block-start: var(--space-2);
+}
+.acct-saved-reading {
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  background: var(--raised);
+}
+.acct-reading {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  margin-block-start: 6px;
+  overflow-wrap: anywhere;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.acct-reading .account-center-balance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.acct-reading .account-center-balance strong {
+  font-size: inherit;
+}
+.acct-reading .account-center-meter {
+  flex: 0 1 104px;
+}
+.acct-reading .account-center-issue {
+  color: var(--text);
+}
+.acct-reading .account-center-balance > :is(span, strong):empty {
+  display: none;
+}
+.account-settings-sections :is(.acct-native-login, .acct-profile-row, .acct-cred-row) {
+  flex-wrap: wrap;
+  row-gap: 10px;
+  scroll-margin-block: 12px;
+}
+.account-settings-sections :is(.acct-native-login, .acct-profile-row, .acct-cred-row) .rt {
+  flex: 1 1 224px;
+  overflow-wrap: anywhere;
+}
+.account-settings-sections :is(.acct-native-login, .acct-profile-row, .acct-cred-row) .ctl {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+.acct-alternative {
+  margin-block-start: var(--space-2);
+  padding-inline-start: var(--space-3);
+  border-inline-start: 1px solid var(--hairline, var(--border));
+}
+.acct-alternative-actions {
+  margin-block-start: var(--space-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+:is(.acct-profile-row, .acct-native-login):focus-visible {
+  outline-offset: calc(-1 * var(--focus-ring-width));
+  border-radius: var(--radius-card);
+}
+.account-settings-sections .set-row .btn {
+  white-space: normal;
+  max-width: 100%;
+  height: auto;
+  overflow-wrap: anywhere;
+  padding-block: 7px;
+}
+.account-center-filters,
+.account-center-tabs {
+  gap: 4px;
+}
+.account-center-top .account-center-refresh {
+  flex-shrink: 0;
+}
+@container account-center (max-width: 540px) {
+  .account-settings-sections .acct-native-login:has(> .ctl > :only-child) > .rt {
+    flex-basis: 136px;
+  }
+  /* A login switch opens a menu, but the tool icon and identity still belong together. */
+  .account-settings-sections .acct-native-login:has(> .ctl > .btn[aria-haspopup="menu"]) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    & > .ctl {
+      grid-column: 1 / -1;
+      justify-content: flex-start;
+      & > .btn[aria-haspopup="menu"] {
+        width: auto;
+        justify-content: center;
+        min-height: 44px;
+      }
+    }
+  }
+  .account-settings-sections :is(.acct-native-login, .acct-profile-row, .acct-cred-row) .ctl {
+    flex: 0 1 auto;
+    justify-content: flex-start;
+  }
+  .account-settings-sections .acct-profile-row .ctl {
+    flex-basis: 100%;
+  }
+  .account-settings-sections .set-row .ctl .ibtn {
+    margin-inline-start: auto;
+  }
+}
+@container account-center (max-width: 680px) {
   .account-center-main {
     grid-template-columns: 34px minmax(0, 1fr) minmax(0, auto);
     gap: 8px 12px;
@@ -175,7 +293,7 @@
   .account-center-filters .btn {
     padding-inline: 7px;
   }
-  .account-center-row {
+  .acct-saved-reading {
     padding: 14px;
   }
   .account-center-main {
@@ -192,23 +310,49 @@
   .account-center-detail {
     margin-left: 0;
   }
+  .account-center-filters:has(.account-center-tabs > :nth-child(3)) .account-center-service:not([data-selected]) span {
+    display: none;
+  }
+  .account-center-service[data-selected] {
+    flex-basis: 100%;
+  }
+  .account-center-tabs .btn {
+    min-width: 44px;
+  }
 }
 @media (pointer: coarse) {
-  .account-center :is(.btn, .rm-disc-sum, .account-center-search input) {
+  :is(.account-center, .account-login-status) :is(.btn, .ibtn, .account-center-search input) {
     min-height: 44px;
   }
-  .account-center .btn::after {
+  :is(.account-center, .account-login-status) :is(.btn, .ibtn)::after {
     inset: 0;
   }
 }
-:root[data-pointer="coarse"] .account-center :is(.btn, .rm-disc-sum, .account-center-search input) {
+:root[data-pointer="coarse"]
+  :is(.account-center, .account-login-status)
+  :is(.btn, .ibtn, .account-center-search input) {
   min-height: 44px;
 }
-:root[data-pointer="coarse"] .account-center .btn::after {
+:root[data-pointer="coarse"] :is(.account-center, .account-login-status) :is(.btn, .ibtn)::after {
   inset: 0;
+}
+:root[data-pointer="coarse"] :is(.account-settings-sections .ibtn, .account-center-refresh, .account-center-service) {
+  min-width: 44px;
 }
 @media (prefers-reduced-motion: reduce) {
   .account-center-meter span {
     transition: none;
+  }
+}
+@media (pointer: coarse) {
+  .account-settings-sections .ibtn,
+  .account-center-refresh,
+  .account-center-service {
+    min-width: 44px;
+  }
+}
+@media (max-height: 540px) {
+  .account-login-status {
+    position: static;
   }
 }

@@ -15,6 +15,7 @@ import {
   canLinkWorktreeAgent,
   collectArchivedAncestors,
   collectUnarchivedSubtree,
+  commandReceiptPayload,
   type DeviceCapability,
   type DeviceGrant,
   getAgentArchiveBlocker,
@@ -40,6 +41,7 @@ import { AttachmentError, type AttachmentStore } from "../storage/attachments.ts
 import type { ToolOutputStore } from "../storage/tool-outputs.ts";
 import { newId } from "../util/ids.ts";
 import type { AgentAccessService, AgentPrincipal } from "./agents/access.ts";
+import { checkResend, reviewAccountSend } from "./agents/account-send.ts";
 import type { AuthResolver } from "./agents/auth-resolver.ts";
 import type { AutoResumeCoordinator } from "./agents/auto-resume.ts";
 import { sessionConfig } from "./agents/configuration.ts";
@@ -126,6 +128,8 @@ export interface CommandContext {
     workspaceIds?: readonly string[];
     capabilities?: readonly string[];
     deviceGrant?: DeviceGrant | null;
+    /** Verified by the receiving Host against the device's dispatch workspace scope. */
+    peerAssignmentId?: string;
     agentPrincipal?: AgentPrincipal | null;
     companionPrincipal?: CompanionTokenPrincipal | null;
   };
@@ -136,15 +140,6 @@ type Result = Record<string, string> | null;
 type NativeEffect = () => Promise<Result | void>;
 type Binding = { authorityId: string; digest: string };
 const inFlight = new WeakMap<CommandStore, Map<string, { binding: Binding; execution: Promise<Receipt> }>>();
-
-function commandDigest(cmd: Command): string {
-  const json = JSON.stringify(cmd, (_key, value: unknown) =>
-    value !== null && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      : value,
-  );
-  return createHash("sha256").update(json).digest("hex");
-}
 
 function sameBinding(a: Binding, b: Binding): boolean {
   return a.authorityId === b.authorityId && a.digest === b.digest;
@@ -206,7 +201,7 @@ export function executeCommand(ctx: CommandContext, cmd: Command): Promise<Recei
     isPluginCommand(cmd) && actorId.startsWith("agent:") && ctx.pluginService
       ? (ctx.pluginService.agentReceiptAuthority(actorId, cmd.workspaceId) ?? `plugin-disabled:${actorId}`)
       : actorId;
-  const binding = { authorityId, digest: commandDigest(cmd) };
+  const binding = { authorityId, digest: createHash("sha256").update(commandReceiptPayload(cmd)).digest("hex") };
   const existing = commands.get(cmd.commandId);
   if (existing) {
     return sameBinding(binding, existing.binding)
@@ -334,7 +329,11 @@ function whenEnabledButton(text: string) {
   return match?.[1]?.trim();
 }
 
-async function prepareLiveInput(ctx: CommandContext, cmd: CommandOf<"agent.create" | "agent.send">) {
+async function prepareLiveInput(
+  ctx: CommandContext,
+  cmd: CommandOf<"agent.create" | "agent.send">,
+  commandDigest: string,
+) {
   const submitted = performance.now();
   const id = cmd.computerSessionId;
   const runId = cmd.computerLiveRunId;
@@ -630,7 +629,7 @@ async function prepareLiveInput(ctx: CommandContext, cmd: CommandOf<"agent.creat
           id,
           {
             liveRunId: runId,
-            planId: `${cmd.computerLiveSpeechPhase ? "speech" : "operator"}-${commandDigest(cmd)}`,
+            planId: `${cmd.computerLiveSpeechPhase ? "speech" : "operator"}-${commandDigest}`,
             observedFrameSeq: frame.anchor.frameSeq,
             expectedGeometryEpoch: frame.anchor.geometryEpoch,
             steps,
@@ -866,7 +865,7 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
   const now = ctx.now ?? Date.now;
   const accept = (result: Result): Receipt => ({ commandId, status: "accepted", result, error: null, at: now() });
   const bind = () => {
-    repo.bindReceipt(commandId, binding.authorityId, binding.digest);
+    repo.bindReceipt(commandId, binding.authorityId, binding.digest, "command");
     if (isCompanionDelivery(cmd)) repo.setKv?.(COMPANION_DELIVERY_KEY + commandId, true, now());
   };
   let reserved = false;
@@ -901,7 +900,7 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
       (cmd.type === "agent.create" || cmd.type === "agent.send") &&
       (cmd.computerLiveRunId || cmd.computerLiveFollow || cmd.computerLiveSpeechPhase) &&
       !repo.receiptBinding(commandId)
-        ? await prepareLiveInput(ctx, cmd)
+        ? await prepareLiveInput(ctx, cmd, binding.digest)
         : null;
     const admission = repo.write(() => {
       const actor = ctx.authority?.id;
@@ -1562,9 +1561,13 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           );
         }
       }
+      const meta =
+        cmd.assignmentId && ctx.authority?.peerAssignmentId === cmd.assignmentId && !repo.assignment(cmd.assignmentId)
+          ? { ...turnMeta, peerAssignmentId: cmd.assignmentId }
+          : turnMeta;
       return (
-        scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null, turnMeta) ??
-        dispatchWork(ctx, cmd, now(), ctx.authority?.agentPrincipal ?? null, turnMeta)
+        scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null, meta) ??
+        dispatchWork(ctx, cmd, now(), ctx.authority?.agentPrincipal ?? null, meta)
       );
     }
     case "agent.delegate": {
@@ -1674,6 +1677,21 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       const a = need(repo.agent(cmd.agentId), "Agent");
       assertInteractiveAgent(a, "Sending messages");
       if (a.archived) throw new CommandError("archived", "Agent is archived");
+      if (a.accountTransfer || cmd.accountTransferConsent || cmd.resendOf) {
+        if (ctx.authority?.agentPrincipal || ctx.authority?.companionPrincipal || runtime.isActive(a.id)) {
+          throw new CommandError(
+            "invalid_state",
+            "Only an operator can confirm this message while the conversation is idle.",
+          );
+        }
+        if (cmd.resendOf) {
+          const route = ctx.authResolver?.resolveForAgent(a, null)?.accountRoute;
+          if (!route || route.subject !== (a.accountTransfer?.to ?? a.accountHistory?.subject))
+            throw new CommandError("account_changed", "Review the destination before sending again.");
+          checkResend(repo, a, cmd, route.revision);
+        }
+        reviewAccountSend(repo, a, cmd, ctx.authority?.id ?? "local-operator", now());
+      }
       if (cmd.computerBackgroundTurnId || cmd.computerBackgroundTargetId) {
         const sessionId = need(cmd.computerSessionId, "Computer session");
         const grant = ctx.authority?.deviceGrant;
@@ -1753,16 +1771,6 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
         return { followUpId };
       }
       const consentId = a.accountTransfer?.commandId;
-      if (
-        a.accountTransfer &&
-        (!consentId ||
-          ctx.authority?.agentPrincipal ||
-          ctx.authority?.companionPrincipal ||
-          repo.receiptBinding(consentId)?.authorityId !== (ctx.authority?.id ?? "local-operator") ||
-          repo.receipt(consentId)?.status !== "accepted")
-      ) {
-        throw new CommandError("invalid_state", "Confirm the account handoff before sending this message.");
-      }
       const sendMeta = consentId ? { ...turnMeta, accountTransferCommandId: consentId } : turnMeta;
       return (
         scheduler?.admitInteractive(cmd, authorityId, ctx.authority?.agentPrincipal ?? null, sendMeta) ??
@@ -2054,6 +2062,15 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
             const history = latest.accountHistory;
             const consent = cmd.transferConsent;
             if (history || latest.nativeRef || latest.pendingNativeFork) {
+              // Resolve a scope-only change with the last delivered lease. Replanning
+              // from scratch would rotate a healthy conversation to the next member.
+              if (
+                history?.executor === next.executor &&
+                history.lease &&
+                history.lease.poolId === ctx.authResolver?.effectivePoolIdForTarget(next)
+              ) {
+                next.poolLease = history.lease;
+              }
               const launch = ctx.authResolver?.resolveForAgent(next, null);
               const route = launch?.accountRoute;
               if (!history || !route || history.executor !== next.executor) {
@@ -2082,6 +2099,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
                   commandId: cmd.commandId,
                   from: history.subject,
                   to: route.subject,
+                  toRevision: route.revision,
                   poolRevision: route.poolId ? (repo.accountPool(route.poolId)?.configRevision ?? null) : null,
                 };
                 next.nativeRef = null;
@@ -2253,7 +2271,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
         if (!pool || (cmd.poolId && cmd.poolId !== pool))
           throw new CommandError("command_conflict", "Account pool changed");
         selectedPool = pool;
-        if (runtime.previewPoolMember(current, pool, cmd.memberId)?.kind !== "selected")
+        if (runtime.previewPoolMember(current, pool, cmd.memberId, Boolean(cmd.transferConsent))?.kind !== "selected")
           throw new CommandError("invalid_state", "Selected account pool member is not available");
       }
       ctx.autoResume?.onManualActivity(cmd.agentId);

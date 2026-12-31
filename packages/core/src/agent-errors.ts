@@ -409,7 +409,7 @@ function unwrapStringPayload(raw: string, nowMs: number): UnwrappedErrorPayload 
   }
 
   // Case 3: plain text error message (extract status code & retry-after hints if present)
-  const statusMatch = /\b(?:HTTP|status|code)\s*[:(]?\s*([45]\d{2})\b/i.exec(cleaned);
+  const statusMatch = HTTP_STATUS_PATTERN.exec(cleaned);
   const statusCode = statusMatch?.[1] ? asHttpStatus(statusMatch[1]) : null;
   return {
     message: cleaned,
@@ -442,6 +442,8 @@ export function unwrapErrorPayload(raw: unknown, nowMs = Date.now()): UnwrappedE
 
 // ── Ordered classification patterns ──
 
+const HTTP_STATUS_PATTERN = /(?:^|\b(?:HTTP(?:\/\d(?:\.\d)?)?|status|code|error)\s*[:(]?\s*)([45]\d{2})\b/i;
+
 const AUTH_PATTERN =
   /\b(unauthori[sz]ed|unauthenticated|not logged in|log ?in required|sign ?in required|authentication(?:[_ -]?(?:failed|error|required))?|oauth(?:_org_not_allowed|[_ -]?(?:failed|error|required|expired|invalid|revoked))|expired token|token expired|invalid[_ -]?api[_ -]?key|api key not valid|invalid[_ -]?token|invalid[_ -]?credentials?|cloud_credential_error|permission_error|permission_denied|verification_required|missing api key|no api key|goose_provider|goose_model)\b|(?:\b(?:http|status|code|error)(?:[ \t]*[:(][ \t]*|[ \t]+)(?:401|403)\b|\b401[ \t]+unauthori[sz]ed\b|\b403[ \t]+forbidden\b)|(?:\u672a\u767b\u5f55|\u8ba4\u8bc1\u5931\u8d25|\u9700\u8981\u91cd\u65b0\u767b\u5f55|\u5bc6\u94a5\u65e0\u6548|\u6388\u6743\u5931\u8d25|\u51ed\u636e\u65e0\u6548)/i;
 
@@ -452,10 +454,24 @@ const CONTEXT_OVERFLOW_PATTERN =
   /\b(413|context[_\s-]?length[_\s-]?exceeded|context[_\s-]?window[_\s-]?(?:exceeded|overflow|limit)|maximum context length|prompt[_\s-]?is[_\s-]?too[_\s-]?long|prompt_too_long|too many tokens|input is too long|exceeds the maximum number of tokens|request[_\s-]?too[_\s-]?large|token limit exceeded|max_output_tokens|contextWindowExceeded|context_window_will_overflow|reduce the length of the messages)\b|(?:\u4e0a\u4e0b\u6587\u957f\u5ea6|\u4e0a\u4e0b\u6587\u8d85\u9650|\u8d85\u51fa\u4e0a\u4e0b\u6587|\u8f93\u5165\u8fc7\u957f|token\s*\u8d85\u9650)/i;
 
 const RATE_LIMIT_PATTERN =
-  /\b(429|rate[_ -]?limit(?:ed|s|ing|_exceeded|_error)?|too many requests|resource[_ ]exhausted|requests? per (?:minute|day|second)|tokens? per (?:minute|day)|throttl(?:ed|ing)|retry[_ -]?after|usage limit(?: exceeded)?|hit your (?:usage )?limit|quota(?: exceeded| limit)|rateLimitExceeded|usageLimitExceeded)\b|(?:\u901f\u7387\u9650\u5236|\u9891\u7387\u9650\u5236|\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41|\u89e6\u53d1\u9650\u6d41)/i;
+  /\b(429|rate[_ -]?limit(?:ed|s|ing|_exceeded|_error)?|too many requests|resource[_ ]exhausted|requests? per (?:minute|day|second)|tokens? per (?:minute|day)|throttl(?:ed|ing)|usage limit(?: exceeded)?|hit your (?:usage )?limit|quota(?: exceeded| limit)|rateLimitExceeded|usageLimitExceeded)\b|(?:\u901f\u7387\u9650\u5236|\u9891\u7387\u9650\u5236|\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41|\u89e6\u53d1\u9650\u6d41)/i;
 
 const OVERLOADED_PATTERN =
   /\b(529|502|503|504|overloaded(?:_error)?|serverOverloaded|service[_ -]?unavailable|temporarily unavailable|bad gateway|gateway timeout|capacity (?:exhausted|exceeded|limit|unavailable)|high demand|upstream unavailable|server is busy|flexUnavailable|policyCapacityUnavailable)\b|(?:\u670d\u52a1\u7e41\u5fd9|\u670d\u52a1\u8fc7\u8f7d|\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528|\u7b97\u529b\u7d27\u5f20)/i;
+
+const SHARED_LIMIT_PATTERN =
+  /\b(?:(?:global|shared|system|platform|service|provider|server|deployment|model)(?:[ _-]?(?:wide|level))?[ _-]+(?:capacity|quota|throttl\w*|(?:rate[ _-]?)?limit\w*)|(?:rate[ _-]?limit\w*|quota)[ _-]+(?:for[ _-]+)?(?:all[ _-]+(?:users|accounts)|(?:the[ _-]+)?(?:service|provider|platform))|global[_ -]?429)\b/i;
+
+function isSharedLimit(message: string, nativeCode?: string | null) {
+  const description = `${nativeCode ?? ""} ${message}`;
+  return (
+    OVERLOADED_PATTERN.test(description) ||
+    SHARED_LIMIT_PATTERN.test(description) ||
+    /\b(?:globally|global|service|provider|system|platform|server|model)[_-](?:wide|level)|\b(?:global|shared|system|platform|service|provider|server|deployment|model)[ _-]+(?:account|usage)[ _-]+(?:rate[ _-]+)?(?:limit\w*|quota)\b|\ball[ _-]+(?:requests|accounts|users|tenants)\b|全局限流|服务(?:端|级)限流/i.test(
+      description,
+    )
+  );
+}
 
 const MODEL_UNAVAILABLE_PATTERN =
   /\b(model[_ -]?not[_ -]?found|modelNotFound|unknown model|invalid model|unsupported model|model[^\n]{0,60}(?:not found|unavailable|not supported|does not exist|invalid|deprecated|retired)|does not have access to (?:the )?model|no access to model|modelProviderNotConfigured)\b|(?:\u6a21\u578b\u4e0d\u53ef\u7528|\u627e\u4e0d\u5230\u6a21\u578b|\u4e0d\u652f\u6301\u8be5\u6a21\u578b)/i;
@@ -484,6 +500,7 @@ export function classifyHttpStatus(status: number, message = "", nativeCode?: st
   if (status === 402) return "billing_required";
   if (status === 413) return "context_overflow";
   if (status === 429) {
+    if (isSharedLimit(message, nativeCode)) return "overloaded";
     if (nativeCode && /billing|insufficient_quota/i.test(nativeCode)) return "billing_required";
     if (BILLING_PATTERN.test(message) && !/\b(?:per minute|per second|retry[_ -]?after|rpm|tpm)\b/i.test(message)) {
       return "billing_required";
@@ -698,6 +715,11 @@ export function classifyAgentFailure(
   fallback: AgentErrorCode = "internal",
   hints?: { statusCode?: number | null | undefined; nativeCode?: string | null | undefined },
 ): AgentErrorCode {
+  const text = stripAnsiEscapes(message);
+  const status = hints?.statusCode ?? Number(HTTP_STATUS_PATTERN.exec(text)?.[1]);
+  if ([502, 503, 504, 529].includes(status) || (status === 429 && isSharedLimit(text, hints?.nativeCode)))
+    return "overloaded";
+  if (isSharedLimit(text, hints?.nativeCode) && !(status >= 400 && status < 500)) return "overloaded";
   const fromNative = classifyNativeErrorCode(hints?.nativeCode, message, hints?.statusCode);
   if (fromNative) return fromNative;
 
@@ -705,7 +727,7 @@ export function classifyAgentFailure(
     return classifyHttpStatus(hints.statusCode, message, hints?.nativeCode);
   }
 
-  const text = stripAnsiEscapes(message);
+  if (status === 429) return classifyHttpStatus(status, text, hints?.nativeCode);
   if (
     MODEL_UNAVAILABLE_PATTERN.test(text) &&
     !/\b(?:401|unauthori[sz]ed|unauthenticated|invalid[_ -]?api[_ -]?key|not logged in)\b/i.test(text)
@@ -736,6 +758,39 @@ export function classifyAgentFailure(
   if (fallback !== "transport_lost" && NETWORK_PATTERN.test(text)) return "network_error";
   if (INVALID_REQUEST_PATTERN.test(text)) return "invalid_request";
   return fallback;
+}
+
+/** A retry delay or a provider-wide throttle says nothing about this member's access. */
+export function isPoolAccountFailure(
+  code: string,
+  message: string,
+  nativeCode?: string | null,
+  _classifiedByAdapter = false,
+): code is "rate_limited" | "billing_required" | "auth_required" {
+  if (code !== "rate_limited" && code !== "billing_required" && code !== "auth_required") return false;
+  const description = `${nativeCode ?? ""} ${stripAnsiEscapes(message)}`;
+  if (
+    isSharedLimit(message, nativeCode) ||
+    NETWORK_PATTERN.test(message) ||
+    /\b(?:error_max_budget_usd|max(?:imum)?[ _-]+budget|(?:session|project|organization)[_ -]?(?:spend|budget)|budget(?: limit)? (?:for|of) (?:this |the )?session)/i.test(
+      description,
+    )
+  )
+    return false;
+  // A generic permission or budget failure may describe this request, not the member.
+  if (code === "auth_required")
+    return /\b(?:401|unauthenticated|not logged in|(?:sign|log)[ _-]?in required|auth(?:entication)?[ _-]?(?:required|failed|expired|error)|(?:missing|invalid|expired|revoked)[ _-]?(?:api[ _-]?key|token|credentials?)|(?:token|credentials?|oauth|login)[ _-]?(?:invalid|expired|revoked)|api key not valid)\b|未登录|认证失败|需要重新登录|密钥无效|凭据无效/i.test(
+      description,
+    );
+  if (code === "billing_required")
+    return /\b(?:402|payment[ _-]?required|insufficient[ _-]?(?:balance|credits?|quota)|credit balance(?: is)? too low|out of credits?|no credits? remaining|account[ _-]?(?:on[ _-]?hold|budget[ _-]?exceeded)|exceeded your current quota|plan (?:quota|limit) reached|subscription (?:expired|inactive|required))\b|余额不足|账户欠费|请充值/i.test(
+      description,
+    );
+  // Adapters also use rate_limited for generic throttling. Require an
+  // account-specific rejection regardless of whether HTTP 429 was retained.
+  return /\b(?:usageLimitExceeded|usage_limit_exceeded|(?:account|user|key|subscription|your|plan)[ _-]+(?:(?:usage|rate|current)[ _-]?)?(?:quota|limit)\w*|(?:quota|limit) (?:reached|exceeded) (?:on|for) (?:this |your |the )?(?:api )?(?:key|account|user|subscription|plan))\b/i.test(
+    description,
+  );
 }
 
 /** Whether retrying the same request without changing credentials/model/context has a realistic chance of succeeding. */

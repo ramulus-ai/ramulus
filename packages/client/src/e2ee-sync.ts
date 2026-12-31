@@ -16,12 +16,10 @@ import {
   cloudSyncEnvelopeAad,
   splitHostScope,
 } from "@ramulus/core";
-import type { CloudClient } from "./cloud-client.ts";
+import { type CloudClient, normalizeCloudOrigin } from "./cloud-client.ts";
 
 export const DEFAULT_SYNC_KDF_ITERATIONS = 310_000;
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const SYNC_KEY_STORAGE_PREFIX = "ramulus.cloud.sync.key.v1:";
-const SYNC_STATE_STORAGE_PREFIX = "ramulus.cloud.sync.state.v1:";
 const SYNC_PUSH_BATCH_MAX_ITEMS = Math.min(40, CLOUD_SYNC_MAX_PUSH_ITEMS);
 const SYNC_PUSH_BATCH_MAX_BYTES = Math.min(448 * 1024, CLOUD_SYNC_MAX_BATCH_BYTES);
 const SYNC_NAMESPACE_SET = new Set<string>(ALL_CLOUD_SYNC_NAMESPACES);
@@ -210,7 +208,8 @@ export interface PendingSyncConflict {
 }
 
 export interface LocalSyncStateOptions {
-  distribution?: "nightly" | undefined;
+  distribution?: "stable" | "beta" | "nightly" | undefined;
+  controlPlaneUrl?: string | undefined;
 }
 
 export function defaultEnabledNamespaces(options: LocalSyncStateOptions = {}): Record<CloudSyncNamespace, boolean> {
@@ -394,22 +393,20 @@ function parsePendingSyncConflicts(raw: unknown): PendingSyncConflict[] {
   return [...out.values()];
 }
 
-function syncKeyStorageKey(accountId: string, options: LocalSyncStateOptions): string {
-  return options.distribution === "nightly"
-    ? `ramulus.cloud.sync.key.v2:nightly:${encodeURIComponent(accountId)}`
-    : SYNC_KEY_STORAGE_PREFIX + accountId;
-}
-
-// Early experiments used the official vault. A new domain must never inherit its consent or cursors.
-function syncStateStorageKey(accountId: string, options: LocalSyncStateOptions): string {
-  return options.distribution === "nightly"
-    ? `ramulus.cloud.sync.state.v2:nightly:${encodeURIComponent(accountId)}`
-    : SYNC_STATE_STORAGE_PREFIX + accountId;
+// v1 shared unowned assets, and v2 omitted the service. Leave both untouched.
+// Never infer ownership from the first login after an upgrade.
+export function cloudSyncStorageKey(
+  kind: "key" | "state" | "portable" | "aliases",
+  accountId: string,
+  options: LocalSyncStateOptions = {},
+): string {
+  const origin = normalizeCloudOrigin(options.controlPlaneUrl);
+  return `ramulus.cloud.sync.${kind}.v3:${options.distribution ?? "stable"}:${encodeURIComponent(origin)}:${encodeURIComponent(accountId)}`;
 }
 
 export function loadStoredSyncKey(accountId: string, options: LocalSyncStateOptions = {}): StoredSyncKeyRecord | null {
   try {
-    const raw = globalThis.localStorage?.getItem(syncKeyStorageKey(accountId, options));
+    const raw = globalThis.localStorage?.getItem(cloudSyncStorageKey("key", accountId, options));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredSyncKeyRecord>;
     if (
@@ -439,9 +436,11 @@ export function saveStoredSyncKey(
   options: LocalSyncStateOptions = {},
 ): void {
   try {
-    const key = syncKeyStorageKey(accountId, options);
+    const key = cloudSyncStorageKey("key", accountId, options);
+    // Keep this stamp in the storage envelope only. Relocking and restoring the
+    // same key must still invalidate work started before the lock.
     if (!record) globalThis.localStorage?.removeItem(key);
-    else globalThis.localStorage?.setItem(key, JSON.stringify(record));
+    else globalThis.localStorage?.setItem(key, JSON.stringify({ ...record, writeId: toB64Url(randomBytes(16)) }));
   } catch {
     // Ignore private/restricted storage
   }
@@ -449,7 +448,7 @@ export function saveStoredSyncKey(
 
 export function loadLocalSyncState(accountId: string, options: LocalSyncStateOptions = {}): LocalSyncState {
   try {
-    const raw = globalThis.localStorage?.getItem(syncStateStorageKey(accountId, options));
+    const raw = globalThis.localStorage?.getItem(cloudSyncStorageKey("state", accountId, options));
     if (!raw) return createEmptyLocalSyncState(options);
     const parsed = JSON.parse(raw) as Partial<LocalSyncState>;
     const defaults = createEmptyLocalSyncState(options);
@@ -524,9 +523,10 @@ export function saveLocalSyncState(
   options: LocalSyncStateOptions = {},
 ): void {
   try {
-    const k = syncStateStorageKey(accountId, options);
+    const k = cloudSyncStorageKey("state", accountId, options);
+    // Pause followed by resume can restore every visible choice.
     if (!state) globalThis.localStorage?.removeItem(k);
-    else globalThis.localStorage?.setItem(k, JSON.stringify(state));
+    else globalThis.localStorage?.setItem(k, JSON.stringify({ ...state, writeId: toB64Url(randomBytes(16)) }));
   } catch {
     // Ignore storage failures
   }
@@ -1173,6 +1173,7 @@ export async function runE2eeSyncCycle(options: RunE2eeSyncOptions): Promise<Run
         { since: cursor, namespace: pending.namespace, limit: 100 },
         options.signal,
       );
+      options.assertActive?.();
       checkVault(response.vault);
       for (const remote of response.records) {
         if (
@@ -1201,6 +1202,7 @@ export async function runE2eeSyncCycle(options: RunE2eeSyncOptions): Promise<Run
         { since: pullCursor, ...(namespace ? { namespace } : {}), limit: 100 },
         options.signal,
       );
+      options.assertActive?.();
       if (res.vault !== undefined) {
         if (res.vault === null) {
           return {
@@ -1500,6 +1502,7 @@ export async function runE2eeSyncCycle(options: RunE2eeSyncOptions): Promise<Run
         options.signal,
         nextState.vaultVersion,
       );
+      options.assertActive?.();
       // The server's write cursor may span changes that have never been pulled.
       for (const accepted of pushRes.accepted) {
         if (accepted.cursor === nextState.cursor + 1) nextState.cursor++;
@@ -1614,6 +1617,7 @@ export async function runE2eeSyncCycle(options: RunE2eeSyncOptions): Promise<Run
               options.signal,
               nextState.vaultVersion,
             );
+            options.assertActive?.();
             for (const accepted of retryRes.accepted) {
               if (accepted.cursor === nextState.cursor + 1) nextState.cursor++;
             }
@@ -1628,6 +1632,7 @@ export async function runE2eeSyncCycle(options: RunE2eeSyncOptions): Promise<Run
               nextState.versions[rKey] = acc.version;
               pendingByKey.delete(rKey);
               if (item) {
+                options.assertActive?.();
                 nextState.digests[rKey] = item.digest;
                 if (item.mergedDeletedAt !== null) {
                   nextState.tombstones[rKey] = item.mergedDeletedAt;

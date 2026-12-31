@@ -5,6 +5,7 @@ import { type Command, EXECUTOR_DISPLAY_ORDER, type LibraryResource, libraryProf
 import { expect, it } from "vitest";
 import { createHost } from "../../host.ts";
 import { createControlledAdapter } from "../../testing/controlled-adapter.ts";
+import { handoffAccount } from "../../testing/handoff-account.ts";
 import { executeCommand } from "../commands.ts";
 
 it("commits one revision for a full assignment, replays the receipt and rolls back rejected changes", async () => {
@@ -120,7 +121,14 @@ it("materializes only the bound launch profile's additional resources and keeps 
         host.profiles.create({ mode: "managed", executor: "codex", name, cloneBaseConfig: false }),
       ),
     );
+    adapter.auth = {
+      probeProfile: async (env) => ({
+        state: "authenticated",
+        account: handoffAccount("codex", env.CODEX_HOME).auth.accounts[0]!,
+      }),
+    };
     for (const profile of profiles) {
+      expect(await host.profiles.probe(profile.id)).toMatchObject({ state: "authenticated" });
       const executor = libraryProfileExecutor("codex", profile.id);
       expect(
         (

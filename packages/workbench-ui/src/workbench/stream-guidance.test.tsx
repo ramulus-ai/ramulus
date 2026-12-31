@@ -131,6 +131,111 @@ function renderThread(
 }
 
 describe("in-stream approval, error, and unknown-turn guidance", () => {
+  const changed = "The account or carried history changed. Review the destination before sending.";
+  const changedTurn: Turn = {
+    id: "t-change",
+    agentId: "a-guidance",
+    index: 1,
+    status: "failed",
+    startedAt: 1,
+    endedAt: 2,
+    message: changed,
+    nativeDispatched: false,
+  };
+  const rejected: Extract<Item, { kind: "error" }> = {
+    id: "error-change",
+    agentId: changedTurn.agentId,
+    turnId: changedTurn.id,
+    order: 1,
+    createdAt: 2,
+    kind: "error",
+    code: "invalid",
+    message: changed,
+    retryable: false,
+  };
+
+  it.each(["zh-CN", "en"] as const)(
+    "reviews the account and restores a blocked input without resending in %s",
+    (locale) => {
+      const i18n = createI18n(locale);
+      const openAccountPicker = vi.fn();
+      const { container, actions, dispose } = renderThread([changedTurn], [rejected], {
+        locale,
+        actions: { openAccountPicker },
+        meta: { restorableTurnId: changedTurn.id },
+      });
+      const card = container.querySelector<HTMLElement>(".card.fail")!;
+      expect(card.querySelector("h5")?.textContent).toBe(translate(i18n, "accountChoice.messageNotSent"));
+      expect(card.querySelector(".err-guide")?.textContent).toBe(translate(i18n, "accountChoice.historyChanged"));
+      expect(card.querySelector(".err-reason")).toBeNull();
+      const choose = within(card).getByRole("button", { name: translate(i18n, "accountChoice.reselect") });
+      fireEvent.click(choose);
+      expect(openAccountPicker).toHaveBeenCalledWith(choose);
+      fireEvent.click(within(card).getByRole("button", { name: translate(i18n, "recovery.restore") }));
+      expect(actions.restoreInput).toHaveBeenCalledWith(changedTurn.id);
+      expect(actions.resendTurn).not.toHaveBeenCalled();
+      expect(
+        buildErrorCardPresentation(rejected, (key, values) => translate(i18n, key, values), true).collapsedDetail,
+      ).toBe(changed);
+      dispose();
+    },
+  );
+
+  it.each([
+    { status: "failed", nativeDispatched: undefined },
+    { status: "failed", nativeDispatched: true },
+    { status: "unknown", nativeDispatched: false },
+  ] as const)("does not infer non-delivery from the account error alone (%o)", (state) => {
+    const i18n = createI18n("en");
+    const { container, dispose } = renderThread([{ ...changedTurn, ...state }], [{ ...rejected, retryable: true }], {
+      locale: "en",
+      actions: { openAccountPicker: vi.fn() },
+    });
+    const card = container.querySelector<HTMLElement>(".card.fail")!;
+    expect(card.querySelector("h5")?.textContent).toBe(translate(i18n, "accountChoice.review"));
+    expect(card.textContent).not.toContain(translate(i18n, "accountChoice.reselect"));
+    expect(card.textContent).not.toContain(translate(i18n, "error.retryTurn"));
+    dispose();
+  });
+
+  it("does not describe a multi-account turn as unsent after an earlier submission", () => {
+    const turn: Turn = {
+      ...changedTurn,
+      accountAttempts: [
+        {
+          source: "native",
+          route: "native_default",
+          reference: null,
+          revision: null,
+          poolId: null,
+          memberId: null,
+          subject: "first",
+          billing: "subscription",
+          at: 1,
+          outcome: "failed",
+          submitted: true,
+        },
+      ],
+    };
+    const { container, dispose } = renderThread([turn], [rejected], {
+      locale: "en",
+      actions: { openAccountPicker: vi.fn() },
+    });
+    expect(container.querySelector(".card.fail h5")?.textContent).toBe(
+      translate(createI18n("en"), "accountChoice.review"),
+    );
+    dispose();
+  });
+
+  it("requires a matching Host admission reason and code to offer review", () => {
+    const i18n = createI18n("en");
+    const t = (k: Parameters<typeof translate>[1]) => translate(i18n, k);
+    const message = "Account changed before dispatch. Review the selection before sending.";
+    expect(buildErrorCardPresentation({ ...rejected, message }, t, true).guide).toBe(t("accountChoice.drift"));
+    expect(buildErrorCardPresentation({ ...rejected, code: "network_error" }, t, true).accountReview).toBe(false);
+    expect(buildErrorCardPresentation({ ...rejected, message: `${changed} More` }, t, true).accountReview).toBe(false);
+  });
+
   it.each(["protocol_error", "start_failed"] as const)("explains Codex managed preferences on %s cards", (code) => {
     const i18n = createI18n("en");
     const item = {

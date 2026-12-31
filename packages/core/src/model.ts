@@ -500,8 +500,17 @@ export const Agent = z.object({
       revision: Id.nullable(),
     })
     .optional(),
+  /** Never reconstruct earlier context automatically after a deliberate fresh start. */
+  accountContextStart: z.number().int().positive().optional(),
   accountTransfer: z
-    .object({ from: Id, to: Id, poolRevision: Id.nullable(), commandId: Id.optional() })
+    .object({
+      from: Id,
+      to: Id,
+      poolRevision: Id.nullable(),
+      commandId: Id.optional(),
+      toRevision: Id.nullable().optional(),
+      skipContext: z.boolean().optional(),
+    })
     .nullable()
     .optional(),
   /** Active sticky account-pool member lease owned by this conversation (protects Prompt Cache). */

@@ -1,4 +1,5 @@
 import {
+  BindingReviewConflict,
   type CredentialUsageRef,
   formatZodErrorConcise,
   type ProtocolDecodeIssue,
@@ -51,6 +52,12 @@ export class HostRequestError extends Error {
     this.detail = detail;
     this.nextAction = nextAction;
   }
+}
+
+export function readBindingConflict(error: unknown) {
+  if (!(error instanceof HostRequestError) || error.status !== 409 || error.code !== "command_conflict") return;
+  const parsed = BindingReviewConflict.safeParse(error.detail);
+  return parsed.success ? parsed.data : undefined;
 }
 
 /** No matching receipt was obtained. The Host may already have applied the command. */

@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { isCurrentCloudLogin, useStoredCloudLogin } from "../model/cloud-scope.ts";
 import { type PortableSyncSnapshot, readPortableSyncSnapshot } from "../model/use-cloud-e2ee-sync.ts";
 import { saveClientFile } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
@@ -19,6 +20,7 @@ function isSafeCloneUrl(raw: unknown): raw is string {
 export function PortableAssetsPanel() {
   const api = useShell();
   const t = useT();
+  const session = useStoredCloudLogin();
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<PortableTab>("workspace_blueprints");
   const [snapshot, setSnapshot] = useState<PortableSyncSnapshot>(() => readPortableSyncSnapshot(api.platform));
@@ -30,10 +32,12 @@ export function PortableAssetsPanel() {
     };
     if (open) refresh();
     window.addEventListener("storage", onStorage);
+    window.addEventListener("ramulus:cloud-settings", refresh);
     window.addEventListener("ramulus:cloud-sync-updated", refresh);
     window.addEventListener("ramulus:cloud-auth-updated", refresh);
     return () => {
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener("ramulus:cloud-settings", refresh);
       window.removeEventListener("ramulus:cloud-sync-updated", refresh);
       window.removeEventListener("ramulus:cloud-auth-updated", refresh);
     };
@@ -50,10 +54,15 @@ export function PortableAssetsPanel() {
   const totalCount = counts.workspace_blueprints + counts.library + counts.companion_personas;
 
   const handleExportJson = () => {
+    if (!isCurrentCloudLogin(session)) return;
     void saveClientFile(
       {
         filename: "ramulus-portable-sync-snapshot.json",
-        text: JSON.stringify({ exportedAt: new Date().toISOString(), ...snapshot }, null, 2),
+        text: JSON.stringify(
+          { exportedAt: new Date().toISOString(), ...readPortableSyncSnapshot(api.platform) },
+          null,
+          2,
+        ),
         mimeType: "application/json;charset=utf-8",
       },
       api.platform,
@@ -69,6 +78,13 @@ export function PortableAssetsPanel() {
   ];
 
   const activeEntries = Object.entries(snapshot[tab]);
+  const currentAsset = (id: string) => {
+    if (!isCurrentCloudLogin(session)) return false;
+    const fresh = readPortableSyncSnapshot(api.platform);
+    if (JSON.stringify(fresh[tab][id]) === JSON.stringify(snapshot[tab][id])) return true;
+    setSnapshot(fresh);
+    return false;
+  };
 
   return (
     <Disclosure
@@ -147,6 +163,7 @@ export function PortableAssetsPanel() {
                             type="button"
                             className="btn xs primary"
                             onClick={() => {
+                              if (!currentAsset(id)) return;
                               api.actions.addWorkspace(null, {
                                 initialMode: "clone",
                                 initialCloneUrl: remoteUrl,
@@ -161,6 +178,7 @@ export function PortableAssetsPanel() {
                             type="button"
                             className="btn xs ghost"
                             onClick={() => {
+                              if (!currentAsset(id)) return;
                               void writeClipboardText(`git clone ${remoteUrl}`).then(() => {
                                 api.overlays.toast(t("cloudSync.portableCloneCopied"), { kind: "ok" });
                               });
@@ -193,6 +211,7 @@ export function PortableAssetsPanel() {
                       type="button"
                       className="btn xs ghost"
                       onClick={() => {
+                        if (!currentAsset(id)) return;
                         const text = typeof rec.content === "string" ? rec.content : JSON.stringify(rec, null, 2);
                         void writeClipboardText(text).then(() => {
                           api.overlays.toast(t("cloudSync.portableCopied"), { kind: "ok" });
@@ -221,6 +240,7 @@ export function PortableAssetsPanel() {
                       type="button"
                       className="btn xs ghost"
                       onClick={() => {
+                        if (!currentAsset(id)) return;
                         void writeClipboardText(JSON.stringify(rec, null, 2)).then(() => {
                           api.overlays.toast(t("cloudSync.portableCopied"), { kind: "ok" });
                         });

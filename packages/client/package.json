@@ -17,6 +17,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@noble/hashes": "catalog:",
     "@ramulus/core": "workspace:*",
     "@ramulus/relay-transport": "workspace:*",
     "jose": "catalog:",

@@ -4,10 +4,13 @@
 import {
   CloudApiError,
   type CloudClient,
+  cloudLoginKey,
+  cloudSyncStorageKey,
   createCloudClient,
   extractPortableCompanionPersona,
   extractPortableLibraryRecord,
   extractPortableWorkspaceBlueprint,
+  HostRequestError,
   type HostStore,
   importCachedSyncKey,
   type LocalSyncRecordInput,
@@ -16,21 +19,23 @@ import {
   loadStoredCloudSession,
   loadStoredSyncKey,
   normalizeCloudSyncId,
+  observeAssetCreation,
   parseCloudSyncEntityId,
   type RunE2eeSyncResult,
   runE2eeSyncCycle,
   saveLocalSyncState,
 } from "@ramulus/client";
+import { CLOUD_SYNC_ID_RE, type CloudSyncNamespace, type CloudSyncVaultMeta } from "@ramulus/core";
+import { useLayoutEffect, useRef } from "react";
 import {
-  CLOUD_SYNC_ID_RE,
-  type CloudSyncNamespace,
-  type CloudSyncVaultMeta,
-  type ScheduleCadence,
-  unscopeIdentifier,
-} from "@ramulus/core";
-import { useEffect, useRef } from "react";
-import { exportPreferencesBundle, parsePreferencesBundle, type UiStore } from "../state/ui-store.ts";
+  defaultBrowserSettings,
+  defaultPrefs,
+  exportPreferencesBundle,
+  parsePreferencesBundle,
+  type UiStore,
+} from "../state/ui-store.ts";
 import { isSaveDataEnabled } from "../workbench/rich/image-policy.ts";
+import { captureCloudSyncStorage, cloudDistribution, cloudSyncScope, isCurrentCloudLogin } from "./cloud-scope.ts";
 import { ensureFreshCloudSession, getRecentCloudDirectoryHosts, setCloudSyncSnapshot } from "./use-cloud-account.ts";
 
 /** Namespaces backed by real producers and restore/apply flows in the Workbench UI (omits unimplemented dead toggles). */
@@ -42,14 +47,12 @@ export const VISIBLE_CLOUD_SYNC_NAMESPACES: readonly CloudSyncNamespace[] = [
   "workspace_blueprints",
 ];
 
-const PORTABLE_SNAPSHOT_KEY = "ramulus.cloud.sync.portable.v1";
 const PREFS_PUSH_DEBOUNCE_MS = 3_500;
 const PERIODIC_SYNC_MS = 15 * 60_000;
 const VISIBILITY_SYNC_MIN_GAP_MS = 60_000;
 
 export function isNightlyDistribution(platform: unknown): boolean {
-  if (!platform || typeof platform !== "object") return false;
-  return (platform as { distribution?: unknown }).distribution === "nightly";
+  return cloudDistribution(platform) === "nightly";
 }
 
 export interface PortableSyncSnapshot {
@@ -86,37 +89,105 @@ function normalizePortableRecordMap(raw: unknown): Record<string, Record<string,
   return out;
 }
 
-function formatCadenceSummary(cadence: ScheduleCadence): string {
-  const mm = String(cadence.minute).padStart(2, "0");
-  if (cadence.kind === "hourly") return `hourly :${mm}`;
-  const hh = String(cadence.hour).padStart(2, "0");
-  if (cadence.kind === "weekly") return `weekly d${cadence.weekday} ${hh}:${mm}`;
-  return `${cadence.kind} ${hh}:${mm}`;
-}
-
-function portableKey(platform: unknown, accountId?: string): string {
-  return isNightlyDistribution(platform)
-    ? `ramulus.cloud.sync.portable.v2:nightly:${encodeURIComponent(accountId ?? "")}`
-    : PORTABLE_SNAPSHOT_KEY;
+function portableKey(platform: unknown): string | null {
+  const session = loadStoredCloudSession();
+  if (!session || session.expiresAt <= Date.now()) return null;
+  const scope = cloudSyncScope(platform, session);
+  return loadStoredSyncKey(session.user.id, scope) ? cloudSyncStorageKey("portable", session.user.id, scope) : null;
 }
 
 export function readPortableSyncSnapshot(platform?: unknown): PortableSyncSnapshot {
-  return loadPortableCache(portableKey(platform, loadStoredCloudSession()?.user.id));
+  const session = loadStoredCloudSession();
+  if (!session || session.expiresAt <= Date.now()) return emptyPortableSnapshot();
+  const scope = cloudSyncScope(platform, session);
+  const key = loadStoredSyncKey(session.user.id, scope);
+  const state = loadLocalSyncState(session.user.id, scope);
+  if (!key || !state.syncEnabled) return emptyPortableSnapshot();
+  const cache = loadPortableCache(cloudSyncStorageKey("portable", session.user.id, scope), key);
+  const allowed = state.enabledNamespaces;
+  if (!allowed.library) {
+    cache.library = {};
+    cache.libraryHostIds = [];
+    cache.libraryHostId = null;
+  }
+  if (!allowed.host_aliases) cache.host_aliases = {};
+  if (!allowed.workspace_blueprints) cache.workspace_blueprints = {};
+  if (!allowed.prompt_templates) cache.prompt_templates = {};
+  if (!allowed.companion_personas) cache.companion_personas = {};
+  return isCurrentCloudLogin(session) ? cache : emptyPortableSnapshot();
 }
 
 export function clearPortableSyncSnapshot(platform?: unknown): void {
   try {
-    globalThis.localStorage?.removeItem(portableKey(platform, loadStoredCloudSession()?.user.id));
+    const session = loadStoredCloudSession();
+    if (session)
+      globalThis.localStorage?.removeItem(
+        cloudSyncStorageKey("portable", session.user.id, cloudSyncScope(platform, session)),
+      );
   } catch {
     // Ignore storage limits
   }
 }
 
-function loadPortableCache(storageKey: string): PortableSyncSnapshot {
+type PortableVault = Pick<CloudSyncVaultMeta, "vaultVersion" | "keyCheck">;
+
+type HostAsset = "library" | "workspace_blueprints" | "companion_personas";
+
+// Keep provenance separate from the decrypted cache. Signing out or rotating the
+// sync vault cannot make an existing Host record available to a different login.
+async function assetOwner(scope: string) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(scope));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function assetKey(namespace: HostAsset, id: string) {
+  return `ramulus.cloud.asset.v1:${namespace}:${id}`;
+}
+
+export function observeHostAssets(hostStore: HostStore, platform?: unknown) {
+  return observeAssetCreation(hostStore.client, (source) => {
+    const session = loadStoredCloudSession();
+    const hostId = source ?? hostStore.getState().host?.id;
+    if (!session || session.expiresAt <= Date.now() || !hostId) return null;
+    const scope = cloudSyncStorageKey("portable", session.user.id, cloudSyncScope(platform, session));
+    return async (type, id, previousRevision) => {
+      const namespace =
+        type === "library.add"
+          ? "library"
+          : type === "workspace.create"
+            ? "workspace_blueprints"
+            : "companion_personas";
+      const syncId = normalizeCloudSyncId(id, { hostId });
+      if (!syncId) return;
+      const key = assetKey(namespace, syncId);
+      const owner = await assetOwner(scope);
+      if (
+        session.expiresAt <= Date.now() ||
+        !isCurrentCloudLogin(session) ||
+        (!source && hostStore.getState().host?.id !== hostId)
+      )
+        return;
+      // An accepted receipt can be replayed. It must never reassign an existing asset.
+      const current = localStorage.getItem(key);
+      if (previousRevision !== undefined) {
+        if (current === `${owner}:${previousRevision}`) localStorage.setItem(key, `${owner}:${previousRevision + 1}`);
+      } else if (current === null) {
+        localStorage.setItem(key, namespace === "library" ? `${owner}:1` : owner);
+      }
+    };
+  });
+}
+
+function loadPortableCache(storageKey: string, key: PortableVault): PortableSyncSnapshot {
   try {
     const raw = globalThis.localStorage?.getItem(storageKey);
     if (!raw) return emptyPortableSnapshot();
-    const parsed = JSON.parse(raw) as Partial<PortableSyncSnapshot>;
+    const parsed = JSON.parse(raw) as Partial<PortableSyncSnapshot & PortableVault>;
+    if (
+      (parsed.vaultVersion !== undefined && parsed.vaultVersion !== key.vaultVersion) ||
+      (parsed.keyCheck !== undefined && parsed.keyCheck !== key.keyCheck)
+    )
+      return emptyPortableSnapshot();
     const legacyHostId =
       typeof parsed.libraryHostId === "string" && parsed.libraryHostId.trim() ? parsed.libraryHostId.trim() : null;
     const hostIds = new Set<string>();
@@ -140,11 +211,66 @@ function loadPortableCache(storageKey: string): PortableSyncSnapshot {
   }
 }
 
-function savePortableCache(cache: PortableSyncSnapshot, storageKey: string): void {
+function savePortableCache(cache: PortableSyncSnapshot, storageKey: string, key: PortableVault): boolean {
   try {
-    globalThis.localStorage?.setItem(storageKey, JSON.stringify(cache));
+    const raw = JSON.stringify({ ...cache, vaultVersion: key.vaultVersion, keyCheck: key.keyCheck });
+    globalThis.localStorage.setItem(storageKey, raw);
+    return true;
   } catch {
-    // Ignore storage limits
+    return false;
+  }
+}
+
+// Device bindings can contain aliases written by an earlier Cloud client. They
+// have no owner. Only explicit edits in this partition can change its aliases.
+type AliasEdits = Record<string, string | null>;
+
+function readAliasEdits(raw: string | null): AliasEdits {
+  if (!raw) return {};
+  const edits: unknown = JSON.parse(raw);
+  if (!edits || typeof edits !== "object" || Array.isArray(edits)) return {};
+  return Object.fromEntries(Object.entries(edits).filter(([, v]) => v === null || typeof v === "string"));
+}
+
+function editedAliases(aliases: Record<string, string> | undefined, edits: AliasEdits) {
+  const merged = new Map(Object.entries(aliases ?? {}));
+  for (const [id, value] of Object.entries(edits)) {
+    if (value) merged.set(id, value);
+    else merged.delete(id);
+  }
+  return Object.fromEntries(merged);
+}
+
+export function restoreCloudAliases(hostStore: HostStore, platform: unknown) {
+  const directory = hostStore.directory;
+  if (!directory?.setCloudAliases) return;
+  const login = loadStoredCloudSession();
+  if (!login) {
+    try {
+      // An unreadable or unrecognized login is not evidence of sign-out.
+      return directory.setCloudAliases(localStorage.getItem("ramulus.cloud.session.v1") === null ? null : {});
+    } catch {
+      return directory.setCloudAliases({});
+    }
+  }
+  const key = cloudSyncStorageKey("aliases", login.user.id, cloudSyncScope(platform, login));
+  if (login.expiresAt <= Date.now()) return directory.setCloudAliases({});
+  try {
+    const aliases = editedAliases(
+      readPortableSyncSnapshot(platform).host_aliases,
+      readAliasEdits(localStorage.getItem(key)),
+    );
+    if (!isCurrentCloudLogin(login)) return directory.setCloudAliases({});
+    directory.setCloudAliases(aliases, (id, value) => {
+      if (!isCurrentCloudLogin(login) || (loadStoredCloudSession()?.expiresAt ?? 0) <= Date.now())
+        throw new HostRequestError(409, "cloud_session_changed", "Check the current Cloud login");
+      const edits = readAliasEdits(localStorage.getItem(key));
+      localStorage.setItem(key, JSON.stringify({ ...edits, [id]: value }));
+      restoreCloudAliases(hostStore, platform);
+    });
+  } catch {
+    // Unreadable ownership data must never expose the shared device value.
+    directory.setCloudAliases({});
   }
 }
 
@@ -180,19 +306,23 @@ export async function runWorkbenchCloudE2eeSync(
   uiStore: UiStore,
   options: RunWorkbenchCloudSyncOptions,
 ): Promise<RunE2eeSyncResult | null> {
-  const account = loadStoredCloudSession()?.user.id;
+  const login = loadStoredCloudSession();
+  if (!login) return null;
+  const account = login.user.id;
+  const scope = cloudSyncScope(options.platform, login);
+  const storageCurrent = captureCloudSyncStorage(account, scope);
   try {
-    return await runCloudCycle(hostStore, uiStore, options);
+    return await runCloudCycle(hostStore, uiStore, options, storageCurrent);
   } catch (error) {
     // A pre-Nightly API has no isolated vault. Stop the background loop, keeping local edits and keys.
     if (
       isNightlyDistribution(options.platform) &&
       error instanceof CloudApiError &&
       [404, 405, 501].includes(error.status) &&
-      account &&
-      account === loadStoredCloudSession()?.user.id
+      storageCurrent() &&
+      !options.signal?.aborted &&
+      isCurrentCloudLogin(login, options.cloudClient?.controlPlaneUrl)
     ) {
-      const scope = { distribution: "nightly" } as const;
       const state = loadLocalSyncState(account, scope);
       saveLocalSyncState(account, { ...state, syncEnabled: false, pushEnabled: false, lastError: error.code }, scope);
       setCloudSyncSnapshot({ syncError: error.message });
@@ -202,33 +332,63 @@ export async function runWorkbenchCloudE2eeSync(
   }
 }
 
+// A shared Workbench can outlive the login whose settings it displays.
+const preferenceOwners = new WeakMap<UiStore, string>();
+
 async function runCloudCycle(
   hostStore: HostStore,
   uiStore: UiStore,
   options: RunWorkbenchCloudSyncOptions,
+  storageCurrent: () => boolean,
 ): Promise<RunE2eeSyncResult | null> {
   let session = loadStoredCloudSession();
   if (!session) return null;
   const accountId = session.user.id;
   const nightly = isNightlyDistribution(options.platform);
-  const syncStateOptions = nightly ? { distribution: "nightly" as const } : undefined;
+  const syncStateOptions = cloudSyncScope(options.platform, session);
   const keyRec = loadStoredSyncKey(accountId, syncStateOptions);
   if (!keyRec) return null;
   const localState: LocalSyncState = loadLocalSyncState(accountId, syncStateOptions);
-  if (nightly && (!localState.syncEnabled || !Object.values(localState.enabledNamespaces).some(Boolean))) {
+  if (!localState.syncEnabled || !Object.values(localState.enabledNamespaces).some(Boolean)) {
     return null;
   }
 
-  const cloud = options.cloudClient ?? createCloudClient(nightly ? { distribution: "nightly" } : undefined);
+  const login = session;
+  const aliasKey = cloudSyncStorageKey("aliases", accountId, syncStateOptions);
+  const preferenceScope = cloudSyncStorageKey("state", accountId, syncStateOptions);
+  if (!preferenceOwners.has(uiStore)) preferenceOwners.set(uiStore, preferenceScope);
+  const ownsPreferences = () => preferenceOwners.get(uiStore) === preferenceScope;
+  const initialEdits = localState.enabledNamespaces.host_aliases ? localStorage.getItem(aliasKey) : null;
+  let edits = readAliasEdits(initialEdits);
+  const cloud =
+    options.cloudClient ??
+    createCloudClient({
+      ...(session.controlPlaneUrl && { controlPlaneUrl: session.controlPlaneUrl }),
+      ...(nightly && { distribution: "nightly" as const }),
+    });
+  const currentLogin = () => isCurrentCloudLogin(login, cloud.controlPlaneUrl);
+  const assertActive = () => {
+    options.signal?.throwIfAborted();
+    if (
+      !currentLogin() ||
+      !session ||
+      session.expiresAt <= Date.now() ||
+      !storageCurrent() ||
+      (localState.enabledNamespaces.host_aliases && localStorage.getItem(aliasKey) !== initialEdits)
+    )
+      throw new DOMException("Sync preferences changed", "AbortError");
+  };
   if (session.expiresAt <= Date.now() + 60_000) {
     session = await ensureFreshCloudSession(cloud, options.signal);
-    if (!session || session.user.id !== accountId) return null;
+    if (!session) return null;
   }
+  assertActive();
 
   let vaultMeta = options.vaultMetaOverride;
   if (!vaultMeta) {
     if (options.verifyVault) {
       const status = await cloud.getSyncVault(session.accessToken, options.signal);
+      assertActive();
       if (!status.configured || !status.vault) return null;
       if (status.vault.keyCheck !== keyRec.keyCheck || status.vault.vaultVersion !== keyRec.vaultVersion) {
         throw new Error("Cloud E2EE sync key was rotated on another device; please unlock again");
@@ -248,43 +408,37 @@ async function runCloudCycle(
     }
   }
 
+  if (vaultMeta.keyCheck !== keyRec.keyCheck || vaultMeta.vaultVersion !== keyRec.vaultVersion) return null;
+
   // Opportunistically auto-heal stale Host routes from Layer 1 Account Host Directory,
   // reusing a freshly fetched directory snapshot (< 30s) when available to avoid duplicate RTTs.
   if (options.reconcileRoutes !== false && hostStore.directory?.reconcileCloudHostRoutes) {
     const recentHosts = getRecentCloudDirectoryHosts(30_000);
     if (recentHosts) {
-      void Promise.resolve(hostStore.directory.reconcileCloudHostRoutes(recentHosts)).catch(() => {});
+      void Promise.resolve(hostStore.directory.reconcileCloudHostRoutes(recentHosts, currentLogin)).catch(() => {});
     } else {
       void cloud
         .listHosts(session.accessToken, options.signal)
         .then((hosts) => {
-          if (loadStoredCloudSession()?.user.id === accountId)
-            return hostStore.directory?.reconcileCloudHostRoutes?.(hosts);
+          assertActive();
+          return hostStore.directory?.reconcileCloudHostRoutes?.(hosts, currentLogin);
         })
         .catch(() => {});
     }
   }
 
   const key = await importCachedSyncKey(keyRec.rawKeyB64);
-  const storageKey = portableKey(options.platform, accountId);
-  const portable = loadPortableCache(storageKey);
-  // A pull can finish after the user pauses sync, switches accounts, locks the
-  // vault or changes categories in another window. Never restore old consent.
-  const assertActive = () => {
-    if (!nightly) return;
-    const current = loadLocalSyncState(accountId, syncStateOptions);
-    const currentKey = loadStoredSyncKey(accountId, syncStateOptions);
-    if (
-      !current.syncEnabled ||
-      current.pushEnabled !== localState.pushEnabled ||
-      loadStoredCloudSession()?.user.id !== accountId ||
-      currentKey?.keyCheck !== keyRec.keyCheck ||
-      currentKey.vaultVersion !== keyRec.vaultVersion ||
-      VISIBLE_CLOUD_SYNC_NAMESPACES.some((ns) => current.enabledNamespaces[ns] !== localState.enabledNamespaces[ns])
-    )
-      throw new DOMException("Sync preferences changed", "AbortError");
+  assertActive();
+  const storageKey = cloudSyncStorageKey("portable", accountId, syncStateOptions);
+  const owner = await assetOwner(storageKey);
+  assertActive();
+  const owns = (namespace: HostAsset, id: string) => {
+    const stored = localStorage.getItem(assetKey(namespace, id));
+    return namespace === "library" ? stored?.startsWith(`${owner}:`) : stored === owner;
   };
+  const portable = loadPortableCache(storageKey, keyRec);
   let portableDirty = false;
+  let aliasesWritten = false;
 
   const result = await runE2eeSyncCycle({
     cloud,
@@ -293,23 +447,18 @@ async function runCloudCycle(
     key,
     vaultMeta,
     state: localState,
-    ...(nightly
-      ? {
-          assertActive,
-          namespaceScopedPull: true,
-          pull: localState.syncEnabled,
-          push: localState.syncEnabled && localState.pushEnabled,
-          requireConflictConfirmation: true,
-        }
-      : {}),
+    assertActive,
+    push: localState.pushEnabled,
+    ...(nightly ? { namespaceScopedPull: true, requireConflictConfirmation: true } : {}),
     ...(options.conflictResolutions ? { conflictResolutions: options.conflictResolutions } : {}),
     ...(options.confirmedConflicts ? { confirmedConflicts: options.confirmedConflicts } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
     collectLocalRecords: async (enabled: readonly CloudSyncNamespace[]) => {
+      assertActive();
       const out: LocalSyncRecordInput[] = [];
       const enabledSet = new Set(enabled);
 
-      if (enabledSet.has("preferences")) {
+      if (enabledSet.has("preferences") && ownsPreferences()) {
         const uiState = uiStore.getState();
         const bundle = exportPreferencesBundle(uiState.prefs, uiState.browserData.settings);
         const prefsTs = uiState.prefs.prefsUpdatedAt || 0;
@@ -323,22 +472,11 @@ async function runCloudCycle(
       }
 
       if (enabledSet.has("host_aliases")) {
-        const sources = hostStore.getState().hostSources ?? [];
-        const aliases: Record<string, string> = { ...(portable.host_aliases ?? {}) };
-        for (const s of sources) {
-          const id = s.host?.id ?? s.key;
-          if (!s.local && id) {
-            if (s.alias?.trim()) {
-              aliases[id] = s.alias.trim();
-            } else {
-              delete aliases[id];
-            }
-          }
-        }
-        const hadPriorVersion = Boolean(localState.versions["host_aliases:aliases"]);
-        if (Object.keys(aliases).length > 0 || hadPriorVersion) {
+        const aliases = editedAliases(portable.host_aliases, edits);
+        if (Object.keys(aliases).length > 0 || Object.keys(edits).length > 0) {
           const now = Date.now();
           portable.host_aliases = aliases;
+          aliasesWritten = true;
           portableDirty = true;
           out.push({
             namespace: "host_aliases",
@@ -354,6 +492,7 @@ async function runCloudCycle(
         const before = hostStore.getState();
         if (before.connection === "live" && before.deferredSlicesHydrated === false && !isSaveDataEnabled())
           await hostStore.ensureDeferredSnapshot?.(options.signal).catch(() => {});
+        assertActive();
         const hostState = hostStore.getState();
         if (hostState.connection === "live" && hostState.deferredSlicesHydrated === true) {
           const currentHostId = hostState.host?.id ?? null;
@@ -374,12 +513,23 @@ async function runCloudCycle(
 
           const list = Array.isArray(hostState.library) ? hostState.library : [];
           const activeIds = new Set<string>();
-          for (const raw of list) {
+          const ids = hostState.libraryIndex ?? list.map(({ id, revision }) => ({ id, revision }));
+          for (const [index, { id, revision }] of ids.entries()) {
+            const { hostId, rawId } = parseCloudSyncEntityId(id, currentHostId);
+            const syncId = normalizeCloudSyncId(rawId, { hostId });
+            if (!syncId || !hostId || !liveHostIds.has(hostId)) continue;
+            // An edit with no matching local receipt is neither ours to upload nor a deletion.
+            if (localStorage.getItem(assetKey("library", syncId)) !== `${owner}:${revision}`) {
+              activeIds.add(syncId);
+              continue;
+            }
+            const raw = list[index];
+            if (!raw || raw.id !== id || raw.revision !== revision) {
+              activeIds.add(syncId);
+              continue;
+            }
             const sanitized = extractPortableLibraryRecord(raw as unknown as Record<string, unknown>);
             if (!sanitized || typeof sanitized.id !== "string") continue;
-            const { hostId, rawId } = parseCloudSyncEntityId(raw.id, currentHostId);
-            const syncId = normalizeCloudSyncId(rawId, { hostId });
-            if (!syncId) continue;
             activeIds.add(syncId);
             if (hostId) nextSyncedHosts.add(hostId);
             portable.library[syncId] = sanitized;
@@ -411,7 +561,7 @@ async function runCloudCycle(
             if (!ownerHostId && !syncId.includes(":") && currentHostId && previouslySyncedHosts.has(currentHostId)) {
               ownerHostId = currentHostId;
             }
-            if (ownerHostId && liveHostIds.has(ownerHostId)) {
+            if (ownerHostId && liveHostIds.has(ownerHostId) && owns("library", syncId)) {
               const now = Date.now();
               delete portable.library[syncId];
               portableDirty = true;
@@ -442,7 +592,7 @@ async function runCloudCycle(
         for (const companion of companions) {
           const { hostId, rawId } = parseCloudSyncEntityId(companion.companionId, currentHostId);
           const syncId = normalizeCloudSyncId(rawId, { hostId });
-          if (!syncId) continue;
+          if (!syncId || !hostId || !owns("companion_personas", syncId)) continue;
           const sanitized = extractPortableCompanionPersona({
             id: rawId,
             name: companion.name,
@@ -481,30 +631,26 @@ async function runCloudCycle(
         const hostState = hostStore.getState();
         const currentHostId = hostState.host?.id ?? null;
         if (hostState.connection === "live" && hostState.workspaces.length > 0) {
-          const schedules = hostState.schedules ?? [];
-          const prioritizedWorkspaces = [...hostState.workspaces]
-            .sort((a, b) => Number(Boolean(a.archived)) - Number(Boolean(b.archived)))
+          const prioritizedWorkspaces = hostState.workspaces
+            .flatMap((ws) => {
+              const { hostId, rawId } = parseCloudSyncEntityId(ws.id, currentHostId);
+              const syncId = normalizeCloudSyncId(rawId, { hostId });
+              return syncId && hostId && owns("workspace_blueprints", syncId) ? [{ ws, rawId, syncId }] : [];
+            })
+            .sort((a, b) => Number(Boolean(a.ws.archived)) - Number(Boolean(b.ws.archived)))
             .slice(0, 25);
-          for (const ws of prioritizedWorkspaces) {
-            const { hostId, rawId } = parseCloudSyncEntityId(ws.id, currentHostId);
-            const syncId = normalizeCloudSyncId(rawId, { hostId });
-            if (!syncId) continue;
-            const wsSchedules = schedules
-              .filter((s) => s.workspaceId === ws.id)
-              .map((s) => ({
-                id: unscopeIdentifier(s.id),
-                name: s.title,
-                cron: formatCadenceSummary(s.cadence),
-                prompt: s.target.kind === "companion_trigger" ? "" : s.target.text,
-                enabled: s.enabled,
-              }));
+          for (const { ws, rawId, syncId } of prioritizedWorkspaces) {
+            // A workspace receipt does not establish ownership of schedules
+            // added later by other users of this Host. Retain only templates
+            // from the current partition's previously synced blueprint.
+            const templates = portable.workspace_blueprints[syncId]?.schedules;
+            if (Array.isArray(templates) && templates.length > 0) continue;
             const gh = ws.git?.github;
             const bp = extractPortableWorkspaceBlueprint({
               id: rawId,
               name: ws.name,
               remoteUrl: gh ? `https://${gh.host}/${gh.owner}/${gh.repo}.git` : null,
               defaultBranch: ws.branch ?? null,
-              schedules: wsSchedules,
               updatedAt: 0,
             });
             if (!bp) continue;
@@ -527,7 +673,8 @@ async function runCloudCycle(
       assertActive();
       if (namespace === "preferences" && syncId === "global") {
         const current = uiStore.getState();
-        const parsed = parsePreferencesBundle(JSON.stringify(payload), current.prefs);
+        const switching = !ownsPreferences();
+        const parsed = parsePreferencesBundle(JSON.stringify(payload), switching ? defaultPrefs() : current.prefs);
         if (parsed) {
           const remoteTs = typeof payload.updatedAt === "number" ? payload.updatedAt : meta.updatedAt;
           // The SDK has already checked the observed local digest and the latest cloud version.
@@ -538,13 +685,15 @@ async function runCloudCycle(
               choice.syncId === syncId &&
               choice.remoteVersion === meta.version,
           );
-          if (explicitlyAccepted || remoteTs >= (current.prefs.prefsUpdatedAt ?? 0)) {
+          if (switching || explicitlyAccepted || remoteTs >= (current.prefs.prefsUpdatedAt ?? 0)) {
             uiStore.getState().set((s) => ({
               prefs: { ...parsed.prefs, prefsUpdatedAt: remoteTs },
-              ...(parsed.browserSettings
-                ? { browserData: { ...s.browserData, settings: parsed.browserSettings } }
-                : {}),
+              browserData: {
+                ...s.browserData,
+                settings: parsed.browserSettings ?? (switching ? defaultBrowserSettings() : s.browserData.settings),
+              },
             }));
+            preferenceOwners.set(uiStore, preferenceScope);
           }
         }
         return;
@@ -557,20 +706,19 @@ async function runCloudCycle(
           for (const [k, v] of Object.entries(aliases as Record<string, unknown>)) {
             if (typeof v === "string" && v.trim()) cleanMap[k] = v.trim();
           }
-          portable.host_aliases = cleanMap;
+          if (
+            options.conflictResolutions?.some(
+              (choice) =>
+                choice.namespace === namespace &&
+                choice.syncId === syncId &&
+                choice.resolution === "remote" &&
+                choice.remoteVersion === meta.version,
+            )
+          )
+            edits = {};
+          portable.host_aliases = editedAliases(cleanMap, edits);
+          aliasesWritten = true;
           portableDirty = true;
-          if (hostStore.directory?.setAlias) {
-            const sources = hostStore.getState().hostSources ?? [];
-            for (const s of sources) {
-              if (s.local) continue;
-              const id = s.host?.id ?? s.key;
-              const desired = cleanMap[id];
-              if (desired && desired !== s.alias) {
-                assertActive();
-                await hostStore.directory.setAlias(s.key, desired).catch(() => {});
-              }
-            }
-          }
         }
         return;
       }
@@ -600,7 +748,17 @@ async function runCloudCycle(
     },
     applyRemoteTombstone: (namespace, syncId) => {
       assertActive();
-      if (namespace === "library") {
+      if (namespace === "host_aliases" && syncId === "aliases") {
+        if (
+          options.conflictResolutions?.some(
+            (choice) => choice.namespace === namespace && choice.syncId === syncId && choice.resolution === "remote",
+          )
+        )
+          edits = {};
+        portable.host_aliases = editedAliases({}, edits);
+        aliasesWritten = true;
+        portableDirty = true;
+      } else if (namespace === "library") {
         delete portable.library[syncId];
         portableDirty = true;
       } else if (namespace === "companion_personas") {
@@ -621,9 +779,24 @@ async function runCloudCycle(
     setCloudSyncSnapshot({ vaultConfigured: false, syncError: null });
     return null;
   }
-  if (portableDirty) savePortableCache(portable, storageKey);
-  if (nightly && result.state.vaultVersion !== keyRec.vaultVersion) return null;
+  if (result.state.vaultVersion !== keyRec.vaultVersion) return null;
+  if (portableDirty && !savePortableCache(portable, storageKey, keyRec)) {
+    // Keep the previous cursor and edits for recovery if persistence failed.
+    throw new HostRequestError(409, "cloud_storage_unavailable", "Could not save this Cloud partition");
+  }
+  assertActive();
+  // Transfer drafts only after the scoped projection is durable. A locked or
+  // paused partition must retain edits that have yet to enter a sync cycle.
+  if (
+    initialEdits &&
+    aliasesWritten &&
+    (localState.pushEnabled || !Object.keys(edits).length) &&
+    !result.state.pendingConflicts?.some((item) => item.namespace === "host_aliases")
+  ) {
+    localStorage.removeItem(aliasKey);
+  }
   saveLocalSyncState(accountId, result.state, syncStateOptions);
+  restoreCloudAliases(hostStore, options.platform);
   setCloudSyncSnapshot({
     vaultConfigured: true,
     syncError: result.decryptFailures ? "Cloud sync could not decrypt a record. Please unlock again." : null,
@@ -639,10 +812,9 @@ async function runCloudCycle(
  * Strictly silent & zero-traffic when signed out or when E2EE Sync has not been unlocked on this device.
  */
 export function useCloudE2eeSync(hostStore: HostStore, uiStore: UiStore, platform?: unknown): void {
-  const runningRef = useRef(false);
+  const runningRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    const nightly = isNightlyDistribution(platform);
+  useLayoutEffect(() => {
     // Retire device metadata and decrypted copies even for signed-out clients.
     try {
       globalThis.sessionStorage?.removeItem("ramulus.continuity.tabId.v1");
@@ -653,9 +825,9 @@ export function useCloudE2eeSync(hostStore: HostStore, uiStore: UiStore, platfor
       const storage = globalThis.localStorage;
       storage?.removeItem("ramulus.continuity.deviceId.v1");
       storage?.removeItem("ramulus.continuity.ledger.v1");
-      const storageKey = portableKey(platform, loadStoredCloudSession()?.user.id);
-      const raw = storage?.getItem(storageKey);
-      if (raw?.includes('"drafts"')) {
+      const storageKey = portableKey(platform);
+      const raw = storageKey && storage?.getItem(storageKey);
+      if (storageKey && raw?.includes('"drafts"')) {
         const cache = JSON.parse(raw);
         if (Object.hasOwn(cache, "drafts")) {
           delete cache.drafts;
@@ -666,6 +838,7 @@ export function useCloudE2eeSync(hostStore: HostStore, uiStore: UiStore, platfor
       // Reads and exports also whitelist active namespaces.
     }
     let disposed = false;
+    const stopObserving = hostStore.client && observeHostAssets(hostStore, platform);
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let lastPrefsTs = uiStore.getState().prefs.prefsUpdatedAt ?? 0;
     let lastSyncTriggerAt = 0;
@@ -674,28 +847,26 @@ export function useCloudE2eeSync(hostStore: HostStore, uiStore: UiStore, platfor
       if (disposed || runningRef.current) return;
       if (typeof navigator !== "undefined" && navigator.onLine === false) return;
       const session = loadStoredCloudSession();
-      if (!session || !loadStoredSyncKey(session.user.id, nightly ? { distribution: "nightly" as const } : undefined))
-        return;
-      if (nightly) {
-        const state = loadLocalSyncState(session.user.id, { distribution: "nightly" });
-        if (!state.syncEnabled || !Object.values(state.enabledNamespaces).some((enabled) => enabled === true)) {
-          return;
-        }
-      }
-      runningRef.current = true;
+      const scope = cloudSyncScope(platform, session);
+      if (!session || !loadStoredSyncKey(session.user.id, scope)) return;
+      const state = loadLocalSyncState(session.user.id, scope);
+      if (!state.syncEnabled || !Object.values(state.enabledNamespaces).some(Boolean)) return;
+      const controller = new AbortController();
+      runningRef.current = controller;
       lastSyncTriggerAt = Date.now();
       void runWorkbenchCloudE2eeSync(hostStore, uiStore, {
         reconcileRoutes,
+        signal: controller.signal,
         platform,
       })
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
-          if (/rotated|unlock|401|expired/i.test(msg)) {
+          if (isCurrentCloudLogin(session) && /rotated|unlock|401|expired/i.test(msg)) {
             setCloudSyncSnapshot({ syncError: msg });
           }
         })
         .finally(() => {
-          runningRef.current = false;
+          if (runningRef.current === controller) runningRef.current = null;
         });
     };
 
@@ -712,21 +883,51 @@ export function useCloudE2eeSync(hostStore: HostStore, uiStore: UiStore, platfor
       if (nextTs === lastPrefsTs) return;
       lastPrefsTs = nextTs;
       if (debounceTimer) clearTimeout(debounceTimer);
+      const owner = cloudLoginKey(loadStoredCloudSession());
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
-        triggerSync(false);
+        if (owner === cloudLoginKey(loadStoredCloudSession())) triggerSync(false);
       }, PREFS_PUSH_DEBOUNCE_MS);
     });
 
     const onVisibilityChange = () => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        restoreAliases();
         if (Date.now() - lastSyncTriggerAt >= VISIBILITY_SYNC_MIN_GAP_MS) {
           triggerSync(false);
         }
       }
     };
     const onOnline = () => triggerSync(true);
-    const onAuthUpdated = () => triggerSync(true);
+    const restoreAliases = () => restoreCloudAliases(hostStore, platform);
+    restoreAliases();
+    const rememberOwner = () => {
+      const current = loadStoredCloudSession();
+      if (current && !preferenceOwners.has(uiStore)) {
+        preferenceOwners.set(uiStore, cloudSyncStorageKey("state", current.user.id, cloudSyncScope(platform, current)));
+      }
+      return cloudLoginKey(current);
+    };
+    let lastLogin = rememberOwner();
+    const onAuthUpdated = () => {
+      const login = rememberOwner();
+      if (login !== lastLogin) {
+        runningRef.current?.abort();
+        runningRef.current = null;
+        lastLogin = login;
+      }
+      restoreAliases();
+      triggerSync(true);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key.startsWith("ramulus.cloud.session.v1")) {
+        if (cloudLoginKey(loadStoredCloudSession()) !== lastLogin) onAuthUpdated();
+        else restoreAliases();
+      } else if (event.key.startsWith("ramulus.cloud.")) restoreAliases();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("ramulus:cloud-settings", restoreAliases);
+    window.addEventListener("ramulus:cloud-sync-updated", restoreAliases);
     window.addEventListener("online", onOnline);
     window.addEventListener("ramulus:cloud-auth-updated", onAuthUpdated);
     if (typeof document !== "undefined") {
@@ -735,10 +936,16 @@ export function useCloudE2eeSync(hostStore: HostStore, uiStore: UiStore, platfor
 
     return () => {
       disposed = true;
+      stopObserving?.();
+      runningRef.current?.abort();
+      runningRef.current = null;
       clearTimeout(bootTimer);
       clearInterval(periodicTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
       unsubUi();
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("ramulus:cloud-settings", restoreAliases);
+      window.removeEventListener("ramulus:cloud-sync-updated", restoreAliases);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("ramulus:cloud-auth-updated", onAuthUpdated);
       if (typeof document !== "undefined") {

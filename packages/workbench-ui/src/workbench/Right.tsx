@@ -92,6 +92,7 @@ import {
   EMPTY_AGENT_PROFILES,
   EMPTY_EXECUTOR_BINDINGS,
   EMPTY_VAULT_CREDENTIALS,
+  hasAccountSwitchAccess,
   resolveAgentAuth,
 } from "./model/agent-auth.ts";
 import { buildAgentOwnershipIndex, formatWorktreeOwnershipTooltip } from "./model/agent-ownership.ts";
@@ -1926,8 +1927,7 @@ const AgentStructure = memo(function AgentStructure({
     (s) => host.directory?.hostState?.(agentHostKey)?.accountPools ?? s.accountPools ?? EMPTY_ACCOUNT_POOLS,
   );
   const agentAuth = useMemo(() => {
-    const canRun =
-      !a?.nativeSubagent && (!agentHostSource?.capabilities || agentHostSource.capabilities.includes("operate"));
+    const canRun = !a?.nativeSubagent && hasAccountSwitchAccess(agentHostSource?.capabilities);
     return resolveAgentAuth({
       agent: a,
       workspace: agentWs,

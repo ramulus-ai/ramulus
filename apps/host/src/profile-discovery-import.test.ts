@@ -1,18 +1,36 @@
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
+import { createAgentAdapters } from "@ramulus/agents";
 import { createHostClient } from "@ramulus/client";
-import { AccountVaultRoutes, type AgentAdapter, type ProfileProbeResult } from "@ramulus/core";
+import { AccountVaultRoutes, type ProfileProbeResult } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProfileDiscoveryService } from "./agents/profile-discovery.ts";
 import { ProfileImportService } from "./agents/profile-import.ts";
-import { PROFILE_OAUTH_VAULT_NAMESPACE } from "./agents/profiles.ts";
+import { PROFILE_OAUTH_VAULT_NAMESPACE, ProfileService, profileLaunchConfig } from "./agents/profiles.ts";
+import { Executors } from "./application/agents/executors.ts";
 import { createHost } from "./host.ts";
+import { SecretVault } from "./security/vault.ts";
 import { createApp } from "./server.ts";
-import { createControlledAdapter } from "./testing/controlled-adapter.ts";
+import { openDb } from "./storage/db.ts";
+import { Repo } from "./storage/repo.ts";
+import { type ControlledAdapter, createControlledAdapter } from "./testing/controlled-adapter.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -28,11 +46,12 @@ function makeFakeJwt(claims: Record<string, unknown>): string {
 function makeAdapterWithProbe(
   id: "codex" | "claude" | "agy",
   probeFn: (env: NodeJS.ProcessEnv, extraArgs?: string[]) => Promise<ProfileProbeResult>,
-): AgentAdapter {
+): ControlledAdapter {
   const base = createControlledAdapter(id);
   return {
     ...base,
     auth: {
+      canVerifyProfileIdentity: true,
       probeProfile: (env, extraArgs) => probeFn(env, extraArgs),
     },
   };
@@ -70,6 +89,7 @@ async function startMultiAccountFixture(
         endpoint: null,
         expiresAt: null,
         rateLimits: null,
+        stableIdentity: true,
         isActive: true,
       },
     });
@@ -111,7 +131,7 @@ async function startMultiAccountFixture(
   if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
   const origin = `http://127.0.0.1:${addr.port}`;
   const client = createHostClient({ baseUrl: origin, token: host.token });
-  return { home, host, origin, client, env };
+  return { home, host, origin, client, env, adapters };
 }
 
 describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () => {
@@ -340,6 +360,7 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
                   endpoint: null,
                   expiresAt: null,
                   rateLimits: null,
+                  stableIdentity: true,
                   isActive: true,
                 }
               : null,
@@ -396,6 +417,10 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
       skipProbe: false,
     });
     expect(imported.profile.vaultSecretBacked).toBe(true);
+    expect(() => profileLaunchConfig(imported.profile)).toThrow(/unavailable/);
+    const missing = vi.spyOn(host.vault, "readInternalSecret").mockReturnValueOnce(null);
+    expect(() => profileLaunchConfig(imported.profile, host.vault)).toThrow(/unavailable/);
+    missing.mockRestore();
     expect(imported.profile.envOverrides).toEqual({});
     expect(seenProbeToken).toBe(setupToken);
 
@@ -442,6 +467,7 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
               endpoint: null,
               expiresAt: null,
               rateLimits: null,
+              stableIdentity: true,
               isActive: true,
             },
           };
@@ -493,6 +519,7 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
         format: "codex_auth_json",
         rawPayload: makeCodexJson(olderTs, "rt_older_token_1234567890"),
         targetProfileId: created.profile.id,
+        overwriteVersion: olderPreview.overwriteReview!.version,
         forceOverwrite: false,
         cloneBaseConfig: true,
         skipProbe: false,
@@ -504,14 +531,15 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
       kind: "payload",
       executor: "codex",
       format: "codex_auth_json",
-      rawPayload: makeCodexJson(olderTs, "rt_older_forced_1234567890"),
+      rawPayload: makeCodexJson(olderTs, "rt_older_token_1234567890"),
+      overwriteVersion: olderPreview.overwriteReview!.version,
       targetProfileId: created.profile.id,
       forceOverwrite: true,
       cloneBaseConfig: true,
       skipProbe: false,
     });
     expect(overwritten.updatedExisting).toBe(true);
-    expect(readFileSync(join(created.profile.directory, "auth.json"), "utf8")).toContain("rt_older_forced_1234567890");
+    expect(readFileSync(join(created.profile.directory, "auth.json"), "utf8")).toContain("rt_older_token_1234567890");
 
     // Definite 401/unauthenticated -> atomic rollback (no profile left in DB, no dir on disk)
     probeMode = "unauthenticated";
@@ -574,6 +602,721 @@ describe("PR 1: Multi-account auto-discovery & safe RT/credential import", () =>
       vi.unstubAllGlobals();
     }
   });
+
+  it("protects the actual inherited profile after rebinding until the last native reference is released", async () => {
+    const { host, client, adapters } = await startMultiAccountFixture();
+    const adapter = adapters.find((a) => a.id === "codex")!;
+    const input = {
+      kind: "payload" as const,
+      executor: "codex" as const,
+      format: "auto" as const,
+      rawPayload: JSON.stringify({ refresh_token: "synthetic-first" }),
+      cloneBaseConfig: false,
+      forceOverwrite: false,
+      skipProbe: false,
+    };
+    const { profile: a } = await host.profileImport.import(input);
+    const { profile: b } = await host.profileImport.import({
+      ...input,
+      rawPayload: JSON.stringify({ refresh_token: "synthetic-second" }),
+    });
+    const bind = (profileId: string, updatedAt: number) =>
+      host.repo.write(() =>
+        host.repo.saveExecutorBinding({
+          id: "default-profile",
+          executor: "codex",
+          scope: { kind: "executor_default" },
+          target: { kind: "isolated_profile", profileId },
+          envOverrides: {},
+          customBinary: null,
+          updatedAt,
+        }),
+      );
+    bind(a.id, 10);
+    const created = await client.command("agent.create", {
+      workspaceId: host.repo.workspaces()[0]!.id,
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      text: "Inspect",
+      mentions: [],
+    });
+    expect(created.status).toBe("accepted");
+    const agentId = created.result!.agentId!;
+    const session = await adapter.waitForSend(1);
+    expect(session.options.env?.CODEX_HOME).toBe(a.directory);
+    expect(host.repo.latestTurn(agentId)?.accountAttempts?.at(-1)?.reference).toBe(a.id);
+    bind(b.id, 11);
+    const replacement = {
+      ...input,
+      targetProfileId: a.id,
+      rawPayload: JSON.stringify({ refresh_token: "replacement" }),
+      forceOverwrite: true,
+    };
+    const file = join(a.directory, "auth.json");
+    const before = readFileSync(file);
+    const protectedProfile = async () => {
+      await expect(client.profiles!.references!(a.id)).resolves.toMatchObject({
+        blocked: true,
+        bindings: [],
+        memberships: [],
+        visibleSessions: [{ agentId, source: "retained", archived: false, leased: false }],
+      });
+      expect(host.profiles.referenceView(a, { scope: () => false, agent: () => false })).toEqual({
+        id: a.id,
+        kind: "profile",
+        blocked: true,
+        bindings: [],
+        memberships: [],
+        visibleSessions: [],
+      });
+      const preview = await host.profileImport.preview(replacement);
+      expect(preview.overwriteReview).toMatchObject({ conversations: 1, bindings: 0, pools: 0 });
+      const request = { ...replacement, overwriteVersion: preview.overwriteReview!.version };
+      await expect(host.profileImport.import(request)).rejects.toMatchObject({ code: "profile_changed" });
+      await expect(host.profiles.remove(a.id)).rejects.toMatchObject({ code: "account_referenced" });
+      expect(readFileSync(file)).toEqual(before);
+      return request;
+    };
+    await protectedProfile();
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => host.repo.agent(agentId)?.state).toBe("idle");
+    const agent = host.repo.agent(agentId)!;
+    const native = {
+      executor: "codex",
+      nativeId: "retained",
+      authTargetKey: `profile:${a.id}`,
+      lastSyncedTurnIndex: 1,
+      updatedAt: 12,
+    };
+    host.repo.write(() => host.repo.saveAgent({ ...agent, nativeRef: null, nativeSessions: [native] }));
+    const retained = await protectedProfile();
+    host.repo.write(() =>
+      host.repo.saveAgent({ ...agent, nativeRef: null, nativeSessions: [{ ...native, resumable: false }] }),
+    );
+    await expect(host.profileImport.import(retained)).rejects.toMatchObject({ code: "profile_changed" });
+    const preview = await host.profileImport.preview(replacement);
+    expect(preview.overwriteReview?.conversations).toBe(0);
+    await expect(client.profiles!.references!(a.id)).resolves.toMatchObject({ blocked: false, visibleSessions: [] });
+    const updated = await host.profileImport.import({
+      ...replacement,
+      overwriteVersion: preview.overwriteReview!.version,
+    });
+    expect(updated.updatedExisting).toBe(true);
+    await expect(host.profiles.remove(a.id)).resolves.toBe(true);
+    expect(existsSync(file)).toBe(false);
+    expect(host.profiles.get(b.id)).toEqual(b);
+  });
+
+  it("blocks unsupported Antigravity imports before writes or Keychain access and keeps pending imports recoverable", async () => {
+    const { host, env } = await startMultiAccountFixture();
+    const request = {
+      kind: "payload" as const,
+      executor: "agy" as const,
+      format: "auto" as const,
+      rawPayload: JSON.stringify({ refresh_token: "synthetic-first" }),
+      cloneBaseConfig: false,
+      forceOverwrite: false,
+      skipProbe: false,
+    };
+    const { profile } = await host.profileImport.import(request);
+    const target = {
+      ...request,
+      rawPayload: JSON.stringify({ refresh_token: "synthetic-next" }),
+      targetProfileId: profile.id,
+      skipProbe: true,
+    };
+    const preview = await host.profileImport.preview(target);
+    const overwrite = { ...target, overwriteVersion: preview.overwriteReview!.version };
+    const adapter = host.executors.adapter("agy")!;
+    const verified = adapter.auth!;
+    const builtIn = createAgentAdapters({ env }).find((a) => a.id === "agy")!.auth!;
+    expect(builtIn.canVerifyProfileIdentity).toBe(false);
+    adapter.auth = builtIn;
+    const file = join(profile.directory, "antigravity-cli", "antigravity-oauth-token");
+    const before = readFileSync(file);
+    for (const input of [request, overwrite]) {
+      const blocked = await host.profileImport.preview(input);
+      expect(blocked).toMatchObject({ ok: false, errorCode: "profile_identity_unsupported" });
+      expect(blocked.overwriteReview).toBeUndefined();
+      await expect(host.profileImport.import(input)).rejects.toMatchObject({ code: "profile_identity_unsupported" });
+    }
+    expect(host.profiles.list("agy")).toEqual([profile]);
+    expect(readFileSync(file)).toEqual(before);
+    const discovery = new ProfileDiscoveryService({
+      repo: host.repo,
+      baseEnv: env,
+      probeAgyKeychainPresence: async () => true,
+    });
+    const keychain = vi.fn(async () => null);
+    const importer = new ProfileImportService({
+      repo: host.repo,
+      profiles: host.profiles,
+      vault: host.vault,
+      discovery,
+      baseEnv: env,
+      readAgyKeychainSecret: keychain,
+    });
+    const candidate = (await discovery.discover()).candidates.find((c) => c.sourceKind === "agy_current_keychain")!;
+    const discovered = {
+      kind: "discovered" as const,
+      candidateId: candidate.id,
+      allowKeychainRead: true,
+      forceOverwrite: false,
+      cloneBaseConfig: false,
+      skipProbe: false,
+    };
+    await expect(importer.preview(discovered)).resolves.toMatchObject({
+      ok: false,
+      errorCode: "profile_identity_unsupported",
+    });
+    await expect(importer.import(discovered)).rejects.toMatchObject({ code: "profile_identity_unsupported" });
+    expect(keychain).not.toHaveBeenCalled();
+
+    // An earlier capable adapter might have published an overwrite before an update or restart.
+    adapter.auth = verified;
+    const pending = await host.profileImport.import(overwrite);
+    adapter.auth = {
+      ...builtIn,
+      probeProfile: async () => ({
+        state: "authenticated",
+        account: { ...profile.lastAccountSummary!, id: "agy-account", stableIdentity: true },
+      }),
+    };
+    await expect(host.profiles.probe(profile.id)).resolves.toMatchObject({ state: "unknown", account: null });
+    expect(() =>
+      host.authResolver.resolveForTarget(
+        {
+          executor: "agy",
+          workspaceId: host.repo.workspaces()[0]!.id,
+          authBindingOverride: {
+            kind: "isolated_profile",
+            profileId: profile.id,
+            expectedRevision: pending.profile.configRevision!,
+          },
+        },
+        null,
+      ),
+    ).toThrow();
+    const restored = importer.rollback(profile.id, pending.profile.importRecovery!.id);
+    expect(restored.lastAccountSummary).toEqual(profile.lastAccountSummary);
+    expect(readFileSync(file)).toEqual(before);
+  });
+
+  it("expires pool choices made before and during a login replacement without changing the membership", async () => {
+    const { host, client } = await startMultiAccountFixture();
+    const input = {
+      kind: "payload" as const,
+      executor: "codex" as const,
+      format: "auto" as const,
+      rawPayload: JSON.stringify({ refresh_token: "synthetic-original" }),
+      cloneBaseConfig: false,
+      forceOverwrite: false,
+      skipProbe: false,
+    };
+    const { profile } = await host.profileImport.import(input);
+    const member = { target: { kind: "isolated_profile" as const, profileId: profile.id } };
+    const create = (name: string) => host.accountPools.create({ executor: "codex", name, members: [member] });
+    const a = create("One");
+    const b = create("Two");
+    const other = host.accountPools.create({
+      executor: "codex",
+      name: "Shared",
+      members: [{ target: { kind: "native_default" } }],
+    });
+    const pool = () => host.repo.accountPool(a.id)!;
+    const unchanged = () => {
+      expect(pool().members).toEqual(a.members);
+      expect(host.repo.accountPool(b.id)?.members).toEqual(b.members);
+      expect(host.repo.accountPool(other.id)).toEqual(other);
+    };
+    host.profiles.update(profile.id, { name: "Renamed" });
+    await host.profiles.probe(profile.id);
+    expect(pool().configRevision).toBe(a.configRevision);
+    const replace = {
+      ...input,
+      targetProfileId: profile.id,
+      rawPayload: JSON.stringify({ refresh_token: "synthetic-replacement" }),
+      skipProbe: true,
+    };
+    const review = await host.profileImport.preview(replace);
+    expect(review.overwriteReview?.pools).toBe(2);
+    const overwritten = await host.profileImport.import({
+      ...replace,
+      overwriteVersion: review.overwriteReview!.version,
+    });
+    const pending = pool();
+    expect(pending.configRevision).not.toBe(a.configRevision);
+    expect(host.repo.accountPool(b.id)?.configRevision).not.toBe(b.configRevision);
+    unchanged();
+    const read = vi.spyOn(host.executors.adapter("codex")!.auth!, "probeProfile");
+    read.mockResolvedValueOnce({
+      state: "authenticated",
+      account: { ...profile.lastAccountSummary!, id: "replacement" },
+    });
+    await host.profiles.probe(overwritten.profile.id);
+    expect(host.profiles.get(profile.id)?.loginUnconfirmed).toBe(false);
+    expect(pool().configRevision).not.toBe(pending.configRevision);
+    unchanged();
+    for (const stale of [a, pending]) {
+      const result = await client.command("agent.create", {
+        workspaceId: host.repo.workspaces()[0]!.id,
+        executor: "codex",
+        authBindingOverride: { kind: "account_pool", poolId: a.id, expectedRevision: stale.configRevision! },
+        model: null,
+        effort: null,
+        permissionMode: "ask",
+        parentId: null,
+        text: "Stale choice",
+        mentions: [],
+      });
+      expect(result.error?.code).toBe("account_changed");
+    }
+  });
+
+  it.each(["codex", "claude", "agy"] as const)(
+    "fences an old %s probe and preserves pending identity and undo across restarts",
+    async (executor) => {
+      const { host, env } = await startMultiAccountFixture();
+      const raw = (name: string) => JSON.stringify({ refresh_token: `synthetic-${name}` });
+      const initial = {
+        kind: "payload" as const,
+        executor,
+        format: "auto" as const,
+        rawPayload: raw("first"),
+        cloneBaseConfig: false,
+        forceOverwrite: false,
+        skipProbe: false,
+      };
+      const restart = () =>
+        new ProfileImportService({
+          repo: host.repo,
+          profiles: host.profiles,
+          vault: host.vault,
+          discovery: host.profileDiscovery,
+          baseEnv: env,
+        });
+      const { profile } = await host.profileImport.import(initial);
+      expect(profile.loginUnconfirmed).toBe(false);
+      const old = profile.lastAccountSummary!;
+      const auth = host.executors.adapter(executor)!.auth!;
+      const read = vi.spyOn(auth, "probeProfile");
+      let finish!: (result: ProfileProbeResult) => void;
+      const delayed = new Promise<ProfileProbeResult>((resolve) => {
+        finish = resolve;
+      });
+      read.mockImplementationOnce(() => delayed);
+      const stale = host.profiles.probe(profile.id);
+      const input = { ...initial, targetProfileId: profile.id, rawPayload: raw("second"), skipProbe: true };
+      const preview = await host.profileImport.preview(input);
+      expect(preview.overwriteReview).toMatchObject({ bindings: 0, pools: 0, conversations: 0 });
+      const approved = { ...input, overwriteVersion: preview.overwriteReview!.version };
+      await expect(host.profileImport.import(input)).rejects.toMatchObject({ code: "profile_changed" });
+      await expect(host.profileImport.import({ ...approved, rawPayload: raw("unreviewed") })).rejects.toMatchObject({
+        code: "profile_changed",
+      });
+      const deferred = await host.profileImport.import(approved);
+      finish({ state: "authenticated", account: old });
+      await expect(stale).rejects.toMatchObject({ code: "profile_changed" });
+      expect(deferred.warnings).toContain("verify_deferred");
+      expect(deferred.profile.configRevision).not.toBe(profile.configRevision);
+      expect(deferred.profile).toMatchObject({
+        loginUnconfirmed: true,
+        lastAccountSummary: null,
+        importRecovery: { phase: "published", canRollback: true },
+      });
+      expect(() =>
+        host.authResolver.resolveForTarget(
+          {
+            workspaceId: "",
+            executor,
+            authBindingOverride: {
+              kind: "isolated_profile",
+              profileId: profile.id,
+              expectedRevision: profile.configRevision!,
+            },
+          },
+          null,
+        ),
+      ).toThrow();
+      const operation = deferred.profile.importRecovery!.id;
+      const afterRestart = restart();
+      expect(host.profiles.get(profile.id)?.lastAccountSummary).toBeNull();
+      expect(() => afterRestart.rollback(profile.id, "other")).toThrow();
+      const restored = afterRestart.rollback(profile.id, operation);
+      expect(restored.lastAccountSummary).toEqual(old);
+      expect(restored.configRevision).not.toBe(profile.configRevision);
+      expect(() => afterRestart.rollback(profile.id, operation)).toThrow();
+
+      read.mockRejectedValueOnce(new Error("timeout"));
+      const review = await afterRestart.preview(input);
+      const timed = await afterRestart.import({
+        ...input,
+        skipProbe: false,
+        overwriteVersion: review.overwriteReview!.version,
+      });
+      expect(timed.profile.loginUnconfirmed).toBe(true);
+      restart();
+      read.mockResolvedValueOnce({
+        state: "authenticated",
+        account: { ...old, id: "unverified", stableIdentity: false },
+      });
+      await expect(host.profiles.probe(profile.id)).resolves.toEqual({ state: "unknown", account: null });
+      expect(host.profiles.get(profile.id)?.lastAccountSummary).toBeNull();
+      read.mockResolvedValueOnce({ state: "authenticated", account: { ...old, id: "second" } });
+      await host.profiles.probe(profile.id);
+      expect(host.profiles.get(profile.id)).toMatchObject({
+        loginUnconfirmed: false,
+        lastAccountSummary: { id: "second" },
+      });
+      expect(host.profiles.get(profile.id)?.importRecovery).toBeUndefined();
+      read.mockRestore();
+    },
+  );
+
+  it.each([true, false])("rolls back a failed second Claude rename (prior credentials: %s)", async (existing) => {
+    const { host } = await startMultiAccountFixture();
+    const profile = await host.profiles.create({
+      executor: "claude",
+      mode: "managed",
+      name: "test",
+      cloneBaseConfig: false,
+    });
+    const config = join(profile.directory, ".claude.json");
+    const credentials = join(profile.directory, ".credentials.json");
+    const previous = '{"theme":"dark","mcpServers":{"local":{}},"custom":42}\n';
+    const original = '{"claudeAiOauth":{"refreshToken":"old"},"extra":true}\n';
+    writeFileSync(config, previous);
+    chmodSync(config, 0o640);
+    if (existing) {
+      writeFileSync(credentials, original);
+      chmodSync(credentials, 0o600);
+    }
+    const input = {
+      kind: "payload" as const,
+      executor: "claude" as const,
+      format: "auto" as const,
+      targetProfileId: profile.id,
+      rawPayload: JSON.stringify({ refreshToken: "synthetic", oauthAccount: { displayName: "new" } }),
+      forceOverwrite: false,
+      cloneBaseConfig: false,
+      skipProbe: true,
+    };
+    const review = async () => ({
+      ...input,
+      overwriteVersion: (await host.profileImport.preview(input)).overwriteReview!.version,
+    });
+    const save = host.repo.saveAgentProfile.bind(host.repo);
+    let journal = "";
+    let firstConsumed = false;
+    const fault = vi.spyOn(host.repo, "saveAgentProfile").mockImplementation((p, opts) => {
+      const result = save(p, opts);
+      if (p.id === profile.id && p.importRecovery?.phase === "prepared" && !journal) {
+        // Remove only the second staged source. Both target files and the journal stay intact.
+        journal = join(host.profiles.rootDir(), `.${p.importRecovery.id}`);
+        const manifest = JSON.parse(readFileSync(join(journal, "manifest.json"), "utf8"));
+        expect(manifest.files).toMatchObject([{ name: ".credentials.json" }, { name: ".claude.json" }]);
+        expect(existsSync(join(journal, "new-0"))).toBe(true);
+        renameSync(join(journal, "new-1"), join(journal, "held-1"));
+      } else if (p.id === profile.id && !p.importRecovery && journal) {
+        // Rollback saves the restored profile before discarding the staging directory.
+        firstConsumed = !existsSync(join(journal, "new-0")) && existsSync(join(journal, "held-1"));
+      }
+      return result;
+    });
+    try {
+      await expect(host.profileImport.import(await review())).rejects.toMatchObject({ code: "import_failed" });
+    } finally {
+      fault.mockRestore();
+    }
+    expect(firstConsumed).toBe(true);
+    expect(readFileSync(config, "utf8")).toBe(previous);
+    expect(existsSync(credentials)).toBe(existing);
+    if (existing) expect(readFileSync(credentials, "utf8")).toBe(original);
+    if (process.platform !== "win32") {
+      expect(statSync(config).mode & 0o777).toBe(0o640);
+      if (existing) expect(statSync(credentials).mode & 0o777).toBe(0o600);
+    }
+    expect(host.profiles.get(profile.id)?.importRecovery).toBeUndefined();
+    expect(existsSync(journal)).toBe(false);
+    const retry = await host.profileImport.import(await review());
+    expect(retry.profile.importRecovery?.phase).toBe("published");
+    expect(JSON.parse(readFileSync(config, "utf8"))).toEqual({
+      ...JSON.parse(previous),
+      oauthAccount: { displayName: "new" },
+    });
+    expect(JSON.parse(readFileSync(credentials, "utf8")).claudeAiOauth.refreshToken).toBe("synthetic");
+  });
+
+  it("merges only Claude auth keys, checks the reviewed files and restores interrupted multi-file writes", async () => {
+    const { host, env } = await startMultiAccountFixture();
+    const profile = await host.profiles.create({
+      executor: "claude",
+      mode: "managed",
+      name: "test",
+      cloneBaseConfig: false,
+    });
+    const config = join(profile.directory, ".claude.json");
+    const credentials = join(profile.directory, ".credentials.json");
+    const previous = JSON.stringify({
+      theme: "dark",
+      mcpServers: { custom: { enabled: true } },
+      extra: 42,
+      oauthAccount: { displayName: "old", organizationUuid: "old-org", custom: "keep" },
+    });
+    const input = {
+      kind: "payload" as const,
+      executor: "claude" as const,
+      format: "auto" as const,
+      targetProfileId: profile.id,
+      rawPayload: JSON.stringify({ refreshToken: "synthetic", oauthAccount: { displayName: "new" } }),
+      forceOverwrite: false,
+      cloneBaseConfig: false,
+      skipProbe: true,
+    };
+    const review = async () => ({
+      ...input,
+      overwriteVersion: (await host.profileImport.preview(input)).overwriteReview!.version,
+    });
+    writeFileSync(config, "malformed");
+    await expect(host.profileImport.import(await review())).rejects.toMatchObject({ code: "invalid_configuration" });
+    expect(readFileSync(config, "utf8")).toBe("malformed");
+    expect(existsSync(credentials)).toBe(false);
+    writeFileSync(config, previous);
+    chmodSync(config, 0o640);
+    const stale = await review();
+    writeFileSync(config, "{}");
+    await expect(host.profileImport.import(stale)).rejects.toMatchObject({ code: "profile_changed" });
+    expect(readFileSync(config, "utf8")).toBe("{}");
+    writeFileSync(config, previous);
+    const save = host.repo.saveAgentProfile.bind(host.repo);
+    const failed = vi.spyOn(host.repo, "saveAgentProfile").mockImplementation((p, opts) => {
+      if (p.importRecovery?.phase === "published") throw new Error("publication interrupted");
+      return save(p, opts);
+    });
+    await expect(host.profileImport.import(await review())).rejects.toMatchObject({ code: "import_failed" });
+    failed.mockRestore();
+    expect(readFileSync(config, "utf8")).toBe(previous);
+    expect(existsSync(credentials)).toBe(false);
+    const imported = await host.profileImport.import(await review());
+    expect(JSON.parse(readFileSync(config, "utf8"))).toEqual({
+      ...JSON.parse(previous),
+      oauthAccount: { displayName: "new", custom: "keep" },
+    });
+    if (process.platform !== "win32") expect(statSync(config).mode & 0o777).toBe(0o640);
+
+    // Simulate a cut after the first rename and before the published transaction.
+    writeFileSync(config, previous);
+    host.repo.write(() =>
+      save({ ...imported.profile, importRecovery: { ...imported.profile.importRecovery!, phase: "prepared" } }),
+    );
+    const restart = () =>
+      new ProfileImportService({
+        repo: host.repo,
+        profiles: host.profiles,
+        vault: host.vault,
+        discovery: host.profileDiscovery,
+        baseEnv: env,
+      });
+    const recovered = restart();
+    expect(existsSync(credentials)).toBe(false);
+    expect(readFileSync(config, "utf8")).toBe(previous);
+    expect(host.profiles.get(profile.id)?.importRecovery).toBeUndefined();
+
+    const next = await recovered.import({
+      ...input,
+      overwriteVersion: (await recovered.preview(input)).overwriteReview!.version,
+    });
+    const journal = join(host.profiles.rootDir(), `.${next.profile.importRecovery!.id}`);
+    if (process.platform !== "win32") {
+      chmodSync(config, 0o600);
+      await expect(host.profiles.probe(profile.id)).rejects.toMatchObject({ code: "import_recovery" });
+      expect(existsSync(join(journal, "conflict-1"))).toBe(false);
+      chmodSync(config, 0o640);
+    }
+    writeFileSync(config, '{"external":true}');
+    expect(() => recovered.rollback(profile.id, next.profile.importRecovery!.id)).toThrow();
+    expect(readFileSync(join(journal, "conflict-1"), "utf8")).toBe('{"external":true}');
+    const interrupted = restart();
+    expect(readFileSync(config, "utf8")).toBe('{"external":true}');
+    expect(readFileSync(join(journal, "old-1"), "utf8")).toBe(previous);
+    expect(existsSync(credentials)).toBe(false);
+    expect(host.profiles.get(profile.id)).toMatchObject({
+      loginUnconfirmed: true,
+      importRecovery: { phase: "restoring" },
+    });
+    await expect(host.profiles.probe(profile.id)).rejects.toMatchObject({ code: "import_recovery" });
+
+    // Once the operator restores the original, the same operation can finish and retire its private copies.
+    writeFileSync(config, previous);
+    const restored = interrupted.rollback(profile.id, next.profile.importRecovery!.id);
+    expect(restored.importRecovery).toBeUndefined();
+    expect(readFileSync(config, "utf8")).toBe(previous);
+    expect(existsSync(journal)).toBe(false);
+  });
+
+  function interruptClaudeImport(at: "prepared" | "published" | "retired") {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-import-cut-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const previous = '{"theme":"dark","mcpServers":{"test":{}},"unknown":42}\n';
+    const program = `
+      import { chmodSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { ProfileDiscoveryService } from "${new URL("./agents/profile-discovery.ts", import.meta.url).href}";
+      import { ProfileImportService } from "${new URL("./agents/profile-import.ts", import.meta.url).href}";
+      import { ProfileService } from "${new URL("./agents/profiles.ts", import.meta.url).href}";
+      import { Executors } from "${new URL("./application/agents/executors.ts", import.meta.url).href}";
+      import { SecretVault } from "${new URL("./security/vault.ts", import.meta.url).href}";
+      import { openDb } from "${new URL("./storage/db.ts", import.meta.url).href}";
+      import { Repo } from "${new URL("./storage/repo.ts", import.meta.url).href}";
+      const dir = process.argv[1];
+      const baseEnv = { HOME: dir, PATH: "", RAMULUS_VAULT_FILE_ONLY: "1" };
+      const repo = new Repo(openDb(join(dir, "host.db")), () => null);
+      const vault = new SecretVault(dir, "local", repo, baseEnv);
+      const profiles = new ProfileService(dir, repo, new Executors([], repo), baseEnv, vault);
+      const discovery = new ProfileDiscoveryService({ repo, baseEnv });
+      const service = new ProfileImportService({ repo, profiles, discovery, vault, baseEnv });
+      const profile = await profiles.create({
+        executor: "claude", mode: "managed", name: "cut", cloneBaseConfig: false,
+      });
+      const path = join(profile.directory, ".claude.json");
+      writeFileSync(path, ${JSON.stringify(previous)});
+      chmodSync(path, 0o640);
+      const input = {
+        kind: "payload", executor: "claude", format: "auto", targetProfileId: profile.id,
+        rawPayload: JSON.stringify({ refreshToken: "synthetic", oauthAccount: { displayName: "new" } }),
+        forceOverwrite: false, cloneBaseConfig: false, skipProbe: true,
+      };
+      const save = repo.saveAgentProfile.bind(repo);
+      repo.saveAgentProfile = (next, options) => {
+        save(next, options);
+        if (next.importRecovery?.phase === process.argv[2]) repo.beforeCommit(() => process.exit(81));
+        if (!next.importRecovery && process.argv[2] === "retired") repo.afterCommit(() => process.exit(82));
+      };
+      const result = await service.import({ ...input, overwriteVersion: (await service.preview(input)).overwriteReview.version });
+      if (process.argv[2] === "retired") service.rollback(profile.id, result.profile.importRecovery.id);
+    `;
+    const cut = spawnSync(process.execPath, ["--input-type=module", "-e", program, dir, at], {
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    expect(cut.status, cut.stderr).toBe(at === "retired" ? 82 : 81);
+    return { dir, previous };
+  }
+
+  it.each(["prepared", "retired"] as const)(
+    "retires owned import copies across two reopens at the %s boundary",
+    async (at) => {
+      const { dir, previous } = interruptClaudeImport(at);
+      const baseEnv = { HOME: dir, PATH: "", RAMULUS_VAULT_FILE_ONLY: "1" };
+      for (const first of [true, false]) {
+        const db = openDb(join(dir, "host.db"));
+        const repo = new Repo(db, () => ({
+          unavailable: null,
+          git: null,
+          branch: null,
+          primary: true,
+          worktree: false,
+        }));
+        const vault = new SecretVault(dir, "local", repo, baseEnv);
+        const executors = new Executors([], repo);
+        try {
+          const profiles = new ProfileService(dir, repo, executors, baseEnv, vault);
+          const discovery = new ProfileDiscoveryService({ repo, baseEnv });
+          const reopen = () => new ProfileImportService({ repo, profiles, discovery, vault, baseEnv });
+          const profile = profiles.list("claude")[0]!;
+          const root = profiles.rootDir();
+          const unknown = join(root, ".import-000000000000");
+          expect(profile.importRecovery).toBeUndefined();
+          expect(repo.unusedProfileImportStages()).toHaveLength(first ? 1 : 0);
+          if (first) {
+            mkdirSync(unknown);
+            writeFileSync(join(unknown, "old-0"), "untracked");
+            const stage = repo.unusedProfileImportStages()[0]!;
+            const journal = join(root, `.${stage.id}`);
+            const backup = join(journal, "old-1");
+            expect(readFileSync(backup, "utf8")).toBe(previous);
+            writeFileSync(backup, "changed");
+            reopen();
+            expect(readFileSync(backup, "utf8")).toBe("changed");
+            expect(repo.unusedProfileImportStages()).toEqual([stage]);
+            writeFileSync(backup, previous);
+            // A matching name cannot transfer ownership to a replacement directory.
+            const moved = join(root, "moved");
+            renameSync(journal, moved);
+            mkdirSync(journal);
+            reopen();
+            expect(existsSync(journal)).toBe(true);
+            expect(repo.unusedProfileImportStages()).toEqual([stage]);
+            rmSync(journal, { recursive: true });
+            renameSync(moved, journal);
+          }
+          reopen();
+          expect(repo.unusedProfileImportStages()).toEqual([]);
+          expect(readdirSync(root).sort()).toEqual([".import-000000000000", "claude"]);
+          expect(readFileSync(join(unknown, "old-0"), "utf8")).toBe("untracked");
+          expect(readFileSync(join(profile.directory, ".claude.json"), "utf8")).toBe(previous);
+          expect(existsSync(join(profile.directory, ".credentials.json"))).toBe(false);
+          expect(profiles.get(profile.id)).toEqual(profile);
+        } finally {
+          await executors.close();
+          vault.close();
+          db.close();
+        }
+      }
+    },
+    25000,
+  );
+
+  it("keeps both Claude versions across two reopens after a process exits before publication commits", async () => {
+    const { dir, previous } = interruptClaudeImport("published");
+    const external = '{"theme":"light","edited":1}\n';
+    const later = '{"theme":"light","edited":2}\n';
+    const baseEnv = { HOME: dir, PATH: "", RAMULUS_VAULT_FILE_ONLY: "1" };
+    for (const edit of [external, later]) {
+      const db = openDb(join(dir, "host.db"));
+      const repo = new Repo(db, () => ({ unavailable: null, git: null, branch: null, primary: true, worktree: false }));
+      const vault = new SecretVault(dir, "local", repo, baseEnv);
+      const executors = new Executors([], repo);
+      try {
+        const profiles = new ProfileService(dir, repo, executors, baseEnv, vault);
+        const profile = profiles.list("claude")[0]!;
+        const config = join(profile.directory, ".claude.json");
+        const credentials = join(profile.directory, ".credentials.json");
+        const journal = join(profiles.rootDir(), `.${profile.importRecovery!.id}`);
+        expect(profile.importRecovery?.phase).toBe("prepared");
+        expect(repo.unusedProfileImportStages()).toEqual([]);
+        if (edit === external) {
+          expect(JSON.parse(readFileSync(config, "utf8")).oauthAccount.displayName).toBe("new");
+          expect(existsSync(credentials)).toBe(true);
+        }
+        writeFileSync(config, edit);
+        const discovery = new ProfileDiscoveryService({ repo, baseEnv });
+        const recovery = new ProfileImportService({ repo, profiles, discovery, vault, baseEnv });
+        expect(profiles.get(profile.id)).toEqual(profile);
+        expect(profile.loginUnconfirmed).toBe(true);
+        expect(() => profileLaunchConfig(profile)).toThrow();
+        expect(existsSync(credentials)).toBe(false);
+        expect(() => recovery.rollback(profile.id, profile.importRecovery!.id)).toThrow(
+          expect.objectContaining({ code: "import_recovery" }),
+        );
+        expect(readFileSync(config, "utf8")).toBe(edit);
+        expect(readFileSync(join(journal, "old-1"), "utf8")).toBe(previous);
+        expect(readFileSync(join(journal, "conflict-1"), "utf8")).toBe(external);
+        expect(readdirSync(journal).sort()).toEqual(["conflict-1", "manifest.json", "old-1"]);
+        if (process.platform !== "win32") {
+          expect(statSync(config).mode & 0o777).toBe(0o640);
+          expect(statSync(join(journal, "conflict-1")).mode & 0o777).toBe(0o600);
+        }
+      } finally {
+        await executors.close();
+        vault.close();
+        db.close();
+      }
+    }
+  }, 25000);
 
   it("requires explicit consent for macOS Keychain-only agy login and blocks Ramulus-Agent tokens on all discovery/import routes", async () => {
     const { host, origin, client } = await startMultiAccountFixture();

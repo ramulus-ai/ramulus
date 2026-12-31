@@ -47,6 +47,41 @@ export type MessageKey = keyof typeof zhCN;
 export type Catalog = Record<MessageKey, string>;
 export type MessageValues = Record<string, string | number | boolean | null | undefined>;
 
+type BindingLabel<K extends string> =
+  Extract<MessageKey, `accountAction.conflict.${K}.${string}`> extends `accountAction.conflict.${K}.${infer Label}`
+    ? Label
+    : never;
+
+/** The CLI and Workbench render the same closed vocabulary, including same-kind replacements. */
+export function bindingConflictText(
+  t: (key: MessageKey, values?: MessageValues) => string,
+  detail: {
+    reason: "revision" | "version";
+    baseline: "preview" | "revision" | "unknown";
+    changes: readonly {
+      field: BindingLabel<"field">;
+      before: BindingLabel<"state">;
+      current: BindingLabel<"state">;
+    }[];
+  },
+) {
+  const title = t(`accountAction.conflict.${detail.reason}`);
+  const header =
+    detail.baseline === "unknown"
+      ? t("accountAction.conflict.unknown")
+      : detail.changes.length
+        ? t(`accountAction.conflict.${detail.baseline}Header`)
+        : t("accountAction.conflict.noItems");
+  const rows = detail.changes.map(({ field, before, current }) =>
+    t(before === current ? "accountAction.conflict.changed" : "accountAction.conflict.row", {
+      field: t(`accountAction.conflict.field.${field}`),
+      before: t(`accountAction.conflict.state.${before}`),
+      current: t(`accountAction.conflict.state.${current}`),
+    }),
+  );
+  return { title, lines: [header, ...rows, t("accountAction.conflict.again")] };
+}
+
 export interface LocaleMeta {
   /** Canonical BCP-47 locale tag used across Ramulus. */
   readonly code: Locale;

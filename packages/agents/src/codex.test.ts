@@ -308,15 +308,30 @@ describe("codex adapter", () => {
   });
 
   it("checks an isolated account without querying the model catalog", async () => {
-    const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_PROFILE_ACCOUNT: "profile@example.invalid" });
+    const fx = fixtureEnv("codex", "fake-codex.mjs", {
+      FAKE_PROFILE_ACCOUNT: "profile@example.invalid",
+      FAKE_PROFILE_ACCOUNT_ID: "native-profile-1",
+    });
+    tempDirs.push(fx.dir);
     const adapter = createCodexAdapter({ env: fx.env });
     const probe = adapter.auth!.probeProfile!;
     await expect(probe({}, [])).resolves.toMatchObject({
       state: "authenticated",
-      account: { email: "profile@example.invalid", plan: "pro" },
+      account: { id: "native-profile-1", stableIdentity: true, email: "profile@example.invalid", plan: "pro" },
     });
     expect(fx.inbound().filter(({ method }) => method === "initialize")).toHaveLength(1);
     expect(fx.inbound().filter(({ method }) => method === "account/read")).toHaveLength(1);
+    expect(fx.inbound().some(({ method }) => method === "model/list")).toBe(false);
+  });
+
+  it("does not identify an isolated Codex account by email alone", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", {
+      FAKE_PROFILE_ACCOUNT: "profile@example.invalid",
+      FAKE_PROFILE_ACCOUNT_ID: undefined,
+    });
+    tempDirs.push(fx.dir);
+    const adapter = createCodexAdapter({ env: fx.env });
+    await expect(adapter.auth!.probeProfile!({}, [])).resolves.toEqual({ state: "authenticated", account: null });
     expect(fx.inbound().some(({ method }) => method === "model/list")).toBe(false);
   });
 
@@ -2465,11 +2480,22 @@ rl.on("line", (line) => {
             id: f.params.threadId,
             turns: [
               {
+                id: "turn-reading",
                 status: "completed",
                 startedAt: 1700000000,
                 items: [
-                  { type: "userMessage", text: "Hello RPC" },
+                  { type: "userMessage", id: "first", text: "Hello RPC" },
+                  { type: "commandExecution", id: "inspect", status: "completed", command: "ls", exitCode: 0 },
+                  { type: "userMessage", id: "correction", content: [{type: "text", text: "Only docs"}] },
                   { type: "agentMessage", text: "Hi from thread/read" },
+                ],
+              },
+              {
+                id: "turn-in-progress",
+                status: "inProgress",
+                items: [
+                  { type: "userMessage", text: "Partial" },
+                  { type: "commandExecution", id: "unfinished", command: "ls" },
                 ],
               },
             ],
@@ -2529,15 +2555,27 @@ rl.on("line", (line) => {
       env: { ...process.env, CODEX_HOME: join(dir, "empty-codex"), [binaryOverrideVar("codex")]: fakeCodex },
     });
     const turns = await adapter.readNativeHistory?.({ executor: "codex", nativeId: "t-rpc-1" }, dir);
-    expect(turns).toEqual([
+    expect(turns).toMatchObject([
       {
         turnIndex: 1,
-        userText: "Hello RPC",
+        nativeTurnId: "turn-reading",
+        nativeEntryId: "first",
+        userText: "Hello RPC\nOnly docs",
+        userInputs: ["Hello RPC", "Only docs"],
+        nativeTerminal: "completed",
+        tools: [{ callId: "inspect", status: "completed" }],
         assistantText: "Hi from thread/read",
         status: "completed",
         timestamp: 1700000000,
       },
+      {
+        turnIndex: 2,
+        nativeTurnId: "turn-in-progress",
+        status: "unknown",
+        tools: [{ callId: "unfinished", status: "unknown" }],
+      },
     ]);
+    expect(turns?.[1]?.nativeTerminal).toBeUndefined();
 
     // 3. reasoningTokens is preserved on usage events.
     const session = await adapter.start(startOptions(dir, { permissionMode: "ask" }));
@@ -3427,11 +3465,21 @@ rl.on("line", (line) => {
     // 5. guardianWarning -> warning status.notice
     send({ method: "guardianWarning", params: { threadId: rootId, message: "Review elevated file writes carefully" } });
 
-    // 6. account/rateLimits/updated -> handled silently without errors or notices
+    // 6. Ignore low usage, unrelated lanes and stale turns. Only an explicit global denial blocks.
     send({
       method: "account/rateLimits/updated",
       params: { rateLimits: { limitId: "codex", primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: null } } },
     });
+
+    const quota = (params) => send({ method: "account/rateLimits/updated", params });
+    quota({ turnId: "old", ordinaryUsageAllowed: false });
+    quota({ accountId: "a", rateLimits: { accountId: "b" }, allowed: false });
+    quota({ rateLimits: { limitId: "spark", primary: { usedPercent: 100 } } });
+    quota({ rateLimits: { primary: { usedPercent: 99, resetsAt: 1 } } });
+    quota({ rateLimits: { primary: { usedPercent: 85 } } });
+    quota({ rateLimits: { primary: { usedPercent: 85 } } });
+    quota({ rateLimits: { primary: { usedPercent: 100 } } });
+    quota({ rate_limits: { primary: { used_percent: 12 } }, allowed: false });
 
     // 7. exitedReviewMode -> emits text.done summary
     send({ method: "item/completed", params: { ...base, item: { type: "exitedReviewMode", id: "rev-exit-1", review: "No issues found." } } });
@@ -3477,6 +3525,15 @@ rl.on("line", (line) => {
         title: "Guardian warning",
         message: "Review elevated file writes carefully",
       },
+      expect.objectContaining({
+        type: "status.notice",
+        level: "warning",
+        code: "rate_limited",
+        rateLimitStatus: "allowed_warning",
+        usedPercent: 85,
+      }),
+      expect.objectContaining({ rateLimitStatus: "allowed_warning", usedPercent: 100 }),
+      expect.objectContaining({ type: "status.notice", code: "rate_limited", rateLimitStatus: "rejected" }),
     ]);
     expect(events.of("text.done")).toContainEqual({
       type: "text.done",
@@ -3507,6 +3564,10 @@ rl.on("line", (line) => {
         isDefault: true,
       },
     ];
+    expect(resolveCodexSelection({ model: "auto/gpt-6.1-terra", effort: "low" }, nativeCatalog)).toEqual({
+      model: "auto/gpt-6.1-terra",
+      effort: "low",
+    });
     expect(resolveCodexSelection({ model: "codex/gpt-6.1-terra", effort: "low" }, nativeCatalog)).toEqual({
       model: "gpt-6.1-terra",
       effort: "low",

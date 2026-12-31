@@ -247,11 +247,13 @@ export interface ThreadActions {
   restoreInput: (turnId: string) => void;
   reauthAndRetry?: (turnId: string) => void;
   resendTurn?: (turnId: string) => void | Promise<void>;
+  accountRecovery?: { turnId: string; ready: boolean; description: string } | undefined;
   editAndResend?: (turnId: string, text: string) => void | Promise<void>;
   switchBranch?: (agentId: string) => void;
   openAccountsSettings?: () => void;
   openAgentsSettings?: () => void;
   openSystemSettings?: () => void;
+  openAccountPicker?: (anchor: HTMLElement) => void;
   openAuthSwitcherForRetry?: (anchor: HTMLElement, turnId: string) => void;
   openModelPicker?: () => void;
   openLibrary?: () => void;
@@ -3233,6 +3235,7 @@ function ErrorEntryCard({
   const isRateLimited = item.code === "rate_limited";
 
   if ((isReauth || isRateLimited || isBilling) && authRecovered) {
+    const review = actions.accountRecovery?.turnId === item.turnId ? actions.accountRecovery : null;
     return (
       <div
         className="card recovered"
@@ -3246,15 +3249,27 @@ function ErrorEntryCard({
           </span>
           <div className="err-copy">
             <div className="err-title-row">
-              <h5>{isReauth ? t("flow.authRecoveredTitle") : t("flow.rateLimitRecoveredTitle")}</h5>
-              <span className="err-status-pill is-ok">{t("error.badge.recovered")}</span>
+              <h5>
+                {review
+                  ? t("accountAction.nextSend")
+                  : isReauth
+                    ? t("flow.authRecoveredTitle")
+                    : t("flow.rateLimitRecoveredTitle")}
+              </h5>
+              {!review && <span className="err-status-pill is-ok">{t("error.badge.recovered")}</span>}
               <span className="card-when">{clock(t, item.createdAt)}</span>
             </div>
-            <p className="err-guide">{isReauth ? t("flow.authRecoveredBody") : t("flow.rateLimitRecoveredBody")}</p>
+            <p className="err-guide" aria-live="polite">
+              {review?.description ?? (isReauth ? t("flow.authRecoveredBody") : t("flow.rateLimitRecoveredBody"))}
+            </p>
           </div>
         </div>
         <div className="acts err-recovery-bar">
-          {actions.resendTurn ? (
+          {review && !review.ready ? (
+            <button className="btn sm" type="button" onClick={() => actions.inspectTurn(item.turnId, false)}>
+              {t("recovery.record")}
+            </button>
+          ) : actions.resendTurn ? (
             <button
               type="button"
               className="btn sm primary"
@@ -3263,7 +3278,7 @@ function ErrorEntryCard({
               onClick={() => runAsync("resend", () => actions.resendTurn?.(item.turnId))}
             >
               {busyKey === "resend" ? <span className="spin" /> : <Icon name="reset" cls="xs" />}
-              <span>{t("flow.resendLastMessage")}</span>
+              <span>{t("accountAction.reviewResend")}</span>
             </button>
           ) : null}
           {canRestore ? (
@@ -3282,7 +3297,7 @@ function ErrorEntryCard({
     );
   }
 
-  const pres = buildErrorCardPresentation(item, t);
+  const pres = buildErrorCardPresentation(item, t, e.failedBeforeDispatch);
   const isCompact = item.recoveryAction === "compact" || item.code === "context_overflow";
   const isResetSession = !isCompact && (item.recoveryAction === "reset_session" || item.code === "session_expired");
   const isSwitchModel = !isRateLimited && (item.recoveryAction === "switch_model" || item.code === "model_unavailable");
@@ -3328,7 +3343,26 @@ function ErrorEntryCard({
   };
 
   // Curate at most 2 calm, high-signal visible actions per error type; secondary tools go to `⋯`.
-  if (pres.missingRuntime) {
+  if (pres.accountReview) {
+    if (e.failedBeforeDispatch && actions.openAccountPicker) {
+      pushVisible({
+        key: "choose_account",
+        label: t("accountChoice.reselect"),
+        icon: "key",
+        primary: true,
+        onClick: (anchor) => actions.openAccountPicker?.(anchor),
+      });
+    }
+    if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: visible.length === 0,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (pres.missingRuntime) {
     if (actions.openSystemSettings) {
       pushVisible({
         key: "open_system",

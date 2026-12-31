@@ -1,6 +1,5 @@
 // Effective auth binding resolution (Agent > Workspace > Project > Executor default > Native / Host env)
 // and Vault MCP secret env injection.
-import { createHash } from "node:crypto";
 import {
   AGY_API_KEY_MODE_ENV,
   AgentError,
@@ -13,6 +12,7 @@ import {
   type AccountSummary,
   type Agent,
   type AgentAuthHooks,
+  accountQuotaDenied,
   type ExecutorBindingTarget,
   type ExecutorId,
   type ExecutorInfo,
@@ -24,12 +24,22 @@ import {
   resolveProviderProtocol,
   selectLibraryAccount,
   type TurnAccountAttempt,
+  verifiedNativePin,
 } from "@ramulus/core";
 import { type AccountPoolService, accountPoolMemberTargetKey } from "../../agents/account-pools.ts";
 import { profileLaunchConfig } from "../../agents/profiles.ts";
 import type { SecretVault } from "../../security/vault.ts";
 import type { Repo } from "../../storage/repo.ts";
-import { accountReadback, probesNativeAccount } from "./account-change.ts";
+import {
+  accountHash,
+  accountSource,
+  hasSharedLoginProbe,
+  matchesSharedReference,
+  nativePinKey,
+  profileReady,
+  sharedLoginConflict,
+  sharedSubjectIdentity,
+} from "./account-target.ts";
 import { findEffectiveBinding } from "./library-account.ts";
 
 export interface ResolvedAgentLaunchAuth {
@@ -259,6 +269,86 @@ export class AuthResolver {
     this.#accountPools = accountPools ?? null;
   }
 
+  #requireVault(): void {
+    if (!this.#vault.available) {
+      throw new AgentError("auth_required", "The credential vault is unavailable. Restore it before launching.");
+    }
+  }
+
+  #secrets(id: string) {
+    this.#requireVault();
+    const record = this.#vault.readSecrets(id);
+    if (!record) {
+      throw new AgentError("auth_required", "The selected credential cannot be read. Check your credentials.");
+    }
+    return record.secrets;
+  }
+
+  #mcpSecret(id: string, field?: string | null, bearer = false): string {
+    const secrets = this.#secrets(id);
+    const value = field
+      ? secrets[field]
+      : ((bearer ? secrets.bearerToken : undefined) ?? secrets.apiKey ?? Object.values(secrets)[0]);
+    if (typeof value !== "string" || !value.trim()) {
+      throw new AgentError("auth_required", "A required MCP credential is missing. Check the server configuration.");
+    }
+    return value;
+  }
+
+  #resolveMcpSecrets(adoption: LibraryAdoption, profileId: string | undefined, env: Record<string, string>) {
+    for (const { server } of selectLibraryAccount(adoption, profileId).servers) {
+      if (server.transport === "stdio") {
+        // Argument references are resolved by the MCP transport. Check them
+        // without ever copying the secret into command-line arguments.
+        for (const arg of server.localOverride?.args ?? server.args ?? []) {
+          for (const [, id, field] of arg.matchAll(/vault:([A-Za-z0-9_-]+):([A-Za-z0-9_.-]+)/g)) {
+            if (id && field) this.#mcpSecret(id, field);
+          }
+        }
+        const effectiveEnv = server.localOverride?.env ?? server.env;
+        for (const entry of effectiveEnv) {
+          if (!entry.credentialId) continue;
+          env[entry.variable] = this.#mcpSecret(entry.credentialId, entry.credentialField);
+        }
+      } else {
+        if (server.oauth) this.#requireVault();
+        if (server.oauth?.clientSecretCredentialId) {
+          const secrets = this.#secrets(server.oauth.clientSecretCredentialId);
+          if (!(secrets.clientSecret ?? secrets.apiKey ?? Object.values(secrets)[0])?.trim()) {
+            throw new AgentError("auth_required", "The configured MCP OAuth credential is unavailable.");
+          }
+        }
+        const activeAcct = server.activeHeaderAccountId
+          ? server.headerAccounts?.find((a) => a.id === server.activeHeaderAccountId)
+          : undefined;
+        if (server.activeHeaderAccountId && !activeAcct) {
+          throw new AgentError("auth_required", "The selected MCP account is unavailable.");
+        }
+        const effectiveBearerCredId =
+          activeAcct && activeAcct.bearerCredentialId !== undefined
+            ? activeAcct.bearerCredentialId
+            : server.bearerCredentialId;
+        const effectiveBearerEnv =
+          activeAcct && activeAcct.bearerTokenEnv !== undefined ? activeAcct.bearerTokenEnv : server.bearerTokenEnv;
+        const effectiveHeaders =
+          activeAcct && activeAcct.headers.length > 0 ? activeAcct.headers : (server.headers ?? []);
+
+        if (effectiveBearerCredId) {
+          const varName = effectiveBearerEnv ?? vaultEnvVarName(effectiveBearerCredId, "bearerToken");
+          env[varName] = this.#mcpSecret(effectiveBearerCredId, null, true);
+        }
+        for (const header of effectiveHeaders) {
+          if (!header.credentialId) continue;
+          const field = header.credentialField ?? "apiKey";
+          env[vaultEnvVarName(header.credentialId, field)] = this.#mcpSecret(
+            header.credentialId,
+            header.credentialField,
+          );
+        }
+      }
+    }
+  }
+
   setAccountPoolService(pools: AccountPoolService | null): void {
     this.#accountPools = pools;
   }
@@ -274,16 +364,11 @@ export class AuthResolver {
     target: Extract<ExecutorBindingTarget, { kind: "native_account" }>,
   ) {
     const info = this.#executorInfo?.(executor);
-    if (!info?.auth || info.readiness.catalogFallback || !probesNativeAccount(this.#repo, executor)) return false;
-    const binding = findEffectiveBinding(this.#repo, workspaceId, executor);
-    if (
-      binding &&
-      binding.scope.kind !== "executor_default" &&
-      (binding.customBinary || Object.keys(binding.envOverrides).length)
-    )
-      return false;
-    const account = info.auth.accounts.find((item) => item.id === target.accountId);
-    return account?.source === "native_store" && accountReadback("switch", target, info.auth) === "observed";
+    if (!hasSharedLoginProbe(this.#repo, executor, info)) return false;
+    return (
+      Boolean(verifiedNativePin(info, target, Date.now())) ||
+      matchesSharedReference(this.#repo, info, executor, workspaceId, target)
+    );
   }
 
   /** Discovery has to read the native account before a pin can be checked. */
@@ -298,6 +383,7 @@ export class AuthResolver {
           : {}),
       },
       null,
+      "probe",
     );
   }
 
@@ -339,7 +425,7 @@ export class AuthResolver {
       model?: string | null | undefined;
     },
     adoption: LibraryAdoption | null,
-    purpose: "launch" | "list_native_sessions" = "launch",
+    purpose: "launch" | "list_native_sessions" | "probe" = "launch",
   ): ResolvedAgentLaunchAuth {
     const env: Record<string, string> = {};
     const extraArgs: string[] = [];
@@ -353,7 +439,7 @@ export class AuthResolver {
     let reference: string | null = null;
     let organization: string | null = null;
     let nativeIdentity: string | null = null;
-    const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
+    let independentLogin = false;
     let revision: string | null = null;
     let billing: TurnAccountAttempt["billing"] = "unknown";
 
@@ -377,6 +463,10 @@ export class AuthResolver {
         );
       }
     };
+    const checkQuota = (account: AccountSummary | null | undefined) => {
+      if (purpose === "launch" && !resolvedPoolId && accountQuotaDenied(account, target.model, Date.now()))
+        throw new AgentError("rate_limited", "Check the selected account's usage limits.");
+    };
     const applyConcreteTarget = (
       concrete:
         | { kind: "native_default" }
@@ -390,6 +480,15 @@ export class AuthResolver {
         | { kind: "host_credential"; credentialId: string }
         | { kind: "isolated_profile"; profileId: string },
     ) => {
+      if (
+        purpose !== "probe" &&
+        (concrete.kind === "native_default" || concrete.kind === "native_account") &&
+        !hasSharedLoginProbe(this.#repo, target.executor, this.#executorInfo?.(target.executor))
+      )
+        throw new AgentError(
+          "auth_required",
+          "The executor checked a different login. Check the shared login before sending.",
+        );
       if (concrete.kind === "isolated_profile") {
         route = concrete.kind;
         resolvedTargetKey = `profile:${concrete.profileId}`;
@@ -402,22 +501,22 @@ export class AuthResolver {
         }
         if (target.authBindingOverride?.kind === "isolated_profile") checkRevision(profile);
         const account = profile.lastAccountSummary;
-        if (
-          purpose === "launch" &&
-          (profile.loginUnconfirmed ||
-            account?.status === "invalid" ||
-            account?.status === "expired" ||
-            (account?.expiresAt != null && account.expiresAt <= Date.now()))
-        ) {
+        independentLogin = profileReady(profile, target.executor, Date.now());
+        if (purpose === "launch" && !independentLogin) {
           throw new AgentError("auth_required", "Sign in to the selected isolated account again.");
         }
+        checkQuota(account);
         resolvedProfileId = profile.id;
         reference = profile.id;
         revision = profile.configRevision ?? null;
         if (account?.organizationId && account.stableIdentity)
-          organization = hash([account.provider, account.organizationId]);
+          organization = accountHash([account.provider, account.organizationId]);
         if (profile.lastAccountSummary?.authKind === "subscription_oauth") billing = "subscription";
+        if (profile.vaultSecretBacked) this.#requireVault();
         const cfg = profileLaunchConfig(profile, this.#vault);
+        if (profile.vaultSecretBacked && (profile.executor !== "claude" || !cfg.env.CLAUDE_CODE_OAUTH_TOKEN?.trim())) {
+          throw new AgentError("auth_required", "The isolated account credential is unavailable.");
+        }
         Object.assign(env, cfg.env);
         extraArgs.push(...cfg.extraArgs);
       } else if (concrete.kind === "host_credential") {
@@ -430,12 +529,13 @@ export class AuthResolver {
         route = cred.kind === "custom_gateway" || cred.provider === "magpie" ? "gateway" : concrete.kind;
         reference = cred.id;
         revision = cred.configRevision ?? null;
-        if (isVerifiedMeteredCredential(cred)) billing = "metered";
-        if (cred.organizationId && route !== "gateway") organization = hash([cred.provider, cred.organizationId]);
-        const secretRec = this.#vault.readSecrets(concrete.credentialId);
-        if (!secretRec) {
-          throw new AgentError("auth_required", "The selected credential cannot be read. Check your credentials.");
+        if (isVerifiedMeteredCredential(cred)) {
+          billing = "metered";
+          independentLogin = true;
         }
+        if (cred.organizationId && route !== "gateway")
+          organization = accountHash([cred.provider, cred.organizationId]);
+        const secrets = this.#secrets(concrete.credentialId);
         const customKeyVar = this.#resolveCustomApiKeyEnvVar?.(target.executor);
         if (
           customKeyVar === undefined &&
@@ -455,10 +555,10 @@ export class AuthResolver {
         ) {
           credentialEnv[MAGPIE_ACP_URL_ENV] = resolveProviderBaseUrl("magpie", cred.baseUrl) ?? "";
           credentialEnv[MAGPIE_ACP_BINDING_ENV] = concrete.credentialId;
-          const gatewayKey = secretRec.secrets.apiKey ?? secretRec.secrets.token ?? secretRec.secrets.bearerToken;
+          const gatewayKey = secrets.apiKey ?? secrets.token ?? secrets.bearerToken;
           if (gatewayKey) credentialEnv[MAGPIE_ACP_KEY_ENV] = gatewayKey;
-          if (target.executor === "factory-droid" && secretRec.secrets.factoryApiKey) {
-            credentialEnv.FACTORY_API_KEY = secretRec.secrets.factoryApiKey;
+          if (target.executor === "factory-droid" && secrets.factoryApiKey) {
+            credentialEnv.FACTORY_API_KEY = secrets.factoryApiKey;
           }
         } else {
           // Legacy custom definitions retain their original provider mapping, even after promotion.
@@ -467,11 +567,11 @@ export class AuthResolver {
             cred.provider,
             cred.kind,
             cred.baseUrl,
-            secretRec.secrets,
+            secrets,
             credentialEnv,
           );
         }
-        const rawKey = secretRec.secrets.apiKey ?? secretRec.secrets.token ?? secretRec.secrets.bearerToken ?? "";
+        const rawKey = secrets.apiKey ?? secrets.token ?? secrets.bearerToken ?? "";
         if (customKeyVar && rawKey) {
           credentialEnv[customKeyVar] = rawKey;
         }
@@ -481,17 +581,23 @@ export class AuthResolver {
         Object.assign(env, credentialEnv);
       } else if (concrete.kind === "native_account") {
         route = concrete.kind;
-        const launch = this.#nativePin?.(target.executor)?.(concrete);
+        const pinned = verifiedNativePin(this.#executorInfo?.(target.executor), concrete, Date.now());
+        checkQuota(pinned);
+        const launch = pinned || !this.#executorInfo ? this.#nativePin?.(target.executor)?.(concrete) : null;
         if (launch && (Object.keys(launch.env).length || launch.extraArgs.length)) {
+          independentLogin = Boolean(pinned);
           Object.assign(env, launch.env);
           extraArgs.push(...launch.extraArgs);
-          resolvedTargetKey = `native:${JSON.stringify([concrete.provider, concrete.accountId, concrete.workspaceAccountId, concrete.organizationId])}`;
+          resolvedTargetKey = nativePinKey(concrete);
+          if (concrete.provider && concrete.organizationId)
+            organization = accountHash([concrete.provider, concrete.organizationId]);
         } else if (
           !concrete.provider &&
           !concrete.workspaceAccountId &&
           !concrete.organizationId &&
           this.nativeAccountMatches(target.executor, target.workspaceId, concrete)
         ) {
+          checkQuota(this.#sharedLogin?.(target.executor));
           resolvedTargetKey = `native:${concrete.accountId}`;
         } else {
           throw new AgentError(
@@ -501,10 +607,17 @@ export class AuthResolver {
         }
       } else {
         resolvedTargetKey = "native_default";
+        if (
+          purpose === "launch" &&
+          target.workspaceId &&
+          sharedLoginConflict(this.#executorInfo?.(target.executor), Date.now())
+        )
+          throw new AgentError("auth_required", "Check the shared login before sending.");
         const active = this.#sharedLogin?.(target.executor);
-        if (active?.id && active.stableIdentity !== false) {
-          nativeIdentity = hash([active.provider, active.id, active.workspaceAccountId, active.organizationId]);
-          if (active.organizationId) organization = hash([active.provider, active.organizationId]);
+        checkQuota(active);
+        nativeIdentity = sharedSubjectIdentity(active);
+        if (nativeIdentity && active) {
+          if (active.organizationId) organization = accountHash([active.provider, active.organizationId]);
         }
       }
     };
@@ -512,20 +625,29 @@ export class AuthResolver {
     const effectiveTarget = target.authBindingOverride ?? binding?.target ?? { kind: "native_default" as const };
     if (effectiveTarget.kind === "account_pool") {
       resolvedPoolId = effectiveTarget.poolId;
-      const selection = this.#accountPools?.selectMember(effectiveTarget.poolId, {
-        workspaceId: target.workspaceId,
-        model: target.model,
-        currentLease: target.poolLease,
-        excludeMemberIds: target.excludePoolMemberIds,
-        activeLeaseCounts: target.activePoolLeaseCounts,
-      });
+      const selection = this.#accountPools?.selectMember(
+        effectiveTarget.poolId,
+        {
+          workspaceId: target.workspaceId,
+          model: target.model,
+          currentLease: target.poolLease,
+          excludeMemberIds: target.excludePoolMemberIds,
+          activeLeaseCounts: target.activePoolLeaseCounts,
+        },
+        purpose === "probe" && target.model == null && !target.poolLease ? "discovery" : "dispatch",
+      );
       if (!selection || selection.pool.executor !== target.executor) {
         throw new AgentError("auth_required", "The selected account pool is unavailable for this executor.");
       }
       checkRevision(selection.pool);
       if (selection.kind === "exhausted")
         throw new AgentError(
-          selection.earliestRecoveryAt === null ? "auth_required" : "rate_limited",
+          // A missing reset time can also mean a quota check is still pending.
+          selection.earliestRecoveryAt !== null ||
+            selection.reasons.includes("cooling_down") ||
+            selection.reasons.includes("exhausted")
+            ? "rate_limited"
+            : "auth_required",
           "No account in the selected pool is available. Check account health or choose another account.",
         );
       if (target.poolLease?.poolId === selection.pool.id && target.poolLease.targetKey !== selection.targetKey) {
@@ -539,51 +661,16 @@ export class AuthResolver {
       applyConcreteTarget(effectiveTarget);
     }
 
-    // Inject Vault-backed Library MCP secrets directly into child env (never written to disk files).
-    if (adoption) {
-      for (const { server } of selectLibraryAccount(adoption, resolvedProfileId).servers) {
-        if (server.transport === "stdio") {
-          const effectiveEnv = server.localOverride?.env ?? server.env;
-          for (const entry of effectiveEnv) {
-            if (!entry.credentialId) continue;
-            const rec = this.#vault.readSecrets(entry.credentialId);
-            const field = entry.credentialField ?? "apiKey";
-            const val = rec?.secrets[field] ?? Object.values(rec?.secrets ?? {})[0];
-            if (val) env[entry.variable] = val;
-          }
-        } else {
-          const activeAcct = server.activeHeaderAccountId
-            ? server.headerAccounts?.find((a) => a.id === server.activeHeaderAccountId)
-            : undefined;
-          const effectiveBearerCredId =
-            activeAcct && activeAcct.bearerCredentialId !== undefined
-              ? activeAcct.bearerCredentialId
-              : server.bearerCredentialId;
-          const effectiveBearerEnv =
-            activeAcct && activeAcct.bearerTokenEnv !== undefined ? activeAcct.bearerTokenEnv : server.bearerTokenEnv;
-          const effectiveHeaders =
-            activeAcct && activeAcct.headers.length > 0 ? activeAcct.headers : (server.headers ?? []);
-
-          if (effectiveBearerCredId) {
-            const rec = this.#vault.readSecrets(effectiveBearerCredId);
-            const val = rec?.secrets.bearerToken ?? rec?.secrets.apiKey ?? Object.values(rec?.secrets ?? {})[0];
-            if (val) {
-              const varName = effectiveBearerEnv ?? vaultEnvVarName(effectiveBearerCredId, "bearerToken");
-              env[varName] = val;
-            }
-          }
-          for (const header of effectiveHeaders) {
-            if (!header.credentialId) continue;
-            const rec = this.#vault.readSecrets(header.credentialId);
-            const field = header.credentialField ?? "apiKey";
-            const val = rec?.secrets[field] ?? Object.values(rec?.secrets ?? {})[0];
-            if (val) {
-              env[vaultEnvVarName(header.credentialId, field)] = val;
-            }
-          }
-        }
-      }
+    if (
+      purpose === "launch" &&
+      target.workspaceId &&
+      !independentLogin &&
+      this.#executorInfo?.(target.executor)?.readiness.status === "needs-login"
+    ) {
+      throw new AgentError("auth_required", "Check the selected account before sending.");
     }
+
+    if (adoption) this.#resolveMcpSecrets(adoption, resolvedProfileId, env);
 
     const scopedBinding = Boolean(
       target.authBindingOverride ||
@@ -596,14 +683,14 @@ export class AuthResolver {
       binaryOverride,
       organization,
       accountRoute: {
-        source: target.authBindingOverride ? "conversation" : (binding?.scope.kind ?? "native"),
+        source: accountSource(target.authBindingOverride, binding),
         route,
         reference,
         revision,
         billing,
         poolId: resolvedPoolId,
         memberId: resolvedPoolMemberId,
-        subject: hash([target.executor, resolvedTargetKey, revision, nativeIdentity]),
+        subject: accountHash([target.executor, resolvedTargetKey, revision, nativeIdentity]),
       },
       ...(scopedBinding ? { scopedBinding: true } : {}),
       resolvedPoolId,
@@ -615,7 +702,7 @@ export class AuthResolver {
   }
 
   resolveForAgent(agent: Agent, adoption: LibraryAdoption | null): ResolvedAgentLaunchAuth {
-    return this.resolveForTarget(
+    const launch = this.resolveForTarget(
       {
         workspaceId: agent.workspaceId,
         model: agent.model,
@@ -625,5 +712,14 @@ export class AuthResolver {
       },
       adoption,
     );
+    // Before launch and send, the runtime requests account-only auth. The
+    // router or OAuth proxy may hide the server's original dependencies from
+    // the prepared launch adoption. Check them without exporting secrets.
+    if (!adoption) {
+      const saved = this.#repo.libraryAdoption?.(agent.id);
+      if (saved?.servers.length || saved?.accountAdditions)
+        this.#resolveMcpSecrets(saved, launch.resolvedProfileId, {});
+    }
+    return launch;
   }
 }

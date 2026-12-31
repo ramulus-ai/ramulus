@@ -87,9 +87,11 @@ import {
   type WorktreeDiscoveryStreamEvent,
   type WorktreeOperation,
 } from "@ramulus/core";
+import { projectAccountTurn } from "../application/agents/turn-projection.ts";
 import { COMPANION_DELIVERIES_KEPT, COMPANION_DELIVERY_KEY } from "../application/companion/delivery.ts";
 import type {
   AgentRuntimeStore,
+  ClearedBindingLaunch,
   CommandStore,
   CompanionDelegationDirection,
   CompanionMessagesDelta,
@@ -101,6 +103,7 @@ import type {
   SkillRevision,
   WorkspaceDetails,
 } from "../application/ports.ts";
+import { newId } from "../util/ids.ts";
 import type { Db } from "./db.ts";
 import { SqlitePluginStore } from "./plugins.ts";
 import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeParseStoredRows } from "./safe-json.ts";
@@ -108,6 +111,9 @@ import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeP
 const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
 const HOST_PERMISSION_SETTINGS_KV_KEY = "host.permission_settings";
 const HOST_WORKTREE_DISCOVERY_KV_KEY = "host.worktree_discovery";
+const PROFILE_IMPORT_STAGE = "profile.import.stage.";
+// Only ordinary commands that share the legacy management ID format need a tag.
+const ORDINARY_RECEIPT_KEY = "receipt.command.";
 const ASSIGNMENT_ORIGIN_KEY = "companion.assignmentOrigin.";
 type AssignmentOrigin = { companionId: string; turnId: string };
 type StoredAssignmentOrigin = { coordinationId: string; origin: AssignmentOrigin | null };
@@ -313,7 +319,12 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   private historyHook: HistoryIndexerHook | null = null;
   private vaultEnricher: ((credentials: HostCredential[]) => HostCredential[]) | null = null;
   private corruptRowReporter: CorruptRowReporter | null = null;
-  private pending: { events: NewEvent[]; afterCommit: (() => void)[]; rollback: (() => void)[] } | null = null;
+  private pending: {
+    events: NewEvent[];
+    beforeCommit: (() => void)[];
+    afterCommit: (() => void)[];
+    rollback: (() => void)[];
+  } | null = null;
   private publishQueue: Array<HostEvent | EphemeralEvent> = [];
   private publishHead = 0;
   private drainingPublish = false;
@@ -384,13 +395,19 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
    */
   write<T>(fn: () => T): T {
     if (this.pending) return fn();
-    const pending = { events: [] as NewEvent[], afterCommit: [] as (() => void)[], rollback: [] as (() => void)[] };
+    const pending = {
+      events: [] as NewEvent[],
+      beforeCommit: [] as (() => void)[],
+      afterCommit: [] as (() => void)[],
+      rollback: [] as (() => void)[],
+    };
     this.pending = pending;
     let committed: HostEvent[] = [];
     let result: T;
     try {
       result = this.db.transaction(() => {
         const r = fn();
+        for (const prepare of pending.beforeCommit) prepare();
         const insert = this.db.stmt<[string]>("INSERT INTO events (data) VALUES (?)");
         const updateAgentSeq = this.db.stmt<[number, string]>("UPDATE agents SET last_seq = ? WHERE id = ?");
         const latestAgentSeq = new Map<string, number>();
@@ -442,6 +459,12 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       }
     }
     return result;
+  }
+
+  /** Finish synchronous file preparations once, after every nested write. A failure rolls back the outer write. */
+  beforeCommit(fn: () => void) {
+    if (!this.pending) throw new Error("beforeCommit outside of Repo.write");
+    this.pending.beforeCommit.push(fn);
   }
 
   /** Installs in-memory state or schedules work once the enclosing write has committed. */
@@ -997,6 +1020,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return out;
   }
 
+  // Rows written by earlier Hosts may predate projection at saveTurn.
+  // Leave the stored log and sequence numbers intact during catch-up.
+  private projectReplayRow(row: { seq: number; data: string }) {
+    if (!row.data.includes('"triedIdentities"') || !row.data.includes('"turn.upserted"')) return row;
+    const event = this.parseJson<HostEvent>(row.data, "events");
+    if (event?.type !== "turn.upserted" || !event.turn) return row;
+    const turn = projectAccountTurn(event.turn);
+    return turn === event.turn ? row : { ...row, data: JSON.stringify({ ...event, turn }) };
+  }
+
   // Drain the SQLite iterator synchronously before yielding to the network. Always
   // return the first event even if it alone exceeds the target, so cursors advance.
   replayBatch(since: number, through: number, limit: number, maxBytes: number) {
@@ -1007,7 +1040,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         "SELECT seq, data FROM events WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
       )
       .iterate(since, through, limit)) {
-      rows.push(row);
+      rows.push(this.projectReplayRow(row));
       bytes += Buffer.byteLength(row.data);
       if (bytes >= maxBytes) break;
     }
@@ -1020,11 +1053,13 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number, number], { seq: number; data: string }>(
           "SELECT seq, data FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
         )
-        .all(seq, Math.trunc(limit));
+        .all(seq, Math.trunc(limit))
+        .map((row) => this.projectReplayRow(row));
     }
     return this.db
       .stmt<[number], { seq: number; data: string }>("SELECT seq, data FROM events WHERE seq > ? ORDER BY seq")
-      .all(seq);
+      .all(seq)
+      .map((row) => this.projectReplayRow(row));
   }
 
   pruneEvents(keep: number, maxBytes = 32 * 1024 * 1024, minKeep = 500) {
@@ -3324,7 +3359,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number, string, number]>("UPDATE agents SET turn_count = ? WHERE id = ? AND turn_count < ?")
         .run(t.index, t.agentId, t.index);
     }
-    this.emit({ type: "turn.upserted", turn: t });
+    this.emit({ type: "turn.upserted", turn: projectAccountTurn(t) });
   }
   item(id: string): Item | null {
     const r = this.db.stmt<[string], DataRow>("SELECT data FROM items WHERE id = ?").get(id);
@@ -3587,18 +3622,21 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── receipts ──
-  receiptBinding(commandId: string): { authorityId: string; digest: string } | null {
+  receiptBinding(commandId: string): { authorityId: string; digest: string; ordinaryCommand?: true } | null {
     const row = this.db
       .stmt<[string], { authority_id: string; digest: string }>(
         "SELECT authority_id, digest FROM receipt_bindings WHERE command_id = ?",
       )
       .get(commandId);
-    return row ? { authorityId: row.authority_id, digest: row.digest } : null;
+    if (!row) return null;
+    const ordinary = /^account-c-/i.test(commandId) && this.getKv(ORDINARY_RECEIPT_KEY + commandId) === row.digest;
+    return { authorityId: row.authority_id, digest: row.digest, ...(ordinary ? { ordinaryCommand: true } : {}) };
   }
-  bindReceipt(commandId: string, authorityId: string, digest: string): void {
+  bindReceipt(commandId: string, authorityId: string, digest: string, family?: "command"): void {
     this.db
       .stmt<[string, string, string]>("INSERT INTO receipt_bindings VALUES (?, ?, ?)")
       .run(commandId, authorityId, digest);
+    if (family === "command" && /^account-c-/i.test(commandId)) this.setKv(ORDINARY_RECEIPT_KEY + commandId, digest);
   }
 
   receipt(commandId: string): Receipt | null {
@@ -3615,6 +3653,22 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     this.db
       .stmt<[string, string]>("UPDATE receipts SET data = ? WHERE command_id = ?")
       .run(JSON.stringify(r), r.commandId);
+  }
+
+  // Pool creation allocates a fresh resource, so its ID cannot become reusable when
+  // the receipt window advances or the pool is deleted. Retain only the command ID
+  // and a digest of the original authority and request, outside the receipt count.
+  claimPoolCreation(commandId: string, proof: string): "new" | "expired" | "conflict" {
+    const key = `receipt.poolCreate.${commandId}`;
+    const inserted = this.db
+      .stmt<[string, string, number]>(
+        "INSERT INTO host_kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING",
+      )
+      .run(key, JSON.stringify(proof), Date.now()).changes;
+    const stored = this.getKv(key);
+    if (!inserted && stored !== null) return stored === proof ? "expired" : "conflict";
+    if (stored !== proof) throw new Error("Pool creation guard was not saved");
+    return "new";
   }
 
   pruneReceipts(keepCount: number): number {
@@ -3649,6 +3703,11 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .run(COMPANION_DELIVERY_KEY, cutoff.rowid, COMPANION_DELIVERIES_KEPT);
       const expired = `SELECT r.command_id FROM receipts r WHERE r.rowid <= ?
         AND NOT EXISTS (SELECT 1 FROM host_kv WHERE key = ? || r.command_id)`;
+      this.db
+        .stmt<[string, number, string]>(`DELETE FROM host_kv WHERE key IN (
+          SELECT ? || command_id FROM (${expired}) WHERE command_id LIKE 'account-c-%'
+        )`)
+        .run(ORDINARY_RECEIPT_KEY, cutoff.rowid, COMPANION_DELIVERY_KEY);
       this.db
         .stmt<[number, string]>(`DELETE FROM receipt_bindings WHERE command_id IN (${expired})`)
         .run(cutoff.rowid, COMPANION_DELIVERY_KEY);
@@ -4227,6 +4286,59 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── vault credentials metadata (secrets live encrypted in vault.enc) ──
+  /** A corrupt initialization record must never look like the absence of a vault. */
+  vaultGeneration(): string | null {
+    const row = this.db.stmt<[], { value: string }>("SELECT value FROM host_kv WHERE key = 'vault.generation'").get();
+    if (!row) return null;
+    const id: unknown = JSON.parse(row.value);
+    if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid vault generation");
+    return id;
+  }
+
+  hasVaultDependencies(): boolean {
+    return !!this.db
+      .stmt<[], { present: number }>(`SELECT 1 AS present WHERE
+      EXISTS (SELECT 1 FROM vault_credentials) OR EXISTS (SELECT 1 FROM cloud_binding)
+      OR EXISTS (SELECT 1 FROM peer_hosts WHERE json_extract(data, '$.paired') = 1)
+      OR EXISTS (SELECT 1 FROM agent_profiles WHERE json_extract(data, '$.vaultSecretBacked') = 1)`)
+      .get();
+  }
+
+  /** Include resumable leases and active attempts without loading conversation bodies or scanning historical turns. */
+  vaultSessionReferences(): { id: string; credential: string; running: number }[] {
+    return this.db
+      .stmt<[], { id: string; credential: string; running: number }>(`
+      WITH owned(id, credential) AS (
+        SELECT id, json_extract(data,'$.authBindingOverride.credentialId') FROM agents
+          WHERE json_extract(data,'$.authBindingOverride.kind') = 'host_credential'
+        UNION SELECT id, substr(json_extract(data,'$.poolLease.targetKey'),6) FROM agents
+          WHERE json_extract(data,'$.poolLease.targetKey') LIKE 'cred:%'
+        UNION SELECT id, substr(json_extract(data,'$.accountHistory.lease.targetKey'),6) FROM agents
+          WHERE json_extract(data,'$.accountHistory.lease.targetKey') LIKE 'cred:%'
+        UNION SELECT id, json_extract(data,'$.accountHistory.reference') FROM agents
+          WHERE json_extract(data,'$.accountHistory.reference') IS NOT NULL AND (
+            json_extract(data,'$.state') IN ('running','pending','waiting','unknown')
+            OR json_extract(data,'$.nativeRef.executor') = json_extract(data,'$.accountHistory.executor')
+            OR json_extract(data,'$.accountTransfer.commandId') IS NOT NULL
+          )
+        UNION SELECT a.id, COALESCE(substr(json_extract(s.value,'$.authTargetKey'),6), json_extract(a.data,'$.accountHistory.reference'))
+          FROM agents a, json_each(a.data,'$.nativeSessions') s
+          WHERE COALESCE(json_extract(s.value,'$.resumable'),1) AND (
+            json_extract(s.value,'$.authTargetKey') LIKE 'cred:%' OR (
+              json_extract(s.value,'$.authTargetKey') IS NULL AND json_extract(a.data,'$.accountHistory.reference') IS NOT NULL
+              AND json_extract(s.value,'$.executor') = json_extract(a.data,'$.accountHistory.executor')
+            )
+          )
+      )
+      SELECT id,credential,0 AS running FROM owned
+      UNION SELECT t.agent_id, json_extract(attempt.value,'$.reference'),1
+        FROM turns t, json_each(t.data,'$.accountAttempts') attempt
+        WHERE t.status = 'running' AND json_extract(attempt.value,'$.route') IN ('host_credential','gateway')
+          AND json_extract(attempt.value,'$.reference') IS NOT NULL
+    `)
+      .all();
+  }
+
   vaultCredentials(): HostCredential[] {
     return this.parseRows<HostCredential>(
       this.db.stmt<[], DataRow>("SELECT data FROM vault_credentials ORDER BY created_at, id").all(),
@@ -4256,6 +4368,34 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── isolated agent profiles ──
+  trackProfileImportStage(id: string, directory: string, manifest: string) {
+    this.setKv(PROFILE_IMPORT_STAGE + id, { directory, manifest });
+  }
+
+  forgetProfileImportStage(id: string) {
+    this.deleteKv(PROFILE_IMPORT_STAGE + id);
+  }
+
+  unusedProfileImportStages() {
+    // A malformed profile cannot prove that a backup is unreferenced. Do not
+    // use agentProfiles(), which skips unreadable rows for display.
+    const rows = this.db
+      .stmt<[string, string], { key: string }>(
+        `SELECT key FROM host_kv WHERE key GLOB ? AND NOT EXISTS (
+           SELECT 1 FROM agent_profiles WHERE CASE WHEN json_valid(data)
+             THEN ? || json_extract(data, '$.importRecovery.id') = host_kv.key
+             ELSE 1 END
+         )`,
+      )
+      .all(`${PROFILE_IMPORT_STAGE}import-*`, PROFILE_IMPORT_STAGE);
+    return rows.flatMap(({ key }) => {
+      const stamp = this.getKv<{ directory: string; manifest: string }>(key);
+      return stamp
+        ? [{ id: key.slice(PROFILE_IMPORT_STAGE.length), directory: stamp.directory, manifest: stamp.manifest }]
+        : [];
+    });
+  }
+
   agentProfiles(executor?: string): AgentProfile[] {
     const rows = executor
       ? this.db
@@ -4270,7 +4410,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<AgentProfile>(row, "agent_profiles");
   }
 
-  saveAgentProfile(profile: AgentProfile, opts: { emit?: boolean } = {}) {
+  saveAgentProfile(profile: AgentProfile, opts: { emit?: boolean | "login_changes" } = {}) {
+    const previous = this.agentProfile(profile.id);
     this.db
       .stmt<[string, string, string, number, number]>(
         `INSERT INTO agent_profiles (id, executor, data, created_at, updated_at)
@@ -4278,7 +4419,27 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
          ON CONFLICT(id) DO UPDATE SET executor = excluded.executor, data = excluded.data, updated_at = excluded.updated_at`,
       )
       .run(profile.id, profile.executor, JSON.stringify(profile), profile.createdAt, profile.updatedAt);
-    if (opts.emit !== false) this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
+    // A reviewed pool choice also describes the member logins. Revoke old
+    // previews in the same transaction, including previews made while a new
+    // login was pending. Quota and display-only edits keep the revision.
+    const loginChanged =
+      previous &&
+      (previous.configRevision !== profile.configRevision ||
+        Boolean(previous.loginUnconfirmed) !== Boolean(profile.loginUnconfirmed));
+    if (loginChanged) {
+      const affected = this.accountPools(profile.executor).filter((pool) =>
+        pool.members.some(({ target }) => target.kind === "isolated_profile" && target.profileId === profile.id),
+      );
+      for (const pool of affected) {
+        this.saveAccountPool(
+          { ...pool, configRevision: newId("cfg"), updatedAt: Math.max(profile.updatedAt, pool.updatedAt + 1) },
+          { emit: false },
+        );
+      }
+      if (affected.length) this.emitAccountPoolsUpdated();
+    }
+    if (opts.emit === "login_changes" ? loginChanged : opts.emit !== false)
+      this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
   }
 
   deleteAgentProfile(id: string, opts: { emit?: boolean } = {}) {
@@ -4286,15 +4447,38 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     if (r.changes && opts.emit !== false) this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
   }
 
-  emitProfilesUpdated() {
-    if (this.pending) {
-      this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
-    } else {
-      this.write(() => this.emit({ type: "profiles.updated", profiles: this.agentProfiles() }));
-    }
+  emitProfilesUpdated(origin?: { quotaObservation: true }) {
+    const publish = () => this.emit({ type: "profiles.updated", profiles: this.agentProfiles(), ...origin });
+    if (this.pending) publish();
+    else this.write(publish);
   }
 
   // ── executor bindings ──
+  private bindingHistoryKey(kind: "removed" | "clearedLaunch", executor: string, scope: ExecutorBinding["scope"]) {
+    const id = scope.kind === "workspace" ? scope.workspaceId : scope.kind === "project" ? scope.projectId : null;
+    return `binding.${kind}:${JSON.stringify([executor, scope.kind, id])}`;
+  }
+
+  removedBindingRevision(executor: string, scope: ExecutorBinding["scope"]) {
+    return this.getKv<number>(this.bindingHistoryKey("removed", executor, scope));
+  }
+
+  clearedBindingLaunch(binding: ExecutorBinding) {
+    return this.getKv<ClearedBindingLaunch>(this.bindingHistoryKey("clearedLaunch", binding.executor, binding.scope));
+  }
+
+  // Remember field names only. Old windows can outlive a restart or a binding's deletion and recreation.
+  private rememberClearedLaunch(previous: ExecutorBinding, next?: ExecutorBinding) {
+    const customBinary = previous.customBinary != null && next?.customBinary == null;
+    const removed = Object.keys(previous.envOverrides).filter((key) => !next || !Object.hasOwn(next.envOverrides, key));
+    if (!customBinary && !removed.length) return;
+    const cleared = this.clearedBindingLaunch(previous);
+    this.setKv(this.bindingHistoryKey("clearedLaunch", previous.executor, previous.scope), {
+      customBinary: customBinary || !!cleared?.customBinary,
+      envKeys: [...new Set([...(cleared?.envKeys ?? []), ...removed])],
+    });
+  }
+
   executorBindings(executor?: string): ExecutorBinding[] {
     const rows = executor
       ? this.db
@@ -4322,9 +4506,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         "SELECT id, data FROM executor_bindings WHERE executor = ? AND scope_kind = ? AND scope_id = ?",
       )
       .get(binding.executor, binding.scope.kind, scopeId);
-    const prevTargetKind = existing
-      ? (this.parseJson<ExecutorBinding>(existing.data, "executor_bindings")?.target?.kind ?? null)
-      : null;
+    const previous = existing ? this.parseJson<ExecutorBinding>(existing.data, "executor_bindings") : null;
     const effective = existing && existing.id !== binding.id ? { ...binding, id: existing.id } : binding;
     this.db
       .stmt<[string, string, string, string, string, number]>(
@@ -4340,8 +4522,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         JSON.stringify(effective),
         effective.updatedAt,
       );
+    if (previous) this.rememberClearedLaunch(previous, effective);
+    if (!existing) this.deleteKv(this.bindingHistoryKey("removed", binding.executor, binding.scope));
     this.emit({ type: "bindings.updated", bindings: this.executorBindings() });
-    if (effective.target.kind === "host_credential" || prevTargetKind === "host_credential") {
+    if (effective.target.kind === "host_credential" || previous?.target?.kind === "host_credential") {
       this.emit({ type: "vault.updated", credentials: this.enrichedVaultCredentials() });
     }
   }
@@ -4350,6 +4534,11 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const existing = this.executorBinding(id);
     const r = this.db.stmt<[string]>("DELETE FROM executor_bindings WHERE id = ?").run(id);
     if (r.changes) {
+      // A legacy editor can still echo the removed target after restore and restart.
+      if (existing) {
+        this.rememberClearedLaunch(existing);
+        this.setKv(this.bindingHistoryKey("removed", existing.executor, existing.scope), existing.updatedAt);
+      }
       this.emit({ type: "bindings.updated", bindings: this.executorBindings() });
       if (existing?.target.kind === "host_credential") {
         this.emit({ type: "vault.updated", credentials: this.enrichedVaultCredentials() });
@@ -4466,7 +4655,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return { ...pool, health: this.accountPoolHealth(pool.id) };
   }
 
-  saveAccountPool(pool: AccountPool) {
+  saveAccountPool(pool: AccountPool, opts: { emit?: boolean } = {}) {
     const { health: _health, ...stored } = pool;
     this.db
       .stmt<[string, string, string, number, number]>(
@@ -4484,7 +4673,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
           .run(pool.id, existingId);
       }
     }
-    this.emit({ type: "pools.updated", pools: this.accountPools() });
+    if (opts.emit !== false) this.emit({ type: "pools.updated", pools: this.accountPools() });
   }
 
   deleteAccountPool(id: string) {

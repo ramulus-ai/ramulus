@@ -6,14 +6,25 @@ import { openExternalUrl } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
 import { triggerHaptic } from "../../shell/environment.ts";
 import { safeEndpoint } from "./account-center.ts";
-import { quotaPercent, quotaWindowLabel, remainingQuota } from "./account-quotas.ts";
-import { GatewayRepair } from "./GatewayRepair.tsx";
+import {
+  isPercentageWindow,
+  quotaPercent,
+  quotaReadNote,
+  quotaWindowLabel,
+  quotaWindowScope,
+  quotaWindowValue,
+  remainingQuota,
+  sharedBalanceLabel,
+} from "./account-quotas.ts";
+import { GatewayQuotaActions } from "./GatewayRepair.tsx";
 import { useAccountClock } from "./use-account-clock.ts";
+import type { GatewayQuotaRecheck } from "./use-gateway-quota-recheck.ts";
 
 export interface AccountQuotaCardActions {
   local?: boolean;
   onManageCredentials?: ((quota: UsageExecutorQuota) => void) | undefined;
   recheck?: (() => void) | undefined;
+  upstream?: GatewayQuotaRecheck | undefined;
   refreshing?: boolean;
   canRelogin?: (q: UsageExecutorQuota) => boolean;
   onRelogin?: (q: UsageExecutorQuota) => void;
@@ -61,8 +72,8 @@ function isQuotaAttention(q: UsageExecutorQuota): boolean {
   return q.status === "expired" || q.status === "error";
 }
 
-function hasNumericQuotaWindow(q: UsageExecutorQuota): boolean {
-  return q.windows.some((w) => !w.textOnly);
+function hasPercentageWindow(q: UsageExecutorQuota): boolean {
+  return q.windows.some(isPercentageWindow);
 }
 
 export function relativeTimeLabel(ts: number, now: number): string {
@@ -120,7 +131,7 @@ function AccountQuotaCard({
       return q.stale ? t("usage.quotasSourceLogStale") : t("usage.quotasSourceLog");
     }
     if (q.source === "gateway_live") {
-      return t("usage.quotasSourceGateway", { gateway: q.gatewayLabel || "Magpie" });
+      return t("quotaObservation.gateway", { gateway: q.gatewayLabel || "Magpie" });
     }
     if (q.source === "live_probe") return t("usage.quotasSourceLive");
     if (q.source === "isolated_profile") return t("usage.quotasSourceProfile");
@@ -148,10 +159,10 @@ function AccountQuotaCard({
     }
     if (q.status === "expired") return { cls: "att", text: t("usage.quotasStatusExpired") };
     if (q.status === "error") return { cls: "err", text: t("usage.quotasStatusError") };
-    if (expired) return { cls: "att", text: t("usage.quotasStatusStale") };
-    if (q.status === "rate_limited" || exhausted) {
+    if (exhausted || (!expired && q.status === "rate_limited")) {
       return { cls: "err", text: t("usage.quotasStatusLimited") };
     }
+    if (expired) return { cls: "att", text: t("usage.quotasStatusStale") };
     if (q.status === "available") return { cls: "", text: t("usage.quotasStatusStandby") };
     if (q.status === "unknown") return { cls: "", text: t("usage.quotasStatusUnknown") };
     return { cls: "ok", text: t("usage.quotasStatusActive") };
@@ -160,18 +171,23 @@ function AccountQuotaCard({
   const st = statusMeta(q);
   const attention = isQuotaAttention(q);
   const groups = groupQuotaWindows(q.windows);
+  // Gateway snapshots already name the gateway in their source line.
+  const alias = q.profileName?.trim() || (q.source !== "gateway_live" ? q.gatewayLabel?.trim() : null);
+  const seen = new Set([q.executorLabel.trim().toLowerCase()]);
+  if (alias) seen.add(alias.toLowerCase());
+  if (q.source === "gateway_live" && q.gatewayLabel) seen.add(q.gatewayLabel.trim().toLowerCase());
+  // A fallback display name can be the entire profile alias, including the separator.
+  const label = q.accountLabel?.trim();
+  const fields = label && !seen.has(label.toLowerCase()) ? label.split(" · ") : [];
   const identity = [
     q.email,
-    ...(q.accountLabel?.split(" · ") ?? []).map((part) =>
-      q.source === "host_vault" ? safeEndpoint(part) || part : part,
-    ),
+    ...fields.map((part) => (q.source === "host_vault" ? safeEndpoint(part) || part : part)),
     q.orgOrWorkspace,
     safeEndpoint(q.gateway?.origin),
   ];
   const kind = authKindLabel(q.authKind);
   if (!identity.some(Boolean)) identity.push(q.provider);
   if (kind && (!q.windows.length || q.authKind !== "subscription_oauth")) identity.push(kind);
-  const seen = new Set([q.executorLabel.trim().toLowerCase()]);
   const parts = identity.flatMap((value) => {
     const part = value?.trim();
     if (!part || seen.has(part.toLowerCase())) return [];
@@ -179,17 +195,25 @@ function AccountQuotaCard({
     return [part];
   });
   const subtitle = parts.join(" · ");
+  const accountName = [q.executorLabel, alias, subtitle, q.source === "gateway_live" && sourceLabel(q)]
+    .filter(Boolean)
+    .join(" · ");
 
+  const readNote = quotaReadNote(t, q);
+  const shared = sharedBalanceLabel(t, q);
   const updatedLabel =
     q.updatedAt && q.updatedAt > 0
-      ? nowTs - q.updatedAt < 60_000
-        ? t("usage.quotasUpdatedJustNow")
-        : t("usage.quotasUpdatedAgo", { time: relativeTimeLabel(q.updatedAt, nowTs) })
+      ? expired || readNote
+        ? t("goal.updatedAt", { time: new Date(q.updatedAt).toLocaleString(locale) })
+        : nowTs - q.updatedAt < 60_000
+          ? t("usage.quotasUpdatedJustNow")
+          : t("usage.quotasUpdatedAgo", { time: relativeTimeLabel(q.updatedAt, nowTs) })
       : null;
 
   return (
     <article
       data-account-id={q.id}
+      aria-label={accountName}
       tabIndex={q.source === "gateway_live" ? -1 : undefined}
       className={`usage-quota-card${attention ? " is-expired" : ""}${expired ? " is-stale" : ""}`}
     >
@@ -202,26 +226,29 @@ function AccountQuotaCard({
           )}
         </span>
         <div className="usage-quota-title-row">
-          <strong className="ell">{q.executorLabel}</strong>
+          <strong>{q.executorLabel}</strong>
           {q.plan ? <span className="usage-pill">{q.plan}</span> : null}
-          {q.profileName ? (
-            <span className="usage-pill is-sub">{q.profileName}</span>
-          ) : q.gatewayLabel ? (
-            <span className="usage-pill is-sub">{q.gatewayLabel}</span>
-          ) : null}
         </div>
         <span className={`set-status${st.cls ? ` ${st.cls}` : ""}`}>{st.text}</span>
-        {subtitle ? <small className="usage-quota-identity">{subtitle}</small> : null}
+        {alias || subtitle ? (
+          <small className="usage-quota-identity">
+            {alias ? <span className="usage-quota-alias">{alias}</span> : null}
+            {alias && subtitle ? " · " : null}
+            {subtitle}
+          </small>
+        ) : null}
       </div>
 
-      {(q.source === "gateway_live" || q.source === "host_vault") && attention ? null : q.windows.length > 0 ? (
+      {readNote ? <p className="usage-quota-note is-warn">{readNote}</p> : null}
+      {(q.source === "gateway_live" || q.source === "host_vault") && attention && !q.stale ? null : q.windows.length >
+        0 ? (
         <div className="usage-quota-windows">
           {groups.map((grp, gIdx) => (
             <div key={grp.group ?? `grp-${gIdx}`} className="usage-quota-group">
               {grp.group ? <span className="usage-quota-group-h">{localizeGroupLabel(grp.group)}</span> : null}
               {grp.items.map((w) => {
                 const reset = formatResetCountdown(w.resetsAt, nowTs);
-                const winLabel = localizeWindowLabel(w.label);
+                const winLabel = [localizeWindowLabel(w.label), quotaWindowScope(t, w)].filter(Boolean).join(" · ");
                 const resetText =
                   reset?.kind === "in"
                     ? t("usage.quotasResetIn", { time: reset.label })
@@ -230,12 +257,12 @@ function AccountQuotaCard({
                       : reset?.kind === "passed"
                         ? t("usage.quotasResetPassed")
                         : null;
-                if (w.textOnly) {
+                if (!isPercentageWindow(w)) {
                   return (
                     <div key={w.id} className="usage-quota-kv">
                       <span className="usage-quota-win-lbl">{winLabel}</span>
                       <span className="usage-quota-win-meta num">
-                        <strong>{w.displayValue ?? "—"}</strong>
+                        <strong>{quotaWindowValue(t, locale, w) ?? "—"}</strong>
                         {resetText ? <small className="dim">{resetText}</small> : null}
                       </span>
                     </div>
@@ -267,7 +294,9 @@ function AccountQuotaCard({
                       <div className="usage-quota-track">
                         <meter
                           className="sr-only"
-                          aria-label={winLabel}
+                          aria-label={[accountName, grp.group && localizeGroupLabel(grp.group), winLabel]
+                            .filter(Boolean)
+                            .join(" · ")}
                           min={0}
                           max={100}
                           value={100 - pct}
@@ -282,9 +311,9 @@ function AccountQuotaCard({
             </div>
           ))}
         </div>
-      ) : q.balanceDisplay ? (
+      ) : q.balanceDisplay || shared ? (
         <div className="usage-quota-kv">
-          <span className="usage-quota-win-lbl">{t("usage.quotasBalance")}</span>
+          <span className="usage-quota-win-lbl">{shared ?? t("usage.quotasBalance")}</span>
           <strong className="num">{q.balanceDisplay}</strong>
         </div>
       ) : (
@@ -299,9 +328,9 @@ function AccountQuotaCard({
       <div className="usage-quota-foot-row">
         <small className="usage-quota-foot dim">{sourceLabel(q)}</small>
         <div className="usage-quota-foot-badges">
-          {q.windows.length > 0 && q.balanceDisplay ? (
+          {q.windows.length > 0 && (q.balanceDisplay || shared) ? (
             <span className="usage-quota-badge num">
-              {t("usage.quotasBalance")} · {q.balanceDisplay}
+              {[shared ?? t("usage.quotasBalance"), q.balanceDisplay].filter(Boolean).join(" · ")}
             </span>
           ) : null}
           {(q.resetCreditsAvailable ?? 0) > 0 ? (
@@ -319,6 +348,7 @@ function AccountQuotaCard({
             {t(actions.refreshing ? "common.loading" : "accountChoice.refresh")}
           </button>
         );
+        if (q.source === "native_log") return null;
         if (q.source === "host_vault" && (attention || q.status === "unknown")) {
           if (!actions?.onManageCredentials) return null;
           return (
@@ -330,11 +360,13 @@ function AccountQuotaCard({
             </div>
           );
         }
-        if (q.source === "gateway_live" && attention)
+        if (q.source === "gateway_live")
           return (
-            <GatewayRepair
+            <GatewayQuotaActions
               local={Boolean(actions?.local)}
               quota={q}
+              repair={attention}
+              upstream={actions?.upstream}
               onRecheck={actions?.recheck}
               refreshing={Boolean(actions?.refreshing)}
             />
@@ -343,8 +375,6 @@ function AccountQuotaCard({
         const showSwitch = !attention && Boolean(actions?.onSwitch && actions.canSwitch?.(q));
         const showChat = !attention && !exhausted && Boolean(actions?.onStartChat && actions.canStartChat?.(q));
         const showRecheck = !attention && (expired || exhausted || q.status === "rate_limited") && recheck;
-        if (q.source === "gateway_live")
-          return showRecheck ? <div className="usage-quota-actions">{showRecheck}</div> : null;
         const links = getProviderLinks(q.provider ?? q.executor);
         const billingUrl = links.billingUrl ?? links.apiKeyUrl;
         if (!showRelogin && !showSwitch && !showChat && !billingUrl && !showRecheck) return null;
@@ -413,8 +443,8 @@ export function AccountQuotaList({
       const { expired, exhausted } = quotaHeadroom(quota, now);
       return !expired && !exhausted && (quota.status === "active" || quota.status === "available");
     }),
-    windows: connected.filter(hasNumericQuotaWindow),
-    accounts: connected.filter((q) => !hasNumericQuotaWindow(q)),
+    windows: connected.filter(hasPercentageWindow),
+    accounts: connected.filter((q) => !hasPercentageWindow(q)),
     expired: quotas.filter(isQuotaAttention),
   };
   const options: { id: QuotaFilter; label: string }[] = [

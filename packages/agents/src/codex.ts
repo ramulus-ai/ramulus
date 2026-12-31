@@ -31,6 +31,8 @@ import {
   type PermissionOption,
   type PlanEntry,
   type QuestionSpec,
+  type QuotaWindowMetadata,
+  quotaHeadroom,
   type RateLimitSummary,
   type Readiness,
   type RequestAnswer,
@@ -43,6 +45,7 @@ import {
   splitFastEffortToken,
   type ToolKind,
   type TurnInput,
+  uniqueActiveAccount,
 } from "@ramulus/core";
 import {
   buildApprovalRiskView,
@@ -73,11 +76,13 @@ import {
   runCommand,
   withTimeout,
 } from "./internal/process.ts";
+import { applyAccountQuota, codexQuotaScope, quotaModels, quotaSubject } from "./internal/quota.ts";
 import { SessionCore } from "./internal/session.ts";
 import { sessionEnv } from "./internal/session-env.ts";
 import { parseCodexSkills } from "./internal/slash-commands.ts";
 import { compactSubagentSummary } from "./internal/subagent-detect.ts";
 import {
+  codexHistoryToolStatus,
   discoverDiskNativeSessions,
   normalizeCwdKey,
   paginateNativeHistoryTurns,
@@ -354,15 +359,28 @@ function formatCodexWindowLabel(mins: number | null, fallbackLabel: string): str
   return fallbackLabel;
 }
 
+function codexGlobalAllowed(raw: JsonObject) {
+  const envelope = raw.rateLimits ?? raw.rate_limits;
+  return raw.ordinaryUsageAllowed ?? raw.ordinary_usage_allowed ?? (envelope ? raw.allowed : null);
+}
+
 function parseRateLimits(raw: JsonObject | null): RateLimitSummary | null {
   if (!raw) return null;
-  const rl = obj(raw.rateLimits ?? raw);
-  if (Object.keys(rl).length === 0 && typeof raw.ordinaryUsageAllowed !== "boolean") return null;
+  const rl = obj(raw.rateLimits ?? raw.rate_limits ?? raw);
+  const byLimitId = obj(raw.rateLimitsByLimitId ?? raw.rate_limits_by_limit_id);
+  const subject = quotaSubject(raw, rl, ...Object.values(byLimitId).map(obj));
+  if (!subject) return null;
   const windows: RateLimitSummary["windows"] = [];
-  const pushWindow = (id: string, fallbackLabel: string, value: unknown, group: string | null = null) => {
+  const pushWindow = (
+    id: string,
+    fallbackLabel: string,
+    value: unknown,
+    scope: QuotaWindowMetadata,
+    group?: string,
+  ) => {
     const w = obj(value);
     const used = num(w.usedPercent ?? w.used_percent);
-    if (used === null) return;
+    if (used === null || used < 0 || used > 100) return;
     const mins = num(w.windowDurationMins ?? w.window_minutes);
     const label = formatCodexWindowLabel(mins, fallbackLabel);
     const resetsRaw = num(w.resetsAt ?? w.resets_at);
@@ -372,26 +390,32 @@ function parseRateLimits(raw: JsonObject | null): RateLimitSummary | null {
           ? Math.trunc(resetsRaw * 1000)
           : Math.trunc(resetsRaw)
         : null;
+    const modelIds = quotaModels(w);
     windows.push({
       id,
       label,
       ...(group ? { group } : {}),
-      usedPercent: Math.max(0, Math.min(100, used)),
+      ...(modelIds ? { modelIds } : scope),
+      usedPercent: used,
       resetsAt,
     });
   };
-  pushWindow("primary", "Primary window", rl.primary);
-  pushWindow("secondary", "Weekly window", rl.secondary);
+  const primaryLimitId = str(rl.limitId ?? rl.limit_id) || "codex";
+  const primaryScope = codexQuotaScope(rl, primaryLimitId);
+  const primaryGroup = primaryLimitId === "codex" ? undefined : str(rl.limitName) || primaryLimitId;
+  pushWindow("primary", "Primary window", rl.primary, primaryScope, primaryGroup);
+  pushWindow("secondary", "Weekly window", rl.secondary, primaryScope, primaryGroup);
 
   // Include any additional distinct model-lane limits from rateLimitsByLimitId (e.g. spark/fast tiers).
-  const primaryLimitId = str(rl.limitId);
-  const byLimitId = obj(raw.rateLimitsByLimitId);
   for (const [limitKey, bucketRaw] of Object.entries(byLimitId)) {
-    if (limitKey === primaryLimitId || limitKey === "codex") continue;
     const bucket = obj(bucketRaw);
-    const groupLabel = str(bucket.limitName) || str(bucket.normalModelSlug) || limitKey;
-    pushWindow(`${limitKey}:primary`, "Primary window", bucket.primary, groupLabel);
-    pushWindow(`${limitKey}:secondary`, "Weekly window", bucket.secondary, groupLabel);
+    const key = str(bucket.limitId ?? bucket.limit_id) || limitKey;
+    const scope = codexQuotaScope(bucket, key);
+    const group = key === "codex" ? undefined : str(bucket.limitName) || str(bucket.normalModelSlug) || key;
+    if (key !== primaryLimitId || !rl.primary)
+      pushWindow(`${limitKey}:primary`, "Primary window", bucket.primary, scope, group);
+    if (key !== primaryLimitId || !rl.secondary)
+      pushWindow(`${limitKey}:secondary`, "Weekly window", bucket.secondary, scope, group);
   }
 
   const credits = obj(rl.credits);
@@ -414,25 +438,30 @@ function parseRateLimits(raw: JsonObject | null): RateLimitSummary | null {
   const resetCreditsAvailable =
     resetCreditsCount !== null && resetCreditsCount >= 0 ? Math.trunc(resetCreditsCount) : null;
 
-  const primaryFull = windows.some((w) => !w.group && w.usedPercent >= 100);
+  // The planner evaluates each lane. A full window is never evidence of a global denial.
+  const globalAllowed = codexGlobalAllowed(raw);
   const ordinaryUsageAllowed =
-    typeof raw.ordinaryUsageAllowed === "boolean"
-      ? raw.ordinaryUsageAllowed
-      : typeof rl.allowed === "boolean"
+    typeof globalAllowed === "boolean"
+      ? globalAllowed
+      : typeof rl.allowed === "boolean" && !primaryGroup && !Object.keys(byLimitId).some((key) => key !== "codex")
         ? rl.allowed
-        : windows.length > 0
-          ? unlimited || !primaryFull
-          : null;
+        : null;
   const spendControlReached =
     typeof rl.spendControlReached === "boolean"
       ? rl.spendControlReached
       : typeof raw.spendControlReached === "boolean"
         ? raw.spendControlReached
-        : hasCredits === false && primaryFull
-          ? true
-          : null;
-  if (windows.length === 0 && ordinaryUsageAllowed === null && balanceDisplay === null) return null;
+        : null;
+  if (
+    !windows.length &&
+    ordinaryUsageAllowed === null &&
+    !spendControlReached &&
+    balanceDisplay === null &&
+    resetCreditsAvailable === null
+  )
+    return null;
   return {
+    ...subject,
     ordinaryUsageAllowed,
     windows,
     spendControlReached,
@@ -504,6 +533,52 @@ async function withShortCodexRpc<T>(
     signal?.removeEventListener("abort", onAbort);
     await proc.terminate(1_000);
   }
+}
+
+// Use the control connection itself. A separate probe would leave another app-server startup
+// between the identity check and logout. Only an absent roster method permits skipping that read.
+async function matchesCodexLogout(
+  rpc: JsonRpcConnection,
+  env: NodeJS.ProcessEnv,
+  target: AccountSummary,
+): Promise<boolean> {
+  const [gateway, roster] = await Promise.all([
+    readCodexConfigGateway(env),
+    rpc.request("accountSession/list", {}, 4_000).catch((error: unknown) => {
+      if (error instanceof RpcError && error.code === -32601) return null;
+      throw error;
+    }),
+  ]);
+  const endpoint = env.OPENAI_BASE_URL?.trim() || gateway.baseUrl || null;
+  if (endpoint !== target.endpoint || (gateway.provider || "openai") !== target.provider) return false;
+  const entries = roster ? (roster.accounts ?? roster.sessions ?? roster.data) : [];
+  if (!Array.isArray(entries)) return false;
+  const sessions = entries.map(obj);
+  const active = sessions.filter((s) => s.active === true || s.isActive === true);
+  const session = active[0];
+  const sessionId = (s: JsonObject) => str(s.accountId) || str(s.id);
+  if (
+    sessions.some((s) => s.active !== undefined && s.isActive !== undefined && s.active !== s.isActive) ||
+    (sessions.length > 0 &&
+      (!session ||
+        active.length !== 1 ||
+        sessionId(session) !== target.id ||
+        sessions.filter((s) => sessionId(s) === target.id).length !== 1 ||
+        (session.organizationId ?? null) !== (target.organizationId ?? null) ||
+        (session.workspaceAccountId ?? null) !== (target.workspaceAccountId ?? null)))
+  )
+    return false;
+
+  const account = obj((await rpc.request("account/read", { refreshToken: false }, 6_000)).account);
+  // An email, an API key login, or a stale roster alone cannot identify the active account.
+  if (account.type !== "chatgpt" && account.type !== "chatgptAuthTokens") return false;
+  return (
+    (!session || target.provider === "openai") &&
+    (session || !endpoint ? "subscription_oauth" : "custom_gateway") === target.authKind &&
+    account.accountId === target.id &&
+    (account.organizationId ?? null) === (target.organizationId ?? null) &&
+    (account.workspaceAccountId ?? null) === (target.workspaceAccountId ?? null)
+  );
 }
 
 async function listCodexModels(
@@ -579,11 +654,17 @@ async function probeCodexAppServer(
 
       // Collect multi-account pool if Codex exposes accountSession/list
       const sessionEntries = arr(sessionsRes?.accounts ?? sessionsRes?.sessions ?? sessionsRes?.data);
+      let sessionConflict = false;
       for (const rawEntry of sessionEntries) {
         const entry = obj(rawEntry);
         const entryId = str(entry.accountId) || str(entry.id);
-        if (!entryId) continue;
         const isActive = entry.isActive === true || entry.active === true;
+        if (
+          (entry.active !== undefined && entry.isActive !== undefined && entry.active !== entry.isActive) ||
+          (isActive && !entryId)
+        )
+          sessionConflict = true;
+        if (!entryId) continue;
         accounts.push({
           id: entryId,
           stableIdentity: true,
@@ -592,15 +673,14 @@ async function probeCodexAppServer(
           provider: "openai",
           source: "native_store",
           authKind: "subscription_oauth",
-          status:
-            isActive && rateLimits?.ordinaryUsageAllowed === false ? "rate_limited" : isActive ? "active" : "available",
+          status: isActive ? "active" : "available",
           email: str(entry.email) || null,
           displayName: str(entry.name) || str(entry.displayName) || str(entry.email) || null,
           orgOrWorkspace: str(entry.workspaceName) || str(entry.workspaceId) || null,
           plan: str(entry.planType) || str(entry.plan) || null,
           endpoint: effectiveEndpoint,
           expiresAt: null,
-          rateLimits: isActive ? rateLimits : null,
+          rateLimits: null,
           isActive,
         });
       }
@@ -619,12 +699,11 @@ async function probeCodexAppServer(
             id: activeId || `unverified:${accType}`,
             stableIdentity: Boolean(activeId),
             ...(str(acc.workspaceAccountId) ? { workspaceAccountId: str(acc.workspaceAccountId) } : {}),
-            ...(str(acc.workspaceAccountId) ? { workspaceAccountId: str(acc.workspaceAccountId) } : {}),
             ...(str(acc.organizationId) ? { organizationId: str(acc.organizationId) } : {}),
             provider: configGateway.provider || "openai",
             source: env.OPENAI_API_KEY?.trim() && accType === "apiKey" ? "host_env" : "native_store",
             authKind,
-            status: rateLimits?.ordinaryUsageAllowed === false ? "rate_limited" : "active",
+            status: "active",
             email: activeEmail,
             displayName:
               activeEmail ||
@@ -633,21 +712,37 @@ async function probeCodexAppServer(
             plan: activePlan,
             endpoint: effectiveEndpoint,
             expiresAt: null,
-            rateLimits,
+            rateLimits: null,
             isActive: true,
           });
         }
-        const active = accounts.find((a) => a.isActive) ?? accounts[0] ?? null;
+        const marked = accounts.filter((a) => a.isActive);
+        const selected = marked.length === 1 ? marked[0] : null;
+        const active =
+          selected &&
+          !sessionConflict &&
+          accounts.filter((item) => item.id === selected.id && item.provider === selected.provider).length === 1 &&
+          (!activeId || selected.id === activeId) &&
+          (!str(acc.workspaceAccountId) || str(acc.workspaceAccountId) === selected.workspaceAccountId) &&
+          (!str(acc.organizationId) || str(acc.organizationId) === selected.organizationId)
+            ? selected
+            : null;
+        if (!active) {
+          for (const account of accounts) {
+            account.isActive = false;
+            account.stableIdentity = false;
+          }
+        }
         return {
           state: "ready",
           models,
           auth: {
             topology: "single-account",
             state: "authenticated",
-            accounts,
+            accounts: applyAccountQuota(accounts, rateLimits, activeId),
             activeAccountId: active?.stableIdentity === false ? null : (active?.id ?? null),
-            canSwitchAccount: accounts.length > 1 && active?.stableIdentity !== false,
-            canLogout: true,
+            canSwitchAccount: accounts.length > 1 && active?.stableIdentity === true,
+            canLogout: active?.stableIdentity === true,
             supportsIsolatedProfiles: true,
             methods: codexAuthMethods,
             manualCommand: "codex login",
@@ -1437,6 +1532,7 @@ class CodexSession implements AgentSession {
   #planStreamed = new Set<string>();
   /** Review-mode items already announced via status.notice in the active turn. */
   #seenReviewItems = new Set<string>();
+  #lastQuotaNotice: number | "rejected" | null = null;
   #seenQuestionMessages = new Set<string>();
   #defaultInputEnabledByClient = false;
   /** Tool call IDs already emitted as `tool.started` in the active turn. */
@@ -2027,6 +2123,7 @@ class CodexSession implements AgentSession {
     this.#reasoningKeys.clear();
     this.#planStreamed.clear();
     this.#seenReviewItems.clear();
+    this.#lastQuotaNotice = null;
     this.#seenQuestionMessages.clear();
     this.#startedTools.clear();
     this.#collabInputs.clear();
@@ -3867,9 +3964,27 @@ class CodexSession implements AgentSession {
         core.emit({ type: "status.notice", level: "warning", title, message });
         return;
       }
-      case "account/rateLimits/updated":
-        // Rolling rate-limit snapshots are queried on demand via `auth.readRateLimits`; ignore silently here.
+      case "account/rateLimits/updated": {
+        if (!core.turnActive || !this.#turnId || staleTurn || core.closing) return;
+        const limits = parseRateLimits(params);
+        if (!limits) return;
+        // The Host treats an unscoped rejection as account-wide. A full lane is only a measurement.
+        const rejected = codexGlobalAllowed(params) === false || params.spendControlReached === true;
+        const model = this.#turnModel?.model ?? this.#modelSelection.model;
+        const used = quotaHeadroom(limits, Date.now(), model).tightest?.usedPercent;
+        const notice = rejected ? "rejected" : used != null && used >= 85 ? used : null;
+        if (notice == null || notice === this.#lastQuotaNotice || this.#lastQuotaNotice === "rejected") return;
+        this.#lastQuotaNotice = notice;
+        core.emit({
+          type: "status.notice",
+          level: "warning",
+          code: "rate_limited",
+          rateLimitStatus: notice === "rejected" ? "rejected" : "allowed_warning",
+          message: notice === "rejected" ? "Codex rate limit reached." : `Codex quota used: ${notice}%.`,
+          ...(typeof notice === "number" ? { usedPercent: notice } : {}),
+        });
         return;
+      }
       case "configWarning": {
         const summary = str(params.summary).trim();
         const details = str(params.details).trim();
@@ -4574,23 +4689,37 @@ export function createCodexAdapter(base: AdapterOptions): AgentAdapter {
         );
       },
 
-      async logout({ env, extraArgs }) {
-        const launch = await resolveAgentLaunch(ID, "codex", { ...options, env });
-        if (!launch) throw new AgentError("unsupported", "Codex (codex) was not found");
-        const merged = { ...launch.env, ...env };
+      async logout({ provider, accountId, expectedAccount, env, extraArgs }) {
+        if (
+          !expectedAccount?.stableIdentity ||
+          expectedAccount.source !== "native_store" ||
+          !expectedAccount.isActive ||
+          !accountId ||
+          expectedAccount.id !== accountId ||
+          expectedAccount.provider !== provider
+        )
+          return "account_changed" as const;
+        let dispatched = false;
         try {
+          const launch = await resolveAgentLaunch(ID, "codex", { ...options, env });
+          if (!launch) return "account_changed" as const;
+          const merged = { ...launch.env, ...env };
           await withShortCodexRpc(
             launch.binary,
             merged,
             async (rpc) => {
+              if (!(await matchesCodexLogout(rpc, merged, expectedAccount))) return;
+              // account/logout has no identity precondition. An external change after the read
+              // can still race this request. Never retry a lost reply through another command.
+              dispatched = true;
               await rpc.request("account/logout", {}, 10_000);
             },
             extraArgs,
           );
-        } catch {
-          const fallback = await runCommand(launch.binary, ["logout"], { env: merged, timeoutMs: 10_000 });
-          if (!fallback.ok) throw new AgentError("internal", fallback.stderr.trim() || "Codex sign-out failed");
+        } catch (error) {
+          if (dispatched) throw error;
         }
+        if (!dispatched) return "account_changed" as const;
       },
 
       async readRateLimits(env, extraArgs, signal) {
@@ -4623,7 +4752,7 @@ export function createCodexAdapter(base: AdapterOptions): AgentAdapter {
         const auth = report.auth;
         return {
           state: auth?.state ?? "unknown",
-          account: auth?.accounts.find((a) => a.isActive) ?? auth?.accounts[0] ?? null,
+          account: uniqueActiveAccount(auth),
         };
       },
     },
@@ -4795,6 +4924,7 @@ async function readCodexHistoryViaRpc(
     return await withShortCodexRpc(launch.binary, { ...launch.env, ...env }, async (rpc) => {
       const res = await rpc.request("thread/read", { threadId, includeTurns: true }, 12_000);
       const threadObj = obj(res.thread);
+      if (threadObj.id && threadObj.id !== threadId) return { turns: [], title: null };
       const title = sanitizeNativeTitle(str(threadObj.name));
       const turns = arr(threadObj.turns ?? res.turns);
       return {
@@ -4802,11 +4932,23 @@ async function readCodexHistoryViaRpc(
         turns: turns.map((rawTurn, idx) => {
           const t = obj(rawTurn);
           const items = arr(t.items).map(obj);
-          const userText = items
-            .filter((i) => str(i.type) === "userMessage" || str(i.role) === "user")
-            .map((i) => str(i.text) || contentText(i.content))
-            .filter(Boolean)
-            .join("\n");
+          const users = items.filter((i) => str(i.type) === "userMessage" || str(i.role) === "user");
+          const userInputs = users.map((i) => str(i.text) || contentText(i.content));
+          const nativeEntryId = str(users[0]?.id);
+          const nativeTurnId = str(t.id);
+          const tools = items
+            .filter((i) => TOOL_ITEMS.has(str(i.type)))
+            .map((item) => {
+              // Live Codex tool.started uses the app-server item ID.
+              const callId = str(item.id);
+              return {
+                ...(callId ? { callId } : {}),
+                toolKind: toolKindOf(str(item.type)),
+                title: toolTitle(item),
+                status: codexHistoryToolStatus(item),
+                files: toolLocations(item).map((location) => location.path),
+              };
+            });
           const assistantText = items
             .filter((i) => str(i.type) === "agentMessage" || str(i.role) === "assistant")
             .map((i) => str(i.text) || contentText(i.content))
@@ -4817,7 +4959,12 @@ async function readCodexHistoryViaRpc(
             statusRaw === "completed" || statusRaw === "interrupted" || statusRaw === "failed" ? statusRaw : "unknown";
           return {
             turnIndex: idx + 1,
-            userText,
+            ...(nativeTurnId ? { nativeTurnId } : {}),
+            ...(nativeEntryId ? { nativeEntryId } : {}),
+            ...(userInputs.length > 1 ? { userInputs } : {}),
+            ...(status !== "unknown" && !t.error && userInputs.length ? { nativeTerminal: status } : {}),
+            ...(tools.length ? { tools } : {}),
+            userText: userInputs.join("\n"),
             assistantText,
             status,
             timestamp: num(t.startedAt),

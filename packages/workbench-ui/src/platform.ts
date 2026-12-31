@@ -1186,8 +1186,8 @@ export interface WorkbenchPlatform {
     pairCloudHost?(entry: CloudHostDirectoryEntry, accessToken: string, deviceName: string): Promise<string>;
     pending(): HostBindingsDocument["pending"];
     pendingRotation(): string | null;
-    resume(): Promise<string>;
-    discardPending(): Promise<void>;
+    resume(expected?: HostBindingsDocument["pending"]): Promise<string>;
+    discardPending(expected?: HostBindingsDocument["pending"]): Promise<void>;
     rotate(key: string): Promise<void>;
     storageStatus?: () => { backend: "secure" | "preferences" | "localStorage"; error: string | null };
     resetCorruptedStorage?: () => Promise<void>;

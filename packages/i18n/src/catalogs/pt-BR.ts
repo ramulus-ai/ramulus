@@ -1,18 +1,24 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Portuguese (Brazil) (pt-BR) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ptBR: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -6600,7 +6606,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "Sair limpa o cookie de sessão deste navegador; você precisará de um novo código ou link de pareamento para reconectar. Continuar?",
   "shell.accountsShortcut": "Contas e modelos",
-  "shell.accountsNeedsLogin": "{n} para entrar",
+  "shell.accountsNeedsLogin": "{n, plural, one {Entre novamente em # conta} other {Entre novamente em # contas}}",
   "newAgent.authOverride": "Conta",
   "newAgent.authShort": "Conta",
   "newAgent.authOverrideDefault": "Conta padrão",
@@ -8757,6 +8763,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "Janela de 7 dias",
   "usage.quotasWindow30d": "Janela de 30 dias",
   "usage.quotasSourceLive": "Verificação em tempo real",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "Ao vivo via {gateway}",
   "usage.quotasSourceNative": "CLI nativa",
   "usage.quotasSourceProfile": "Profile isolado",
@@ -10700,6 +10707,15 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "Contas nativas (alterna a conta ativa da CLI)",
   "accountChoice.find": "Buscar contas",
   "accountChoice.unchanged": "Estes escopos mantêm suas contas padrão: {scopes}",
+  "accountPoolRecovery.manual": "Verifique a cota com seu provedor",
+  "accountPoolRecovery.previewModel": "Prévia · {model}",
+  "accountPoolRecovery.ordinary": "Cota padrão",
+  "accountPoolRecovery.initial": "Disponíveis para novas tarefas · {count, number}",
+  "accountPoolRecovery.possible": "Contas de reserva se ativado · {count, number}",
+  "accountPoolRecovery.first": "Primeira reserva · {name}",
+  "accountPoolRecovery.pending": "Verificação pendente",
+  "accountPoolRecovery.paidPaused": "Verifique as assinaturas antes de usar uma conta cobrada por uso",
+  "accountPoolRecovery.unconfirmed": "Acesso não confirmado. Verifique novamente.",
   "accountChoice.backups":
     "{count, plural, one {# conta de reserva automática} other {# contas de reserva automáticas}}",
   "accountChoice.endsOnLimit": "Pausa ao esgotar a cota",
@@ -10725,7 +10741,19 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "Enviado",
   "accountChoice.complete": "Concluído",
   "accountChoice.sharedLogin": "Login compartilhado",
+  ...accountActionMessages,
   "accountChoice.newChat": "Nova conversa vazia",
+  "accountChoice.otherHost": "A conta anterior pertence a outro Host. Escolha uma conta neste Host.",
+  "accountChoice.otherWorkspace":
+    "A conta {account} foi selecionada em “{workspace}”. Escolha uma conta para este espaço de trabalho.",
+  "accountChoice.otherExecutor":
+    "A conta {account} foi selecionada para {executor}. Escolha uma conta para este agente.",
+  "accountChoice.savedReading": "Conta {n, number}",
+  "accountChoice.noOfflineReadings": "Não há registros de cota salvos. Reconecte-se para ver as contas.",
+  "accountChoice.none": "Nenhuma conta ainda. Adicione uma conta para começar.",
+  "accountChoice.messageNotSent": "Mensagem não enviada",
+  "accountChoice.historyChanged":
+    "A conta ou o histórico incluído na mensagem mudou. Confira a conta e a mensagem novamente.",
   "accountChoice.drift": "A conta ou o escopo mudou. Confira e escolha novamente.",
   "accountChoice.scheduleReview":
     "Nada foi enviado. Volte à conta original na conversa ou confirme a transferência e envie uma mensagem manualmente. Depois, retome a tarefa.",
@@ -10748,12 +10776,16 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "Todos os serviços",
   "accountChoice.scope": "Selecionar escopo da autorização",
   "accountChoice.duplicate": "Identidade duplicada",
+  "accountChoice.noBillingProof": "Troca automática indisponível. A identidade de cobrança não foi verificada.",
   "accountChoice.billing": "Custo desconhecido",
   "accountChoice.exhausted": "Cota esgotada",
   "accountChoice.upgrade": "Atualize o host antes de alterar as contas",
   "accountChoice.backup": "Configurar reserva",
   "accountChoice.policyBody":
-    "As conversas neste escopo podem compartilhar mensagens, resumos de arquivos e resultados de ferramentas entre as contas selecionadas.",
+    "Compartilhe mensagens neste escopo. Autorize outros conteúdos separadamente em ambas as contas.",
+  "accountChoice.transfer.attachments": "Anexos e resumos de arquivos",
+  "accountChoice.transfer.tools": "Chamadas de ferramentas e resultados",
+  "accountChoice.transfer.orchestration": "Tarefas delegadas e relatórios",
   "accountChoice.retryBinding": "Tentar vincular novamente",
   "accountChoice.gateway": "Atribuída pelo gateway · Custo desconhecido",
   "accountChoice.hidden": "Conta real não visível",

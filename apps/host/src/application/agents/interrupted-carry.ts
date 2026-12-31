@@ -1,9 +1,8 @@
 // Carries forward contiguous immediately-preceding interrupted or pre-dispatch failed user turns
 // (including their attachments) when the native Agent session never received or rolled back those turns.
-import type { AttachmentRef, ExecutorId, Item, ItemOf, Turn, TurnInput } from "@ramulus/core";
+import type { AttachmentRef, ExecutorId, Item, ItemOf, Turn, TurnAccountAttempt, TurnInput } from "@ramulus/core";
 
 const MAX_CARRIED_PRIOR_TURNS = 4;
-const MAX_CARRIED_PRIOR_CHARS = 8_000;
 const MAX_TOTAL_TURN_ATTACHMENTS = 16;
 
 const POISON_FAILURE_CODES = new Set(["invalid_request", "content_filtered", "context_overflow", "unsupported"]);
@@ -19,6 +18,31 @@ export interface PriorInterruptedCarryPlan {
   entries: CarriedPriorTurnEntry[];
   /** Deduplicated historical attachments to resolve and attach alongside the current turn's attachments. */
   attachmentsToCarry: AttachmentRef[];
+}
+
+/** A user stop during startup did not submit anything. It can only supply
+ * a later clarification on the very same route, never history for transfer. */
+export function stoppedOnSameRoute(
+  turn: Turn,
+  current: Omit<TurnAccountAttempt, "at" | "outcome" | "reason"> | undefined,
+): boolean {
+  const previous = turn.accountAttempts?.[0];
+  return Boolean(
+    turn.interruptionKind === "user_stop" &&
+      turn.status === "interrupted" &&
+      turn.nativeDispatched === false &&
+      turn.accountAttempts?.length === 1 &&
+      previous?.submitted === false &&
+      previous.outcome === "interrupted" &&
+      current &&
+      current.subject === previous.subject &&
+      current.route === previous.route &&
+      current.source === previous.source &&
+      current.reference === previous.reference &&
+      current.revision === previous.revision &&
+      current.poolId === previous.poolId &&
+      current.memberId === previous.memberId,
+  );
 }
 
 /** The protected frame belongs to a single Live run. The cancellation code
@@ -74,9 +98,8 @@ function formatUserMessageText(msg: ItemOf<"user_message">): string {
       missingFileRefs.push(token);
     }
   }
-  const trimmed = msg.text.trim();
-  if (missingFileRefs.length === 0) return trimmed;
-  return trimmed ? `${missingFileRefs.join(" ")}\n${trimmed}` : missingFileRefs.join(" ");
+  if (missingFileRefs.length === 0) return msg.text;
+  return msg.text ? `${missingFileRefs.join(" ")}\n${msg.text}` : missingFileRefs.join(" ");
 }
 
 /** Read only the immediate predecessor on ordinary sends. Empty failed turns
@@ -104,6 +127,8 @@ export function selectPriorInterruptedTurns(params: {
   /** Most recent first, strictly before the supplied index. */
   turnsBefore: (before: number, limit: number) => readonly Turn[];
   itemsForTurn: (turnId: string) => readonly Item[];
+  /** A rejected or out-of-scope row ends the chain, even inside a page. */
+  canInclude?: (turn: Turn) => boolean;
   currentTurn: Turn;
   currentInput: TurnInput;
   executor: ExecutorId;
@@ -117,7 +142,7 @@ export function selectPriorInterruptedTurns(params: {
 
   const reversed: CarriedPriorTurnEntry[] = [];
   for (const prev of precedingTurns(currentTurn.index, turnsBefore)) {
-    if (prev.id === carriedBoundaryTurnId) break;
+    if (prev.id === carriedBoundaryTurnId || (params.canInclude && !params.canInclude(prev))) break;
     if (prev.status === "completed" || prev.status === "unknown" || prev.status === "running") break;
     if (prev.executor && prev.executor !== executor) break;
 
@@ -178,7 +203,7 @@ export function selectPriorInterruptedTurns(params: {
     const allAttsAlreadyPresent = entry.attachments.every(
       (a) => currentAttIds.has(a.id) || currentAttShas.has(a.sha256),
     );
-    if (entry.text === normalizedCurrentText && allAttsAlreadyPresent) {
+    if (entry.text === currentInput.text && allAttsAlreadyPresent) {
       continue;
     }
     entries.push(entry);
@@ -206,7 +231,6 @@ export function formatInterruptedPriorTurnsEnvelope(
   if (entries.length === 0) return latestUserText;
 
   const sections: string[] = [];
-  let remainingChars = MAX_CARRIED_PRIOR_CHARS;
 
   for (const entry of entries) {
     const label =
@@ -214,12 +238,9 @@ export function formatInterruptedPriorTurnsEnvelope(
         ? `[Turn ${entry.turn.index} — interrupted before delivery]`
         : `[Turn ${entry.turn.index} — interrupted before any response]`;
     const lines: string[] = [label];
-    if (entry.text && remainingChars > 0) {
-      const body =
-        entry.text.length > remainingChars ? `${entry.text.slice(0, remainingChars).trimEnd()}…` : entry.text;
-      remainingChars = Math.max(0, remainingChars - body.length);
-      lines.push(body);
-    }
+    // These are unfulfilled user instructions. Even a one-character tail
+    // can change their meaning. Let the executor reject oversized input intact.
+    if (entry.text) lines.push(entry.text);
     if (entry.attachments.length > 0) {
       const included = entry.attachments.filter((a) => includedAttachmentIds.has(a.id));
       const referenced = entry.attachments.filter((a) => !includedAttachmentIds.has(a.id));

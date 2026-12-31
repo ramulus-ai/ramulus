@@ -33,7 +33,9 @@ import type { ToolOutputStore } from "../../storage/tool-outputs.ts";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { LibraryCatalogService } from "../library/catalog.ts";
+import type { CommandStore } from "../ports.ts";
 import type { AgentAccessService, AgentPrincipal } from "./access.ts";
+import { assertForkIdentity } from "./account-handoff.ts";
 import { buildCarriedContextBundle } from "./context-bundle.ts";
 import { collectWorkspaceEnvContext, type EnvContextStore } from "./env-context.ts";
 import { readComposerMemory, resolveSuitePreview } from "./execution-defaults.ts";
@@ -55,7 +57,9 @@ export interface ForkRequest {
   targetModel?: string | null | undefined;
 }
 
-interface ForkStore extends EnvContextStore {
+interface ForkStore
+  extends EnvContextStore,
+    Partial<Pick<CommandStore, "executorBindings" | "accountPool" | "agentProfile" | "vaultCredential">> {
   write<T>(operation: () => T): T;
   agent(id: string): Agent | null;
   saveAgent(agent: Agent): void;
@@ -82,6 +86,7 @@ interface ForkRuntimeAdapter {
     agentId: string,
     ref: NativeRef,
     opts: { cwd: string; fromNativeTurnId?: string; fromNativeEntryId?: string; fromTurnIndex?: number },
+    recheck?: () => void,
   ): Promise<NativeRef | null>;
   releaseDetachedFork(opening: Promise<AgentSession>): Promise<NativeRef | null>;
   items(agentId: string): Item[];
@@ -516,6 +521,54 @@ export async function executeAgentFork(
       ? callerPrincipal.permissionMode
       : rawPermissionMode;
 
+  // Native forks may copy opaque history even before the child exists. Bind the
+  // source and destination before either fork path and after each asynchronous gap.
+  const nativeRequested = plan.forkMode === "native";
+  const checkIdentity = () => {
+    const current = repo.agent(src.id);
+    const principal = callerPrincipal && agentAccess?.principalForAgent(callerPrincipal.agentId);
+    if (
+      !current ||
+      current.archived ||
+      current.executor !== src.executor ||
+      current.workspaceId !== src.workspaceId ||
+      current.nativeRef?.nativeId !== src.nativeRef?.nativeId ||
+      current.permissionMode !== src.permissionMode ||
+      JSON.stringify(current.allowedPeerHostIds) !== JSON.stringify(src.allowedPeerHostIds) ||
+      (callerPrincipal &&
+        (!principal ||
+          PERMISSION_MODE_RANK[principal.permissionMode] < PERMISSION_MODE_RANK[effectivePermissionMode] ||
+          !agentAccess?.agentVisible(principal, src.id) ||
+          !agentAccess.workspaceVisible(principal, targetWs.id)))
+    ) {
+      throw new CommandError("handoff_blocked", "The fork source or authorization changed.");
+    }
+    if (!plan.targetTurn && plan.forkMode === "context_carry") return null;
+    const target = {
+      ...current,
+      workspaceId: targetWs.id,
+      executor: effectiveExecutor,
+      model: cmd.targetModel !== undefined ? cmd.targetModel : effectiveExecutor === src.executor ? src.model : null,
+      permissionMode: effectivePermissionMode,
+      authBindingOverride: effectiveExecutor === current.executor ? current.authBindingOverride : null,
+      poolLease: effectiveExecutor === current.executor ? current.poolLease : null,
+    };
+    return assertForkIdentity(
+      repo,
+      executors,
+      executors.info(effectiveExecutor),
+      current,
+      target,
+      plan.targetTurn?.id ?? null,
+      nativeRequested,
+      principal ? (id) => agentAccess?.agentVisible(principal, id) === true : undefined,
+    );
+  };
+  const approvedTarget = checkIdentity();
+  const recheck = () => {
+    if (checkIdentity() !== approvedTarget) throw new CommandError("account_changed", "The fork destination changed.");
+  };
+
   // Perform eager native protocol fork outside the SQLite write transaction.
   let forkedRef: NativeRef | null = null;
   if (plan.strategy === "native_head" || plan.strategy === "native_turn") {
@@ -532,15 +585,24 @@ export async function executeAgentFork(
         : {}),
     };
     try {
-      // Fast-path: reuse an already-warm (or prewarming) idle native session process with zero cold spawn.
       if (!crossWorkspace && runtime.tryWarmFork) {
-        forkedRef = await runtime.tryWarmFork(src.id, plan.sourceNativeRef, {
-          cwd: targetWs.path,
-          ...turnForkAnchors,
-        });
+        forkedRef = await runtime.tryWarmFork(
+          src.id,
+          plan.sourceNativeRef,
+          {
+            cwd: targetWs.path,
+            ...turnForkAnchors,
+          },
+          () => {
+            // Prewarming can outlive a login change or a revoked vault dependency.
+            recheck();
+            runtime.buildStartOptions(src);
+          },
+        );
       }
       if (!forkedRef) {
         runtime.assertOpen();
+        recheck();
         if (runtime.isActive(src.id)) throw new RuntimeError("busy", "Source Agent started running during fork");
         const startOpts = runtime.buildStartOptions(crossWorkspace ? { ...src, workspaceId: targetWs.id } : src);
         const forkOpts = {
@@ -631,6 +693,7 @@ export async function executeAgentFork(
   const finalPlan = plan;
 
   return repo.write(() => {
+    recheck();
     const allSourceTurns = repo.turns(src.id);
     const sourceRealTurns = allSourceTurns.filter((t) => t.index > 0).sort((a, b) => a.index - b.index);
     const cutoffIndex = finalPlan.targetTurn?.index ?? null;
@@ -663,7 +726,11 @@ export async function executeAgentFork(
       effort: effectiveEffort,
       ...(effectiveFast !== undefined ? { fast: effectiveFast } : { fast: undefined }),
       ...(effectiveAuthBindingOverride !== undefined ? { authBindingOverride: effectiveAuthBindingOverride } : {}),
-      poolLease: finalPlan.forkMode === "native" && !crossExecutor ? (src.poolLease ?? null) : null,
+      // A context fork has no sends yet. Its source cutoff is checked via the
+      // pending bundle, which may precede the parent's latest account attempt.
+      accountHistory: finalPlan.forkMode === "native" ? src.accountHistory : undefined,
+      accountTransfer: null,
+      poolLease: !crossExecutor && finalPlan.targetTurn ? (src.poolLease ?? null) : null,
       permissionMode: effectivePermissionMode,
       allowedPeerHostIds: forkedAllowedPeers && forkedAllowedPeers.length > 0 ? forkedAllowedPeers : undefined,
       parentId: crossWorkspace || isNativeSubagent(src) ? null : src.parentId,

@@ -2,8 +2,13 @@ import type { ComponentType } from "react";
 import { useEffect } from "react";
 import { useHostTree } from "../host.tsx";
 import { lazyModule, type PreloadableComponent, recoverableLazy } from "../ui/lazy-chunk.tsx";
+import { deviceHostKey } from "../workbench/device-selection.ts";
 import type { SettingPageId as PageId } from "./registry.ts";
 import type { NativeCliState } from "./use-native-cli-tools.ts";
+
+export function settingsHostKey(active: string | null | undefined) {
+  return active?.startsWith("devices:") ? deviceHostKey(active) : "local";
+}
 
 let settingsCssPromise: Promise<unknown> | null = null;
 export function preloadSettingsCss(): Promise<void> {

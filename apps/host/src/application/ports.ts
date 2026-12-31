@@ -333,6 +333,11 @@ export interface TurnUsageRecord {
   recordedAt: number;
 }
 
+export interface ClearedBindingLaunch {
+  customBinary: boolean;
+  envKeys: string[];
+}
+
 export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords, CompanionStore {
   readonly plugins: import("./plugins/ports.ts").PluginStore;
   subscribe(
@@ -454,8 +459,8 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   deleteItem(agentId: string, itemId: string): boolean;
   eventsSinceRaw(seq: number, limit?: number): Array<{ seq: number; data: string }>;
   receipt(commandId: string): Receipt | null;
-  receiptBinding(commandId: string): { authorityId: string; digest: string } | null;
-  bindReceipt(commandId: string, authorityId: string, digest: string): void;
+  receiptBinding(commandId: string): { authorityId: string; digest: string; ordinaryCommand?: true } | null;
+  bindReceipt(commandId: string, authorityId: string, digest: string, family?: "command"): void;
   saveReceipt(receipt: Receipt): void;
   finishReceipt(receipt: Receipt): void;
   pruneReceipts(keepCount: number): number;
@@ -469,6 +474,8 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   deleteAgentProfile(id: string): void;
   executorBindings(executor?: string): ExecutorBinding[];
   executorBinding(id: string): ExecutorBinding | null;
+  removedBindingRevision(executor: string, scope: ExecutorBinding["scope"]): number | null;
+  clearedBindingLaunch(binding: ExecutorBinding): ClearedBindingLaunch | null;
   saveExecutorBinding(binding: ExecutorBinding): void;
   deleteExecutorBinding(id: string): void;
   accountPools(executor?: string): AccountPool[];
@@ -500,6 +507,7 @@ export type WorkspaceDetails = (
 ) => Pick<Workspace, "unavailable" | "branch" | "primary" | "worktree" | "git">;
 
 export interface AgentRuntimeStore extends UnitOfWork, WorkspaceReader, AgentRecords {
+  afterRollback(effect: () => void): void;
   crossQuestion(id: string): CrossAgentQuestion | null;
   agentsToRecover(): Agent[];
   libraryAdoption(agentId: string): LibraryAdoption | null;

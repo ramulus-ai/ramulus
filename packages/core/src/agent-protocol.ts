@@ -1,7 +1,7 @@
 // Contract between the Host and Agent adapters (packages/agents & packages/engine).
 // See docs/en/architecture/agent-integration.md and native-capabilities.md.
 import { z } from "zod";
-import { type AccountSummary, ExecutorAuthInfo, type RateLimitSummary } from "./accounts.ts";
+import { type AccountSummary, ExecutorAuthInfo, RateLimitNotice, type RateLimitSummary } from "./accounts.ts";
 import { AgentManifestSummary, InstallProvenance, NativeEnvironmentInfo } from "./agent-manifest.ts";
 import { AgentSoftwareStatus } from "./agent-software.ts";
 import { ApprovalRiskView } from "./approval.ts";
@@ -157,6 +157,20 @@ export type AgentCapabilities = z.infer<typeof AgentCapabilities>;
 
 export const ExecutorInfo = z.object({
   accountRoutingVersion: z.number().int().positive().optional(),
+  /** Operation-level guarantees. Absence means only the legacy account contract is available. */
+  accountLifecycle: z
+    .object({
+      carriedCreate: z.boolean().optional(),
+      pooledReadiness: z.boolean().optional(),
+      reviewedBindings: z.boolean().optional(),
+      bindingLaunch: z.boolean().optional(),
+      targetedLogin: z.boolean().optional(),
+      loginReceipt: z.boolean().optional(),
+      memberProbe: z.boolean().optional(),
+      poolModelPreview: z.boolean().optional(),
+      poolCreateReceipt: z.boolean().optional(),
+    })
+    .optional(),
   id: ExecutorId,
   name: z.string(),
   kind: z.enum(["builtin", "external"]),
@@ -551,15 +565,25 @@ export const NativeSessionSummary = z.object({
 export type NativeSessionSummary = z.infer<typeof NativeSessionSummary>;
 
 export const NativeHistoryToolSummary = z.object({
+  /** Native call ID as emitted by tool.started. Never synthesize this from a title or position. */
+  callId: z.string().min(1).optional(),
   toolKind: ToolKind.optional(),
   title: z.string(),
-  status: z.enum(["completed", "failed", "unknown"]).default("completed"),
+  status: z.enum(["completed", "failed", "unknown"]).default("unknown"),
   files: z.array(z.string()).default([]),
   outputPreview: z.string().nullable().optional(),
 });
 export type NativeHistoryToolSummary = z.infer<typeof NativeHistoryToolSummary>;
 
 export const NativeHistoryTurn = z.object({
+  /** Match the anchors emitted by the live session, including earlier Claude assistant frames in the same turn. */
+  nativeTurnId: z.string().min(1).optional(),
+  nativeTurnAnchors: z.array(z.string().min(1)).optional(),
+  nativeEntryId: z.string().min(1).optional(),
+  /** Distinct user messages in delivery order when a turn includes in-flight corrections. */
+  userInputs: z.array(z.string()).min(1).optional(),
+  /** Explicit native outcome from a complete read. Older display-only status values cannot settle a turn. */
+  nativeTerminal: z.enum(["completed", "interrupted", "failed"]).optional(),
   runtimeModel: RuntimeModel.optional(),
   turnIndex: z.number().int().positive().optional(),
   userText: z.string(),
@@ -748,6 +772,10 @@ export const AgentEvent = z.discriminatedUnion("type", [
   /** Non-fatal live warning, info notice, or transient retry progress reported by an Agent. */
   z.object({
     type: z.literal("status.notice"),
+    /** Only a structured rejection is blocking. Legacy notices and forecasts remain display-only. */
+    rateLimitStatus: RateLimitNotice.shape.rateLimitStatus.optional(),
+    usedPercent: RateLimitNotice.shape.usedPercent,
+    rateLimitType: RateLimitNotice.shape.rateLimitType,
     level: z.enum(["info", "warning", "retry"]),
     title: z.string().nullable().optional(),
     message: z.string(),
@@ -962,6 +990,8 @@ export interface AgentProtocolLoginHandle {
 export type EnvRecord = Record<string, string | undefined>;
 
 export interface AgentAuthHooks {
+  /** The isolated native probe can identify the active principal independently of imported metadata. */
+  canVerifyProfileIdentity?: boolean;
   pinAccount?(target: {
     accountId: string;
     provider?: string | undefined;
@@ -982,12 +1012,14 @@ export interface AgentAuthHooks {
     env: EnvRecord;
     extraArgs?: string[];
   }): Promise<void>;
+  /** Return account_changed only when the native logout was never dispatched. */
   logout?(params: {
     provider?: string | null;
     accountId?: string | null;
+    expectedAccount?: AccountSummary;
     env: EnvRecord;
     extraArgs?: string[];
-  }): Promise<void>;
+  }): Promise<void | "account_changed">;
   readRateLimits?(
     env: EnvRecord,
     extraArgs?: string[],

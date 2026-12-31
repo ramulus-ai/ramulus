@@ -1,10 +1,20 @@
 // @vitest-environment happy-dom
-import { encodeHostInvitation, encodeHostInvitationWebLink, parseHostInviteInput } from "@ramulus/client";
-import type { HostBindingsDocument, HostInvitation } from "@ramulus/core";
+import {
+  CloudClaimNotIssuedError,
+  createHostClient,
+  createHostDirectoryStore,
+  encodeHostInvitation,
+  encodeHostInvitationWebLink,
+  type HostDirectory,
+  parseHostInviteInput,
+  saveStoredCloudSession,
+} from "@ramulus/client";
+import { HostAccessRoutes, type HostBindingsDocument, type HostInvitation, hostProofPayload } from "@ramulus/core";
 import { preloadSavedConversation } from "@ramulus/workbench-ui";
 import { describe, expect, it, vi } from "vitest";
 import {
   createWebBindingsStorage,
+  createWebRemoteHosts,
   detectBrowserNetworkType,
   resumePairedApp,
   watchLocalPairing,
@@ -67,6 +77,348 @@ describe("Web/H5 zero-install Remote Relay shell", () => {
       },
     };
   }
+
+  it("merges hidden-tab tree writes without reverting additions, revocations or credential rotation", async () => {
+    const storage = createWebBindingsStorage("ramulus.test.merge");
+    const replaceBindings = vi.fn(async () => {});
+    const directory = { replaceBindings } as unknown as HostDirectory;
+    const row = (hostId: string) => ({ enabled: true, binding: sampleBinding({ ...sampleInvitation(), hostId }) });
+    const locks = { request: async (_key: string, write: () => void) => write() };
+    vi.stubGlobal("navigator", { locks });
+    try {
+      storage.save({ hosts: [row("kept"), row("rotated"), row("revoked")], pending: null });
+      const initial = storage.load();
+      const old = createWebRemoteHosts(directory, storage, { initialBindings: initial });
+      const active = createWebRemoteHosts(directory, storage, { initialBindings: storage.load() });
+      const rotated = initial.hosts.find((item) => item.binding.hostId === "rotated")!;
+      await active.saveBinding("new", row("new"));
+      await active.saveBinding("revoked");
+      await active.saveBinding("rotated", { ...rotated, binding: { ...rotated.binding, token: "R".repeat(43) } });
+      for (const { binding } of initial.hosts) {
+        old.saveTree(binding, {
+          grantId: binding.grant.id,
+          observedAt: 10,
+          tree: {
+            host: { id: binding.hostId, name: "Cached", kind: "remote", status: "online", version: "1" },
+            executors: [],
+            projects: [],
+            workspaces: [],
+            agents: [],
+          },
+        });
+      }
+      old.flushTrees();
+      await expect(old.saveBinding("rotated", rotated)).rejects.toMatchObject({ code: "host_connections_changed" });
+      await expect(old.saveBinding("revoked", row("revoked"))).rejects.toMatchObject({
+        code: "host_connections_changed",
+      });
+      const saved = storage.load();
+      expect(saved.hosts.map((r) => r.binding.hostId).sort()).toEqual(["kept", "new", "rotated"]);
+      expect(saved.hosts.find((r) => r.binding.hostId === "rotated")?.binding.token).toBe("R".repeat(43));
+      expect(saved.hosts.filter((r) => r.cached).map((r) => r.binding.hostId)).toEqual(["kept"]);
+      expect(replaceBindings).not.toHaveBeenCalled();
+      await old.refresh();
+      expect(replaceBindings).toHaveBeenCalledWith(saved.hosts);
+      await old.saveBinding("rotated");
+      expect(
+        storage
+          .load()
+          .hosts.map((r) => r.binding.hostId)
+          .sort(),
+      ).toEqual(["kept", "new"]);
+    } finally {
+      storage.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["discard", "replace", "proof", "response", "persist", "complete"])(
+    "commits only the reviewed device across two tabs (%s)",
+    async (step) => {
+      const storage = createWebBindingsStorage(`ramulus.test.pairing.${step}`);
+      const keys = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+      const { routes, grant, token } = sampleBinding(sampleInvitation());
+      const encode = (value: ArrayBuffer) => Buffer.from(value).toString("base64url");
+      const invitation = {
+        ...sampleInvitation(),
+        routes,
+        publicKey: encode(await crypto.subtle.exportKey("spki", keys.publicKey)),
+      };
+      const { hostId, dataEpoch, publicKey, id, code } = invitation;
+      const input = {
+        id,
+        code,
+        name: grant.name,
+        deviceToken: token,
+        devicePublicKey: grant.devicePublicKey,
+        proof: "P".repeat(43),
+      };
+      const pending = { invitation, name: "Studio", input };
+      const replacement = { ...pending, name: "Another registration" };
+      const seen: string[] = [];
+      let published = false;
+      vi.stubGlobal("navigator", { locks: { request: async (_key: string, write: () => void) => write() } });
+      try {
+        storage.save({ hosts: [], pending });
+        const other = createWebRemoteHosts({} as HostDirectory, storage, { initialBindings: storage.load() });
+        const discard = () => other.remoteHosts.discardPending();
+        const send: typeof fetch = async (request) => {
+          const url = new URL(String(request));
+          seen.push(url.pathname);
+          if (url.pathname === HostAccessRoutes.proof) {
+            if (step === "proof") await discard();
+            const identity = { hostId, dataEpoch, publicKey, instanceId: "instance" };
+            const nonce = url.searchParams.get("nonce")!;
+            const signature = await crypto.subtle.sign("Ed25519", keys.privateKey, hostProofPayload(identity, nonce));
+            return Response.json({ ...identity, nonce, signature: encode(signature) });
+          }
+          if (step === "response") await discard();
+          return Response.json(grant);
+        };
+        const directory = {
+          async add(binding, enabled = true): Promise<void> {
+            if (step === "persist") await discard();
+            await controller.saveBinding(hostId, { binding, enabled });
+            expect(storage.load().pending).toBeNull();
+            published = true;
+          },
+        } as HostDirectory;
+        const controller = createWebRemoteHosts(directory, storage, {
+          initialBindings: storage.load(),
+          fetchRoute: () => send,
+        });
+        if (step === "discard") await discard();
+        if (step === "replace") {
+          storage.save({ hosts: [], pending: replacement });
+          await controller.saveBinding("unused");
+          expect(controller.remoteHosts.pending()).toEqual(pending);
+          await expect(controller.remoteHosts.discardPending()).rejects.toMatchObject({
+            code: "host_connections_changed",
+          });
+        }
+        if (step === "complete") await expect(controller.remoteHosts.resume()).resolves.toBe(hostId);
+        else await expect(controller.remoteHosts.resume()).rejects.toMatchObject({ code: "host_connections_changed" });
+        expect(published).toBe(step === "complete");
+        expect(storage.load().hosts).toHaveLength(step === "complete" ? 1 : 0);
+        expect(storage.load().pending).toEqual(step === "replace" ? replacement : null);
+        expect(seen).toEqual(
+          step === "discard" || step === "replace"
+            ? []
+            : step === "proof"
+              ? [HostAccessRoutes.proof]
+              : [HostAccessRoutes.proof, HostAccessRoutes.redeem],
+        );
+      } finally {
+        storage.clear();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  function browserSession() {
+    const accessToken = "synthetic-browser-session";
+    return {
+      accessToken,
+      controlPlaneUrl: "https://example.invalid",
+      refreshToken: "r".repeat(32),
+      entitlementsJwt: "e".repeat(32),
+      expiresAt: Date.now() + 120_000,
+      user: {
+        id: "owner",
+        email: null,
+        emailVerified: false,
+        displayName: "Owner",
+        avatarUrl: null,
+        plan: "free",
+        createdAt: 1,
+      },
+      entitlements: {
+        accountId: "owner",
+        plan: "free",
+        relayTier: "free",
+        relayDailyFrameLimit: 0,
+        maxOnlineHosts: 1,
+        computerLiveRelay: false,
+        largeMediaRelay: false,
+        cloudSync: false,
+        issuedAt: 1,
+        expiresAt: 2,
+        offlineGraceMs: 0,
+      },
+    } as const;
+  }
+
+  it("finishes a failed last Cloud write on directory refresh after restart without issuing again", async () => {
+    const storage = createWebBindingsStorage("ramulus.test.cloud-cleanup");
+    const session = browserSession();
+    const keys = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+    const { hostId, dataEpoch, grant, routes } = sampleBinding(sampleInvitation());
+    const encode = (bytes: ArrayBuffer) =>
+      btoa(String.fromCharCode(...new Uint8Array(bytes)))
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replace(/=+$/, "");
+    const publicKey = encode(await crypto.subtle.exportKey("spki", keys.publicKey));
+    const identity = { hostId, dataEpoch, publicKey, instanceId: "instance" };
+    const entry = {
+      hostId,
+      dataEpoch,
+      hostPublicKey: publicKey,
+      name: "Studio",
+      platform: null,
+      version: null,
+      routes,
+      relayEdge: null,
+      online: true,
+      lastSeenAt: 1,
+      boundAt: 1,
+    };
+    const requests: string[] = [];
+    const send: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      requests.push(url.pathname);
+      if (url.pathname === HostAccessRoutes.proof) {
+        const nonce = url.searchParams.get("nonce")!;
+        const signature = await crypto.subtle.sign("Ed25519", keys.privateKey, hostProofPayload(identity, nonce));
+        return Response.json({ ...identity, nonce, signature: encode(signature) });
+      }
+      expect(url.pathname).toBe(HostAccessRoutes.cloudClaim);
+      const { devicePublicKey } = JSON.parse(String(init?.body));
+      return Response.json({ ...grant, origin: "cloud", devicePublicKey });
+    };
+    const save = storage.save;
+    let failed = false;
+    storage.save = (doc) => {
+      if (!failed && doc.hosts.length && doc.pendingCloudClaims?.length === 0) {
+        failed = true;
+        throw new Error("quota exceeded");
+      }
+      save(doc);
+    };
+    vi.stubGlobal("navigator", { locks: { request: async (_key: string, write: () => void) => write() } });
+    try {
+      saveStoredCloudSession(session);
+      const directory = {
+        add: (binding, enabled = true): Promise<void> => first.saveBinding(hostId, { binding, enabled }),
+      } as HostDirectory;
+      const first = createWebRemoteHosts(directory, storage, { fetchRoute: () => send });
+      await expect(first.remoteHosts.pairCloudHost!(entry, session.accessToken, grant.name)).rejects.toMatchObject({
+        code: "cloud_claim_pending",
+      });
+      expect(failed).toBe(true);
+      const initialBindings = storage.load();
+      const claim = initialBindings.pendingCloudClaims![0]!;
+      expect(initialBindings.hosts[0]?.binding.token).toBe(claim.deviceToken);
+      const local = createHostClient({ baseUrl: "https://unused.invalid", fetch: send });
+      const store = createHostDirectoryStore(local, () => send, {
+        initialHosts: initialBindings.hosts,
+        remoteOnly: true,
+        reconcileCloudClaims: (hosts, current): Promise<void> => restored.reconcileCloudClaims(hosts, current),
+      });
+      const restored = createWebRemoteHosts(store.directory, storage, { initialBindings, fetchRoute: () => send });
+      try {
+        const refresh = (host = entry) => store.directory.reconcileCloudHostRoutes!([host], () => true);
+        await refresh({ ...entry, boundAt: 2 });
+        await refresh({ ...entry, dataEpoch: "changed" });
+        await refresh({ ...entry, hostPublicKey: "X".repeat(43) });
+        saveStoredCloudSession({ ...session, controlPlaneUrl: "https://other.invalid" });
+        await refresh();
+        saveStoredCloudSession({ ...session, user: { ...session.user, id: "other" } });
+        await refresh();
+        expect(storage.load()).toEqual(initialBindings);
+        saveStoredCloudSession(session);
+        const newer = { ...claim, operationId: "replacement" };
+        storage.save({ ...initialBindings, pendingCloudClaims: [newer] });
+        await refresh();
+        expect(storage.load().pendingCloudClaims).toEqual([newer]);
+        const other = { ...claim, hostId: "other", operationId: "unresolved" };
+        storage.save({ ...initialBindings, pendingCloudClaims: [claim, other] });
+        expect(await refresh()).toBe(0);
+        expect(storage.load()).toEqual({ ...initialBindings, pendingCloudClaims: [other] });
+        expect(requests).toEqual([HostAccessRoutes.proof, HostAccessRoutes.cloudClaim]);
+      } finally {
+        store.dispose?.();
+      }
+    } finally {
+      storage.clear();
+      saveStoredCloudSession(null);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("ends only the reviewed Cloud preparation after restart and leaves newer tab submissions intact", async () => {
+    const storage = createWebBindingsStorage("ramulus.test.cloud-pending");
+    const { hostId, dataEpoch, publicKey } = sampleInvitation();
+    const entry = {
+      hostId,
+      dataEpoch,
+      hostPublicKey: publicKey,
+      name: "Studio",
+      platform: null,
+      version: null,
+      routes: [],
+      relayEdge: null,
+      online: false,
+      lastSeenAt: 1,
+      boundAt: 1,
+    };
+    const claim = {
+      operationId: "pending-operation",
+      phase: "prepared" as const,
+      hostId,
+      dataEpoch,
+      publicKey,
+      accountId: "owner",
+      controlPlaneUrl: "https://example.invalid",
+      boundAt: 1,
+      name: "Test browser",
+      devicePublicKey: "D".repeat(43),
+      deviceToken: "T".repeat(43),
+    };
+    const session = browserSession();
+    const { accessToken } = session;
+    const fetchRoute = vi.fn(() => {
+      throw new Error("unexpected route probe");
+    });
+    const reopen = () =>
+      createWebRemoteHosts({} as HostDirectory, storage, {
+        initialBindings: storage.load(),
+        fetchRoute,
+      }).remoteHosts;
+    const check = async () => {
+      try {
+        await reopen().pairCloudHost!(entry, accessToken, "Test browser");
+      } catch (error) {
+        if (error instanceof CloudClaimNotIssuedError) return error;
+        throw error;
+      }
+      throw new Error("Expected to review the original pairing");
+    };
+    vi.stubGlobal("navigator", { locks: { request: async (_key: string, write: () => void) => write() } });
+    try {
+      saveStoredCloudSession(session);
+      storage.save({ pending: null, hosts: [], pendingCloudClaims: [claim] });
+      await reopen().discardPending();
+      expect(storage.load().pendingCloudClaims).toEqual([claim]);
+      const original = await check();
+      saveStoredCloudSession(session); // Same user, different login.
+      await expect(original.end()).rejects.toMatchObject({ code: "cloud_session_changed" });
+      const stale = await check();
+      const submitted = { ...claim, phase: "submitted" as const };
+      storage.save({ ...storage.load(), pendingCloudClaims: [submitted] });
+      await expect(stale.end()).rejects.toMatchObject({ code: "cloud_claim_changed" });
+      expect(storage.load().pendingCloudClaims).toEqual([submitted]);
+      const other = { ...submitted, hostId: "other", operationId: "other-operation" };
+      storage.save({ ...storage.load(), pendingCloudClaims: [claim, other] });
+      await (await check()).end();
+      expect(storage.load().pendingCloudClaims).toEqual([other]);
+      expect(fetchRoute).not.toHaveBeenCalled();
+    } finally {
+      storage.clear();
+      saveStoredCloudSession(null);
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("opens the installed app at a paired workspace without suppressing browser or recovery flows", () => {
     const binding = sampleBinding(sampleInvitation());

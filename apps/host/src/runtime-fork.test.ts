@@ -19,6 +19,7 @@ import { executeCommand } from "./application/commands.ts";
 import { createHost } from "./host.ts";
 import { createApp } from "./server.ts";
 import { ToolOutputStore } from "./storage/tool-outputs.ts";
+import { handoffAccount } from "./testing/handoff-account.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -105,6 +106,7 @@ function createForkableAdapter() {
         binary: "/bin/codex",
         message: null,
         loginCommand: null,
+        auth: handoffAccount("codex").auth,
         models: [],
       };
     },
@@ -161,6 +163,7 @@ describe("Native forkAgent history copy & permission-mode relaunch", () => {
     if (!ws) throw new Error("expected workspace");
     const now = Date.now();
     const srcId = "a-src";
+    const owner = handoffAccount("codex");
     const bigOutput = "A".repeat(48 * 1024);
     host.repo.write(() => {
       host.repo.saveAgent({
@@ -179,11 +182,13 @@ describe("Native forkAgent history copy & permission-mode relaunch", () => {
         archived: false,
         pinned: false,
         nativeRef: { executor: "codex", nativeId: "thread-parent" },
+        accountHistory: owner.accountHistory,
         createdAt: now,
         updatedAt: now,
       });
       host.repo.saveTurn({
         id: "t-1",
+        ...owner.turn,
         agentId: srcId,
         index: 1,
         status: "completed",
@@ -263,6 +268,8 @@ describe("Native forkAgent history copy & permission-mode relaunch", () => {
       });
       host.repo.saveTurn({
         id: "t-2",
+        executor: "codex",
+        accountAttempts: [{ ...owner.turn.accountAttempts![0]!, at: now + 2000, outcome: "attempted" }],
         agentId: srcId,
         index: 2,
         status: "running",
@@ -333,6 +340,7 @@ describe("Native forkAgent history copy & permission-mode relaunch", () => {
     const { agentId: forkId } = await host.runtime.forkAgent(srcId);
     const forkedAgent = host.repo.agent(forkId);
     expect(forkedAgent?.forkOf).toBe(srcId);
+    expect(forkedAgent?.accountHistory).toEqual(owner.accountHistory);
     expect(forkedAgent?.nativeRef?.nativeId).toMatch(/^fork-/);
 
     const forkedTurns = host.repo.turns(forkId);
@@ -341,6 +349,7 @@ describe("Native forkAgent history copy & permission-mode relaunch", () => {
     expect(turn1?.id).not.toBe("t-1");
     expect(turn1?.index).toBe(1);
     expect(turn1?.status).toBe("completed");
+    expect(turn1?.accountAttempts).toEqual(owner.turn.accountAttempts);
     expect(turn1?.usage).toMatchObject({
       turnId: turn1?.id,
       agentId: forkId,
@@ -568,6 +577,7 @@ function makeTestAdapter(config: {
         binary: `/bin/${config.id}`,
         message: null,
         loginCommand: null,
+        auth: handoffAccount(config.id).auth,
         models: [],
         capabilities: baseCaps,
       };
@@ -728,6 +738,24 @@ describe("Native fork writer handoff", () => {
     }
     expect(codex.resumes).toEqual([child.nativeId]);
     expect(codex.sends.map((send) => send.nativeId)).toEqual([parent.nativeId, child.nativeId, parent.nativeId]);
+  });
+
+  it("refuses native and context forks before opening a writer when the turn has no owner evidence", async () => {
+    const { host, codex, agentId } = await setupWriter();
+    const turn = host.repo.turns(agentId)[0]!;
+    expect(turn.accountAttempts?.[0]?.subject).toBe(handoffAccount("codex").accountHistory.subject);
+    // Simulate legacy history. Today's verified login and the Agent summary alone are insufficient.
+    host.repo.write(() => host.repo.saveTurn({ ...turn, accountAttempts: undefined }));
+    for (const mode of ["native", "auto", "context_carry"] as const) {
+      const result = await executeCommand(
+        { ...host },
+        { type: "agent.fork", commandId: `no-owner-${mode}`, agentId, mode },
+      );
+      expect(result).toMatchObject({ status: "rejected", error: { code: "handoff_blocked" } });
+    }
+    expect(codex.forks).toHaveLength(0);
+    expect(codex.sends).toHaveLength(1);
+    expect(host.repo.agents().some((a) => a.forkOf === agentId)).toBe(false);
   });
 
   it("rejects unconfirmed release, preserves the receipt and permits a new fork", async () => {
@@ -1199,6 +1227,7 @@ describe("Unified Conversation Fork, Deferred Materialization & Context Carry", 
       kind: "carried_context",
       reason: "session_expired",
       deliveryStatus: "injected",
+      bundle: { sourceAgentId: parentId, upToTurnId: parentTurns[1]!.id, upToTurnIndex: 2 },
     });
     // The adapter.start clean session received the <carried_context> envelope while user_message stayed clean
     const expSend = claude2.sends.at(-1)!;
@@ -2117,6 +2146,7 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
       opts?: { limit?: number; env?: NodeJS.ProcessEnv; extraArgs?: string[] } | undefined;
     }> = [];
 
+    const logins = new Map<string, string | null>();
     const clineAdapter: AgentAdapter = {
       id: "cline",
       name: "Cline",
@@ -2133,19 +2163,54 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
         modelCatalog: false,
         nativeSessions: true,
       }),
-      probe: async () => ({
-        status: "ready",
-        version: "1.0.0",
-        binary: "/bin/cline",
-        message: null,
-        loginCommand: "cline auth",
-        models: [],
-      }),
+      probe: async (_signal, env) => {
+        const key = env?.CLINE_DIR ?? "";
+        const active = logins.has(key) ? (logins.get(key) ?? null) : key ? "acct-1" : "acct-2";
+        return {
+          status: "ready",
+          version: "1.0.0",
+          binary: "/bin/cline",
+          message: null,
+          loginCommand: "cline auth",
+          models: [],
+          auth: {
+            topology: "single-account",
+            state: active ? "authenticated" : "unauthenticated",
+            activeAccountId: active,
+            canSwitchAccount: true,
+            canLogout: true,
+            supportsIsolatedProfiles: true,
+            methods: [],
+            manualCommand: null,
+            lastCheckedAt: 0,
+            accounts: active
+              ? ["acct-1", "acct-2"].map((id) => ({
+                  id,
+                  provider: "cline",
+                  source: "native_store",
+                  stableIdentity: true,
+                  authKind: "subscription_oauth",
+                  status: "active",
+                  email: null,
+                  displayName: null,
+                  orgOrWorkspace: null,
+                  plan: null,
+                  endpoint: null,
+                  expiresAt: null,
+                  rateLimits: null,
+                  isActive: id === active,
+                }))
+              : [],
+          },
+        };
+      },
       auth: {
         switchAccount: async (params) => {
+          logins.set(params.env.CLINE_DIR ?? "", params.accountId);
           switchCalls.push({ accountId: params.accountId, env: params.env, extraArgs: params.extraArgs });
         },
         logout: async (params) => {
+          logins.set(params.env.CLINE_DIR ?? "", null);
           logoutCalls.push({ accountId: params.accountId, env: params.env, extraArgs: params.extraArgs });
         },
         probeProfile: async () => ({ state: "authenticated", account: null }),
@@ -2207,17 +2272,33 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
       cloneBaseConfig: false,
     });
 
+    const reviewedTarget = (activeAccountId: string, isolated: boolean) => ({
+      accountId: "acct-2",
+      provider: "cline",
+      ...(isolated ? { profileId: profile.id } : {}),
+      review: {
+        activeAccountId,
+        activeProvider: "cline",
+        organizationId: null,
+        workspaceAccountId: null,
+        targetOrganizationId: null,
+        targetWorkspaceAccountId: null,
+        expectedProfileRevision: isolated ? (host.profiles.get(profile.id)!.configRevision ?? null) : null,
+        expectedBindingRevision: null,
+      },
+    });
     // 1. /account/switch with profileId forwards profile env + extraArgs
     const swRes = await app.request(
       "/api/executors/cline/account/switch",
       {
         method: "POST",
         headers: hostAdminHeaders,
-        body: JSON.stringify({ accountId: "acct-2", profileId: profile.id }),
+        body: JSON.stringify(reviewedTarget("acct-1", true)),
       },
       loopbackEnv,
     );
     expect(swRes.status).toBe(200);
+    expect(await swRes.json()).toMatchObject({ ok: true, readback: "observed" });
     expect(switchCalls).toHaveLength(1);
     expect(switchCalls[0]).toMatchObject({
       accountId: "acct-2",
@@ -2259,11 +2340,12 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
       {
         method: "POST",
         headers: hostAdminHeaders,
-        body: JSON.stringify({ accountId: "acct-2", profileId: profile.id }),
+        body: JSON.stringify(reviewedTarget("acct-2", true)),
       },
       loopbackEnv,
     );
     expect(loProfileRes.status).toBe(200);
+    expect(await loProfileRes.json()).toMatchObject({ ok: true, readback: "observed" });
     expect(logoutCalls[0]).toMatchObject({
       accountId: "acct-2",
       env: expect.objectContaining({ CLINE_DIR: profile.directory }),
@@ -2275,7 +2357,7 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
       {
         method: "POST",
         headers: hostAdminHeaders,
-        body: JSON.stringify({ accountId: "acct-2" }),
+        body: JSON.stringify(reviewedTarget("acct-2", false)),
       },
       loopbackEnv,
     );
@@ -2536,6 +2618,7 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
           binary: "/bin/codex",
           message: null,
           loginCommand: null,
+          auth: handoffAccount("codex").auth,
           models: [],
         };
       },
@@ -2573,6 +2656,7 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
     const ws = host.repo.workspaces()[0]!;
     const now = Date.now();
     const srcId = "a-warm-src";
+    const owner = handoffAccount("codex");
     host.repo.write(() => {
       host.repo.saveAgent({
         id: srcId,
@@ -2590,11 +2674,13 @@ describe("prepareLibraryLaunch, isolated profile HTTP routes, and isolated usage
         archived: false,
         pinned: false,
         nativeRef: { executor: "codex", nativeId: "thread-warm-parent" },
+        accountHistory: owner.accountHistory,
         createdAt: now,
         updatedAt: now,
       });
       host.repo.saveTurn({
         id: "t-warm-1",
+        ...owner.turn,
         agentId: srcId,
         index: 1,
         status: "completed",

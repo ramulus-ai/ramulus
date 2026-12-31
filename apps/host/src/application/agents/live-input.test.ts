@@ -454,9 +454,12 @@ describe("Live input isolation", () => {
           expect.objectContaining({ provisionalWheel: preview.computerLiveSpeechPhase === "preview" }),
         );
         expect(run).toHaveBeenCalledOnce();
+        const digest = host.repo.receiptBinding(preview.commandId)?.digest;
+        expect(digest).toMatch(/^[a-f0-9]{64}$/u);
         expect(run.mock.calls[0]?.[1]).toMatchObject({
           liveRunId: "run",
           observedFrameSeq: 1,
+          planId: `speech-${digest}`,
           steps: [{ kind: "wheel", dy }],
         });
         expect(run.mock.calls[0]?.[2]).toMatchObject({ kind: "agent", agentPrincipal: { agentId } });
@@ -938,7 +941,12 @@ describe("Live input isolation", () => {
     expect(prepareMoves).toHaveBeenCalledTimes(eligible || state === "unavailable" ? 1 : 0);
     expect(joinMoves).toHaveBeenCalledTimes(eligible ? 1 : 0);
     if (!eligible) return;
-    expect(run.mock.calls[0]?.[1]).toMatchObject({ steps, planId: expect.stringMatching(/^operator-/u) });
+    const digest = host.repo.receiptBinding(input.commandId)?.digest;
+    expect(digest).toMatch(/^[a-f0-9]{64}$/u);
+    expect(run.mock.calls[0]?.[1]).toMatchObject({
+      steps,
+      planId: `operator-${digest}`,
+    });
     expect(send.mock.calls[0]?.[1]).toBeUndefined();
     const text = send.mock.calls[0]?.[0].text;
     expect(text).toContain(JSON.stringify(receipt));

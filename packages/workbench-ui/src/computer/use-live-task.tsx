@@ -1,6 +1,6 @@
 import { readComposerMemory } from "../model/host-composer-memory.ts";
 import "./live-model.css";
-import { type ComputerClient, HostRequestError, newCommandId } from "@ramulus/client";
+import { type CacheScope, type ComputerClient, cacheScopeKey, HostRequestError, newCommandId } from "@ramulus/client";
 import {
   type CommandInput,
   type CommandOf,
@@ -66,6 +66,7 @@ type Instruction = {
   submissionId?: string;
   commandId: string;
   command?: CommandOf<"agent.create" | "agent.send">;
+  scope?: CacheScope;
 };
 
 type TaskContext = {
@@ -457,13 +458,24 @@ export function useLiveTask({
               : undefined);
         if (!command || (original && !original.command)) return unknown();
         attempt.command = command;
+        const currentScope = () =>
+          api.host.scopeForResource?.(command.type === "agent.send" ? command.agentId : command.workspaceId);
+        const before = currentScope();
+        if (!original && before) attempt.scope = before;
+        const originalKey = attempt.scope && cacheScopeKey(attempt.scope);
+        const sameScope = () => {
+          const scope = currentScope();
+          return (scope ? cacheScopeKey(scope) : undefined) === originalKey;
+        };
+        if (!sameScope()) return unknown();
         if (command.type === "agent.create" && voiceChain.current === "sending") {
           setVoiceCreate({ workspaceId: command.workspaceId });
         }
         // Look up the exact original. A later draft can supersede that intent,
         // so a missing receipt is never permission to retransmit it.
-        let receipt = original ? await api.host.recoverReceipt?.(command) : null;
+        let receipt = original ? await api.host.recoverReceipt?.(command, undefined, original.scope) : null;
         if (!valid()) return "unknown";
+        if (!sameScope()) return unknown();
         if (!receipt) {
           if (
             original &&
@@ -476,6 +488,7 @@ export function useLiveTask({
           const { type, commandId: cid, ...input } = command;
           receipt = await api.host.command(type, input, cid);
           if (!valid()) return "unknown";
+          if (!sameScope()) return unknown();
         }
         if (!receipt || receipt.commandId !== commandId || receipt.error?.code === "outcome_unknown") return unknown();
         if (receipt.status !== "accepted")

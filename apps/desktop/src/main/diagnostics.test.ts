@@ -139,6 +139,27 @@ describe("Desktop diagnostics redaction and ZIP export", () => {
     expect(files.get("notes/中文.txt")?.toString("utf8")).toBe("你好 Ramulus");
   });
 
+  it("keeps only the cause of a late account error or a failed diagnostic read", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ramulus-diag-test-"));
+    tempDirs.push(root);
+    const marker = "diagnostic-raw private@example.invalid";
+    const entries = await collectDiagnosticsEntries({
+      desktopData: root,
+      ramulusHome: root,
+      crashDumpsDir: join(root, "Crashpad"),
+      getLocalHostDoctor: async () => {
+        throw new Error(marker);
+      },
+    });
+    const error = entries.find((row) => row.name === "doctor-error.json");
+    expect(JSON.parse(String(error?.data))).toEqual({ error: "doctor_unavailable" });
+    const line = "[runtime] agent-a: rate_limited";
+    expect(redactDiagnosticsText(`${line}: ${marker}\nready`)).toBe(`${line}\nready`);
+    expect(redactDiagnosticsText(JSON.stringify({ triedIdentities: [marker], triedMemberIds: ["member-a"] }))).toBe(
+      JSON.stringify({ triedIdentities: "[REDACTED]", triedMemberIds: ["member-a"] }),
+    );
+  });
+
   it("collects redacted logs, crash dump inventory, and doctor snapshot, then writes an atomic ZIP", async () => {
     const root = await mkdtemp(join(tmpdir(), "ramulus-diag-test-"));
     tempDirs.push(root);

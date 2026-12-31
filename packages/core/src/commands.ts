@@ -345,6 +345,10 @@ export const Command = z
     cmd("agent.create", {
       pluginDraft: (restrictedPluginBuild ? z.never() : PluginEditReference).optional(),
       expectedDefault: AccountBindingPreview.optional(),
+      /** Only on a Host advertising accountLifecycle.carriedCreate. The review receipt
+       * fixes the next commandId, authority, exact draft, source cutoff and destination.
+       * It never grants consent for agent.send, schedules or an executor switch. */
+      carriedContextConsent: z.object({ reviewCommandId: Id }).strict().optional(),
       startAsGoal: z.boolean().optional(),
       workspaceId: Id,
       executor: ExecutorId,
@@ -521,6 +525,10 @@ export const Command = z
     }),
     cmd("agent.send", {
       agentId: Id,
+      /** Single-use review of this exact manual turn and pending transfer. */
+      accountTransferConsent: z.object({ reviewCommandId: Id }).strict().optional(),
+      /** Only the latest failed, unambiguous input may be explicitly resubmitted. */
+      resendOf: z.object({ turnId: Id, accountRevision: Id.nullable() }).strict().optional(),
       computerSessionId: Id.optional(),
       computerLiveRunId: Id.optional(),
       /** Opt in to protected changes during this native Live turn. Older clients send explicit stills only. */
@@ -1123,6 +1131,22 @@ export type CommandType = Command["type"];
 export type CommandOf<T extends CommandType> = Extract<Command, { type: T }>;
 /** Command payload without the envelope, as passed to the Client SDK. */
 export type CommandInput<T extends CommandType> = Omit<CommandOf<T>, "type" | "commandId">;
+
+/** Preserve the Host's stored binding format. Pass a schema-normalized command. */
+export function commandReceiptPayload(cmd: Command): string {
+  return JSON.stringify(cmd, (_key, value: unknown) =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : value,
+  );
+}
+
+/** Only the digest of this value travels on a recovery read. Keep DELETE bodies empty. */
+export function accountWriteReceiptPayload(method: string, path: string, revision: string | undefined, body: string) {
+  return JSON.stringify([method, path, revision, method === "DELETE" ? "" : body]);
+}
+
+export const RECEIPT_MATCH_HEADER = "x-ramulus-receipt-match";
 
 export const Receipt = z.object({
   commandId: z.string(),

@@ -6,7 +6,11 @@ The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported
 
 [Team preview](../../docs/en/architecture/team-protocol.md) · Cloud pairing and team connections share automatic route selection. `activeOrigin` reports the selected address. Team sessions use only operator-approved routes and the member’s device key. `createTeamServiceClient` accepts a static service key or an async credential provider. The client resolves the credential once per request for both authorization and device proof. Callers must bind the provider to its trusted issuer. `generateTeamDevice` and `createTeamConnection` provide direct Host sessions, scoped reads and receipt recovery.
 
+The Workbench uses `observeAssetCreation` to capture the local account scope before creating a Library entry, workspace or Companion. A matching accepted receipt supplies the new ID. The Host receives no cloud login details. Failed local attribution leaves the original receipt intact. The optional `HostState.libraryIndex` index follows the Library projection and its order so readers can filter IDs and revisions before accessing entries. This covers confirmed workspace registration, newly created batch entries, native imports, Skill installation and reviewed Library edits. During an interruption the client retains up to 64 original command references in memory for receipt recovery. Disposing the observer ends recovery.
+
 `ComputerStatus.startupBlocker` is optional. A Linux Host can report `no-display` or `disabled` while Computer is unavailable. Older Hosts omit the field and keep the existing reconnect behavior. The optional `ComputerStatus.starting` flag lets clients recheck a pending launch without requesting another start.
+
+Web and mobile controllers call `mergeHostBinding` under the local storage write lock. Supply the current document, the Host ID, the last row this controller saw and the proposed row. An absent proposed row deletes only the reviewed Host. On `host_connections_changed`, reload the device list before applying the change again. Preserve `pendingCloudClaims` through unrelated writes.
 
 The Live viewer subscribes to guides with `overlay.viewer` after presenting a frame. On HTTP streams the SDK uses the Host's `x-ramulus-viewer-id` response header to bind each subscription to that stream. Visibility changes are sent in order. Closing the stream retires its subscription. Earlier Hosts that omit the header receive no subscription requests.
 
@@ -30,7 +34,7 @@ When the Host advertises `androidSnapshots`, call `nativeDevices.snapshots(id, a
 
 The SDK requests `GET /api/system/doctor?catalog=2` for runtime diagnostics including jq and `GET /api/system/cli/native?catalog=2` for external tools. Older Hosts can return their original inventories. Only offer batch installation when the response advertises `batchInstall`. Keep individual plans and official guides available on older Hosts. Use the original `nativeDevices.result` key after a lost response. An unknown outcome calls for a fresh inventory before retrying.
 
-The [AI account center](../../docs/en/product/ai-account-center.md) scopes cached observations by Host and authorization. After a lost response to a binding, pool or shared login change, the SDK checks the original command receipt and reads back the resource.
+The [AI account center](../../docs/en/product/ai-account-center.md) scopes cached observations by Host and authorization. Reviewed binding and pool changes carry their result in the original command receipt. Other account writes can also require a resource readback.
 
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — Use the selected Host’s `deviceGrant` and `deviceManagement` for paired device actions. Recover uncertain writes by receipt ID and index. The local owner uses `deviceAccess.reviewManagement` for enrollment decisions.
 
@@ -166,6 +170,31 @@ For a paired foreground session using `defaultRouteFetch`, automatic mode can up
 
 The loopback operator client exposes `localCloudAccess` for a matching Desktop login. The persisted `hostManaged` flag prevents reusing the original login proof to refresh directly with Cloud. Independent browser and mobile sessions continue to renew separately.
 
+**Cloud SDK migration for the unreleased account lifecycle update**
+
+The new minimum for one-click pairing is the six-argument `claimCloudHost` API. Replace the old three-to-five-argument call, including `claimCloudHost(entry, accessToken, deviceName)`, with the following pattern. Pass `undefined` for the default transport or an unused signal. JavaScript callers missing `CloudClaimStorage` receive `cloud_claim_storage_required` before any probe.
+
+```ts
+const storage: CloudClaimStorage = {
+  read: () => registry.read(),
+  update: async (change) => {
+    await registry.update((current) => ({
+      ...current,
+      pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+    }));
+  },
+  commit: (binding) => directory.add(binding, true),
+};
+
+const binding = await claimCloudHost(entry, accessToken, deviceName, undefined, undefined, storage);
+```
+
+Use the same durable device registry for all three methods. Serialize `registry.update` against the latest document across windows. Resolve `directory.add` only after the binding is durable. Store pending claims with credentials and exclude them from trees, logs and exports. Browser clients must persist the current login with `saveStoredCloudSession` before pairing or rotating. A Host mesh adapter supplies its own verified owner. If an existing login has uncertain refresh ownership, sign in again before rotating it.
+
+A `CloudClaimNotIssuedError` offers `end()` after user confirmation. Ask for a separate Connect action to start again. On `cloud_claim_pending`, keep the original document and call the same API on the next explicit Connect to check that device. Missing refusal evidence on an older Host leaves the outcome unknown. Request an invitation for expired, revoked or mismatched grants. Upgrade both ends before resuming. Keep the credential registry intact during rollback.
+
+Use `(await client.getCloudAccount()).binding` from the reviewed Host status as `expectedBinding` on bind and unbind, and as the last argument to both mesh methods. Use `listCloudAccountHosts(signal, binding)` for an account-specific directory. The legacy read without a guard lists the Host's current account. When the status lacks a binding guard, upgrade the Host before making changes. Refresh status and review again after a binding change or Host restart.
+
 On connection and authenticated rechecks the directory verifies the Host’s signed Tailscale HTTPS address against the current device grant. It saves the change before probing, preserves manual route preferences and keeps Relay available if the address is unreachable. `RemoteHostBinding.syncedTailscaleOrigin` distinguishes learned addresses from invitation overrides so a delayed cloud directory cannot replace the learned address.
 
 For LAN, the directory accepts signed address updates only for the paired Host and a device grant that already allows LAN. It persists the update before testing new addresses. A cloud heartbeat that omits LAN keeps the saved address. In automatic mode on Wi-Fi, the client verifies a new private LAN address twice against the same running Host before leaving a healthy Tailscale or Relay connection. An unreachable address leaves that connection available. A manually pinned route stays pinned.
@@ -206,7 +235,13 @@ The E2EE sync engine supports installation-scoped Nightly consent, category-filt
 
 Nightly pins the selected Host for preference reads and conditional writes. A PATCH carrying `baseRevision` cannot fall back to an unconditional PUT. A stale revision returns `409 preferences_changed`. The E2EE sync caller can recheck active consent before each pull, upload and conflict retry.
 
-`getUsageQuotas` reads account and subscription details for one Host. The Workbench caches the list for 30 seconds per Host and grant. Executor, profile and Vault events invalidate it. The Host directory forwards the optional refresh flag so an explicit recheck can request fresh observations without forcing a probe on ordinary reads.
+The Workbench caches `getUsageQuotas` for 30 seconds per Host, data epoch and grant. Ordinary quota and summary reads share one pending request per client, grant and exact query. Each caller can cancel its own wait. The transport stops when the last observer cancels. Resolving a binding, previewing changes or discovering accounts preserves that request. Refreshing, writing or clearing the cache ends sharing. A failed read can be retried immediately.
+
+The account page can retain up to 256 display readings with the scoped offline tree. The SDK stores the executor, a short eligible profile alias if present, a remaining percentage when comparable and the original observation time. It omits account identifiers, routes, credentials, management actions and raw error messages from these readings. They follow the tree’s expiry and purge rules. On reconnect the live Host replaces the display projection. Account changes invalidate it. `readBindingConflict` accepts only supported comparison fields and returns no comparison for unrecognized error details.
+
+A quota read can publish its own `quotaObservation` event. The SDK keeps a response only if its `x-ramulus-seq` covers that event. Login, binding, Vault and unmarked changes still invalidate affected quotas. When a snapshot replaces a missed event range, the SDK discards that source’s quota, Vault status and usage summary projections and prevents late responses from restoring them.
+
+Once a client observes a login or configuration change, new quota and quota-bearing summary reads start separately from earlier requests. Existing callers can finish their reads. Stores sharing a client process each change once for request sharing, and summaries requested with `includeQuotas: false` keep their pending reads.
 
 `getUsageSummary({ includeQuotas: false })` requests totals without waiting for account probes. Older Hosts may still return quotas. A terminal turn event carrying usage marks that Host’s cached summaries stale across date ranges and sources.
 
@@ -326,6 +361,8 @@ When compact events and model reads overlap, the store checks each catalog revis
 Same-origin Web (including localhost) and non-local profiles use `?compact=1&deferHeavy=1&deferSetup=1&archivedLimit=15` with deferred snapshot support. A native local client keeps `?compact=1&archivedLimit=200`. A paired loopback route ignores browser estimates for the outside network. A saved tab can prioritize its Host using its exact Host, data epoch and grant scope.
 
 Views can pass `activity`, `accounts` or `library` groups to `ensureDeferredSnapshot(signal, groups)`. Overlapping calls share pending groups. An older Host can return the full bundle. A slim snapshot's first idle read fetches activity and accounts. Library bodies wait for a view or sync that requests them, including on localhost. On constrained links the first idle read waits 12 seconds and yields while hidden, disconnected or busy with foreground traffic. Compact refreshes preserve loaded groups for background revalidation. `ensureExecutorSetup(hostKey)` fills in sign-in forms and environment details only for matching executor IDs and revisions on that Host.
+
+When opening a conversation, use `HostDirectory.ensureHostAccounts(key)` for its owning Host and read `hostState(key)?.accountsHydrated`. A standalone store uses `ensureDeferredSnapshot(undefined, ["accounts"])`. These explicit reads work under Save Data, share pending work and reuse a loaded group. A confirmed empty group is ready even while activity or Library data is pending. The directory reports errors for the selected Host without querying siblings. A failed read can be retried. A scope purge or a slim snapshot after a cursor gap clears account readiness.
 
 When the Host, data epoch and grant are known, the store can keep one deferred response (up to 2 MiB) for each group combination in the scoped document cache (seven days, 64 shared entries). It waits up to 60 ms for that entry, validates its schema and only reuses its contents after the Host confirms the ETag with a `304`. A new response replaces the entry and a scope purge clears it.
 
@@ -467,7 +504,25 @@ For project transfers, `libraryProjectExport` reads the chosen source workspace 
 
 Use `agentIdentity` and `libraryConsumers` for operator inspection. The directory scopes session, workspace and executor IDs to the owning Host and rejects mixed launch and comparison requests. Use that Host's client for local account references and window connections. `libraryPluginChange` without a version previews the affected entries. `libraryMcpOAuthStatus` reads one flow without starting another. `previewChats` and `previewBackup` perform server-side validation. Pass the reviewed version to `restoreReviewed`. If a method is unavailable, keep the draft and report the capability gap. Check the optional `delivery` on an applied change before reporting file synchronization. A removed plugin may already be absent from the next list.
 
-On the selected Host, `bindings.review` accepts a resolution request or a proposed binding or pool change. Omit the version to inspect its impact. Send the same proposal with the returned version to commit. A stale version requires another review. Native sign-in status and cancellation use the original `agentAuth` session ID.
+Review protocol 1 is the minimum for applying account or pool changes. Older clients missing the protocol must upgrade. The SDK negotiates previews and uses `newAccountCommandId()` by default. For durable recovery, call this exported helper once and save its `account-c-…` ID alongside the exact versioned request or a redacted reference before dispatch. This form also works with earlier protocol-1 Hosts. Updated Hosts also accept an explicit `newCommandId()` (`c-…`) for reviewed changes. The SDK sends the ID unchanged. The two forms identify different receipts. Never add or remove a prefix when recovering a command. Plain HTTP clients without SubtleCrypto use the same SHA-256 digest over the original request bytes.
+
+An explicit ID for `pools.create(input, commandId?)` must use the `newAccountCommandId()` format. If the selected executor lacks `accountLifecycle.poolCreateReceipt`, the SDK rejects that call with `409 unsupported` before POST. Omitting the ID preserves the legacy behavior. Pass `pools.create(input, commandId, { register, isCurrent })` to save a redacted `PoolCreateReference` before dispatch. After a lost response, `pools.confirmCreate(reference)` reads the original pool ID and revision without applying a binding. To remove a pool with `policy`, preview and submit `removePool` through `bindings.review`.
+
+For `agentAuth.switchAccount` and `agentAuth.logout`, send the provider, account ID and the `LoginReview` captured at confirmation. Use the selected profile ID for an isolated login. Include the target `organizationId` and `workspaceAccountId` on switches, or `targetOrganizationId` and `targetWorkspaceAccountId` in the review when removing a different connection. Use `null` for an absent dimension. Older call signatures still compile, but a Host requiring these fields rejects incomplete requests with `409 account_changed`. Refresh the affected view and obtain a new confirmation.
+
+Passing `register` or an explicit `commandId` for either action requires `accountLifecycle.loginReceipt` in addition to `targetedLogin`. Save the redacted `LoginActionReference` in `register` before dispatch. After a lost response or HTTP 401/403, keep the reference and call `agentAuth.confirmLogin(reference)` with the original Host, data epoch and grant. This read-only lookup requires `requestMatched: true`. Only a confirmed refusal before the write qualifies as `login_not_applied`. Keep unknown results pending without resubmitting.
+
+`profiles.references(id, signal)` reads the Host’s current removal blockers. A missing endpoint on an older Host leaves retention unknown. A later removal checks all references again.
+
+On the selected Host, check `ExecutorInfo.accountLifecycle?.reviewedBindings` before offering reviewed changes. Call `bindings.review(input)` without a version to resolve a binding or preview a binding or pool change. Check for `reviewProtocol: 1` and submit the same proposal with the returned version through `bindings.review(input, signal, commandId)`. A stale version requires another review. `bindings.remove` uses reviewed unbinding to restore inherited authentication while preserving custom launch settings. Native sign-in status and cancellation use the original `agentAuth` session ID.
+
+If the apply response is lost, the SDK looks up the original receipt without repeating the write. Keep the exact versioned input, including JSON field order, and the original command ID. On `CommandOutcomeUnknownError`, use its `commandId` with `bindings.recoverReview(commandId, input, signal)` on the same Host, data epoch and authorization. This read-only lookup verifies the accepted receipt, payload digest and reviewed result. Only a matching `applied` or `unchanged` result confirms completion. Keep unverified outcomes pending.
+
+For native pins and pool edits or removals, use `accountReviewDigest(input)` on the final versioned request and store an `AccountReviewReference` with the ID. Call `bindings.confirmReview(commandId, reference, signal)` under the same grant to confirm the result with a single receipt read. It checks the Host, epoch, request digest, action, executor, version and scope or pool. It returns no target or undo operation. Keep the account ID, member list and policy out of the recovery record.
+
+Use `getReceipt(id)` for inspection. To reconcile a pending `agent.create` or `agent.send`, keep the original command and authorization scope. Pass the saved scope as the third argument to `recoverSubmission(command, signal, original)` or the store’s `recoverReceipt(command, signal, original)`. A client bound to the original paired device can use that fixed identity instead. For a directory, call `recoverOn(key, reference, commandId, command)`. The directory maps local identifiers, mentions and attachments as it did on send. Recovery sends a request digest in the GET header and requires an explicit match from the Host. Keep the submission pending on a missing or unverified receipt, a changed Host, epoch or grant, or an older Host that cannot confirm the match. Never automatically repeat a write.
+
+For launch settings, check `accountLifecycle.bindingLaunch` and use `bindings.updateLaunch({ executor, scope, expectedRevision, envPatch, customBinary })`. Send only changed settings. Each `null` removes its named variable or binary override. Omit the account target. Use the binding's original `updatedAt` as `expectedRevision`, or `null` if the scope was empty. A new launch row inherits authentication. Direct `bindings.upsert` calls also need the revision to replace saved values or reuse a removed scope. On `409 binding_changed`, preserve edits and review the latest binding before submitting again.
 
 Connector calls preserve the distinction between omitted targets and an explicit empty array. Match login results to both the entry and flow. Pass the scoped `companionId` for Companion status, app connection and refresh. The directory routes these calls to the owning local Host and strips the routing hint before sending them. Treat an absent native switch or logout `readback` as unknown. Use the returned member IDs to reconcile leases after an account pool update.
 

@@ -900,9 +900,21 @@ onFrames((frame) => {
                 : {},
         },
       });
+    case "accountSession/list": {
+      const sessions = readAuthState()?.sessions;
+      if (sessions) return reply({ sessions });
+      return send({ id, error: { code: -32601, message: "method not found" } });
+    }
     case "account/read": {
       if (process.env.FAKE_PROFILE_ACCOUNT) {
-        return reply({ account: { type: "chatgpt", email: process.env.FAKE_PROFILE_ACCOUNT, planType: "pro" } });
+        return reply({
+          account: {
+            type: "chatgpt",
+            accountId: process.env.FAKE_PROFILE_ACCOUNT_ID,
+            email: process.env.FAKE_PROFILE_ACCOUNT,
+            planType: "pro",
+          },
+        });
       }
       const st = readAuthState();
       if (st) {
@@ -910,6 +922,9 @@ onFrames((frame) => {
         return reply({
           account: {
             type: st.type ?? "chatgpt",
+            accountId: st.accountId,
+            organizationId: st.organizationId,
+            workspaceAccountId: st.workspaceAccountId,
             email: st.email ?? "dev@example.com",
             planType: st.plan ?? "pro",
           },
@@ -1388,6 +1403,7 @@ onFrames((frame) => {
     case "account/logout":
       log({ rpc: "account/logout" });
       writeAuthState({ loggedIn: false });
+      if (process.env.FAKE_CODEX_DROP_LOGOUT_REPLY) process.exit(0);
       return reply({ ok: true });
     default:
       log({ unknown: method });

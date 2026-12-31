@@ -202,11 +202,22 @@ describe("account access after binding", () => {
       try {
         if (choice !== "both") await client.updateRemoteAccess!({ lanEnabled: false });
         const lan = choice.startsWith("lan");
+        const controlPlaneUrl = "https://example.invalid";
+        const user = {
+          id: "operator",
+          email: null,
+          emailVerified: false,
+          displayName: "Operator",
+          avatarUrl: null,
+          plan: "free" as const,
+          createdAt: 1,
+        };
         const status: CloudBindingStatus = {
           enabled: true,
           bound: true,
-          user: null,
-          controlPlaneUrl: null,
+          user,
+          controlPlaneUrl,
+          binding: { revision: "review", accountId: user.id, hostId: "studio", dataEpoch: "epoch", controlPlaneUrl },
           entitlements: null,
           entitlementsValid: false,
           entitlementsSource: "none",
@@ -270,6 +281,7 @@ describe("account access after binding", () => {
           });
         }
         await waitFor(() => expect(api.host.getState().host?.id).toBeTruthy());
+        status.binding!.hostId = api.host.getState().host!.id;
         if (choice === "both") {
           expect(
             (await screen.findByRole("switch", { name: "Allow LAN connections" })).getAttribute("aria-checked"),

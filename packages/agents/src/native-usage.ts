@@ -11,6 +11,7 @@ import { parseAgyDirArgs, parseAgyWorkspaceUris } from "./internal/acp-discovery
 import { nativeAcpDb } from "./internal/acp-session-db.ts";
 import { MAX_LINE_BYTES, readJsonlHead, readJsonlTail, streamJsonlLines } from "./internal/bounded-jsonl.ts";
 import { arr, type JsonObject, num, obj, parseLine, redact, str } from "./internal/json.ts";
+import { codexQuotaScope, quotaModels } from "./internal/quota.ts";
 import { stripAnsi } from "./software/progress.ts";
 
 export type NativeUsageSourceId =
@@ -438,11 +439,14 @@ async function parseClaudeUsageFile(
 function parseCodexRateLimitObj(raw: unknown, ts: number): NativeRateLimitSnapshot | null {
   const rl = obj(raw);
   if (Object.keys(rl).length === 0) return null;
+  const key = str(rl.limit_id ?? rl.limitId) || "codex";
+  const scope = codexQuotaScope(rl, key);
   const windows: UsageQuotaWindow[] = [];
   const push = (id: string, fallback: string, val: unknown) => {
     const w = obj(val);
     const used = num(w.used_percent ?? w.usedPercent);
-    if (used === null) return;
+    if (used === null || used < 0 || used > 100) return;
+    const modelIds = quotaModels(w);
     const mins = num(w.window_minutes ?? w.windowDurationMins);
     const label =
       mins === 300
@@ -468,8 +472,9 @@ function parseCodexRateLimitObj(raw: unknown, ts: number): NativeRateLimitSnapsh
     windows.push({
       id,
       label,
-      group: null,
-      usedPercent: Math.max(0, Math.min(100, used)),
+      group: key === "codex" ? null : str(rl.limit_name ?? rl.limitName) || key,
+      ...(modelIds ? { modelIds } : scope),
+      usedPercent: used,
       resetsAt,
       displayValue: null,
       textOnly: false,
@@ -478,13 +483,8 @@ function parseCodexRateLimitObj(raw: unknown, ts: number): NativeRateLimitSnapsh
   push("primary", "Primary window", rl.primary);
   push("secondary", "Weekly window", rl.secondary);
   if (windows.length === 0) return null;
-  const credits = obj(rl.credits);
-  const unlimited = credits.unlimited === true;
-  const hasCredits = typeof credits.has_credits === "boolean" ? credits.has_credits : null;
-  const anyFull = windows.some((w) => w.usedPercent >= 100);
-  const ordinaryUsageAllowed = typeof rl.allowed === "boolean" ? rl.allowed : unlimited || !anyFull;
-  const spendControlReached =
-    typeof rl.spend_control_reached === "boolean" ? rl.spend_control_reached : hasCredits === false && anyFull;
+  const ordinaryUsageAllowed = key === "codex" && typeof rl.allowed === "boolean" ? rl.allowed : null;
+  const spendControlReached = typeof rl.spend_control_reached === "boolean" ? rl.spend_control_reached : null;
   return {
     executor: "codex",
     windows,

@@ -49,7 +49,7 @@ function mountWithClient(client: HostClient) {
   };
 }
 
-function mountWithVoiceHostClients(clients: Record<string, HostClient>) {
+function mountWithHostClients(clients: Record<string, HostClient>) {
   const base = createHostStore(Object.values(clients)[0]!, { reconnectDelayMs: 50, treeCacheKey: null });
   const sources = Object.keys(clients).map(
     (key) =>
@@ -64,7 +64,7 @@ function mountWithVoiceHostClients(clients: Record<string, HostClient>) {
         observations: [],
         observedAt: Date.now(),
         capabilities: ["operate"],
-        authorization: null,
+        authorization: { device: "Tablet", expiresAt: Date.now() + 60_000, scope: "full", workspaces: 1 },
         paths: [],
         mode: "auto",
         connection: "live",
@@ -227,6 +227,80 @@ async function editVocabulary() {
 }
 
 describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () => {
+  it("reveals the selected usage tab when the tablet header narrows without changing pages", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const width = window.innerWidth;
+    const observers = new Map<ResizeObserver, ResizeObserverCallback>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class extends ResizeObserver {
+        constructor(callback: ResizeObserverCallback) {
+          super(callback);
+          this.callback = callback;
+        }
+        private callback: ResizeObserverCallback;
+        override observe(target: Element) {
+          if (target.matches(".set-tabs")) observers.set(this, this.callback);
+          super.observe(target);
+        }
+        override disconnect() {
+          observers.delete(this);
+          super.disconnect();
+        }
+      },
+    );
+    const resize = (value: number) => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value });
+      window.dispatchEvent(new Event("resize"));
+    };
+    const app = mountWithClient(fixture);
+    try {
+      const dlg = await openSettingsPage("用量与预算");
+      await act(async () => resize(820));
+      const tabs = await waitFor(() => {
+        const nav = dlg.querySelector<HTMLElement>(".set-tabs");
+        if (!nav) throw new Error("Expected the tablet tab strip");
+        return nav;
+      });
+      const current = within(tabs).getByRole("button", { name: "用量与预算", current: "page" });
+      const reveal = vi.spyOn(current, "scrollIntoView");
+      vi.spyOn(tabs, "getBoundingClientRect").mockReturnValue(new DOMRect(200, 0, 400, 36));
+      const bounds = vi.spyOn(current, "getBoundingClientRect").mockReturnValue(new DOMRect(520, 0, 130, 30));
+      const notify = () => {
+        for (const [observer, callback] of observers) callback([], observer);
+      };
+      notify();
+      expect(reveal).toHaveBeenCalledTimes(1);
+      bounds.mockReturnValue(new DOMRect(300, 0, 130, 30));
+      notify();
+      expect(reveal).toHaveBeenCalledTimes(1);
+      await act(async () => resize(390));
+      await waitFor(() => expect(observers.size).toBe(0));
+    } finally {
+      app.dispose();
+      fixture.dispose();
+      vi.unstubAllGlobals();
+      resize(width);
+    }
+  });
+
+  it("defers the operator inventory on paired Hosts until the tools page opens", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const getNativeCliTools = vi.fn().mockRejectedValue(new HostRequestError(403, "operator_required", "restricted"));
+    const app = mountWithHostClients({ a: { ...fixture, getNativeCliTools } });
+    try {
+      const dlg = await openSettingsPage("账号与模型");
+      expect(getNativeCliTools).not.toHaveBeenCalled();
+      fireEvent.click(within(dlg).getAllByRole("button", { name: /原生 CLI 工具/ })[0]!);
+      await vi.dynamicImportSettled();
+      await within(dlg).findByText(/当前会话无权查看或修改/);
+      expect(getNativeCliTools).toHaveBeenCalledTimes(1);
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("indexes Voice, Usage, Data Portability and About in Settings search", () => {
     const i18n = createI18n("zh-CN");
     const t: T = (key, values) => translate(i18n, key, values);
@@ -1210,7 +1284,7 @@ describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () =>
       code: "200",
       message: "Host B diagnostic",
     }));
-    const app = mountWithVoiceHostClients({ a: hostA.client, b: hostB.client });
+    const app = mountWithHostClients({ a: hostA.client, b: hostB.client });
     try {
       const dlg = await openSettingsPage("语音与朗读");
       fireEvent.click(await within(dlg).findByRole("button", { name: "服务商: OpenAI" }));

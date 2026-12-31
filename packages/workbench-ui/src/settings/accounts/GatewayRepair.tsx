@@ -5,6 +5,8 @@ import { Icon } from "../../icons.tsx";
 import type { WorkbenchPlatform } from "../../platform.ts";
 import { useShell } from "../../shell/context.ts";
 import { safeEndpoint } from "./account-center.ts";
+import { gatewayRecheckRequest } from "./account-quotas.ts";
+import type { GatewayQuotaRecheck } from "./use-gateway-quota-recheck.ts";
 
 type MagpieApp = NonNullable<WorkbenchPlatform["magpieApp"]>;
 const checks = new WeakMap<MagpieApp, Promise<boolean>>();
@@ -20,16 +22,20 @@ function checkApp(app: MagpieApp) {
   return check;
 }
 
-export function GatewayRepair({
+export function GatewayQuotaActions({
   local,
   quota,
   onRecheck,
+  upstream,
+  repair,
   refreshing,
   context,
 }: {
   local: boolean;
   quota: UsageExecutorQuota | undefined;
   onRecheck: (() => void) | undefined;
+  upstream: GatewayQuotaRecheck | undefined;
+  repair: boolean;
   refreshing: boolean;
   context?: string;
 }) {
@@ -39,12 +45,17 @@ export function GatewayRepair({
   const retry = useRef<HTMLButtonElement>(null);
   const description = useId();
   const describedBy = context ? `${context} ${description}` : description;
+  const selection = upstream && gatewayRecheckRequest(quota);
+  const pending = Boolean(selection && upstream?.pending === selection.recheckId);
   useLayoutEffect(() => {
+    if (!repair) return;
     const group = guidance.current?.parentElement;
     return () => {
-      if (group?.contains(document.activeElement)) group.closest("article")?.focus({ preventScroll: true });
+      // A successful repair keeps the snapshot button available. Preserve keyboard focus on it.
+      if (group?.contains(document.activeElement) && document.activeElement !== retry.current)
+        group.closest("article")?.focus({ preventScroll: true });
     };
-  }, []);
+  }, [repair]);
   const app =
     local &&
     platform.kind === "desktop" &&
@@ -85,10 +96,12 @@ export function GatewayRepair({
   };
   return (
     <div className="usage-quota-actions">
-      <span ref={guidance} tabIndex={-1} id={description}>
-        {t(quota?.status === "error" ? "accountChoice.gatewayError" : "accountChoice.repair", {
-          gateway: quota?.gatewayLabel || t("usage.quotasAuthGateway"),
-        })}
+      <span ref={guidance} tabIndex={-1} id={description} className={repair ? undefined : "sr-only"}>
+        {repair
+          ? t(quota?.status === "error" ? "accountChoice.gatewayError" : "accountChoice.repair", {
+              gateway: quota?.gatewayLabel || t("usage.quotasAuthGateway"),
+            })
+          : (quota?.accountLabel ?? quota?.gatewayLabel ?? quota?.executorLabel)}
       </span>
       {app && ready && (
         <button
@@ -108,14 +121,29 @@ export function GatewayRepair({
           ref={retry}
           type="button"
           className="btn xs"
-          aria-disabled={refreshing}
+          title={t("quotaObservation.reread", { gateway: quota?.gatewayLabel ?? "Magpie" })}
+          aria-disabled={refreshing || Boolean(upstream?.pending)}
           aria-busy={refreshing}
           aria-describedby={describedBy}
           onClick={() => {
-            if (!refreshing) onRecheck();
+            if (!refreshing && !upstream?.pending) onRecheck();
           }}
         >
-          {t(refreshing ? "common.loading" : "accountChoice.refresh")}
+          {t(refreshing ? "common.loading" : "quotaObservation.readSnapshot")}
+        </button>
+      )}
+      {selection && upstream && (
+        <button
+          type="button"
+          className="btn xs"
+          aria-describedby={describedBy}
+          aria-disabled={refreshing || Boolean(upstream.pending)}
+          aria-busy={pending}
+          onClick={() => {
+            if (!refreshing && !upstream.pending) upstream.request(selection);
+          }}
+        >
+          {t(pending ? "quotaObservation.requesting" : "quotaObservation.checkUpstream")}
         </button>
       )}
     </div>

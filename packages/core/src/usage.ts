@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AuthKind } from "./accounts.ts";
+import { AuthKind, QuotaWindowMetadata } from "./accounts.ts";
 
 export const UsageRange = z.enum(["7d", "30d", "90d", "all"]);
 export type UsageRange = z.infer<typeof UsageRange>;
@@ -76,7 +76,7 @@ export const UsageSourceStat = z.object({
 });
 export type UsageSourceStat = z.infer<typeof UsageSourceStat>;
 
-export const UsageQuotaWindow = z.object({
+export const UsageQuotaWindow = QuotaWindowMetadata.extend({
   id: z.string().min(1),
   label: z.string().min(1),
   group: z.string().nullable().default(null),
@@ -104,6 +104,8 @@ export const UsageExecutorQuota = z.object({
   /** Stable unique identifier per concrete account / profile / gateway / vault entry. */
   id: z.string().min(1),
   nativeAccountId: z.string().min(1).optional(),
+  profileAccountId: z.string().min(1).optional(),
+  configRevision: z.string().optional(),
   workspaceAccountId: z.string().min(1).optional(),
   organizationId: z.string().min(1).optional(),
   executor: z.string().min(1),
@@ -122,22 +124,47 @@ export const UsageExecutorQuota = z.object({
       key: z.string().min(1),
       origin: z.string().min(1),
       management: z.literal("local_magpie").optional(),
+      /** Opaque capability for this card, Host, authorization and gateway revision. Absent means snapshot only. */
+      recheckId: z.string().min(1).max(128).optional(),
     })
     .optional(),
   isActive: z.boolean().default(true),
   status: UsageQuotaStatus.default("active"),
   statusDetail: z.string().nullable().default(null),
+  /** Only normalized errors travel to clients. Keep the last observation time on failed reads. */
+  readError: z.enum(["unavailable", "identity_changed", "access_denied", "throttled"]).optional(),
+  readDeferred: z.boolean().optional(),
+  asOf: z.number().int().nonnegative().optional(),
+  /** Opaque within a gateway. A shared balance is displayed once across matching cards. */
+  creditsPool: z.string().optional(),
+  sharedBalance: z.string().optional(),
+  maybeShared: z.boolean().optional(),
   ordinaryUsageAllowed: z.boolean().nullable().default(null),
   spendControlReached: z.boolean().nullable().default(null),
   resetCreditsAvailable: z.number().int().nonnegative().nullable().default(null),
   balanceDisplay: z.string().nullable().default(null),
   windows: z.array(UsageQuotaWindow).default([]),
   source: UsageQuotaSource.default("live_probe"),
-  /** True when the reported quota window snapshot comes from an already-elapsed reset window. */
+  /** Historical, deferred or failed observation. Individual elapsed resets also expire at read time. */
   stale: z.boolean().default(false),
   updatedAt: z.number().int().nonnegative().nullable().default(null),
 });
 export type UsageExecutorQuota = z.infer<typeof UsageExecutorQuota>;
+
+/** Only the Host resolves the provider and user. Never accept a gateway URL or a free-form selector. */
+export const UsageQuotaRecheckRequest = z.strictObject({
+  gatewayKey: z.string().min(1).max(128),
+  quotaId: z.string().min(1).max(512),
+  configRevision: z.string().min(1).max(256).optional(),
+  recheckId: z.string().min(1).max(128),
+});
+export type UsageQuotaRecheckRequest = z.infer<typeof UsageQuotaRecheckRequest>;
+
+export const UsageQuotaRecheckResult = z.object({
+  /** A gateway may return a retained observation even when it accepted the request. */
+  status: z.enum(["requested", "throttled", "unavailable", "access_denied", "identity_changed", "unsupported"]),
+});
+export type UsageQuotaRecheckResult = z.infer<typeof UsageQuotaRecheckResult>;
 
 export const UsageBudgetConfig = z.object({
   monthlyLimitUsd: z.number().positive().nullable().default(null),
@@ -160,6 +187,9 @@ export const UsageSummaryReport = z.object({
   budget: UsageBudgetConfig,
   budgetAlert: z.enum(["none", "warning", "exceeded"]),
   sources: z.array(UsageSourceStat).default([]),
+  /** Keep usable totals when an independent source fails. Always propagate cancellation and access failures. */
+  nativeScanFailed: z.boolean().optional(),
+  quotaReadFailed: z.boolean().optional(),
   quotas: z.array(UsageExecutorQuota).default([]),
   byDay: z.array(UsageDailyBucket),
   byExecutor: z.array(UsageBreakdownRow),
@@ -183,6 +213,7 @@ export interface UsageSummaryQuery {
 export const UsageRoutes = {
   summary: "/api/usage/summary",
   quotas: "/api/usage/quotas",
+  recheckQuota: "/api/usage/quotas/recheck",
   budget: "/api/usage/budget",
 } as const;
 

@@ -880,6 +880,53 @@
   box-shadow: var(--elevation-raised);
   margin-top: 18px;
 }
+.acct-vault-recovery {
+  margin-bottom: 16px;
+  border-color: color-mix(in oklab, var(--status-attention) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 6%, var(--raised));
+}
+.acct-vault-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.acct-vault-recovery p {
+  margin: 0;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.acct-vault-choices {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.acct-vault-choices .btn {
+  min-height: 32px;
+  white-space: normal;
+}
+.acct-vault-choices .btn[aria-expanded] {
+  margin-inline-end: auto;
+}
+.acct-vault-recovery ul {
+  padding: 10px 14px 10px 28px;
+  margin: 0;
+  background: var(--raised);
+  border-radius: var(--radius-control);
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .acct-vault-choices .btn {
+    min-height: 44px;
+  }
+}
+@media (max-width: 600px) {
+  .acct-vault-choices .btn {
+    flex: 1 1 auto;
+  }
+  .acct-vault-choices .btn[aria-expanded] {
+    flex-basis: 100%;
+  }
+}
 .acct-ready-banner {
   display: flex;
   flex-direction: column;
@@ -3043,6 +3090,23 @@
   gap: 6px;
 }
 
+/* Step announcements move focus to a non-interactive heading. Keep the
+   keyboard focus ring on the controls that follow it. */
+[data-pool-step] .wiz-h h4[tabindex="-1"]:focus {
+  outline: none;
+}
+
+.acct-pool-preview {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.acct-pool-preview > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .acct-pool-head-acts {
   display: flex;
   align-items: center;
@@ -3051,6 +3115,7 @@
 }
 
 .acct-pool-members {
+  container: pool-members / inline-size;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -3197,6 +3262,11 @@
   overflow-wrap: anywhere;
 }
 
+/* Leave room for the sticky action bar when a member control receives focus. */
+.acct-wiz-member-row :is(button, summary) {
+  scroll-margin-block: 8px calc(5.5rem + var(--sab-eff, 0px));
+}
+
 .acct-wiz-enabled {
   display: inline-flex;
   align-self: flex-start;
@@ -3264,14 +3334,6 @@
     padding-top: 6px;
     border-top: 1px solid var(--hairline);
   }
-  .acct-pool-member {
-    flex-wrap: wrap;
-    row-gap: 8px;
-  }
-  .acct-pool-member-status {
-    width: 100%;
-    justify-content: flex-end;
-  }
 }
 
 @media (max-width: 719px) {
@@ -3287,13 +3349,31 @@
     padding-top: 6px;
     border-top: 1px solid var(--hairline);
   }
+}
+
+@container pool-members (max-width: 610px) {
   .acct-pool-member {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: start;
     row-gap: 8px;
   }
+  .acct-pool-member > .acct-pool-rank {
+    grid-row: 1;
+    align-self: start;
+  }
+  .acct-pool-member-info,
+  .acct-pool-quota-mini,
   .acct-pool-member-status {
-    width: 100%;
-    justify-content: flex-end;
+    grid-column: 2;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .acct-pool-quota-pct {
+    text-align: start;
+  }
+  .acct-pool-member-status:empty {
+    display: none;
   }
 }
 

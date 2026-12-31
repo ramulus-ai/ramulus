@@ -2,7 +2,7 @@
 // Separates calm human guidance from verbose raw protocol/stack details while surfacing direct recovery routes.
 import { type ItemOf, isManagedPreferencesFailure, type MissingRuntimeHint } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n";
-import { classifyUserError } from "../../errors.ts";
+import { accountDispatchGuidance, classifyUserError } from "../../errors.ts";
 import type { T } from "../../i18n.tsx";
 import type { IconName } from "../../icons.tsx";
 
@@ -26,6 +26,7 @@ export interface ErrorCardPresentation {
   title: string;
   guide: string;
   managedPreferences: boolean;
+  accountReview: boolean;
   statusLabel: string | null;
   reasonPreview: string | null;
   collapsedDetail: string | null;
@@ -153,10 +154,34 @@ function summarizeReason(message: string): string {
 }
 
 /** Builds a calm, user-friendly presentation for an in-stream Agent error item. */
-export function buildErrorCardPresentation(item: ItemOf<"error">, t: T): ErrorCardPresentation {
+export function buildErrorCardPresentation(
+  item: ItemOf<"error">,
+  t: T,
+  failedBeforeDispatch = false,
+): ErrorCardPresentation {
   const cleanMessage = item.message.trim();
   const normalizedDetail = item.detail?.trim() ?? "";
   const nativeCode = item.nativeCode?.trim() ?? "";
+
+  // Only the final turn can confirm non-delivery. A matching error message alone is insufficient.
+  const accountGuide = item.code === "invalid" ? accountDispatchGuidance(cleanMessage) : null;
+  if (accountGuide) {
+    return {
+      tone: "attention",
+      icon: "key",
+      title: t(failedBeforeDispatch ? "accountChoice.messageNotSent" : "accountChoice.review"),
+      guide: t(accountGuide),
+      accountReview: true,
+      managedPreferences: false,
+      statusLabel: null,
+      reasonPreview: null,
+      collapsedDetail: normalizedDetail || cleanMessage,
+      nativeCode,
+      showCompactCodeBadge: false,
+      hasDetails: true,
+      missingRuntime: null,
+    };
+  }
 
   const msgClassification = cleanMessage ? classifyUserError(cleanMessage, t) : null;
   const detailClassification =
@@ -216,6 +241,7 @@ export function buildErrorCardPresentation(item: ItemOf<"error">, t: T): ErrorCa
   return {
     tone: isAttention ? "attention" : "error",
     managedPreferences,
+    accountReview: false,
     icon: errorCardIcon(code, Boolean(missingRuntime)),
     title,
     guide,

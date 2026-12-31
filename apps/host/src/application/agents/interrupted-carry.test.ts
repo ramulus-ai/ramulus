@@ -278,6 +278,25 @@ describe("selectPriorInterruptedTurns & formatInterruptedPriorTurnsEnvelope", ()
     expect(poisonPlan.entries).toHaveLength(0);
   });
 
+  it("preserves the full text and later corrections across the previous combined character budget", () => {
+    const original = `${"x".repeat(7_999)}🙂 keep the existing file`;
+    const correction = "Only summarize the proposed changes";
+    const plan = selectPriorInterruptedTurns({
+      turnsBefore: prior([
+        makeTurn(1, { status: "failed", nativeDispatched: false }),
+        makeTurn(2, { status: "interrupted", nativeDispatched: false }),
+      ]),
+      itemsForTurn: (id) => [makeUserMsg(id, id === "t-1" ? original : correction)],
+      currentTurn: makeTurn(3, { status: "running", endedAt: null }),
+      currentInput: { text: "Continue", mentions: [] },
+      executor: "agy",
+    });
+    const prompt = formatInterruptedPriorTurnsEnvelope(plan.entries, new Set(), "Continue");
+    expect(prompt).toContain(original);
+    expect(prompt.indexOf(correction)).toBeGreaterThan(prompt.indexOf(original));
+    expect(prompt.endsWith("Continue")).toBe(true);
+  });
+
   it("deduplicates exact retries and attachments sharing sha256, and preserves chronological order across multiple turns", () => {
     const sharedSha = "b".repeat(64);
     const att1 = makeAtt("att-1", "screen.png", sharedSha);

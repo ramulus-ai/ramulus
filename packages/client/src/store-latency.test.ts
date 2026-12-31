@@ -846,6 +846,72 @@ it("uses the first route measurement for the tail while preserving the larger in
   );
 });
 
+it.each([true, false])(
+  "discards account projections and late reads after a cursor gap (deferred = %s)",
+  async (slim) => {
+    vi.stubGlobal("navigator", { onLine: true, connection: { saveData: true } });
+    const gap = deferred<void>();
+    let snapshots = 0;
+    const accounts = { vaultCredentials: [], agentProfiles: [], executorBindings: [] };
+    const read = vi.fn(async (_groups: readonly string[]) => accounts);
+    const { store, cache } = await start({
+      snapshot: async () =>
+        ++snapshots === 1
+          ? { ...snapshot, ...accounts }
+          : { ...snapshot, seq: 8, ...(slim ? { deferredSlices: true } : accounts) },
+      snapshotSections: read,
+      async *observe(_since, signal, open) {
+        open?.();
+        if (snapshots === 1) {
+          await gap.promise;
+          throw new HostRequestError(410, "cursor_expired", "expired");
+        }
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    });
+    const load = () => store.ensureDeferredSnapshot!(undefined, ["accounts"]);
+    expect(store.getState().accountsHydrated).toBe(true);
+    await load();
+    const quotaKey = "accountQuotas:local:scope";
+    const vaultKey = "vault:status:local:scope";
+    const reportKey = "usageSummary:local:scope:all";
+    for (const key of [quotaKey, vaultKey, reportKey]) store.resources.prime(key, "A");
+    const pending = deferred<string>();
+    const old = store.resources.read(quotaKey, () => pending.promise, { force: true }).catch((e) => e.name);
+    gap.resolve();
+    await advance(5_000);
+    expect(store.getState()).toMatchObject({
+      connection: "live",
+      seq: 8,
+      accountsHydrated: !slim,
+      deferredSlicesHydrated: !slim,
+    });
+    expect(read).not.toHaveBeenCalled();
+    for (const key of [quotaKey, vaultKey, reportKey]) expect(store.resources.peek(key)).toBeNull();
+    const fetch = vi.fn(async () => "B");
+    const readQuota = () => store.resources.read(quotaKey, fetch);
+    await expect(Promise.all([readQuota(), readQuota()])).resolves.toEqual(["B", "B"]);
+    pending.resolve("A");
+    await expect(old).resolves.toBe("AbortError");
+    expect(await readQuota()).toBe("B");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await load();
+    if (!slim) {
+      expect(read).not.toHaveBeenCalled();
+      return;
+    }
+    // The initial full snapshot already supplied activity and Library on this Host.
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[0]?.[0]).toEqual(["accounts"]);
+    expect(store.getState()).toMatchObject({ accountsHydrated: true, deferredSlicesHydrated: true });
+    await cache.purgeAll();
+    expect(store.getState().accountsHydrated).toBe(false);
+    await load();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(store.getState().accountsHydrated).toBe(true);
+  },
+);
+
 it("joins overlapping section reads without fetching an unopened Library at idle", async () => {
   const paths: string[] = [];
   const activity = deferred<Response>();
@@ -873,6 +939,7 @@ it("joins overlapping section reads without fetching an unopened Library at idle
   const second = store.ensureDeferredSnapshot?.(undefined, ["accounts", "activity"]);
   await advance();
   expect(paths).toEqual(["activity", "accounts"]);
+  expect(store.getState()).toMatchObject({ accountsHydrated: true, deferredSlicesHydrated: false });
   activity.resolve(Response.json({ reports: [], runs: [], notifications: [notification], specs: [] }));
   await Promise.all([first, second]);
   expect(store.getState()).toMatchObject({ deferredSlicesHydrated: false, notifications: [notification] });
@@ -1046,7 +1113,7 @@ it("ignores outstanding deferred slices after authorization is lost", async () =
   store.invalidate?.("revoked");
   response.resolve({ ...emptySlices, notifications: [notification] });
   await hydration;
-  expect(store.getState()).toMatchObject({ connection: "unauthorized", notifications: [] });
+  expect(store.getState()).toMatchObject({ connection: "unauthorized", accountsHydrated: false, notifications: [] });
 });
 
 it.each(["offline", "online", "grant", "purged"])("guards late tree hydration while %s", async (scenario) => {

@@ -375,6 +375,7 @@ export function openAddWorkspaceDialog(api: ShellApi, projectId?: string | null,
       <AddWorkspaceDialog
         api={api}
         projectId={projectId ?? null}
+        accountSource={opts?.accountSource}
         initialPath={opts?.initialPath ?? null}
         initialMode={opts?.initialMode ?? "local"}
         returnLabel={opts?.returnLabel}
@@ -404,6 +405,7 @@ interface ActiveWorkspaceCloneState {
 
 function AddWorkspaceDialog({
   api,
+  accountSource,
   projectId,
   initialPath,
   initialMode,
@@ -413,6 +415,7 @@ function AddWorkspaceDialog({
   close,
 }: {
   api: ShellApi;
+  accountSource: AddWorkspaceOptions["accountSource"];
   projectId: string | null;
   initialPath: string | null;
   initialMode: ImportMode;
@@ -434,6 +437,7 @@ function AddWorkspaceDialog({
   const pickMany = api.platform.pickFolders;
 
   const defaultHostKey = useMemo(() => {
+    if (accountSource) return accountSource.key;
     if (pending?.host) return pending.host;
     if (projectId) {
       const fromProject = directory?.sourceForProject(projectId)?.key;
@@ -452,7 +456,7 @@ function AddWorkspaceDialog({
     const liveAny = hostSources.find((s) => s.enabled && s.connection === "live");
     if (liveAny) return liveAny.key;
     return hostSources[0]?.key ?? "local";
-  }, [directory, hostSources, pending?.host, projectId]);
+  }, [accountSource, directory, hostSources, pending?.host, projectId]);
 
   const eligibleProjects = useMemo(
     () => hostState.projects.filter((p) => !p.personal || p.id === projectId),
@@ -544,10 +548,11 @@ function AddWorkspaceDialog({
     [t],
   );
 
-  const selectedSource = hostSources.find((source) => source.key === host) ?? hostSources[0];
+  const selectedSource =
+    hostSources.find((source) => source.key === host) ?? (accountSource ? undefined : hostSources[0]);
   const resolvedHostKey = selectedSource?.key ?? host;
   const hostName = labels.name(selectedSource) || hostState.host?.name || t("host.localService");
-  const multiHost = !!directory && hostSources.length > 1;
+  const multiHost = !accountSource && !!directory && hostSources.length > 1;
   const hostProjects = useMemo(
     () =>
       eligibleProjects.filter(
@@ -1196,6 +1201,21 @@ function AddWorkspaceDialog({
     }
   };
 
+  const accountSourceMatches = (
+    source: HostSourceSummary | undefined,
+    registration: typeof pending,
+    currentHost: typeof hostState.host,
+  ) => {
+    if (!accountSource) return true;
+    const reference =
+      source?.reference ?? (!directory && currentHost ? JSON.stringify([currentHost.id, currentHost.dataEpoch]) : null);
+    return (
+      (!directory || source?.key === accountSource.key) &&
+      reference === accountSource.reference &&
+      (!registration || (registration.host === accountSource.key && registration.reference === reference))
+    );
+  };
+
   const submitRegistration = async () => {
     if (busy) return;
     const current = api.host.getState();
@@ -1206,6 +1226,10 @@ function AddWorkspaceDialog({
     }
     const targetHost = activePending?.host ?? resolvedHostKey;
     const selected = current.hostSources?.find((row) => row.key === targetHost);
+    if (!accountSourceMatches(selected, activePending, current.host)) {
+      setError(t("host.registrationUnavailable"));
+      return;
+    }
     const currentReference =
       selected?.reference ?? (current.host ? JSON.stringify([current.host.id, current.host.dataEpoch]) : null);
     const reference = activePending ? activePending.reference : currentReference;
@@ -1481,6 +1505,19 @@ function AddWorkspaceDialog({
     }
   };
 
+  if (!done && !activeClone && !accountSourceMatches(selectedSource, pending, hostState.host)) {
+    return (
+      <div className="wiz-form">
+        <p role="alert" className="notice err">
+          {t("host.registrationUnavailable")}
+        </p>
+        <button type="button" className="btn" onClick={close}>
+          {t("common.cancel")}
+        </button>
+      </div>
+    );
+  }
+
   if (done) {
     return (
       <div className="wiz-form">
@@ -1505,9 +1542,9 @@ function AddWorkspaceDialog({
             />
           }
           actions={
-            returnLabel ? (
+            returnLabel || accountSource ? (
               <button type="button" className="btn primary" onClick={close}>
-                {returnLabel}
+                {returnLabel || t("wizard.done")}
               </button>
             ) : (
               <>

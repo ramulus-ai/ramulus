@@ -1,4 +1,4 @@
-import type { HostClient } from "@ramulus/client/host-client";
+import { type HostClient, HostRequestError, newAccountCommandId } from "@ramulus/client/host-client";
 import {
   type AccountChange,
   AccountPoolCreateInput,
@@ -13,18 +13,51 @@ import {
 } from "@ramulus/core";
 import { readJsonInput } from "../framework/args.ts";
 import { requireHostMethod } from "../framework/client.ts";
-import { CliError, EXIT_ERROR } from "../framework/envelope.ts";
+import { CliError, EXIT_CONFLICT, EXIT_ERROR, EXIT_USAGE } from "../framework/envelope.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
 import { cliText as t } from "../i18n.ts";
 import { checked, invalid, management, missing, previewFlags, switches, values } from "./manage.ts";
 
-async function review(client: HostClient, change: AccountChange) {
+async function review(client: HostClient, change: AccountChange, commandId?: string) {
   const bindings = client.bindings ?? missing("bindings");
   if (!bindings.review) missing("bindings.review");
-  return bindings.review(change);
+  if (change.action === "resolve") return bindings.review(change);
+  // Do not repeat a preview on replay. The original command can have removed
+  // the object, and only the Host can match its receipt to the exact request.
+  if (change.version) {
+    const id = commandId ?? newAccountCommandId();
+    try {
+      const result = await bindings.review(change, undefined, id);
+      return { ...result, commandId: id };
+    } catch (error) {
+      if (!(error instanceof HostRequestError) || error.status !== 400 || error.code !== "bad_request") throw error;
+      throw new CliError({
+        exitCode: EXIT_USAGE,
+        code: error.code,
+        commandId: id,
+        message: t("The Host rejected this account change.", "Host 拒绝了本次账号变更。"),
+        hint: t(
+          "Check the input and update the Host if needed, then preview the change again.",
+          "请检查输入，必要时升级 Host，然后重新预览变更。",
+        ),
+      });
+    }
+  }
+  const preview = await bindings.review(change);
+  if (preview.reviewProtocol !== 1 || preview.action !== change.action || !preview.version) {
+    throw new CliError({
+      code: "account_review_unsupported",
+      exitCode: EXIT_CONFLICT,
+      message: t("Update the Host before reviewing this change.", "请先升级 Host，再复核此变更。"),
+    });
+  }
+  return preview;
 }
-function expected(dry: boolean, token?: string) {
+const sdkCommandId = /^(?:account-)?c-(?:[\da-f]{32}|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
+
+function expected(dry: boolean, token?: string, commandId?: string) {
   if (token !== undefined && (dry || !/^[a-f0-9]{64}$/.test(token))) invalid("if-version");
+  if (commandId !== undefined && (!token || !sdkCommandId.test(commandId))) invalid("command-id");
   return token;
 }
 function loginState(flow: AuthSessionView) {
@@ -114,6 +147,19 @@ export function registerExecutorConfig(registry: CommandRegistry) {
       const id = args[0] ?? invalid("id");
       const kind = value("kind");
       if (!kind || !["profile", "credential", "pool"].includes(kind)) invalid("kind");
+      if (kind === "profile" && client.profiles?.references) {
+        try {
+          return { data: { ...(await client.profiles.references(id)), complete: true } };
+        } catch (error) {
+          // A pre-lifecycle Host has no retention projection. Keep its visible hints explicitly partial.
+          if (
+            !(error instanceof HostRequestError) ||
+            ![404, 405].includes(error.status) ||
+            error.code === "profile_not_found"
+          )
+            throw error;
+        }
+      }
       const [bindings, pools, snap] = await Promise.all([
         (client.bindings ?? missing("bindings")).list(),
         (client.pools ?? missing("pools")).list(),
@@ -153,7 +199,16 @@ export function registerExecutorConfig(registry: CommandRegistry) {
           ? [{ agentId: a.id, leased: held, archived: a.archived, source }]
           : [];
       });
-      return { data: { id, kind, bindings: bound, memberships, visibleSessions: visible } };
+      return {
+        data: {
+          id,
+          kind,
+          bindings: bound,
+          memberships,
+          visibleSessions: visible,
+          ...(kind === "profile" ? { complete: false } : {}),
+        },
+      };
     },
     { operatorOnly: true, usage: "ramulus executors references <id> --kind profile|credential|pool" },
   );
@@ -290,12 +345,12 @@ export function registerExecutorConfig(registry: CommandRegistry) {
     "bindings set",
     t("Set an executor, project or workspace binding", "设置执行器、项目或工作区绑定"),
     [...values("input"), ...previewFlags],
-    async ({ client, parsed, dry, value, args }) => {
+    async ({ client, parsed, dry, value, args, commandId }) => {
       if (args.length) invalid("arguments");
       const input = checked(ExecutorBindingUpsertInput.strict(), readJsonInput(parsed));
-      const version = expected(dry, value("if-version"));
+      const version = expected(dry, value("if-version"), commandId);
       if (dry || version) {
-        const impact = await review(client, { action: "bind", input, version });
+        const impact = await review(client, { action: "bind", input, version }, commandId);
         return {
           data: {
             ...impact,
@@ -329,25 +384,43 @@ export function registerExecutorConfig(registry: CommandRegistry) {
         ...values("input", "member"),
         ...(action === "update" || action === "remove" ? previewFlags : switches("dry-run")),
       ],
-      async ({ client, parsed, args, value, dry }) => {
+      async ({ client, parsed, args, value, dry, commandId }) => {
         if (args.length !== (action === "create" ? 0 : 1)) invalid("arguments");
-        const version = expected(dry, value("if-version"));
+        const version = expected(
+          dry,
+          value("if-version"),
+          action === "update" || action === "remove" ? commandId : undefined,
+        );
         const pools = client.pools ?? missing("pools");
         const id = action === "create" ? "" : (args[0] ?? invalid("poolId"));
         if (action === "create") {
+          // Pool creation uses the account write route, which requires the account prefix.
+          if (
+            commandId !== undefined &&
+            (dry ||
+              parsed.flags.get("command-id")?.length !== 1 ||
+              !commandId.startsWith("account-c-") ||
+              !sdkCommandId.test(commandId))
+          )
+            invalid("command-id");
           const input = checked(AccountPoolCreateInput.strict(), readJsonInput(parsed));
-          return { data: dry ? input : await pools.create(input) };
+          if (dry) return { data: input };
+          return { data: commandId === undefined ? await pools.create(input) : await pools.create(input, commandId) };
         }
         if (action === "update") {
           const patch = checked(AccountPoolUpdateInput.strict(), readJsonInput(parsed));
           if (dry || version)
             return {
-              data: { id, patch, ...(await review(client, { action: "updatePool", input: patch, id, version })) },
+              data: {
+                id,
+                patch,
+                ...(await review(client, { action: "updatePool", input: patch, id, version }, commandId)),
+              },
             };
           return { data: await pools.update(id, patch) };
         }
         if (action === "remove" && (dry || version))
-          return { data: { id, ...(await review(client, { action: "removePool", id, version })) } };
+          return { data: { id, ...(await review(client, { action: "removePool", id, version }, commandId)) } };
         if (action === "clear-cooldown" && !value("member")) invalid("member");
         if (dry) return { data: { action, id, member: value("member") } };
         if (action === "probe") return { data: await pools.probe(id, { force: true }) };
@@ -363,11 +436,12 @@ export function registerExecutorConfig(registry: CommandRegistry) {
     "bindings remove",
     t("Remove a binding", "移除绑定"),
     previewFlags,
-    async ({ client, args, dry, value }) => {
+    async ({ client, args, dry, value, commandId }) => {
       if (args.length !== 1) invalid("bindingId");
       const id = args[0] ?? invalid("bindingId");
-      const version = expected(dry, value("if-version"));
-      if (dry || version) return { data: { id, ...(await review(client, { action: "unbind", id, version })) } };
+      const version = expected(dry, value("if-version"), commandId);
+      if (dry || version)
+        return { data: { id, ...(await review(client, { action: "unbind", id, version }, commandId)) } };
       await (client.bindings ?? missing("bindings")).remove(id);
       return { data: { removed: id } };
     },
@@ -383,12 +457,26 @@ export function registerExecutorConfig(registry: CommandRegistry) {
   add(
     "profile-import",
     t("Preview or import an account profile from stdin", "从标准输入预览或导入账号档案"),
-    [...values("input"), ...switches("dry-run")],
-    async ({ client, value, dry, parsed }) => {
-      if (value("input") !== "-") invalid("--input -");
+    [...values("input"), ...previewFlags],
+    async ({ client, args, value, dry, parsed }) => {
+      if (args.length || value("input") !== "-") invalid("--input -");
       const profiles = client.profiles ?? missing("profiles");
+      const input = checked(ProfileImportRequest, readJsonInput(parsed));
+      const flagVersion = expected(dry, value("if-version"));
+      const version = expected(dry, input.overwriteVersion) ?? flagVersion;
+      if (flagVersion && flagVersion !== version) invalid("overwriteVersion");
+      if (!input.targetProfileId && (version || input.forceOverwrite)) invalid("targetProfileId");
       if (dry) {
-        const preview = await profiles.previewImport(checked(ProfileImportPreviewRequest, readJsonInput(parsed)));
+        const preview = await profiles.previewImport(checked(ProfileImportPreviewRequest, input));
+        if (preview.errorCode === "profile_identity_unsupported")
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: preview.errorCode,
+            message: t(
+              "This Antigravity adapter cannot verify isolated accounts. Use the shared login or undo a pending import.",
+              "当前 Antigravity 适配器无法核实隔离账号。请使用共享登录，或撤销待确认的导入。",
+            ),
+          });
         if (!preview.ok)
           throw new CliError({
             exitCode: EXIT_ERROR,
@@ -399,11 +487,36 @@ export function registerExecutorConfig(registry: CommandRegistry) {
             ),
             detail: { executor: preview.executor, detectedFormat: preview.detectedFormat },
           });
+        if (
+          input.targetProfileId &&
+          (preview.matchedProfileId !== input.targetProfileId ||
+            (input.kind === "payload" && input.executor !== preview.executor) ||
+            !preview.overwriteReview?.version)
+        ) {
+          throw new CliError({
+            exitCode: EXIT_CONFLICT,
+            code: "profile_changed",
+            message: t(
+              "The Host could not review this overwrite. Check the selected profile and Host version.",
+              "Host 无法复核此次覆盖，请检查所选档案和 Host 版本。",
+            ),
+          });
+        }
         return { data: preview };
       }
-      return { data: await profiles.import(checked(ProfileImportRequest, readJsonInput(parsed))) };
+      if (input.targetProfileId && !version) {
+        throw new CliError({
+          exitCode: EXIT_CONFLICT,
+          code: "profile_review_required",
+          message: t(
+            "Review the target and its references with --dry-run, then supply --if-version from overwriteReview.version.",
+            "请先用 --dry-run 复核目标档案及其引用，再用 --if-version 传入 overwriteReview.version。",
+          ),
+        });
+      }
+      return { data: await profiles.import(version ? { ...input, overwriteVersion: version } : input) };
     },
-    admin,
+    { ...admin, stdinOnly: true },
   );
   add(
     "profile-update",

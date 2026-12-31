@@ -4,6 +4,7 @@ import {
   classifyHttpStatus,
   classifyNativeErrorCode,
   extractRetryAfterSec,
+  isPoolAccountFailure,
   isRetryableAgentErrorCode,
   recoveryActionForErrorCode,
   stripAnsiEscapes,
@@ -11,6 +12,66 @@ import {
 } from "./agent-errors.ts";
 
 describe("agent-errors", () => {
+  it.each([503, 529])("gives overload precedence over retry hints and native rate labels for %i", (statusCode) => {
+    const message = `Error ${statusCode}: Retry-After: 30`;
+    expect(unwrapErrorPayload(message)).toMatchObject({ statusCode, retryAfterSec: 30 });
+    expect(classifyAgentFailure(message)).toBe("overloaded");
+    expect(classifyAgentFailure("Retry-After: 30", "internal", { statusCode, nativeCode: "rate_limit_exceeded" })).toBe(
+      "overloaded",
+    );
+    expect(isPoolAccountFailure("rate_limited", message, null, true)).toBe(false);
+  });
+
+  it("keeps service throttles and ambiguous delays out of failover", () => {
+    for (const text of [
+      "Service unavailable",
+      "global rate limit",
+      "global usage limit exceeded across all tenants",
+      "global account rate limit exceeded",
+      "provider-wide throttling",
+      "service level quota",
+    ]) {
+      expect(classifyAgentFailure(`HTTP 429: ${text}. Retry-After: 30`)).toBe("overloaded");
+      expect(classifyAgentFailure(text, "internal", { statusCode: 429 })).toBe("overloaded");
+      expect(isPoolAccountFailure("rate_limited", text, null, true)).toBe(false);
+    }
+    expect(classifyAgentFailure("Retry-After: 30")).toBe("internal");
+    expect(isPoolAccountFailure("rate_limited", "Retry-After: 30", null, true)).toBe(false);
+    expect(isPoolAccountFailure("rate_limited", "Try later", null, true)).toBe(false);
+    expect(isPoolAccountFailure("rate_limited", "Limit", null, true)).toBe(false);
+    expect(isPoolAccountFailure("rate_limited", "Rate limit", "HTTP 429", true)).toBe(false);
+    for (const message of ["Rate limit", "Rate limit exceeded", "429 quota exceeded", "Demo rate limit"]) {
+      expect(classifyAgentFailure(message)).toBe("rate_limited");
+      expect(isPoolAccountFailure("rate_limited", message, null, true)).toBe(false);
+      expect(isPoolAccountFailure("rate_limited", message, "rate_limit_error", true)).toBe(false);
+    }
+    expect(isPoolAccountFailure("rate_limited", "Retry-After: 30", "usageLimitExceeded", true)).toBe(true);
+    expect(
+      isPoolAccountFailure("rate_limited", "HTTP 429 global usage limit exceeded", "usageLimitExceeded", true),
+    ).toBe(false);
+    expect(isPoolAccountFailure("auth_required", "403 Forbidden")).toBe(false);
+    expect(isPoolAccountFailure("auth_required", "Sign in required")).toBe(true);
+    expect(isPoolAccountFailure("billing_required", "Budget exceeded")).toBe(false);
+    expect(isPoolAccountFailure("rate_limited", "429 Too Many Requests", null, true)).toBe(false);
+    expect(isPoolAccountFailure("rate_limited", "429 account rate limit exceeded")).toBe(true);
+    expect(isPoolAccountFailure("rate_limited", "429", "usageLimitExceeded")).toBe(true);
+    expect(isPoolAccountFailure("rate_limited", "You hit your usage limit")).toBe(true);
+    expect(isPoolAccountFailure("rate_limited", "429 Limit reached on API key")).toBe(true);
+    expect(isPoolAccountFailure("billing_required", "Project budget exceeded")).toBe(false);
+    expect(isPoolAccountFailure("network_error", "Account limit")).toBe(false);
+  });
+
+  it("preserves native billing errors without treating a session budget as account exhaustion", () => {
+    const nativeCode = "error_max_budget_usd";
+    const message = "Maximum budget of $2.00 reached";
+    expect(classifyAgentFailure(message, "internal", { nativeCode })).toBe("billing_required");
+    expect(isPoolAccountFailure("billing_required", "Limit reached", nativeCode, true)).toBe(false);
+    expect(isPoolAccountFailure("billing_required", message, null, true)).toBe(false);
+    expect(isPoolAccountFailure("billing_required", "Reached maximum budget limit for this session")).toBe(false);
+    expect(isPoolAccountFailure("billing_required", "Budget exceeded", "sessionBudgetExceeded")).toBe(false);
+    expect(isPoolAccountFailure("billing_required", "Insufficient balance", "insufficient_balance")).toBe(true);
+  });
+
   it("strips ANSI CSI and OSC escape codes", () => {
     expect(stripAnsiEscapes("\x1b[31mError:\x1b[0m \x1b]8;;https://example.com\x07rate limited\x1b]8;;\x07")).toBe(
       "Error: rate limited",

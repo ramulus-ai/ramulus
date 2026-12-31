@@ -1,7 +1,18 @@
-import { cloudClaimProofPayload, HostAccessRoutes, hostProofPayload } from "@ramulus/core";
+import {
+  type CloudBindRequest,
+  type CloudHostDirectoryEntry,
+  cloudClaimProofPayload,
+  cloudClaimRefusalPayload,
+  type DeviceGrant,
+  HostAccessRoutes,
+  hostProofPayload,
+  type PendingCloudClaim,
+  type RemoteHostBinding,
+} from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import { createCloudClient } from "./cloud-client.ts";
-import { claimCloudHost } from "./remote-host.ts";
+import { createHostClient } from "./host-client.ts";
+import { CloudClaimNotIssuedError, type CloudClaimStorage, claimCloudHost, type RouteFetch } from "./remote-host.ts";
 
 function toB64Url(bytes: Uint8Array): string {
   return btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""))
@@ -181,7 +192,56 @@ describe("createCloudClient & claimCloudHost", () => {
     expect(sawDeleteConfirm).toBe(true);
   });
 
-  it("claims a Cloud Directory Host over verified identity proof without scanning a QR code", async () => {
+  it("requires a reviewed binding before sending Cloud writes, even with a legacy JavaScript caller", async () => {
+    const requests: unknown[] = [];
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      fetch: async (_url, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        return Response.json({ added: [], skipped: [], failed: [], totalEligible: 0 });
+      },
+    });
+    // @ts-expect-error A legacy payload without a reviewed binding cannot be delegated.
+    await expect(client.bindCloudAccount!({} as CloudBindRequest)).rejects.toMatchObject({
+      code: "cloud_binding_required",
+    });
+    // @ts-expect-error A missing binding must fail before an older Host can ignore the guard.
+    await expect(client.unbindCloudAccount!()).rejects.toMatchObject({ code: "cloud_binding_required" });
+    // @ts-expect-error Cloud Mesh mutations also require a reviewed binding.
+    await expect(client.setCloudMeshOptIn!(true)).rejects.toMatchObject({ code: "cloud_binding_required" });
+    // @ts-expect-error A legacy mesh sync cannot silently acquire the current binding.
+    await expect(client.syncCloudMeshPeers!()).rejects.toMatchObject({ code: "cloud_binding_required" });
+    expect(requests).toHaveLength(0);
+    const expectedBinding = {
+      hostId: "host",
+      dataEpoch: "epoch",
+      revision: "r1",
+      accountId: "u",
+      controlPlaneUrl: "https://example.invalid",
+    };
+    await client.syncCloudMeshPeers!(undefined, expectedBinding);
+    expect(requests).toEqual([{ expectedBinding }]);
+  });
+
+  it("requires durable pairing storage in types and before any runtime probe", async () => {
+    let probes = 0;
+    const route: RouteFetch = () => {
+      probes++;
+      throw new Error("unexpected probe");
+    };
+    const entry = {} as CloudHostDirectoryEntry;
+    // @ts-expect-error The legacy three-argument SDK call lacks durable storage.
+    await expect(claimCloudHost(entry, "fixture", "Device")).rejects.toMatchObject({
+      code: "cloud_claim_storage_required",
+    });
+    // @ts-expect-error A custom transport and signal do not provide durable storage.
+    await expect(claimCloudHost(entry, "fixture", "Device", route, undefined)).rejects.toMatchObject({
+      code: "cloud_claim_storage_required",
+    });
+    expect(probes).toBe(0);
+  });
+
+  it("ends only unissued Cloud pairings and recovers the original device after response loss", async () => {
     const hostPair = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
     const hostPublicKey = toB64Url(
       new Uint8Array((await crypto.subtle.exportKey("spki", hostPair.publicKey)) as ArrayBuffer),
@@ -190,67 +250,254 @@ describe("createCloudClient & claimCloudHost", () => {
     const dataEpoch = "epoch_1";
     let verifiedClaimProof = false;
 
-    const binding = await claimCloudHost(
-      {
-        hostId,
-        hostPublicKey,
-        dataEpoch,
-        name: "Studio Mac",
-        platform: "darwin",
-        version: "0.1.0",
-        routes: [{ kind: "lan", origin: "http://192.168.1.99:4317" }],
-        relayEdge: null,
-        online: true,
-        lastSeenAt: Date.now(),
-        boundAt: Date.now(),
-      },
-      "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9.owner_access.sig",
-      "Safari on iPhone",
-      () => async (input, init) => {
-        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
-        if (url.pathname === HostAccessRoutes.proof) {
-          const nonce = url.searchParams.get("nonce") ?? "";
-          const identity = { hostId, dataEpoch, instanceId: "inst_1", publicKey: hostPublicKey };
-          const sigBytes = await crypto.subtle.sign("Ed25519", hostPair.privateKey, hostProofPayload(identity, nonce));
-          const signature = toB64Url(new Uint8Array(sigBytes));
-          return new Response(JSON.stringify({ ...identity, nonce, signature }), { status: 200 });
-        }
-        if (url.pathname === HostAccessRoutes.cloudClaim) {
-          const body = JSON.parse(String(init?.body ?? "{}")) as {
-            accessToken: string;
-            name: string;
-            devicePublicKey: string;
-            deviceToken: string;
-            proof: string;
-          };
-          const devPub = await crypto.subtle.importKey("spki", fromB64Url(body.devicePublicKey), "Ed25519", false, [
-            "verify",
-          ]);
-          verifiedClaimProof = await crypto.subtle.verify(
-            "Ed25519",
-            devPub,
-            fromB64Url(body.proof),
-            cloudClaimProofPayload(hostId, body),
+    const entry: CloudHostDirectoryEntry = {
+      hostId,
+      hostPublicKey,
+      dataEpoch,
+      name: "Studio Mac",
+      platform: "darwin",
+      version: "0.1.0",
+      routes: [{ kind: "lan", origin: "http://192.168.1.99:4317" }],
+      relayEdge: null,
+      online: true,
+      lastSeenAt: Date.now(),
+      boundAt: Date.now(),
+    };
+    let requests = 0;
+    let checks = 0;
+    let pending: PendingCloudClaim[] = [];
+    let hosts: { binding: RemoteHostBinding }[] = [];
+    let grant: DeviceGrant | undefined;
+    let issuedToken = "";
+    let refused = false;
+    let denyBeforeIssuing = true;
+    let refusal = "";
+    let allowSave = false;
+    const accessToken = "synthetic-cloud-access-token";
+    const transport: RouteFetch = () => async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      if (url.pathname === HostAccessRoutes.proof) {
+        const nonce = url.searchParams.get("nonce") ?? "";
+        const identity = { hostId, dataEpoch, instanceId: "inst_1", publicKey: hostPublicKey };
+        const sigBytes = await crypto.subtle.sign("Ed25519", hostPair.privateKey, hostProofPayload(identity, nonce));
+        const signature = toB64Url(new Uint8Array(sigBytes));
+        return new Response(JSON.stringify({ ...identity, nonce, signature }), { status: 200 });
+      }
+      if (url.pathname === HostAccessRoutes.sessionGrant) {
+        checks++;
+        expect(new Headers(init?.headers).get("authorization")).toBe(`Ramulus-Device ${issuedToken}`);
+        return refused ? new Response(null, { status: 401 }) : Response.json(grant);
+      }
+      if (url.pathname === HostAccessRoutes.cloudClaim) {
+        requests++;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          accessToken: string;
+          name: string;
+          devicePublicKey: string;
+          deviceToken: string;
+          proof: string;
+        };
+        const devPub = await crypto.subtle.importKey("spki", fromB64Url(body.devicePublicKey), "Ed25519", false, [
+          "verify",
+        ]);
+        verifiedClaimProof = await crypto.subtle.verify(
+          "Ed25519",
+          devPub,
+          fromB64Url(body.proof),
+          cloudClaimProofPayload(hostId, body),
+        );
+        expect(pending).toHaveLength(1);
+        expect(pending[0]).toMatchObject({
+          hostId,
+          phase: "submitted",
+          devicePublicKey: body.devicePublicKey,
+          name: body.name,
+          deviceToken: body.deviceToken,
+        });
+        expect(JSON.stringify(pending)).not.toContain(accessToken);
+        if (denyBeforeIssuing) {
+          const code = "cloud_token_expired";
+          refusal = toB64Url(
+            new Uint8Array(
+              await crypto.subtle.sign(
+                "Ed25519",
+                hostPair.privateKey,
+                cloudClaimRefusalPayload(hostId, dataEpoch, body, code),
+              ),
+            ),
           );
-          return new Response(
-            JSON.stringify({
-              id: "grant_cloud_1",
-              name: body.name,
-              devicePublicKey: body.devicePublicKey,
-              scope: "full",
-              workspaceIds: [],
-              capabilities: ["read", "operate", "dispatch", "admin"],
-              paths: ["lan"],
-              expiresAt: Date.now() + 86_400_000,
-              revokedAt: null,
-            }),
-            { status: 200 },
-          );
+          return Response.json({ error: { code, detail: { refusal } } }, { status: 401 });
         }
-        return new Response("not found", { status: 404 });
-      },
-    );
-
+        issuedToken = body.deviceToken;
+        grant = {
+          origin: "cloud",
+          id: "grant_cloud_1",
+          name: body.name,
+          devicePublicKey: body.devicePublicKey,
+          scope: "full",
+          workspaceIds: [],
+          capabilities: ["read", "operate", "dispatch", "admin"],
+          paths: ["lan"],
+          expiresAt: Date.now() + 86_400_000,
+          revokedAt: null,
+        };
+        throw new TypeError("Device issued, response lost");
+      }
+      return new Response("not found", { status: 404 });
+    };
+    function storage(): CloudClaimStorage {
+      return {
+        owner: { accountId: "u-fixture", controlPlaneUrl: "https://example.invalid", assertCurrent() {} },
+        read: async () => structuredClone({ hosts, pendingCloudClaims: pending }),
+        update: async (change) => {
+          pending = change(pending);
+        },
+        commit: async (binding) => {
+          if (!allowSave) throw new Error("quota exceeded");
+          hosts = [{ binding }];
+        },
+      };
+    }
+    const connect = (store: CloudClaimStorage = storage(), name = "Safari on iPhone") =>
+      claimCloudHost(entry, accessToken, name, transport, undefined, store);
+    await expect(
+      connect({
+        ...storage(),
+        update: async () => {
+          throw new Error("no storage");
+        },
+      }),
+    ).rejects.toThrow("no storage");
+    await expect(connect({ ...storage(), update: async () => {} })).rejects.toMatchObject({
+      code: "cloud_claim_changed",
+    });
+    const unissued = async () => {
+      try {
+        await connect(storage());
+      } catch (error) {
+        if (error instanceof CloudClaimNotIssuedError) return error;
+        throw error;
+      }
+      throw new Error("Expected an unissued pairing");
+    };
+    // Crash immediately after durable preparation. A new SDK instance may
+    // explicitly end this operation, even while the route is unavailable.
+    await expect(
+      connect({
+        ...storage(),
+        update: async (change) => {
+          pending = change(pending);
+          throw new Error("interrupted after pre-save");
+        },
+      }),
+    ).rejects.toThrow("interrupted after pre-save");
+    const interrupted = await unissued();
+    expect(interrupted.reason).toBe("prepared");
+    expect(requests).toBe(0);
+    expect(checks).toBe(0);
+    const prepared = structuredClone(pending);
+    pending = pending.map((item) => ({ ...item, phase: "submitted" }));
+    await expect(interrupted.end()).rejects.toMatchObject({ code: "cloud_claim_changed" });
+    pending = prepared;
+    await (await unissued()).end();
+    expect(pending).toHaveLength(0);
+    let writes = 0;
+    await expect(
+      connect({
+        ...storage(),
+        update: async (change) => {
+          pending = change(pending);
+          if (++writes === 2) throw new Error("registry acknowledged too late");
+        },
+      }),
+    ).rejects.toMatchObject({ reason: "prepared" });
+    expect(requests).toBe(0);
+    expect(pending[0]?.phase).toBe("prepared");
+    await (await unissued()).end();
+    expect(pending).toHaveLength(0);
+    const denial = await unissued();
+    expect(denial.reason).toBe("not_issued");
+    expect(pending[0]?.phase).toBe("not_issued");
+    expect(JSON.stringify(denial)).not.toContain(accessToken);
+    expect(JSON.stringify(pending)).not.toContain(refusal);
+    const denied = structuredClone(pending);
+    const afterRestart = await unissued();
+    expect(pending).toEqual(denied);
+    expect(requests).toBe(1);
+    expect(checks).toBe(0);
+    await afterRestart.end();
+    expect(pending).toHaveLength(0);
+    expect(requests).toBe(1);
+    denyBeforeIssuing = false;
+    await expect(connect()).rejects.toMatchObject({ code: "cloud_claim_pending" });
+    await expect(denial.end()).rejects.toMatchObject({ code: "cloud_claim_changed" });
+    const original = structuredClone(pending);
+    expect(original[0]?.phase).toBe("submitted");
+    expect(original[0]?.deviceToken).not.toBe(denied[0]?.deviceToken);
+    expect(requests).toBe(2);
+    await expect(connect(storage(), "Different name")).rejects.toMatchObject({ code: "cloud_claim_pending" });
+    expect(pending).toEqual(original);
+    expect(hosts).toHaveLength(0);
+    allowSave = true;
+    refused = true;
+    await expect(connect()).rejects.toMatchObject({ code: "cloud_claim_pending" });
+    pending = pending.map(({ phase: _legacy, ...rest }) => rest);
+    await expect(connect()).rejects.toMatchObject({ code: "cloud_claim_pending" });
+    expect(requests).toBe(2);
+    pending = structuredClone(original);
+    refused = false;
+    if (!grant) throw new Error("Missing synthetic grant");
+    const approved: DeviceGrant = grant;
+    for (const change of [{ revokedAt: Date.now() }, { expiresAt: 1 }, { devicePublicKey: "x".repeat(43) }]) {
+      grant = { ...approved, ...change };
+      await expect(connect()).rejects.toMatchObject({
+        code: "devicePublicKey" in change ? "cloud_claim_changed" : "cloud_claim_inactive",
+      });
+      expect(pending).toEqual(original);
+    }
+    grant = approved;
+    await expect(connect({ ...storage(), commit: async () => {} })).rejects.toMatchObject({
+      code: "cloud_claim_changed",
+    });
+    expect(pending).toEqual(original);
+    await expect(
+      connect({
+        ...storage(),
+        commit: async (binding) => {
+          hosts = [{ binding: { ...binding, grant: { ...binding.grant, name: "Unrelated" } } }];
+        },
+      }),
+    ).rejects.toMatchObject({ code: "cloud_claim_changed" });
+    expect(pending).toEqual(original);
+    const binding = await connect(storage(), "Renamed device");
+    expect(pending).toHaveLength(0);
+    expect(binding.grant.name).toBe("Safari on iPhone");
+    expect(binding.token).toBe(issuedToken);
+    expect(await connect()).toEqual(binding);
+    refused = true;
+    await expect(connect()).rejects.toMatchObject({ code: "cloud_claim_pending" });
+    expect(checks).toBe(11);
+    expect(requests).toBe(2);
+    const { origin: _origin, ...legacyGrant } = binding.grant;
+    hosts = [{ binding: { ...binding, grant: legacyGrant } }];
+    await expect(connect()).rejects.toMatchObject({ code: "cloud_claim_changed" });
+    expect(requests).toBe(2);
+    // A refusal for an older attempt, or an unsigned error from a legacy Host,
+    // cannot clear a submitted operation. Recovery only queries its grant.
+    hosts = [];
+    for (const detail of [{ refusal }, {}]) {
+      pending = [];
+      const oldHost: RouteFetch = (route, id) => async (input, init) => {
+        if (String(input).endsWith(HostAccessRoutes.cloudClaim)) {
+          return Response.json({ error: { code: "cloud_token_expired", detail } }, { status: 401 });
+        }
+        return transport(route, id)(input, init);
+      };
+      await expect(claimCloudHost(entry, accessToken, "Other", oldHost, undefined, storage())).rejects.toMatchObject({
+        code: "cloud_claim_pending",
+      });
+      expect(pending[0]?.phase).toBe("submitted");
+    }
     expect(verifiedClaimProof).toBe(true);
     expect(binding.hostId).toBe(hostId);
     expect(binding.name).toBe("Studio Mac");

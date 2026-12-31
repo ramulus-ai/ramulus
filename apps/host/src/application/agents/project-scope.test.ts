@@ -16,7 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
-import { createControlledAdapter } from "../../testing/controlled-adapter.ts";
+import { createHandoffAdapter } from "../../testing/handoff-account.ts";
 import { executeCommand } from "../commands.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -38,7 +38,7 @@ async function boot() {
   const ws4Dir = join(root, "ws-delta");
   for (const d of [ws1Dir, ws2Dir, ws3Dir, ws4Dir]) mkdirSync(d, { recursive: true });
 
-  const codex = createControlledAdapter("codex");
+  const codex = createHandoffAdapter("codex");
   const host = createHost(
     {
       host: "127.0.0.1",

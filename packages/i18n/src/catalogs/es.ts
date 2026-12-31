@@ -1,18 +1,24 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Spanish (es) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const es: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -6648,7 +6654,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "Al cerrar sesión se borrará la cookie de sesión de este navegador; necesitarás un nuevo código o enlace de emparejamiento para volver a conectarte. ¿Continuar?",
   "shell.accountsShortcut": "Cuentas y modelos",
-  "shell.accountsNeedsLogin": "{n} sin iniciar sesión",
+  "shell.accountsNeedsLogin":
+    "{n, plural, one {Vuelve a iniciar sesión en # cuenta} other {Vuelve a iniciar sesión en # cuentas}}",
   "newAgent.authOverride": "Cuenta",
   "newAgent.authShort": "Cuenta",
   "newAgent.authOverrideDefault": "Cuenta predeterminada",
@@ -8831,6 +8838,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "Ventana de 7 días",
   "usage.quotasWindow30d": "Ventana de 30 días",
   "usage.quotasSourceLive": "Sondeo en vivo",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "En vivo vía {gateway}",
   "usage.quotasSourceNative": "CLI nativa",
   "usage.quotasSourceProfile": "Perfil aislado",
@@ -10794,6 +10802,15 @@ export const es: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "Cuentas nativas (cambia la cuenta CLI activa)",
   "accountChoice.find": "Buscar cuentas",
   "accountChoice.unchanged": "Estos ámbitos mantienen sus cuentas predeterminadas: {scopes}",
+  "accountPoolRecovery.manual": "Comprueba la cuota con tu proveedor",
+  "accountPoolRecovery.previewModel": "Vista previa · {model}",
+  "accountPoolRecovery.ordinary": "Cuota estándar",
+  "accountPoolRecovery.initial": "Disponibles para tareas nuevas · {count, number}",
+  "accountPoolRecovery.possible": "Cuentas de respaldo si se activa · {count, number}",
+  "accountPoolRecovery.first": "Primera alternativa · {name}",
+  "accountPoolRecovery.pending": "Pendiente de verificación",
+  "accountPoolRecovery.paidPaused": "Comprueba las suscripciones antes de usar una cuenta de pago por uso",
+  "accountPoolRecovery.unconfirmed": "Acceso sin confirmar. Vuelve a comprobarlo.",
   "accountChoice.backups":
     "{count, plural, one {# cuenta de respaldo automática} other {# cuentas de respaldo automáticas}}",
   "accountChoice.endsOnLimit": "Se pausa al agotar la cuota",
@@ -10819,7 +10836,18 @@ export const es: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "Enviado",
   "accountChoice.complete": "Completado",
   "accountChoice.sharedLogin": "Sesión compartida",
+  ...accountActionMessages,
   "accountChoice.newChat": "Nuevo chat vacío",
+  "accountChoice.otherHost": "La cuenta anterior pertenece a otro Host. Elige una cuenta de este Host.",
+  "accountChoice.otherWorkspace":
+    "En «{workspace}» se seleccionó {account}. Elige una cuenta para este espacio de trabajo.",
+  "accountChoice.otherExecutor": "Se seleccionó {account} para {executor}. Elige una cuenta para este agente.",
+  "accountChoice.savedReading": "Cuenta {n, number}",
+  "accountChoice.noOfflineReadings": "No hay datos de cuota guardados. Vuelve a conectarte para ver las cuentas.",
+  "accountChoice.none": "Aún no hay cuentas. Añade una para empezar.",
+  "accountChoice.messageNotSent": "Mensaje no enviado",
+  "accountChoice.historyChanged":
+    "Cambió la cuenta o el historial incluido en el mensaje. Vuelve a revisar la cuenta y el mensaje.",
   "accountChoice.drift": "La cuenta o el ámbito cambió. Revisa y vuelve a elegir.",
   "accountChoice.scheduleReview":
     "No se ha enviado nada. En la conversación, vuelve a la cuenta original o confirma el traspaso y envía un mensaje manualmente. Después, reanuda la tarea.",
@@ -10844,12 +10872,16 @@ export const es: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "Todos los servicios",
   "accountChoice.scope": "Elegir ámbito de autorización",
   "accountChoice.duplicate": "Identidad duplicada",
+  "accountChoice.noBillingProof": "Cambio automático no disponible. No se ha verificado la identidad de facturación.",
   "accountChoice.billing": "Coste desconocido",
   "accountChoice.exhausted": "Cuota agotada",
   "accountChoice.upgrade": "Actualiza el host antes de cambiar las cuentas",
   "accountChoice.backup": "Configurar respaldo",
   "accountChoice.policyBody":
-    "Las conversaciones de este ámbito pueden compartir mensajes, resúmenes de archivos y resultados de herramientas entre cuentas seleccionadas.",
+    "Comparte mensajes en este ámbito. Autoriza otros contenidos por separado en ambas cuentas.",
+  "accountChoice.transfer.attachments": "Adjuntos y resúmenes de archivos",
+  "accountChoice.transfer.tools": "Llamadas a herramientas y resultados",
+  "accountChoice.transfer.orchestration": "Tareas delegadas e informes",
   "accountChoice.retryBinding": "Reintentar vínculo",
   "accountChoice.gateway": "Asignada por la pasarela · Coste desconocido",
   "accountChoice.hidden": "Cuenta real no visible",

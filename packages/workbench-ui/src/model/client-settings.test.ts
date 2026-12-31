@@ -3,7 +3,13 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { ShellApi } from "../shell/api.ts";
 import { createClientSettingsHandler } from "./client-settings.tsx";
 
+// The shared UI setup preloads cloud-scope. Load it with this window's mocked storage too.
+vi.hoisted(() => {
+  vi.resetModules();
+});
+
 const f = vi.hoisted(() => ({
+  controlPlaneUrl: "https://example.invalid",
   account: "sample-account",
   sessionId: "test-login",
   listIdentities: vi.fn(),
@@ -27,12 +33,21 @@ const f = vi.hoisted(() => ({
   },
   run: vi.fn(),
 }));
+function cloudSession() {
+  return {
+    controlPlaneUrl: f.controlPlaneUrl,
+    loginId: "local-login",
+    sessionId: f.sessionId,
+    user: { id: f.account, plan: "free" },
+    accessToken: "token-value",
+  };
+}
 vi.mock("@ramulus/client", async (original) => {
   const actual = await original<typeof import("@ramulus/client")>();
   return {
     ...actual,
     createCloudClient: () => f,
-    loadStoredCloudSession: () => ({ user: { id: f.account } }),
+    loadStoredCloudSession: cloudSession,
     loadStoredSyncKey: () => ({}),
     loadLocalSyncState: () => structuredClone(f.state),
     saveLocalSyncState: (_id: string, next: typeof f.state) => {
@@ -41,12 +56,8 @@ vi.mock("@ramulus/client", async (original) => {
   };
 });
 vi.mock("./use-cloud-account.ts", () => ({
-  ensureFreshCloudSession: async () => ({
-    sessionId: f.sessionId,
-    user: { id: f.account, plan: "free" },
-    accessToken: "token-value",
-  }),
-  getCloudAccountSnapshot: () => ({ session: { sessionId: f.sessionId, user: { id: f.account } } }),
+  ensureFreshCloudSession: async () => cloudSession(),
+  getCloudAccountSnapshot: () => ({ session: cloudSession() }),
   setCloudSyncSnapshot: vi.fn(),
   oauthRedirectUriForPlatform: () => "https://example.invalid/callback",
 }));
@@ -59,7 +70,7 @@ function windowFixture() {
   const confirm = vi.fn(async () => true);
   const request = createClientSettingsHandler({
     t: (key: string) => key,
-    platform: { kind: "web" },
+    platform: { kind: "web", distribution: "nightly" },
     overlays: { confirm },
   } as unknown as ShellApi);
   const invoke = async (operation: ClientSettingOperation, version?: string, agent = false, allowSync = false) => {
@@ -223,7 +234,7 @@ it("separates Nightly download consent from upload consent and rejects stale cho
   const { invoke, confirm } = windowFixture();
   const pull = { kind: "cloud-sync" as const, mode: "pull" as const };
   const preview = await invoke(pull);
-  expect(preview.sync).toBe("confirmation_required");
+  expect(preview).toMatchObject({ result: "preview", sync: "confirmation_required" });
   expect((await invoke(pull, preview.version)).result).toBe("human_only");
   expect(confirm).not.toHaveBeenCalled();
   expect(f.run).not.toHaveBeenCalled();

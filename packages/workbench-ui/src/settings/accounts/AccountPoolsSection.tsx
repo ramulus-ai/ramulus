@@ -1,32 +1,39 @@
 // Account Pools & Auto-Failover section + guided create/edit wizard.
-import type { HostClient } from "@ramulus/client";
+import { type HostClient, HostRequestError } from "@ramulus/client";
 import {
+  type AccountExclusion,
+  type AccountImpact,
   type AccountPool,
   type AccountPoolMember,
-  type AccountPoolMemberHealth,
   type AccountPoolMemberTarget,
   type AccountPoolPolicy,
   type AccountPoolStrategy,
+  type AccountTransferCategory,
   type AgentProfile,
   type ExecutorBinding,
   type ExecutorBindingScope,
-  type ExecutorBindingUpsertInput,
   type ExecutorInfo,
+  effectiveAccountBinding,
   type HostCredential,
   isExecutorCompatibleWithProvider,
   accountPoolMemberTargetKey as memberTargetKey,
   type Project,
   planAccountPool,
+  poolModelCooldowns,
   previewAccountPool,
+  quotaHeadroom,
+  quotaWindowsForModel,
   type UsageExecutorQuota,
+  uniqueActiveAccount,
   usageExecutorDisplayName,
   type Workspace,
 } from "@ramulus/core";
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { classifyUserError, formatUserError } from "../../errors.ts";
 import { type T, useLocale, useT } from "../../i18n.tsx";
 import { ExecLogo, Icon } from "../../icons.tsx";
 import type { ShellApi } from "../../shell/api.ts";
+import { Disclosure } from "../../ui/Disclosure.tsx";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import {
   WizardFooter,
@@ -40,7 +47,28 @@ import {
 } from "../../ui/Wizard.tsx";
 import { SetSection } from "../controls.tsx";
 import { accountSearchProps } from "./account-center.ts";
-import { accountLimits, exclusionLabel, quotaNativeAccount, quotaSummary, remainingQuota } from "./account-quotas.ts";
+import {
+  accountLimits,
+  exclusionLabel,
+  quotaNativeAccount,
+  quotaPercent,
+  quotaResetTime,
+  quotaSummary,
+  quotaWindowLabel,
+  quotaWindowScope,
+  quotaWindowValue,
+  remainingQuota,
+} from "./account-quotas.ts";
+import { bindingActions, bindingError } from "./binding-actions.ts";
+import { PendingBindingReview, PendingPoolReview } from "./binding-review.ts";
+import { PoolReviewNotices } from "./PoolReviewNotices.tsx";
+import {
+  missingCreationReceipt,
+  PendingPoolCreation,
+  poolCreateReviews,
+  supportsCreationReceipt,
+} from "./pool-create-review.ts";
+import { reviewPoolChange } from "./pool-review.ts";
 import { useAccountClock } from "./use-account-clock.ts";
 
 function rawExecId(id: string): string {
@@ -64,22 +92,13 @@ function strategyLabel(t: T, strategy: AccountPoolStrategy): string {
   }
 }
 
-function formatCooldownClock(ts: number | null | undefined, locale: string): string {
-  if (!ts || !Number.isFinite(ts)) return "";
-  try {
-    return new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(new Date(ts));
-  } catch {
-    return new Date(ts).toLocaleTimeString();
-  }
-}
-
 function execDisplayName(execId: string, executors: readonly ExecutorInfo[]): string {
   return executors.find((e) => rawExecId(e.id) === execId)?.name ?? usageExecutorDisplayName(execId);
 }
 
 function nativeAccountSubtitle(execId: string, executors: readonly ExecutorInfo[]): string {
   const ex = executors.find((e) => rawExecId(e.id) === execId);
-  const activeAcct = ex?.auth?.accounts.find((a) => a.isActive) ?? ex?.auth?.accounts[0];
+  const activeAcct = uniqueActiveAccount(ex?.auth);
   return activeAcct?.email ?? activeAcct?.displayName ?? execDisplayName(execId, executors);
 }
 
@@ -134,54 +153,354 @@ function memberLimits(
   poolExecutor: string,
   prof: AgentProfile | null,
   executors: readonly ExecutorInfo[],
-  quotas?: readonly UsageExecutorQuota[],
+  quotas?: readonly UsageExecutorQuota[] | null,
 ) {
+  if (quotas === null) return null;
   if (member.target.kind === "isolated_profile") {
     const targetProfileId = member.target.profileId;
     const matchedQuota = quotas?.find(
       (quota) =>
         quota.source !== "gateway_live" && quota.profileId === targetProfileId && quota.executor === poolExecutor,
     );
-    return accountLimits(prof?.lastAccountSummary, matchedQuota);
+    return prof ? accountLimits(prof.lastAccountSummary, matchedQuota, prof) : null;
   }
   if (member.target.kind === "native_default") {
-    const accounts = executors.find((item) => rawExecId(item.id) === poolExecutor)?.auth?.accounts ?? [];
-    const active = accounts.filter((account) => account.isActive);
-    if (active.length !== 1) return null;
+    const auth = executors.find((item) => rawExecId(item.id) === poolExecutor)?.auth;
+    const active = uniqueActiveAccount(auth);
+    if (!auth || !active) return null;
     const matchedQuota = quotas?.find(
       (q) =>
         q.executor === poolExecutor &&
-        quotaNativeAccount(q, accounts) === active[0] &&
+        quotaNativeAccount(q, auth.accounts) === active &&
         q.profileId === null &&
         q.isActive &&
         q.gatewayLabel === null &&
-        q.source !== "host_vault" &&
-        q.windows.some((w) => !w.textOnly),
+        q.source !== "host_vault",
     );
-    return accountLimits(active[0], matchedQuota);
+    return accountLimits(active, matchedQuota);
   }
   return null;
 }
 
-function effectiveHealthStatus(
-  member: AccountPoolMember,
-  health: AccountPoolMemberHealth | undefined,
-  now: number,
-): "disabled" | "invalid" | "cooling_down" | "healthy" | "unknown" {
-  if (!member.enabled) return "disabled";
-  if (!health) return "unknown";
-  if (health.status === "invalid") return "invalid";
-  if (health.status === "cooling_down" && health.cooldownUntil !== null && health.cooldownUntil > now) {
-    return "cooling_down";
-  }
-  return health.status === "healthy" ? "healthy" : "unknown";
+function poolReason(reason: AccountExclusion, t: T) {
+  if (reason === "subscription_unconfirmed") return t("accountPoolRecovery.paidPaused");
+  if (reason === "transfer_consent") return t("accountChoice.needsConsent");
+  return exclusionLabel(reason, t);
 }
 
-interface DraftMember {
-  id?: string;
-  target: AccountPoolMemberTarget;
-  enabled: boolean;
-  label: string;
+/** Model scope belongs to the preview only. It cannot select an executor model or schedule a probe. */
+function poolPreviewModels(pool: AccountPool, executor: ExecutorInfo | undefined, profiles: readonly AgentProfile[]) {
+  if (!executor?.accountLifecycle?.poolModelPreview) return [];
+  const ids = new Set<string>();
+  for (const row of poolModelCooldowns(pool)) if (row.model) ids.add(row.model);
+  const native = uniqueActiveAccount(executor.auth);
+  for (const { target } of pool.members) {
+    const account =
+      target.kind === "isolated_profile"
+        ? profiles.find((row) => row.id === target.profileId)?.lastAccountSummary
+        : target.kind === "native_default"
+          ? native
+          : undefined;
+    for (const window of account?.rateLimits?.windows ?? []) {
+      for (const id of window.modelIds ?? []) ids.add(id);
+      if (!window.modelIds?.length && window.modelFamily === "spark") ids.add("spark");
+    }
+  }
+  for (const model of executor.readiness.models) ids.add(model.id);
+  return [...ids].filter((id) => id.trim() && id.length <= 512);
+}
+
+function PoolModelPreview({
+  api,
+  models,
+  model,
+  onSelect,
+}: {
+  api: ShellApi;
+  models: readonly string[];
+  model: string | null;
+  onSelect: (value: string | null) => void;
+}) {
+  const t = useT();
+  if (!models.length) return null;
+  return (
+    <button
+      type="button"
+      className="btn xs ghost acct-pool-preview"
+      aria-haspopup="menu"
+      onClick={(event) =>
+        api.overlays.menu(
+          event.currentTarget,
+          [null, ...models].map((id) => ({
+            label: id ?? t("accountPoolRecovery.ordinary"),
+            checked: id === model,
+            run: () => onSelect(id),
+          })),
+          { align: "start" },
+        )
+      }
+    >
+      <span>{t("accountPoolRecovery.previewModel", { model: model ?? t("accountPoolRecovery.ordinary") })}</span>
+      <Icon name="chev" cls="xs" />
+    </button>
+  );
+}
+
+type PoolPreview = ReturnType<typeof previewAccountPool>;
+type PoolCandidate = PoolPreview["candidates"][number];
+
+// An eligible backup may still lack a quota reading or a health check.
+// Every backup list refers to the same readings as its pool's member rows.
+// Format each target once per render, including non-percentage windows.
+function poolReadings(
+  pool: AccountPool,
+  profiles: readonly AgentProfile[],
+  executors: readonly ExecutorInfo[],
+  quotas: readonly UsageExecutorQuota[] | null | undefined,
+  model: string | null,
+  now: number,
+  t: T,
+  locale: string,
+) {
+  const read = (member: AccountPoolMember) => {
+    const target = member.target;
+    const profile = target.kind === "isolated_profile" ? profiles.find((item) => item.id === target.profileId) : null;
+    const limits = memberLimits(member, pool.executor, profile ?? null, executors, quotas);
+    return { limits, quota: limits && quotaSummary(t, locale, limits, model, now) };
+  };
+  const readings = new Map<string, ReturnType<typeof read>>();
+  return (member: AccountPoolMember) => {
+    const key = memberTargetKey(member.target);
+    const existing = readings.get(key);
+    if (existing) return existing;
+    const result = read(member);
+    readings.set(key, result);
+    return result;
+  };
+}
+
+type PoolReadings = ReturnType<typeof poolReadings>;
+
+// The exclusion already explains a missing reading. Keep actual amounts and stale observations.
+function displayQuota(quota: ReturnType<PoolReadings>["quota"], reason: PoolCandidate["excluded"]) {
+  return reason === "unknown_quota" && quota?.missing ? null : quota;
+}
+
+function quotaRecheck(pool: AccountPool, member: AccountPoolMember, reading: PoolReadings, t: T) {
+  const health = pool.health?.[member.id];
+  if (!member.enabled || health?.status === "invalid" || !reading(member).quota?.expired) return null;
+  const manual = health?.lastErrorCode === "probe_unconfirmed" || member.target.kind === "host_credential";
+  return t(manual ? "accountPoolRecovery.manual" : "accountPoolRecovery.pending");
+}
+
+function missingObservation(pool: AccountPool, candidate: PoolCandidate, reading: PoolReadings, t: T) {
+  if (candidate.billing === "subscription" && candidate.remaining === null) {
+    const { quota } = reading(candidate.member);
+    if (!quota || quota.missing) return t("accountChoice.unknownQuota");
+  }
+  if (pool.health?.[candidate.member.id]?.status !== "healthy") return t("usage.quotasStatusUnknown");
+  return null;
+}
+
+function MemberCoverage({
+  preview,
+  reading,
+  pool,
+  member,
+  title,
+}: {
+  preview: PoolPreview;
+  reading: PoolReadings;
+  pool: AccountPool;
+  member: AccountPoolMember;
+  title: (member: AccountPoolMember) => string;
+}) {
+  const t = useT();
+  const simulation = preview.sources.find(({ source }) => source.member.id === member.id);
+  if (!simulation) return null;
+  const plan = pool.autoSwitchOnRateLimit ? simulation.rateLimit : simulation.authFailure;
+  const enabled = pool.autoSwitchOnRateLimit || pool.autoSwitchOnAuthFailure;
+  const summary = [
+    ...(!pool.autoSwitchOnRateLimit || !plan.selected ? [t("accountChoice.endsOnLimit")] : []),
+    t(enabled ? "accountChoice.backups" : "accountPoolRecovery.possible", { count: plan.eligible.length }),
+    ...(enabled && plan.predicted ? [t("accountPoolRecovery.first", { name: title(plan.predicted.member) })] : []),
+  ].join(" · ");
+  const alternatives = plan.candidates.filter((item) => item.member.id !== member.id);
+  if (!alternatives.length) return <span className="set-sub">{summary}</span>;
+  return (
+    <Disclosure summary={summary}>
+      {alternatives.map((item) => (
+        <div className="set-sub" key={item.member.id}>
+          {title(item.member)} ·{" "}
+          {item.excluded
+            ? poolReason(item.excluded, t)
+            : item.billing === "metered"
+              ? t("accountChoice.paidFilter")
+              : (quotaRecheck(pool, item.member, reading, t) ??
+                missingObservation(pool, item, reading, t) ??
+                t("accounts.poolStatusHealthy"))}
+        </div>
+      ))}
+    </Disclosure>
+  );
+}
+
+function MemberQuotaWindows({
+  limits,
+  model,
+  now,
+  title,
+}: {
+  limits: NonNullable<ReturnType<typeof memberLimits>>;
+  model: string | null;
+  now: number;
+  title: string;
+}) {
+  const t = useT();
+  const locale = useLocale();
+  if ("status" in limits && (limits.status === "expired" || limits.status === "error")) return null;
+  const applicable = new Set(quotaWindowsForModel(limits.windows, model));
+  const windows = limits.windows.filter((window) => applicable.has(window));
+  if (!windows.length || (windows.length === 1 && !limits.balanceDisplay)) return null;
+  return (
+    <Disclosure
+      summary={
+        <>
+          {t("usage.quotasFilterWindows", { n: windows.length })}
+          <span className="sr-only"> · {title}</span>
+        </>
+      }
+    >
+      {windows.map((window) => {
+        const passed = window.resetsAt != null && window.resetsAt <= now;
+        const value = quotaWindowValue(t, locale, window);
+        const { remaining } = quotaHeadroom({ windows: [window] }, now, model);
+        return (
+          <div key={window.id} className="set-sub">
+            {[
+              window.group,
+              quotaWindowLabel(t, window.label),
+              quotaWindowScope(t, window),
+              limits.stale && t("usage.quotasStatusStale"),
+              value ?? (remaining !== null && !limits.stale && remainingQuota(t, locale, remaining)),
+              remaining !== null && t("accountChoice.used", { value: quotaPercent(window.usedPercent, locale) }),
+              passed
+                ? t("usage.quotasResetPassed")
+                : window.resetsAt != null &&
+                  t("accountChoice.reset", { time: quotaResetTime(locale, window.resetsAt) }),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </div>
+        );
+      })}
+    </Disclosure>
+  );
+}
+
+function memberCooldown(
+  pool: AccountPool,
+  candidate: PoolCandidate,
+  model: string | null,
+  now: number,
+  t: T,
+  locale: string,
+) {
+  const { member, revision } = candidate;
+  const health = pool.health?.[member.id];
+  if (!member.enabled || health?.status === "invalid") return null;
+  const scoped = poolModelCooldowns(pool, member.id, revision).filter((entry) => entry.model === model);
+  const global = health?.status === "cooling_down";
+  if (!global && !scoped.length) return null;
+  const unconfirmed = health?.lastErrorCode === "probe_unconfirmed";
+  const globalUntil = global ? (health.cooldownUntil ?? 0) : 0;
+  const modelUntil = Math.max(0, ...scoped.map((entry) => entry.cooldownUntil));
+  const until = Math.max(globalUntil, modelUntil);
+  // A failed manual check must leave the provider's deadline visible. It allows
+  // another check, but cannot clear a model-specific denial ahead of its reset.
+  const pending = until <= now || (unconfirmed && modelUntil <= now);
+  const manual = unconfirmed || member.target.kind === "host_credential";
+  const cooling = until > now ? t("accounts.poolStatusCoolingDown", { time: quotaResetTime(locale, until) }) : null;
+  const label = pending ? t(manual ? "accountPoolRecovery.manual" : "accountPoolRecovery.pending") : cooling;
+  return {
+    pending,
+    label: scoped.length ? `${model ?? t("accountPoolRecovery.ordinary")} · ${label}` : label,
+    deadline: pending ? cooling : null,
+    // Clearing an account-wide wait leaves the member pending a fresh check.
+    canClear: !pending && global && !scoped.length,
+  };
+}
+
+type DraftMember = Omit<AccountPoolMember, "id"> & { id?: string };
+
+// Keep the stored array intact: its order breaks ties and indexes the planner's candidates.
+function priorityRows<T extends DraftMember>(members: readonly T[]) {
+  return members.map((member, index) => ({ member, index })).sort((a, b) => a.member.priority - b.member.priority);
+}
+
+function nextPriority(members: readonly DraftMember[]) {
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(-1, ...members.map((member) => member.priority)) + 1);
+}
+
+function poolError(error: unknown, pool: AccountPool, actions: ReturnType<typeof bindingActions>, t: T) {
+  const message = bindingError(error, t);
+  if (!(error instanceof HostRequestError) || error.status !== 409 || error.code === "account_review_unsupported")
+    return message;
+  try {
+    const current = actions.assertReviewCurrent(pool.executor).accountPools?.find((item) => item.id === pool.id);
+    if (!current || current.configRevision === pool.configRevision) return message;
+    const describe = (item: AccountPool) =>
+      [
+        item.name,
+        strategyLabel(t, item.strategy),
+        item.members.map((row) => row.label || actions.bindingName(row.target)).join(", "),
+        item.autoSwitchOnRateLimit && t("accounts.poolAutoRateLimit"),
+        item.autoSwitchOnAuthFailure && t("accounts.poolAutoAuth"),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    const previous = describe(pool);
+    const latest = describe(current);
+    return previous === latest ? message : [message, `${previous} → ${latest}`].join("\n");
+  } catch {
+    return message;
+  }
+}
+
+function poolImpact(
+  t: T,
+  preview: AccountImpact,
+  actions: ReturnType<typeof bindingActions>,
+  bindings: readonly ExecutorBinding[],
+  workspaces: readonly Workspace[],
+) {
+  const scopes = preview.affectedBindings.map((id) => {
+    const row = bindings.find((item) => item.id === id);
+    return row ? actions.scopeName(row.scope) : t("accountChoice.unknown");
+  });
+  const destinations = new Map(preview.fallbackBindings?.map((item) => [item.workspaceId, item.binding] as const));
+  const affected = preview.affectedWorkspaces.map((id) => {
+    const name = workspaces.find((item) => item.id === id)?.name ?? t("accountChoice.unknown");
+    if (preview.action !== "removePool") return name;
+    const target = destinations.get(id)?.target;
+    const next = destinations.has(id) ? actions.bindingName(target) : t("accountChoice.unknown");
+    return [`${name} → ${next}`, target?.kind === "host_credential" && t("accountChoice.cost")]
+      .filter(Boolean)
+      .join(" · ");
+  });
+  return [
+    t("accountAction.poolImpact", {
+      bindings: scopes.length,
+      workspaces: affected.length,
+      sessions: preview.affectedSessions.length,
+      leases: preview.leasedSessions.length,
+    }),
+    scopes.length > 0 && [t("accountChoice.affected"), ...scopes].join(" · "),
+    ...affected,
+    preview.action === "removePool" && t("accountAction.poolRemoval"),
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 interface PoolWizardProps {
@@ -190,6 +509,7 @@ interface PoolWizardProps {
   executors: readonly ExecutorInfo[];
   profiles: readonly AgentProfile[];
   credentials: readonly HostCredential[];
+  quotas?: readonly UsageExecutorQuota[] | null | undefined;
   projects?: readonly Project[];
   workspaces?: readonly Workspace[];
   bindings?: readonly ExecutorBinding[];
@@ -197,6 +517,7 @@ interface PoolWizardProps {
   existing?: AccountPool;
   preferred?: AccountPoolMemberTarget;
   initialExecutor?: string;
+  initialPreviewModel?: string | null;
   close: () => void;
 }
 
@@ -206,6 +527,7 @@ function AccountPoolWizard({
   executors,
   profiles,
   credentials,
+  quotas,
   projects = [],
   workspaces = [],
   bindings = [],
@@ -213,6 +535,7 @@ function AccountPoolWizard({
   existing,
   preferred,
   initialExecutor,
+  initialPreviewModel,
   close,
 }: PoolWizardProps) {
   const t = useT();
@@ -281,40 +604,74 @@ function AccountPoolWizard({
     const page = shell.current?.querySelector<HTMLElement>(`[data-pool-step="${step}"]`);
     if (!page) return;
     const frame = requestAnimationFrame(() => {
-      page.focus({ preventScroll: true });
-      page.scrollIntoView?.({ block: "start", behavior: "instant" });
+      if (shell.current?.contains(document.activeElement)) return;
+      const heading = page.querySelector("h4");
+      if (heading) {
+        heading.tabIndex = -1;
+        heading.focus({ preventScroll: true });
+      }
+      const body = page.closest<HTMLElement>(".dlg-b");
+      if (body) body.scrollTop = 0;
     });
     return () => cancelAnimationFrame(frame);
   }, [step]);
   const [executor, setExecutor] = useState(defaultExecutor);
+  const [previewChoice, setPreviewChoice] = useState<string | null>(initialPreviewModel ?? null);
   const [name, setName] = useState(() => existing?.name ?? buildDefaultPoolName(defaultExecutor));
   const [nameTouched, setNameTouched] = useState(Boolean(existing));
-  const [candidateQuery, setCandidateQuery] = useState("");
+  const [memberQuery, setMemberQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const lastMember = useRef<HTMLDivElement | null>(null);
+  const restoreFocus = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const target = restoreFocus.current;
+    restoreFocus.current = null;
+    if (memberQuery || !target) return;
+    const control = target.isConnected ? target : search.current;
+    control?.focus({ preventScroll: true });
+    if (!control) return;
+    // Keep the dialog header still and the restored focus clear of the sticky footer.
+    const body = control.closest<HTMLElement>(".dlg-b");
+    if (!body) {
+      control.scrollIntoView?.({ block: "nearest", behavior: "instant" });
+      return;
+    }
+    const bounds = body.getBoundingClientRect();
+    const footer = body.querySelector(".wiz-f")?.getBoundingClientRect();
+    const bottom = Math.min(bounds.bottom, footer?.top ?? bounds.bottom);
+    const rect = control.getBoundingClientRect();
+    if (rect.top < bounds.top || rect.bottom > bottom)
+      body.scrollTop += (rect.top + rect.bottom - bounds.top - bottom) / 2;
+  }, [memberQuery]);
   const memberListId = useId();
   const [candidateLimit, setCandidateLimit] = useState(4);
   const [strategy, setStrategy] = useState<AccountPoolStrategy>(existing?.strategy ?? "priority");
   const [members, setMembers] = useState<DraftMember[]>(() => {
-    if (existing) {
-      return existing.members.map((m) => ({
-        id: m.id,
-        target: m.target,
-        enabled: m.enabled,
-        label:
-          m.label ?? describeTarget(m.target, profiles, credentials, t, undefined, existing.executor, executors).title,
-      }));
-    }
+    if (existing) return existing.members.slice();
     return preferred
-      ? [{ target: preferred, enabled: true, label: describeTarget(preferred, profiles, credentials, t).title }]
+      ? [
+          {
+            target: preferred,
+            enabled: true,
+            priority: 0,
+            label: describeTarget(preferred, profiles, credentials, t).title,
+          },
+        ]
       : [];
   });
-  const [autoRateLimit, setAutoRateLimit] = useState(existing?.autoSwitchOnRateLimit ?? false);
+  const [rateLimitRequested, setRateLimitRequested] = useState(existing?.autoSwitchOnRateLimit ?? true);
   const [autoAuth, setAutoAuth] = useState(existing?.autoSwitchOnAuthFailure ?? false);
-  const [maxSwitches, setMaxSwitches] = useState(existing?.maxSwitchesPerTurn ?? 2);
+  const [maxSwitches, setMaxSwitches] = useState(existing?.maxSwitchesPerTurn ?? 1);
   const [bindAsDefault, setBindAsDefault] = useState(false);
-  const [pendingBinding, setPendingBinding] = useState<{ pool: AccountPool; input: ExecutorBindingUpsertInput } | null>(
-    null,
-  );
+  const [pendingBinding, setPendingBinding] = useState<{
+    pool: Pick<AccountPool, "id" | "name">;
+    scope: ExecutorBindingScope;
+    receipt?: PendingBindingReview;
+  } | null>(null);
+  const [creations] = useState(() => poolCreateReviews(api, client));
+  const [pendingEdit, setPendingEdit] = useState<PendingPoolReview | PendingPoolCreation | null>(null);
   const [unresolved, setUnresolved] = useState(false);
+  const [missingCreation, setMissingCreation] = useState(false);
   const [policy, setPolicy] = useState<AccountPoolPolicy | undefined>(existing?.policy);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -342,19 +699,37 @@ function AccountPoolWizard({
         ),
       )
     : [];
-  const previousBinding = bindings.find((binding) => binding.executor === executor && matchesScope(binding.scope));
-  const previousTarget = previousBinding?.target;
-  const previousName = !previousTarget
-    ? null
-    : previousTarget.kind === "account_pool"
-      ? (existingPools?.find((pool) => pool.id === previousTarget.poolId)?.name ?? t("accountChoice.unknown"))
-      : previousTarget.kind === "native_account"
-        ? t("accounts.poolMemberNativeDefault")
-        : describeTarget(previousTarget, profiles, credentials, t).title;
+  const previousBinding = effectiveAccountBinding(
+    bindings,
+    executor,
+    scope?.kind === "workspace" ? scope.workspaceId : null,
+    scope?.kind === "project"
+      ? scope.projectId
+      : scope?.kind === "workspace"
+        ? workspaces.find((item) => item.id === scope.workspaceId)?.projectId
+        : null,
+  );
+  const bindingContext = {
+    api,
+    targetClient: client,
+    executors,
+    bindings,
+    profiles,
+    credentials,
+    pools: existingPools ?? [],
+    projects,
+    workspaces,
+  };
+  const defaults = bindingActions(bindingContext);
+  const previousName = defaults.bindingName(previousBinding?.target);
   const executorInfo = executors.find((item) => rawExecId(item.id) === executor);
-  const supported = Boolean(executorInfo?.accountRoutingVersion);
-  const current = executorInfo?.auth?.accounts.filter((account) => account.isActive);
-  const proposed: AccountPool = {
+  const supported = isEdit
+    ? defaults.supported(executor)
+    : Boolean(
+        executorInfo?.accountRoutingVersion && supportsCreationReceipt(executorInfo) && client.pools?.confirmCreate,
+      );
+  const origin = useRef({ owner: defaults.receipts, generation: defaults.receipts?.generation });
+  const draft: AccountPool = {
     id: existing?.id ?? "preview",
     name,
     executor,
@@ -362,28 +737,38 @@ function AccountPoolWizard({
     createdAt: 0,
     updatedAt: 0,
     health: existing?.health ?? {},
+    ...(existing ? { modelCooldowns: poolModelCooldowns(existing) } : {}),
     autoSwitchOnAuthFailure: autoAuth,
-    autoSwitchOnRateLimit: autoRateLimit,
+    // A shared login can serve a single-member pool only while failover is off.
+    autoSwitchOnRateLimit: rateLimitRequested && (isEdit || members.length > 1),
     maxSwitchesPerTurn: maxSwitches,
     ...(policy ? { policy } : {}),
-    members: members.map((member, priority) => ({
+    members: members.map((member) => ({
       ...member,
       id: member.id ?? memberTargetKey(member.target),
-      priority,
     })),
   };
+  const models = poolPreviewModels(draft, executorInfo, profiles);
+  const previewModel = previewChoice && models.includes(previewChoice) ? previewChoice : null;
   const context = {
-    now: useAccountClock({ profiles, executors, pools: existingPools }),
-    native: current?.length === 1 ? current[0] : null,
+    model: previewModel,
+    now: useAccountClock({ profiles, executors, quotas, pools: existingPools ?? (existing ? [existing] : undefined) }),
+    native: uniqueActiveAccount(executorInfo?.auth),
     profile: (id: string) => profiles.find((profile) => profile.id === id),
     credential: (id: string) => credentials.find((credential) => credential.id === id),
     workspaceId: scope?.kind === "workspace" ? scope.workspaceId : undefined,
     projectId: scope?.kind === "project" ? scope.projectId : undefined,
   };
-  const preview = previewAccountPool(proposed, context);
-  const first = preview.selected;
-  const backup = preview.backup;
-  const route = [first, ...(backup?.eligible ?? [])].flatMap((entry) => (entry ? [entry.member.label] : []));
+  const preview = previewAccountPool(draft, context);
+  // Only default a new pool to an authorized route. Keep an explicit opt-out
+  // across eligibility changes and preserve saved settings during an outage.
+  const autoRateLimit = rateLimitRequested && (isEdit || preview.canSwitchOnRateLimit);
+  const proposed = { ...draft, autoSwitchOnRateLimit: autoRateLimit };
+  const reading = poolReadings(proposed, profiles, executors, quotas, previewModel, context.now, t, locale);
+  const first = preview.predicted;
+  const pausesAtLimit = !autoRateLimit || (first ? !preview.backup?.selected : !preview.canSwitchOnRateLimit);
+  const title = (member: AccountPoolMember) =>
+    describeTarget(member.target, profiles, credentials, t, member.label, executor, executors).title;
   const stalePolicy =
     policy &&
     (policy.paidFallbacks.some(
@@ -404,9 +789,9 @@ function AccountPoolWizard({
               candidate.organization,
           ),
       ));
-  const noBackup = preview.eligible.length < 2;
-  const newlyEnabled =
-    (autoRateLimit && !existing?.autoSwitchOnRateLimit) || (autoAuth && !existing?.autoSwitchOnAuthFailure);
+  const unreachableSwitch =
+    (autoRateLimit && !existing?.autoSwitchOnRateLimit && !preview.canSwitchOnRateLimit) ||
+    (autoAuth && !existing?.autoSwitchOnAuthFailure && !preview.canSwitchOnAuthFailure);
   const consent = preview.candidates.filter(
     (candidate) =>
       candidate.member.enabled &&
@@ -428,13 +813,13 @@ function AccountPoolWizard({
   const selectedKeys = useMemo(() => new Set(members.map((m) => memberTargetKey(m.target))), [members]);
 
   const availableCandidates = useMemo(() => {
-    const list: Array<{ target: AccountPoolMemberTarget; title: string; subtitle: string; kindLabel: string }> = [];
+    const list: Array<ReturnType<typeof describeTarget> & { target: AccountPoolMemberTarget }> = [];
     for (const p of profiles) {
       if (p.executor !== executor) continue;
       const target: AccountPoolMemberTarget = { kind: "isolated_profile", profileId: p.id };
       if (selectedKeys.has(memberTargetKey(target))) continue;
       const info = describeTarget(target, profiles, credentials, t);
-      list.push({ target, title: info.title, subtitle: info.subtitle, kindLabel: info.kindLabel });
+      list.push({ target, ...info });
     }
     const nativeTarget: AccountPoolMemberTarget = { kind: "native_default" };
     if (!selectedKeys.has(memberTargetKey(nativeTarget))) {
@@ -443,6 +828,7 @@ function AccountPoolWizard({
         title: t("accounts.poolMemberNativeDefault"),
         subtitle: nativeAccountSubtitle(executor, executors),
         kindLabel: t("accounts.poolMemberNativeDefault"),
+        profile: null,
       });
     }
     for (const cred of credentials) {
@@ -450,27 +836,83 @@ function AccountPoolWizard({
       const target: AccountPoolMemberTarget = { kind: "host_credential", credentialId: cred.id };
       if (selectedKeys.has(memberTargetKey(target))) continue;
       const info = describeTarget(target, profiles, credentials, t);
-      list.push({ target, title: info.title, subtitle: info.subtitle, kindLabel: info.kindLabel });
+      list.push({ target, ...info });
     }
     return list;
   }, [credentials, executor, executors, profiles, selectedKeys, t]);
-  const needle = candidateQuery.trim().toLocaleLowerCase(locale);
-  const matchingCandidates = needle
-    ? availableCandidates.filter((item) =>
-        [item.title, item.subtitle, item.kindLabel].some((text) => text.toLocaleLowerCase(locale).includes(needle)),
-      )
-    : availableCandidates;
+  const needle = memberQuery.trim().toLocaleLowerCase(locale);
+  const matches = (target: AccountPoolMemberTarget, info: ReturnType<typeof describeTarget>) => {
+    if (!needle) return true;
+    const account = target.kind === "native_default" ? context.native : info.profile?.lastAccountSummary;
+    return [
+      info.title,
+      info.subtitle,
+      info.kindLabel,
+      info.profile?.name,
+      target.kind === "host_credential" ? credentials.find((row) => row.id === target.credentialId)?.label : null,
+      account?.displayName,
+      account?.orgOrWorkspace,
+      account?.organizationId,
+      account?.provider,
+      executorInfo?.name,
+    ].some((text) => text?.toLocaleLowerCase(locale).includes(needle));
+  };
+  // A filtered row still edits the stored index and moves by its rank in the full priority order.
+  const matchingMembers = priorityRows(members)
+    .map(({ member, index }, rank) => ({
+      member,
+      index,
+      rank,
+      info: describeTarget(member.target, profiles, credentials, t, member.label, executor, executors),
+    }))
+    .filter(({ member, info }) => matches(member.target, info));
+  const matchingCandidates = availableCandidates.filter((item) => matches(item.target, item));
+  const changeSearch = (query: string) => {
+    if (!query && memberQuery) {
+      const row = lastMember.current;
+      restoreFocus.current =
+        (row?.isConnected && row.querySelector<HTMLElement>(".acct-wiz-enabled")) ||
+        (matchingMembers.length === 1 && shell.current?.querySelector<HTMLElement>(".acct-wiz-enabled")) ||
+        search.current;
+    }
+    lastMember.current = null;
+    setMemberQuery(query);
+    setCandidateLimit(4);
+  };
+  const memberDescription = (info: ReturnType<typeof describeTarget>, candidate: PoolCandidate, id: string) => {
+    const { limits, quota: observed } = reading(candidate.member);
+    const cooldown = memberCooldown(proposed, candidate, previewModel, context.now, t, locale);
+    const quota = cooldown ? observed : displayQuota(observed, candidate.excluded);
+    return (
+      <>
+        <span id={id} className="set-sub">
+          {[
+            info.subtitle !== info.title && info.subtitle,
+            cooldown?.label ?? (candidate.excluded && poolReason(candidate.excluded, t)),
+            cooldown?.deadline,
+            candidate.billing === "metered" && t("accountChoice.paidFilter"),
+            quota?.text ?? (!candidate.excluded && candidate.billing !== "metered" && t("accountChoice.unknownQuota")),
+            quota?.reset && t("accountChoice.reset", { time: quota.reset }),
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </span>
+        {limits && <MemberQuotaWindows limits={limits} model={previewModel} now={context.now} title={info.title} />}
+      </>
+    );
+  };
 
   const switchExecutor = (nextExec: string) => {
     if (isEdit || nextExec === executor) return;
     setExecutor(nextExec);
+    setPreviewChoice(null);
     if (!nameTouched) {
       setName(buildDefaultPoolName(nextExec));
     }
     setMembers([]);
-    setCandidateQuery("");
+    setMemberQuery("");
+    lastMember.current = null;
     setCandidateLimit(4);
-    setAutoRateLimit(false);
     setAutoAuth(false);
     setPolicy(undefined);
     setBindAsDefault(false);
@@ -480,11 +922,11 @@ function AccountPoolWizard({
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= members.length) return;
     setMembers((prev) => {
-      const copy = prev.slice();
+      const copy = priorityRows(prev).map(({ member }) => member);
       const [item] = copy.splice(index, 1);
       if (!item) return prev;
       copy.splice(nextIdx, 0, item);
-      return copy;
+      return copy.map((member, priority) => ({ ...member, priority }));
     });
   };
 
@@ -495,60 +937,184 @@ function AccountPoolWizard({
 
   const addCandidate = (cand: { target: AccountPoolMemberTarget; title: string }) => {
     resetAuthorizations();
-    setMembers((prev) => [...prev, { target: cand.target, enabled: true, label: cand.title }]);
+    setMembers((prev) => [
+      ...prev,
+      { target: cand.target, enabled: true, label: cand.title, priority: nextPriority(prev) },
+    ]);
   };
 
-  const submit = async () => {
-    if (busy || !client.pools || !canSave) return;
+  const submit = async (retryCreation = false) => {
+    if (busy) return;
+    if (pendingEdit instanceof PendingPoolCreation) {
+      // Checking or retrying the original creation never resumes a binding request.
+      if (retryCreation && (!missingCreation || !pendingEdit.retry || !canSave)) return;
+      setBusy(true);
+      setMissingCreation(false);
+      try {
+        if (retryCreation && pendingEdit.retry) {
+          await pendingEdit.retry(() => Boolean(shell.current));
+        } else {
+          await pendingEdit.recover();
+        }
+        if (!shell.current) return;
+        api.overlays.toast(t(bindAsDefault ? "accountChoice.partial" : "accountAction.confirmed"), { kind: "ok" });
+        close();
+      } catch (error) {
+        const missing = !retryCreation && missingCreationReceipt(error, pendingEdit.commandId);
+        setMissingCreation(missing);
+        setError(
+          missing ? t("accountAction.poolRetryNote") : t("accountAction.checkChange", { id: pendingEdit.commandId }),
+        );
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    if (retryCreation) return;
+    if (pendingBinding?.receipt) {
+      const { receipt, pool, scope } = pendingBinding;
+      setBusy(true);
+      try {
+        const result = await receipt.recover();
+        defaults.saved(result, t("accountAction.confirmed"));
+        const { request } = receipt.record;
+        if (
+          request?.action === "bind" &&
+          request.input.target.kind === "account_pool" &&
+          request.input.target.poolId === pool.id
+        ) {
+          close();
+        } else {
+          // An earlier change on this scope blocked the wizard. It still needs its own review.
+          setPendingBinding({ pool, scope });
+          setError(null);
+        }
+      } catch (error) {
+        setError(bindingError(error, t));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    if (!client.pools || (!pendingEdit && !pendingBinding && !canSave)) return;
+    if (
+      (existing || pendingBinding) &&
+      (origin.current.owner !== defaults.receipts || origin.current.generation !== defaults.receipts?.generation)
+    ) {
+      setError(t("accountChoice.drift"));
+      return;
+    }
     const trimmedName = name.trim() || buildDefaultPoolName(executor);
     if (!trimmedName || members.length === 0) return;
     setBusy(true);
     setError(null);
     try {
-      const payloadMembers = members.map((m, idx) => ({
-        ...(m.id ? { id: m.id } : {}),
-        target: m.target,
-        enabled: m.enabled,
-        priority: idx,
-        label: m.label,
-      }));
       const input = {
         name: trimmedName,
+        ...(previewModel ? { previewModel } : {}),
         strategy,
-        members: payloadMembers,
+        members,
         autoSwitchOnRateLimit: autoRateLimit,
         autoSwitchOnAuthFailure: autoAuth,
         maxSwitchesPerTurn: maxSwitches,
         ...(policy ? { policy } : {}),
       };
-      const saved =
-        pendingBinding?.pool ??
-        (existing
-          ? await client.pools.update(existing.id, { ...input, expectedRevision: existing.configRevision ?? null })
-          : await client.pools.create({ ...input, executor }));
-      if (pendingBinding && client.bindings) {
-        await client.bindings.upsert(pendingBinding.input);
-      } else if (bindAsDefault && client.bindings && scope) {
-        const bindingInput: ExecutorBindingUpsertInput = {
-          executor,
-          scope,
-          target: { kind: "account_pool", poolId: saved.id },
-          ...(previousBinding
-            ? { customBinary: previousBinding.customBinary, envOverrides: previousBinding.envOverrides }
-            : {}),
-          expectedRevision: previousBinding?.updatedAt ?? null,
-        };
-        setPendingBinding({ pool: saved, input: bindingInput });
-        await client.bindings.upsert(bindingInput);
+      let saved = pendingBinding?.pool;
+      if (!saved && existing) {
+        if (pendingEdit) {
+          await pendingEdit.recover();
+          setPendingEdit(null);
+          saved = { id: existing.id, name: pendingEdit.poolName };
+        } else {
+          const applied = await reviewPoolChange(defaults, existing, input, async (impact) => {
+            if (!shell.current) return false;
+            const names = existing.name === trimmedName ? trimmedName : `${existing.name} → ${trimmedName}`;
+            const confirmed = await api.overlays.confirm({
+              title: [t("accounts.poolEdit"), names].join(" · "),
+              body: (
+                <span className="account-review-copy">
+                  {[
+                    [execDisplayName(executor, executors), strategyLabel(t, strategy), previewModel, scopeLabel]
+                      .filter(Boolean)
+                      .join(" · "),
+                    priorityRows(proposed.members)
+                      .map(({ member }) =>
+                        member.enabled ? title(member) : `${title(member)} · ${t("accounts.poolStatusDisabled")}`,
+                      )
+                      .join(" → "),
+                    t("accountPoolRecovery.initial", { count: preview.eligible.length }),
+                    first && t("accountChoice.predicted", { name: title(first.member) }),
+                    pausesAtLimit && t("accountChoice.endsOnLimit"),
+                    autoRateLimit && t("accounts.poolAutoRateLimit"),
+                    autoAuth && t("accounts.poolAutoAuth"),
+                    (autoRateLimit || autoAuth) && `${t("accounts.poolMaxSwitchesLabel")} · ${maxSwitches}`,
+                    policy?.allowUnknownQuota && t("accountChoice.allowUnknown"),
+                    ...(policy?.paidFallbacks ?? []).map(({ credentialId }) =>
+                      t("accountChoice.paid", {
+                        name: defaults.bindingName({ kind: "host_credential", credentialId }),
+                      }),
+                    ),
+                    Boolean(policy?.contextTransfer.length) && t("accountChoice.transfer"),
+                    poolImpact(t, impact, defaults, bindings, workspaces),
+                  ]
+                    .filter(Boolean)
+                    .join("\n")}
+                </span>
+              ),
+              ok: t("common.save"),
+              focusCancel: true,
+            });
+            return confirmed && Boolean(shell.current);
+          });
+          if (!applied) return;
+          // The reviewed write returns an impact. The Host projection owns the next pool revision.
+          saved = { id: existing.id, name: trimmedName };
+        }
       }
-      api.overlays.toast(t(isEdit ? "accounts.poolSavedToast" : "accounts.poolCreatedToast", { name: saved.name }), {
-        kind: "ok",
-      });
+      if (!saved) {
+        if (existing) return;
+        saved = await creations.create({ ...input, executor }, executorInfo, () => Boolean(shell.current));
+      }
+      if (!shell.current) return;
+      const message = t(isEdit ? "accounts.poolSavedToast" : "accounts.poolCreatedToast", { name: saved.name });
+      const selected = pendingBinding?.scope ?? (bindAsDefault ? scope : undefined);
+      if (selected) {
+        // The pool is committed. Neither a retry nor a receipt lookup may save it again.
+        const pending = { pool: saved, scope: selected };
+        const actions = bindingActions({ ...bindingContext, pools: [saved, ...bindingContext.pools] });
+        try {
+          const result = await actions.review(executor, selected, { kind: "account_pool", poolId: saved.id }, () =>
+            Boolean(shell.current),
+          );
+          if (!result) {
+            setPendingBinding(pending);
+            return;
+          }
+          actions.saved(result, message);
+        } catch (error) {
+          setPendingBinding(error instanceof PendingBindingReview ? { ...pending, receipt: error } : pending);
+          setError(bindingError(error, t));
+          return;
+        }
+      } else {
+        api.overlays.toast(message, { kind: "ok" });
+      }
       close();
     } catch (err) {
+      if (err instanceof PendingPoolReview || err instanceof PendingPoolCreation) {
+        setPendingEdit(err);
+        setError(t("accountAction.checkChange", { id: err.commandId }));
+        return;
+      }
       const unknown = classifyUserError(err, t).kind === "outcome_unknown";
       setUnresolved(unknown);
-      setError(unknown ? t("accountChoice.receiptUnknown") : formatUserError(err, t));
+      setError(
+        unknown
+          ? t("accountChoice.receiptUnknown")
+          : existing
+            ? poolError(err, existing, defaults, t)
+            : bindingError(err, t),
+      );
     } finally {
       setBusy(false);
     }
@@ -567,15 +1133,15 @@ function AccountPoolWizard({
     canProceedBasics &&
     members.length > 0 &&
     members.length <= 32 &&
-    !(newlyEnabled && noBackup) &&
-    (!bindAsDefault || Boolean(scopeLabel));
+    !unreachableSwitch &&
+    (!bindAsDefault || (Boolean(scopeLabel) && defaults.supported(executor)));
 
   return (
     <div className="wiz-shell" data-testid="account-pool-wizard" ref={shell}>
       <WizardRail steps={railSteps} current={step} />
       {step === 0 ? (
         <WizardStep stepKey="basics">
-          <div data-pool-step="0" tabIndex={-1}>
+          <div data-pool-step="0">
             <WizardHead
               title={preferred ? execDisplayName(executor, executors) : t("accounts.poolWizardStepBasics")}
               sub={t("accounts.poolWizardBasicsSub")}
@@ -658,11 +1224,12 @@ function AccountPoolWizard({
         </WizardStep>
       ) : (
         <WizardStep stepKey="members">
-          <div data-pool-step="1" tabIndex={-1}>
+          <div data-pool-step="1">
             <WizardHead title={t("accounts.poolWizardStepMembers")} sub={t("accounts.poolWizardMembersSub")} />
           </div>
-          {pendingBinding ? (
-            !unresolved && (
+          {pendingBinding || pendingEdit ? (
+            pendingBinding &&
+            !pendingBinding.receipt && (
               <div className="notice" role="status">
                 {t("accountChoice.partial")}
               </div>
@@ -670,6 +1237,28 @@ function AccountPoolWizard({
           ) : (
             <>
               <div className="field">
+                <PoolModelPreview api={api} model={previewModel} models={models} onSelect={setPreviewChoice} />
+                <div className="account-center-tools">
+                  <label className="account-center-search">
+                    <Icon name="search" cls="sm" />
+                    <input
+                      ref={search}
+                      {...accountSearchProps(memberQuery, changeSearch)}
+                      aria-label={t("accountChoice.search")}
+                      placeholder={t("accountChoice.search")}
+                    />
+                  </label>
+                  {memberQuery && (
+                    <button type="button" className="btn sm ghost" onClick={() => changeSearch("")}>
+                      {t("set.clearSearch")}
+                    </button>
+                  )}
+                </div>
+                {needle && !matchingMembers.length && !matchingCandidates.length && (
+                  <span role="status" className="set-sub">
+                    {t("accountChoice.empty")}
+                  </span>
+                )}
                 <span className="field-l">{t("accounts.poolMembersSelected", { count: members.length })}</span>
                 {members.length === 0 ? (
                   <div className="notice" role="status">
@@ -678,28 +1267,37 @@ function AccountPoolWizard({
                   </div>
                 ) : (
                   <div className="acct-wiz-member-list">
-                    {members.map((m, idx) => {
+                    {matchingMembers.map(({ member: m, index, rank: idx, info }) => {
                       const key = memberTargetKey(m.target);
-                      const info = describeTarget(m.target, profiles, credentials, t, m.label, executor, executors);
                       const memberId = `${memberListId}-member-${idx}`;
-                      const candidate = preview.candidates[idx];
+                      const candidate = preview.candidates[index];
+                      if (!candidate) return null;
                       return (
-                        <div className="acct-wiz-member-row" key={key}>
+                        <div
+                          className="acct-wiz-member-row"
+                          key={key}
+                          onFocusCapture={(event) => {
+                            lastMember.current = event.currentTarget;
+                          }}
+                        >
                           <span className="acct-pool-rank">#{idx + 1}</span>
                           <div className="acct-wiz-member-copy">
                             <b id={memberId}>{info.title}</b>
-                            <span className="set-sub">
-                              {info.subtitle} ·{" "}
-                              {candidate?.excluded
-                                ? exclusionLabel(candidate.excluded, t)
-                                : remainingQuota(t, locale, candidate?.remaining ?? null)}
-                            </span>
+                            {memberDescription(info, candidate, `${memberId}-quota`)}
+                            <MemberCoverage
+                              reading={reading}
+                              preview={preview}
+                              pool={proposed}
+                              member={candidate.member}
+                              title={title}
+                            />
                             <button
                               type="button"
                               className="acct-wiz-enabled"
                               role="switch"
                               aria-checked={m.enabled}
                               aria-label={`${t("accountChoice.memberEnabled")} · ${info.title}`}
+                              aria-describedby={`${memberId}-quota`}
                               onClick={() => {
                                 if (m.enabled) {
                                   const key = memberTargetKey(m.target);
@@ -718,7 +1316,7 @@ function AccountPoolWizard({
                                 }
                                 setMembers((current) =>
                                   current.map((item, position) =>
-                                    position === idx ? { ...item, enabled: !item.enabled } : item,
+                                    position === index ? { ...item, enabled: !item.enabled } : item,
                                   ),
                                 );
                               }}
@@ -753,7 +1351,7 @@ function AccountPoolWizard({
                               className="ibtn xs"
                               aria-label={t("accounts.poolRemoveMember")}
                               aria-describedby={memberId}
-                              onClick={() => removeMember(idx)}
+                              onClick={() => removeMember(index)}
                             >
                               <Icon name="x" cls="xs" />
                             </button>
@@ -764,60 +1362,36 @@ function AccountPoolWizard({
                   </div>
                 )}
               </div>
-              {availableCandidates.length > 0 ? (
+              {matchingCandidates.length > 0 ? (
                 <div className="field">
                   <span className="field-l">{t("accounts.poolMembersAvailable")}</span>
-                  {(availableCandidates.length > 4 || candidateQuery) && (
-                    <input
-                      {...accountSearchProps(candidateQuery, (query) => {
-                        setCandidateQuery(query);
-                        setCandidateLimit(4);
-                      })}
-                      className="input"
-                      aria-label={t("accountChoice.search")}
-                      placeholder={t("accountChoice.search")}
-                    />
-                  )}
-                  {matchingCandidates.length === 0 && (
-                    <span role="status" className="set-sub">
-                      {t("accountChoice.empty")}
-                    </span>
-                  )}
                   <div className="acct-wiz-member-list">
                     {matchingCandidates.slice(0, candidateLimit).map((cand, index) => {
                       const key = memberTargetKey(cand.target);
                       const descriptionId = `${memberListId}-candidate-${index}`;
                       const target = cand.target;
-                      const previewMember = { id: key, target, priority: members.length, enabled: true };
+                      const previewMember = { id: key, target, priority: nextPriority(members), enabled: true };
                       const candidate = planAccountPool(
                         { ...proposed, members: [...proposed.members, previewMember] },
                         context,
                       ).candidates.at(-1);
+                      if (!candidate) return null;
                       const blocked =
-                        candidate?.excluded &&
+                        candidate.excluded &&
                         ["shared_login", "unknown_billing", "duplicate", "missing", "invalid"].includes(
                           candidate.excluded,
                         );
                       return (
                         <div className="acct-wiz-member-row is-candidate" key={key}>
-                          <div className="acct-wiz-member-copy" id={descriptionId}>
-                            <b>{cand.title}</b>
-                            <span className="set-sub">
-                              {[
-                                cand.subtitle,
-                                candidate?.excluded
-                                  ? exclusionLabel(candidate.excluded, t)
-                                  : remainingQuota(t, locale, candidate?.remaining ?? null),
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </span>
+                          <div className="acct-wiz-member-copy">
+                            <b id={descriptionId}>{cand.title}</b>
+                            {memberDescription(cand, candidate, `${descriptionId}-quota`)}
                           </div>
                           <button
                             type="button"
                             className="btn xs"
                             disabled={members.length >= 32 || Boolean(blocked)}
-                            aria-describedby={descriptionId}
+                            aria-describedby={`${descriptionId} ${descriptionId}-quota`}
                             onClick={() => addCandidate({ target: cand.target, title: cand.title })}
                           >
                             <Icon name="plus" cls="xs" />
@@ -906,38 +1480,58 @@ function AccountPoolWizard({
                       />
                     );
                   })}
-                  {consent.map((candidate) => (
-                    <WizardToggleRow
-                      key={`transfer-${candidate.targetKey}`}
-                      title={`${t("accountChoice.transfer")} · ${candidate.member.label}`}
-                      description={t("accountChoice.policyBody")}
-                      disabled={!policy}
-                      checked={Boolean(
-                        policy?.contextTransfer.some(
-                          (entry) => entry.targetKey === candidate.targetKey && entry.revision === candidate.revision,
-                        ),
-                      )}
-                      onChange={(enabled) => {
-                        if (!policy) return;
-                        const contextTransfer = policy.contextTransfer.filter(
-                          (entry) => entry.targetKey !== candidate.targetKey,
-                        );
-                        if (enabled)
-                          contextTransfer.push({ targetKey: candidate.targetKey, revision: candidate.revision });
-                        setPolicy({ ...policy, contextTransfer });
-                      }}
-                    />
-                  ))}
+                  {consent.flatMap((candidate) => {
+                    const { targetKey, revision } = candidate;
+                    const active = policy?.contextTransfer.find(
+                      (entry) => entry.targetKey === targetKey && entry.revision === revision,
+                    );
+                    const name = candidate.member.label || targetKey;
+                    const categories: AccountTransferCategory[] = active?.categories ?? ["conversation"];
+                    const update = (next: AccountTransferCategory[] | null) => {
+                      if (!policy) return;
+                      const contextTransfer = policy.contextTransfer.filter((entry) => entry.targetKey !== targetKey);
+                      if (next) contextTransfer.push({ targetKey, revision, categories: next });
+                      setPolicy({ ...policy, contextTransfer });
+                    };
+                    const row = (
+                      <WizardToggleRow
+                        key={`transfer-${targetKey}`}
+                        title={`${t("accountChoice.transfer")} · ${name}`}
+                        description={t("accountChoice.policyBody")}
+                        disabled={!policy}
+                        checked={!!active}
+                        onChange={(enabled) => update(enabled ? ["conversation"] : null)}
+                      />
+                    );
+                    if (!active) return [row];
+                    return [
+                      row,
+                      ...(["attachments", "tools", "orchestration"] as const).map((category) => (
+                        <WizardToggleRow
+                          key={`transfer-${targetKey}-${category}`}
+                          title={`${t(`accountChoice.transfer.${category}`)} · ${name}`}
+                          checked={categories.includes(category)}
+                          onChange={(enabled) =>
+                            update(
+                              enabled
+                                ? [...new Set([...categories, category])]
+                                : categories.filter((value) => value !== category),
+                            )
+                          }
+                        />
+                      )),
+                    ];
+                  })}
                   <WizardToggleRow
                     title={t("accounts.poolAutoRateLimit")}
-                    disabled={noBackup && !autoRateLimit}
+                    disabled={!preview.canSwitchOnRateLimit && !autoRateLimit}
                     description={t("accounts.poolAutoRateLimitDesc")}
                     checked={autoRateLimit}
-                    onChange={setAutoRateLimit}
+                    onChange={setRateLimitRequested}
                   />
                   <WizardToggleRow
                     title={t("accounts.poolAutoAuth")}
-                    disabled={noBackup && !autoAuth}
+                    disabled={!preview.canSwitchOnAuthFailure && !autoAuth}
                     description={t("accounts.poolAutoAuthDesc")}
                     checked={autoAuth}
                     onChange={setAutoAuth}
@@ -945,7 +1539,10 @@ function AccountPoolWizard({
                   {client.bindings && scopeLabel ? (
                     <WizardToggleRow
                       title={t("accountChoice.apply", { name: scopeLabel })}
-                      description={previousName ? `${previousName} → ${name}` : name}
+                      description={
+                        defaults.supported(executor) ? `${previousName} → ${name}` : t("accountChoice.upgrade")
+                      }
+                      disabled={!defaults.supported(executor)}
                       checked={bindAsDefault}
                       onChange={setBindAsDefault}
                     />
@@ -969,14 +1566,21 @@ function AccountPoolWizard({
                 </fieldset>
               </div>
               <div role="status" className="notice">
-                {supported
-                  ? `${t("accountChoice.preview")} · ${[...route, t("accountChoice.ends")].join(" → ")}${route.length < 2 ? ` · ${t("accountChoice.noBackup")}` : ""}`
-                  : t("accountChoice.upgrade")}
-                {backup?.candidates.some((item) => item.excluded === "transfer_consent") && (
-                  <div>{t("accountChoice.needsConsent")}</div>
-                )}
-                {backup?.candidates.some((item) => item.excluded === "organization") && (
-                  <div>{t("accountChoice.org")}</div>
+                {supported ? (
+                  <>
+                    {t("accountPoolRecovery.initial", { count: preview.eligible.length })}
+                    {first && <div>{t("accountChoice.predicted", { name: title(first.member) })}</div>}
+                    {pausesAtLimit && (
+                      <div>
+                        {!autoAuth && <>{t("accountChoice.noBackup")} · </>}
+                        {t("accountChoice.endsOnLimit")}
+                      </div>
+                    )}
+                    {((autoRateLimit && !preview.canSwitchOnRateLimit) ||
+                      (autoAuth && !preview.canSwitchOnAuthFailure)) && <div>{t("accountChoice.review")}</div>}
+                  </>
+                ) : (
+                  t("accountChoice.upgrade")
                 )}
               </div>
             </>
@@ -987,20 +1591,32 @@ function AccountPoolWizard({
               <span>{error}</span>
             </div>
           ) : null}
+          {missingCreation && pendingEdit instanceof PendingPoolCreation && pendingEdit.retry && canSave && (
+            <div className="account-center-tools">
+              <span className="set-sub account-review-copy">
+                {[name.trim() || buildDefaultPoolName(executor), execDisplayName(executor, executors)].join(" · ")}
+              </span>
+              <button type="button" className="btn sm" disabled={busy} onClick={() => void submit(true)}>
+                {t("accountAction.poolRetry")}
+              </button>
+            </div>
+          )}
           <WizardFooter
             onBack={() => setStep(0)}
-            backDisabled={busy || Boolean(pendingBinding)}
+            backDisabled={busy || Boolean(pendingBinding || pendingEdit)}
             onCancel={close}
             cancelDisabled={busy}
             primaryType="button"
             primaryLabel={
-              pendingBinding
-                ? t("accountChoice.retryBinding")
-                : bindAsDefault && scopeLabel
-                  ? t("accountChoice.apply", { name: scopeLabel })
-                  : t("accountChoice.saveOnly")
+              pendingBinding?.receipt || pendingEdit
+                ? t("accountAction.checkReceipt")
+                : pendingBinding
+                  ? t("accountChoice.retryBinding")
+                  : bindAsDefault && scopeLabel
+                    ? t("accountChoice.apply", { name: scopeLabel })
+                    : t("accountChoice.saveOnly")
             }
-            primaryDisabled={busy || !canSave}
+            primaryDisabled={busy || (!pendingEdit && !pendingBinding && !canSave)}
             onPrimary={() => void submit()}
           />
         </WizardStep>
@@ -1021,12 +1637,14 @@ export interface AccountPoolsSectionProps {
   api: ShellApi;
   targetClient: HostClient;
   canAuth: boolean;
+  showReviewNotices?: boolean;
   pools: readonly AccountPool[];
   profiles: readonly AgentProfile[];
   credentials: readonly HostCredential[];
   bindings: readonly ExecutorBinding[];
   executors: readonly ExecutorInfo[];
-  quotas?: readonly UsageExecutorQuota[];
+  /** null records a refused quota read and suppresses profile fallbacks. */
+  quotas?: readonly UsageExecutorQuota[] | null;
   projects: readonly Project[];
   workspaces: readonly Workspace[];
 }
@@ -1035,6 +1653,7 @@ export function AccountPoolsSection({
   api,
   targetClient,
   canAuth,
+  showReviewNotices = true,
   pools,
   profiles,
   credentials,
@@ -1046,6 +1665,7 @@ export function AccountPoolsSection({
 }: AccountPoolsSectionProps) {
   const t = useT();
   const locale = useLocale();
+  const [previewChoices, setPreviewChoices] = useState<Record<string, string | null>>({});
   const [probingPoolId, setProbingPoolId] = useState<string | null>(null);
   const [clearingKey, setClearingKey] = useState<string | null>(null);
 
@@ -1055,6 +1675,7 @@ export function AccountPoolsSection({
       executors,
       profiles,
       credentials,
+      quotas,
       existingPools: pools,
       projects,
       workspaces,
@@ -1068,122 +1689,65 @@ export function AccountPoolsSection({
       executors,
       profiles,
       credentials,
+      quotas,
       existingPools: pools,
       projects,
       workspaces,
       bindings,
       existing: pool,
+      initialPreviewModel: previewChoices[pool.id] ?? null,
     });
   };
 
-  const toggleDefaultPool = async (pool: AccountPool, isDefault: boolean) => {
-    if (!targetClient.bindings) return;
-    const execName = execDisplayName(pool.executor, executors);
-    const before = bindings.find(
-      (binding) => binding.executor === pool.executor && binding.scope.kind === "executor_default",
+  const defaults = bindingActions({
+    api,
+    targetClient,
+    executors,
+    bindings,
+    profiles,
+    credentials,
+    pools,
+    projects,
+    workspaces,
+  });
+  const toggleDefaultPool = (pool: AccountPool, isDefault: boolean) =>
+    defaults.change(
+      pool.executor,
+      { kind: "executor_default" },
+      isDefault ? null : { kind: "account_pool", poolId: pool.id },
     );
-    if (
-      !(await api.overlays.confirm({
-        title: pool.name,
-        body: t("accountChoice.impact", { scope: t("accounts.scopeDefault"), executor: execName }),
-        ok: t(isDefault ? "accountChoice.inherit" : "accounts.poolBindDefault"),
-      }))
-    )
-      return;
-    try {
-      if (isDefault) {
-        const existing = bindings.find(
-          (b) =>
-            b.executor === pool.executor &&
-            b.scope.kind === "executor_default" &&
-            b.target.kind === "account_pool" &&
-            b.target.poolId === pool.id,
-        );
-        if (existing) await targetClient.bindings.remove(existing.id, existing.updatedAt);
-        api.overlays.toast(t("accounts.poolUnboundDefaultToast", { executor: execName }), { kind: "ok" });
-      } else {
-        await targetClient.bindings.upsert({
-          executor: pool.executor,
-          scope: { kind: "executor_default" },
-          expectedRevision: before?.updatedAt ?? null,
-          target: { kind: "account_pool", poolId: pool.id },
-        });
-        api.overlays.toast(t("accounts.poolBoundDefaultToast", { name: pool.name, executor: execName }), {
-          kind: "ok",
-        });
-      }
-    } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-    }
-  };
-
-  const addScopedPoolBinding = async (
+  const addScopedPoolBinding = (
     pool: AccountPool,
     scope:
       | { kind: "project"; projectId: string; label: string }
       | { kind: "workspace"; workspaceId: string; label: string },
+  ) => defaults.change(pool.executor, scope, { kind: "account_pool", poolId: pool.id });
+  const removeScopedBinding = (bindingId: string) => {
+    const before = bindings.find((item) => item.id === bindingId);
+    if (before) return defaults.change(before.executor, before.scope, null);
+  };
+
+  const probePool = async (
+    pool: AccountPool,
+    check?: { memberId: string; revision: string | null; model: string | null },
   ) => {
-    if (!targetClient.bindings) return;
-    const before = bindings.find(
-      (binding) =>
-        binding.executor === pool.executor &&
-        (scope.kind === "project"
-          ? binding.scope.kind === "project" && binding.scope.projectId === scope.projectId
-          : binding.scope.kind === "workspace" && binding.scope.workspaceId === scope.workspaceId),
-    );
-    if (
-      !(await api.overlays.confirm({
-        title: pool.name,
-        body: t("accountChoice.impact", { scope: scope.label, executor: pool.executor }),
-        ok: t("common.save"),
-      }))
-    )
-      return;
-    try {
-      await targetClient.bindings.upsert({
-        executor: pool.executor,
-        expectedRevision: before?.updatedAt ?? null,
-        scope:
-          scope.kind === "project"
-            ? { kind: "project", projectId: scope.projectId }
-            : { kind: "workspace", workspaceId: scope.workspaceId },
-        target: { kind: "account_pool", poolId: pool.id },
-      });
-      api.overlays.toast(t("accounts.scopeBindingSaved", { scope: scope.label, agent: pool.name }), {
-        kind: "ok",
-      });
-    } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-    }
-  };
-
-  const removeScopedBinding = async (bindingId: string) => {
-    if (!targetClient.bindings) return;
-    try {
-      const before = bindings.find((item) => item.id === bindingId);
-      if (
-        !before ||
-        !(await api.overlays.confirm({
-          title: t("accountChoice.inherit"),
-          body: t("accountChoice.impact", {
-            scope: t(before.scope.kind === "project" ? "accounts.scopeProject" : "accounts.scopeWorkspace"),
-            executor: before.executor,
-          }),
-          ok: t("accountChoice.inherit"),
-        }))
-      )
-        return;
-      await targetClient.bindings.remove(bindingId, before.updatedAt);
-    } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-    }
-  };
-
-  const probePool = async (pool: AccountPool) => {
     if (!targetClient.pools || probingPoolId) return;
     setProbingPoolId(pool.id);
     try {
-      await targetClient.pools.probe(pool.id, { force: true });
+      const options = check
+        ? { force: true, memberId: check.memberId, expectedRevision: pool.configRevision }
+        : { force: true };
+      const checked = await targetClient.pools.probe(pool.id, options);
+      if (
+        check &&
+        (checked.id !== pool.id ||
+          checked.configRevision !== pool.configRevision ||
+          checked.health?.[check.memberId]?.status !== "healthy" ||
+          poolModelCooldowns(checked, check.memberId, check.revision).some((entry) => entry.model === check.model))
+      ) {
+        api.overlays.toast(t("accountPoolRecovery.unconfirmed"), { kind: "err" });
+        return;
+      }
       api.overlays.toast(t("accounts.poolProbedToast", { name: pool.name }), { kind: "ok" });
     } catch (err) {
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
@@ -1197,7 +1761,14 @@ export function AccountPoolsSection({
     const key = `${pool.id}:${memberId}`;
     setClearingKey(key);
     try {
-      await targetClient.pools.clearCooldown(pool.id, memberId);
+      const result = await targetClient.pools.clearCooldown(pool.id, memberId);
+      if (result.health?.[memberId]?.status === "cooling_down") {
+        const manual = result.members.some((m) => m.id === memberId && m.target.kind === "host_credential");
+        api.overlays.toast(
+          `${memberTitle} · ${t(manual ? "accountPoolRecovery.manual" : "accountPoolRecovery.pending")}`,
+        );
+        return;
+      }
       api.overlays.toast(t("accounts.poolCooldownClearedToast", { member: memberTitle }), { kind: "ok" });
     } catch (err) {
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
@@ -1206,20 +1777,37 @@ export function AccountPoolsSection({
     }
   };
 
+  const { receipts } = defaults;
+  const pending = useSyncExternalStore(
+    receipts?.subscribe ?? (() => () => {}),
+    () => receipts?.poolSnapshot(),
+    () => undefined,
+  );
   const deletePool = async (pool: AccountPool) => {
-    if (!targetClient.pools) return;
-    const ok = await api.overlays.confirm({
-      title: t("accounts.poolDeleteConfirmTitle"),
-      body: t("accounts.poolDeleteConfirmBody", { name: pool.name }),
-      ok: t("common.delete"),
-      danger: true,
-    });
-    if (!ok) return;
+    if (!canAuth || !targetClient.pools) return;
     try {
-      await targetClient.pools.remove(pool.id);
-      api.overlays.toast(t("accounts.poolDeletedToast", { name: pool.name }), { kind: "ok" });
+      const removed = await reviewPoolChange(defaults, pool, null, (impact) =>
+        api.overlays.confirm({
+          title: [t("accounts.poolDeleteConfirmTitle"), pool.name].join(" · "),
+          body: (
+            <span className="account-review-copy">
+              {[execDisplayName(pool.executor, executors), poolImpact(t, impact, defaults, bindings, workspaces)].join(
+                "\n",
+              )}
+            </span>
+          ),
+          ok: t("common.delete"),
+          danger: true,
+          focusCancel: true,
+        }),
+      );
+      if (removed) api.overlays.toast(t("accounts.poolDeletedToast", { name: pool.name }), { kind: "ok" });
     } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+      const message =
+        err instanceof PendingPoolReview
+          ? t("accountAction.checkChange", { id: err.commandId })
+          : poolError(err, pool, defaults, t);
+      api.overlays.toast(message, { kind: "err" });
     }
   };
 
@@ -1227,6 +1815,7 @@ export function AccountPoolsSection({
 
   return (
     <SetSection
+      setting="accounts.poolsSection"
       title={t("accounts.poolsSection")}
       tip={t("accounts.poolWizardMembersSub")}
       actions={
@@ -1239,21 +1828,37 @@ export function AccountPoolsSection({
       }
     >
       <div data-testid="accounts-pools-section">
+        {canAuth && showReviewNotices && (
+          <PoolReviewNotices owner={defaults} api={api} pools={pools} targetClient={targetClient} />
+        )}
         {pools.length === 0 ? (
           <div className="set-row acct-profiles-empty">
             <span className="set-sub">{t("accounts.poolsEmpty")}</span>
           </div>
         ) : (
           pools.map((pool) => {
-            const current = executors
-              .find((item) => rawExecId(item.id) === pool.executor)
-              ?.auth?.accounts.filter((item) => item.isActive);
+            const executorInfo = executors.find((item) => rawExecId(item.id) === pool.executor);
+            const memberProbe =
+              (
+                executorInfo as
+                  | (ExecutorInfo & {
+                      accountLifecycle?: { memberProbe?: boolean };
+                    })
+                  | undefined
+              )?.accountLifecycle?.memberProbe === true;
+            const title = (member: AccountPoolMember) =>
+              describeTarget(member.target, profiles, credentials, t, member.label, pool.executor, executors).title;
             const policyScope = pool.policy?.scope;
+            const models = poolPreviewModels(pool, executorInfo, profiles);
+            const choice = previewChoices[pool.id];
+            const previewModel = choice && models.includes(choice) ? choice : null;
+            const reading = poolReadings(pool, profiles, executors, quotas, previewModel, now, t, locale);
             const plan = previewAccountPool(pool, {
+              model: previewModel,
               now,
               profile: (id) => profiles.find((entry) => entry.id === id),
               credential: (id) => credentials.find((entry) => entry.id === id),
-              native: current?.length === 1 ? current[0] : null,
+              native: uniqueActiveAccount(executorInfo?.auth),
               workspaceId: policyScope?.kind === "workspace" ? policyScope.workspaceId : undefined,
               projectId: policyScope?.kind === "project" ? policyScope.projectId : undefined,
             });
@@ -1276,6 +1881,8 @@ export function AccountPoolsSection({
               if (targetClient.bindings) {
                 items.push({
                   label: isDefault ? t("accounts.poolUnbind") : t("accounts.poolBindDefault"),
+                  disabled: !defaults.supported(pool.executor),
+                  ...(!defaults.supported(pool.executor) && { sub: t("accountChoice.upgrade") }),
                   icon: "check",
                   checked: isDefault,
                   run: () => void toggleDefaultPool(pool, isDefault),
@@ -1283,6 +1890,7 @@ export function AccountPoolsSection({
                 if (projects.length > 0 || workspaces.length > 0) {
                   items.push({
                     label: t("accounts.profileScopeAssign"),
+                    disabled: !defaults.supported(pool.executor),
                     icon: "plus",
                     submenu: () => [
                       ...projects.map((p) => ({
@@ -1303,13 +1911,20 @@ export function AccountPoolsSection({
                   });
                 }
               }
+              const available = defaults.supported(pool.executor);
+              const reviewOptions = {
+                disabled: !available || !!pending?.some((item) => item.poolId === pool.id),
+                ...(!available && { sub: t("accountChoice.upgrade") }),
+              };
               items.push({
+                ...reviewOptions,
                 label: t("accounts.poolEdit"),
                 icon: "edit",
                 run: () => openEditPool(pool),
               });
               items.push({ sep: true });
               items.push({
+                ...reviewOptions,
                 label: t("common.delete"),
                 icon: "trash",
                 danger: true,
@@ -1327,15 +1942,28 @@ export function AccountPoolsSection({
                   <div className="rt">
                     <div className="rt-title">
                       <b>{pool.name}</b>
+                      <PoolModelPreview
+                        api={api}
+                        model={previewModel}
+                        models={models}
+                        onSelect={(value) => setPreviewChoices((current) => ({ ...current, [pool.id]: value }))}
+                      />
                       {(!pool.policy ||
+                        (pool.autoSwitchOnRateLimit && !plan.canSwitchOnRateLimit) ||
+                        (pool.autoSwitchOnAuthFailure && !plan.canSwitchOnAuthFailure) ||
                         plan.candidates.some((item) => item.excluded && item.excluded !== "disabled")) && (
                         <span className="set-status att">{t("accountChoice.review")}</span>
                       )}
                       <span className="ag-prov-badge">
-                        {plan.backup?.eligible.length
-                          ? t("accountChoice.backups", { count: plan.backup.eligible.length })
-                          : t("accountChoice.noBackup")}
+                        {t("accountPoolRecovery.initial", { count: plan.eligible.length })}
                       </span>
+                      {plan.predicted ? (
+                        <span className="ag-prov-badge">
+                          {t("accountChoice.predicted", { name: title(plan.predicted.member) })}
+                        </span>
+                      ) : !plan.selected ? (
+                        <span className="ag-prov-badge">{t("accountChoice.noBackup")}</span>
+                      ) : null}
                       <span className="ag-prov-badge is-native">{strategyLabel(t, pool.strategy)}</span>
                       <span className="ag-prov-badge">
                         {t("accounts.poolMemberCount", { count: pool.members.length })}
@@ -1359,6 +1987,7 @@ export function AccountPoolsSection({
                                 <button
                                   type="button"
                                   aria-label={t("accounts.scopeBindingRemove")}
+                                  disabled={!defaults.supported(pool.executor)}
                                   onClick={() => void removeScopedBinding(b.id)}
                                 >
                                   <Icon name="x" cls="xs" />
@@ -1375,7 +2004,7 @@ export function AccountPoolsSection({
                       <button
                         type="button"
                         className="btn xs ghost"
-                        disabled={probingPoolId === pool.id}
+                        disabled={probingPoolId !== null}
                         onClick={() => void probePool(pool)}
                       >
                         <Icon name="reload" cls="xs" />
@@ -1393,7 +2022,7 @@ export function AccountPoolsSection({
                   ) : null}
                 </div>
                 <div className="acct-pool-members">
-                  {pool.members.map((member, idx) => {
+                  {priorityRows(pool.members).map(({ member, index }, idx) => {
                     const info = describeTarget(
                       member.target,
                       profiles,
@@ -1403,20 +2032,34 @@ export function AccountPoolsSection({
                       pool.executor,
                       executors,
                     );
-                    const health = pool.health?.[member.id];
-                    const status = effectiveHealthStatus(member, health, now);
-                    const excluded = plan.candidates[idx]?.excluded;
-                    const limits = memberLimits(member, pool.executor, info.profile, executors, quotas);
-                    const quota = limits && quotaSummary(t, locale, limits, null, now);
+                    const candidate = plan.candidates[index];
+                    if (!candidate) return null;
+                    const cooldown = memberCooldown(pool, candidate, previewModel, now, t, locale);
+                    const { limits, quota: observed } = reading(member);
+                    const recheck = !cooldown ? quotaRecheck(pool, member, reading, t) : null;
+                    const pendingCheck = cooldown?.pending ?? !!recheck;
+                    const excluded = candidate.excluded;
+                    const quota = cooldown || pendingCheck ? observed : displayQuota(observed, excluded);
+                    const unknown =
+                      cooldown || pendingCheck || excluded ? null : missingObservation(pool, candidate, reading, t);
                     const cooldownKey = `${pool.id}:${member.id}`;
                     return (
                       <div className="acct-pool-member" key={member.id} data-pool-member-id={member.id}>
                         <span className="acct-pool-rank">#{idx + 1}</span>
                         <div className="acct-pool-member-info">
                           <span className="acct-pool-member-title">{info.title}</span>
-                          <span className="acct-pool-member-sub">{info.subtitle}</span>
+                          {info.subtitle !== info.title && (
+                            <span className="acct-pool-member-sub">{info.subtitle}</span>
+                          )}
+                          {quota?.reset && (
+                            <span className="set-sub">{t("accountChoice.reset", { time: quota.reset })}</span>
+                          )}
+                          {limits && (
+                            <MemberQuotaWindows limits={limits} model={previewModel} now={now} title={info.title} />
+                          )}
+                          <MemberCoverage reading={reading} preview={plan} pool={pool} member={member} title={title} />
                         </div>
-                        {quota ? (
+                        {quota && quota.text !== unknown ? (
                           <div className="acct-pool-quota-mini" title={quota.text}>
                             {quota.remaining !== null && (
                               <span className="acct-pool-quota-track" aria-hidden="true">
@@ -1430,24 +2073,35 @@ export function AccountPoolsSection({
                           </div>
                         ) : null}
                         <div className="acct-pool-member-status">
-                          {excluded && excluded !== "cooling_down" ? (
-                            <span className="set-status att">{exclusionLabel(excluded, t)}</span>
-                          ) : status === "unknown" ? (
-                            <span className="ag-prov-badge">{t("usage.quotasStatusUnknown")}</span>
-                          ) : status === "healthy" ? (
-                            <span className="set-status ok">{t("accounts.poolStatusHealthy")}</span>
-                          ) : status === "cooling_down" ? (
-                            <span className="set-status att">
-                              {t("accounts.poolStatusCoolingDown", {
-                                time: formatCooldownClock(health?.cooldownUntil, locale),
-                              })}
-                            </span>
-                          ) : status === "invalid" ? (
-                            <span className="set-status err">{t("accounts.poolStatusInvalid")}</span>
+                          {cooldown || pendingCheck ? (
+                            <span className="set-status att">{cooldown?.label ?? recheck}</span>
+                          ) : excluded ? (
+                            <span className="set-status att">{poolReason(excluded, t)}</span>
+                          ) : unknown ? (
+                            <span className="ag-prov-badge">{unknown}</span>
                           ) : (
-                            <span className="ag-prov-badge">{t("accounts.poolStatusDisabled")}</span>
+                            <span className="set-status ok">{t("accounts.poolStatusHealthy")}</span>
                           )}
-                          {canAuth && targetClient.pools && status === "cooling_down" ? (
+                          {cooldown?.deadline && <span className="set-status att">{cooldown.deadline}</span>}
+                          {memberProbe && pool.configRevision && canAuth && targetClient.pools && pendingCheck && (
+                            <button
+                              type="button"
+                              className="btn xs ghost"
+                              disabled={probingPoolId !== null}
+                              aria-label={`${t("accountChoice.refresh")} · ${info.title}`}
+                              onClick={() =>
+                                void probePool(pool, {
+                                  memberId: member.id,
+                                  revision: candidate.revision,
+                                  model: previewModel,
+                                })
+                              }
+                            >
+                              <Icon name="reload" cls="xs" />
+                              {probingPoolId === pool.id ? t("accounts.poolProbing") : t("accountChoice.refresh")}
+                            </button>
+                          )}
+                          {canAuth && targetClient.pools && cooldown?.canClear ? (
                             <button
                               type="button"
                               className="btn xs ghost"

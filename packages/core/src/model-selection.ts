@@ -36,11 +36,16 @@ export function matchWireModelId(requested: string, candidates: readonly string[
   const exact = unique.find((c) => c === trimmed);
   if (exact) return exact;
 
+  // A gateway group selects an account route. Matching its unqualified
+  // suffix can silently bypass that route or opt a direct model into it.
+  const isGroup = (id: string) => /(?:^|[/:])auto\//i.test(id);
+  if (isGroup(trimmed)) return null;
   const reqLower = trimmed.toLowerCase();
-  const ciMatches = unique.filter((c) => c.toLowerCase() === reqLower);
+  const aliases = unique.filter((c) => !isGroup(c));
+  const ciMatches = aliases.filter((c) => c.toLowerCase() === reqLower);
   if (ciMatches.length > 0) return ciMatches.length === 1 ? (ciMatches[0] ?? null) : null;
 
-  const suffixMatches = unique.filter((c) => {
+  const suffixMatches = aliases.filter((c) => {
     const candLower = c.toLowerCase();
     return (
       candLower.endsWith(`/${reqLower}`) ||

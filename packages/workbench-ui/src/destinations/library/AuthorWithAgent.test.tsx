@@ -130,7 +130,11 @@ it("recovers an uncertain Suite request without replaying or touching another dr
     const cmd = send.mock.calls[0];
     expect(cmd?.[1]).toMatchObject({ workspaceId: "w-main", text: expect.stringContaining(request) });
     expect(cmd?.[1]).toMatchObject({ text: expect.stringContaining("suite") });
-    expect(recover).toHaveBeenCalledWith(expect.objectContaining({ type: "agent.create", commandId: cmd?.[2] }));
+    expect(recover).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "agent.create", commandId: cmd?.[2] }),
+      undefined,
+      store.scopeForResource?.("w-main") ?? undefined,
+    );
     expect(openTab).toHaveBeenCalledWith(`agent:${agent.id}`, expect.objectContaining({ dest: "workbench" }));
     expect(ui.getState().drafts).toEqual({ "new:w-main:other": "keep me" });
   } finally {

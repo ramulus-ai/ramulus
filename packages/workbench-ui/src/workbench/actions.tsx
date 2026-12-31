@@ -71,7 +71,7 @@ import {
   wtDiffKey,
 } from "./keys.ts";
 import { openLinkProjectDialog } from "./LinkProjectDialog.tsx";
-import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
+import { agentAccountMenuItem, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
 import { sidebarAgentWorktrees } from "./model/agent-ownership.ts";
 import { requestConversationJump } from "./model/conversation-jump.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
@@ -222,6 +222,19 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
         stayInMountedGroup && targetPane
           ? { dest: "workbench" as const, paneId: targetPane.id }
           : { dest: "workbench" as const, forceWorkspace: true };
+      if (opts?.blank) {
+        // Handoff recovery must not focus another draft or consume its workspace stash.
+        const key = draftKey(target);
+        uiState.set((s) => ({
+          comp: {
+            ...s.comp,
+            [key]: { ...composerOf(s, key), workspaceId: target, accountChoice: null, reviewedDefault: null },
+          },
+        }));
+        api.openTab(key, openOpts);
+        focusOpenedDraft(key);
+        return;
+      }
       const isNonEmptyNewDraft = (key: string) =>
         key.startsWith(DRAFT_PREFIX) &&
         ((uiState.drafts[key] ?? "").trim().length > 0 ||
@@ -1380,15 +1393,8 @@ export function agentMenuItems(
       }
     : null;
 
-  const agentAuth = !isSubagent ? resolveAgentAuthFromApi(api, a) : null;
-  const authItem: MenuItem | null = agentAuth?.canSwitch
-    ? {
-        label: t("newAgent.authOverride"),
-        icon: "key",
-        r: agentAuth.menuSummary,
-        submenu: () => buildAgentAuthMenuItems(api, a, agentAuth),
-      }
-    : null;
+  const authItem =
+    isDetailedSurface && !isSubagent ? agentAccountMenuItem(api, a, resolveAgentAuthFromApi(api, a)) : null;
 
   const stopItem: MenuItem | null =
     !isSidebar && !isSubagent && isActiveAgentState(a.state)
@@ -1483,7 +1489,7 @@ export function agentMenuItems(
     { sep: true },
     forkItem,
     ...collaborateEntry,
-    ...(isDetailedSurface && authItem ? [authItem] : []),
+    ...(authItem ? [authItem] : []),
     ...(isDetailedSurface && autoResumeItem ? [autoResumeItem] : []),
     ...bringToCompanionEntry,
     { sep: true },

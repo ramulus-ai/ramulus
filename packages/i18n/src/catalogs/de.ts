@@ -1,18 +1,24 @@
+import { accountActionMessages } from "./account-action-messages.ts";
 import { deviceMessages } from "./device-messages.ts";
 import { installMessages } from "./install-messages.ts";
 import { libraryMessages } from "./library-messages.ts";
+import { profileActionMessages } from "./profile-action-messages.ts";
+import { quotaObservationMessages } from "./quota-observation-messages.ts";
 import { studioAudioMessages } from "./studio-audio-messages.ts";
 // German (de) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { studioCaptionMessages } from "./studio-caption-messages.ts";
 import { studioEditingMessages } from "./studio-editing-messages.ts";
 import { studioInputMessages } from "./studio-input-messages.ts";
 import { studioOutputMessages } from "./studio-output-messages.ts";
+import { vaultMessages } from "./vault-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const de: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...vaultMessages,
   ...libraryMessages,
   ...installMessages,
+  ...profileActionMessages,
   ...studioEditingMessages,
   ...studioOutputMessages,
   ...studioAudioMessages,
@@ -6664,7 +6670,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "browserSessions.signOutSelfConfirm":
     "Beim Abmelden wird das Sitzungs-Cookie dieses Browsers gelöscht; zum erneuten Verbinden brauchst du einen neuen Kopplungscode oder -Link. Fortfahren?",
   "shell.accountsShortcut": "Konten & Modelle",
-  "shell.accountsNeedsLogin": "{n} nicht angemeldet",
+  "shell.accountsNeedsLogin": "{n, plural, one {Für # Konto erneut anmelden} other {Für # Konten erneut anmelden}}",
   "newAgent.authOverride": "Konto",
   "newAgent.authShort": "Konto",
   "newAgent.authOverrideDefault": "Standardkonto",
@@ -8855,6 +8861,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "usage.quotasWindow7d": "7-Tage-Fenster",
   "usage.quotasWindow30d": "30-Tage-Fenster",
   "usage.quotasSourceLive": "Live-Abfrage",
+  ...quotaObservationMessages,
   "usage.quotasSourceGateway": "Live über {gateway}",
   "usage.quotasSourceNative": "Native CLI",
   "usage.quotasSourceProfile": "Isoliertes Profile",
@@ -10813,6 +10820,15 @@ export const de: Record<keyof typeof zhCN, string> = {
   "newAgent.authNativeSection": "Native Konten (wechselt das aktive CLI-Konto)",
   "accountChoice.find": "Konten suchen",
   "accountChoice.unchanged": "Eigene Standardkonten bleiben erhalten für {scopes}",
+  "accountPoolRecovery.manual": "Kontingent beim Anbieter prüfen",
+  "accountPoolRecovery.previewModel": "Vorschau · {model}",
+  "accountPoolRecovery.ordinary": "Standardkontingent",
+  "accountPoolRecovery.initial": "Für neue Aufgaben verfügbar · {count, number}",
+  "accountPoolRecovery.possible": "Bei Aktivierung verfügbare Ersatzkonten · {count, number}",
+  "accountPoolRecovery.first": "Erstes Ersatzkonto · {name}",
+  "accountPoolRecovery.pending": "Erneute Prüfung nötig",
+  "accountPoolRecovery.paidPaused": "Abos vor der nutzungsbasierten Abrechnung prüfen",
+  "accountPoolRecovery.unconfirmed": "Zugriff unbestätigt. Erneut prüfen.",
   "accountChoice.backups": "{count, plural, one {# automatisches Ersatzkonto} other {# automatische Ersatzkonten}}",
   "accountChoice.endsOnLimit": "Pause bei erreichtem Kontingent",
   "accountChoice.predicted": "Voraussichtliche Zuweisung · {name}",
@@ -10837,7 +10853,19 @@ export const de: Record<keyof typeof zhCN, string> = {
   "accountChoice.accepted": "Gesendet",
   "accountChoice.complete": "Abgeschlossen",
   "accountChoice.sharedLogin": "Gemeinsame Anmeldung",
+  ...accountActionMessages,
   "accountChoice.newChat": "Leeren Chat starten",
+  "accountChoice.otherHost": "Das vorherige Konto gehört zu einem anderen Host. Wähle ein Konto auf diesem Host aus.",
+  "accountChoice.otherWorkspace":
+    "Im Arbeitsbereich „{workspace}“ war {account} ausgewählt. Wähle ein Konto für diesen Arbeitsbereich aus.",
+  "accountChoice.otherExecutor": "Für {executor} war {account} ausgewählt. Wähle ein Konto für diesen Agenten aus.",
+  "accountChoice.savedReading": "Konto {n, number}",
+  "accountChoice.noOfflineReadings":
+    "Keine gespeicherten Kontingentdaten verfügbar. Stelle die Verbindung wieder her, um deine Konten anzuzeigen.",
+  "accountChoice.none": "Noch keine Konten. Füge ein Konto hinzu, um zu beginnen.",
+  "accountChoice.messageNotSent": "Nachricht nicht gesendet",
+  "accountChoice.historyChanged":
+    "Das Konto oder der mitgesendete Verlauf hat sich geändert. Prüfe Konto und Nachricht erneut.",
   "accountChoice.drift": "Konto oder Bereich geändert. Bitte prüfen und erneut auswählen.",
   "accountChoice.scheduleReview":
     "Nichts wurde gesendet. Wechsle im Chat zum ursprünglichen Konto zurück oder bestätige die Übergabe und sende selbst eine Nachricht. Setze dann die Aufgabe fort.",
@@ -10862,12 +10890,16 @@ export const de: Record<keyof typeof zhCN, string> = {
   "accountChoice.serviceAll": "Alle Dienste",
   "accountChoice.scope": "Berechtigungsbereich auswählen",
   "accountChoice.duplicate": "Doppelte Identität",
+  "accountChoice.noBillingProof": "Keine automatische Übernahme. Die Abrechnungsidentität ist unbestätigt.",
   "accountChoice.billing": "Kosten unbekannt",
   "accountChoice.exhausted": "Kontingent erschöpft",
   "accountChoice.upgrade": "Host vor dem Ändern der Konten aktualisieren",
   "accountChoice.backup": "Ersatz einrichten",
   "accountChoice.policyBody":
-    "Ausgewählte Konten dürfen in diesem Bereich Nachrichten, Dateizusammenfassungen und Werkzeugergebnisse austauschen.",
+    "Nachrichten in diesem Bereich teilen. Weitere Inhalte für beide Konten getrennt erlauben.",
+  "accountChoice.transfer.attachments": "Anhänge und Dateizusammenfassungen",
+  "accountChoice.transfer.tools": "Werkzeugaufrufe und Ergebnisse",
+  "accountChoice.transfer.orchestration": "Delegierte Aufgaben und Berichte",
   "accountChoice.retryBinding": "Verknüpfung erneut versuchen",
   "accountChoice.gateway": "Vom Gateway zugewiesen · Kosten unbekannt",
   "accountChoice.hidden": "Tatsächliches Konto unbekannt",

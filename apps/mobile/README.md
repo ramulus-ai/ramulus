@@ -20,7 +20,11 @@ Store and direct builds leave `https://ramulus.app/plugins/…` links in the bro
 
 Capacitor 9 iOS, iPadOS, and Android shell for Ramulus.
 
+A connection edit merges only the selected Host into the latest device record. An outdated page cannot restore a removed grant or undo a rotation. Reopen the current Host list after a conflict. Ending a pending QR registration leaves pending Cloud pairings intact.
+
 Mounts `@ramulus/workbench-ui` in remote-Host-first mode over `createHostDirectoryStore`, bridging native Capacitor plugins through `WorkbenchPlatform` and modular lifecycle bridges.
+
+For the account lifecycle upgrade, update the app in place and keep its device credentials, including pending pairings, through rollback. Mobile renews its own Cloud login. If the previous renewal is uncertain, sign in again. After an interruption, choose **Connect** on the original device to check the grant. If the request never left the device or the Host confirms it refused the request before issuance, choose **End pairing** and then **Connect**. For expired or revoked access, request a new invitation.
 
 The app suspends idle Host streams after 25 seconds in the background. While the system allows background execution, each update to an observed running conversation extends its stream for another two minutes. Returning to the foreground resumes observation from the applied cursor and refreshes active conversations. The SDK owns route discovery. The app only schedules periodic checks for quiet live Hosts after their heartbeat window.
 

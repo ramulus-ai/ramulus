@@ -37,6 +37,7 @@ import { RuntimeError } from "./application/agents/runtime.ts";
 import { executeCommand } from "./application/commands.ts";
 import { loadToken, SESSION_MAX_AGE } from "./auth.ts";
 import { type HostConfig, loadConfig } from "./config.ts";
+import { buildRedactedNotificationCopy } from "./connections/push.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createApp } from "./server.ts";
 import { type ControlledAdapter, createControlledAdapter, fullCaps } from "./testing/controlled-adapter.ts";
@@ -275,9 +276,18 @@ describe("native user input", () => {
   it("handles message and nonblocking questions without pausing progress or displacing a blocking RPC", async () => {
     const { h, agentId, session, question, reply } = await start();
     expect(h.host.repo.agent(agentId)).toMatchObject({ state: "running", attention: null });
-    expect(h.host.repo.notifications({ unreadOnly: true })).toContainEqual(
-      expect.objectContaining({ kind: "agent.question", agentId, body: prompt.prompt, priority: "normal" }),
+    expect(question()?.questions).toEqual(request.questions);
+    const unread = h.host.repo.notifications({ unreadOnly: true });
+    expect(unread).toContainEqual(
+      expect.objectContaining({
+        kind: "agent.question",
+        agentId,
+        groupKey: `agent.question:${question()?.id}`,
+        priority: "normal",
+        ...buildRedactedNotificationCopy("agent.question"),
+      }),
     );
+    expect(JSON.stringify(unread)).not.toContain(prompt.prompt);
     expect(h.host.runtime.openRequestKind(agentId)).toBeNull();
     session.emit({
       type: "question.requested",

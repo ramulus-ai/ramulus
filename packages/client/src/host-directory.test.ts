@@ -16,7 +16,7 @@ import {
 } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
 import { projectRows, withRow } from "./conversation-rows.ts";
-import { createHostClient } from "./host-client.ts";
+import { createHostClient, type HostClient, HostRequestError } from "./host-client.ts";
 import { createHostDirectoryStore } from "./host-directory.ts";
 import * as remoteHost from "./remote-host.ts";
 import { conversationLayout } from "./store.ts";
@@ -26,13 +26,14 @@ afterEach(() => {
   while (cleanup.length) cleanup.pop()?.();
 });
 
-it("forwards explicit quota rechecks through the primary Host without forcing ordinary reads", async () => {
+it("keeps passive reads separate from a single explicit quota recheck on the primary Host", async () => {
   const local = source("quota-primary");
   const queries: string[] = [];
+  const rechecks: unknown[] = [];
   const client = createHostClient({
     baseUrl: "http://127.0.0.1:4317",
     token: "local",
-    fetch: async (input) => {
+    fetch: async (input, init) => {
       const url = new URL(String(input));
       if (url.pathname === "/api/snapshot") return Response.json({ ...local.cached.tree, seq: 1, library: [] });
       if (url.pathname === "/api/events") {
@@ -40,7 +41,19 @@ it("forwards explicit quota rechecks through the primary Host without forcing or
       }
       if (url.pathname === UsageRoutes.quotas) {
         queries.push(url.search);
-        return Response.json([]);
+        return Response.json([
+          {
+            id: "card",
+            executor: "codex",
+            executorLabel: "Codex",
+            source: "gateway_live",
+            gateway: { key: "gateway", origin: "http://localhost", ...(url.search ? { recheckId: "approval" } : {}) },
+          },
+        ]);
+      }
+      if (url.pathname === UsageRoutes.recheckQuota) {
+        rechecks.push([init?.method, url.search, JSON.parse(String(init?.body))]);
+        return rechecks.length === 1 ? Response.json({ status: "requested" }) : new Response(null, { status: 503 });
       }
       return new Response(null, { status: 404 });
     },
@@ -49,9 +62,17 @@ it("forwards explicit quota rechecks through the primary Host without forcing or
   cleanup.push(() => store.dispose?.());
   store.start();
   await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
-  await store.client.getUsageQuotas!();
-  await store.client.getUsageQuotas!(undefined, true);
+  expect((await store.client.getUsageQuotas!())[0]?.gateway?.recheckId).toBeUndefined();
+  expect((await store.client.getUsageQuotas!(undefined, true))[0]?.gateway?.recheckId).toBe("approval");
   expect(queries).toEqual(["", "?refresh=1"]);
+  expect(rechecks).toEqual([]);
+  const target = { gatewayKey: "gateway", quotaId: "card", recheckId: "approval" };
+  const forged = { ...target, user: "forged" };
+  await expect(store.client.recheckUsageQuota!(forged)).rejects.toThrow();
+  await expect(store.client.recheckUsageQuota!(target)).resolves.toEqual({ status: "requested" });
+  expect(rechecks).toEqual([["POST", "", target]]);
+  await expect(store.client.recheckUsageQuota!(target)).rejects.toMatchObject({ status: 503 });
+  expect(rechecks).toHaveLength(2);
 });
 
 it("projects only a single edited row from the exact previous array, checking all positions after skipped edits", () => {
@@ -625,6 +646,118 @@ it("rejects cancelled reviews before sending, including commands through a remot
   expect(network).not.toHaveBeenCalled();
 });
 
+const emptyAccounts = { agentProfiles: [], vaultCredentials: [], executorBindings: [], accountPools: [] };
+
+async function accountDirectory() {
+  vi.stubGlobal("navigator", { onLine: true, connection: { saveData: true } });
+  cleanup.push(() => vi.unstubAllGlobals());
+  const rows = ["accounts-a", "accounts-b", "viewer"].map((id) => ({ ...source(id), enabled: true }));
+  for (const { binding } of rows) {
+    if (binding.hostId !== "viewer") binding.grant.capabilities.push("admin");
+  }
+  const network = vi.fn(async () => {
+    throw new Error("Unexpected network request");
+  });
+  const store = createHostDirectoryStore(
+    createHostClient({ baseUrl: "https://local.invalid", fetch: network }),
+    () => network,
+    {
+      remoteOnly: true,
+      initialHosts: rows,
+    },
+  );
+  cleanup.push(() => store.dispose?.());
+  const other = vi.fn<NonNullable<HostClient["snapshotSections"]>>().mockResolvedValue(emptyAccounts);
+  const selected = vi.fn<NonNullable<HostClient["snapshotSections"]>>().mockResolvedValue(emptyAccounts);
+  for (const { binding, cached } of rows) {
+    const client = store.directory.clientForHost!(binding.hostId)!;
+    client.snapshot = async () => ({ ...cached.tree, seq: 1, library: [], deferredSlices: true });
+    client.snapshotSections = binding.hostId === "accounts-b" ? selected : other;
+    client.observe = async function* (_since, signal, open) {
+      open?.();
+      await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+    };
+    client.updateEventFocus = async () => {};
+  }
+  store.start();
+  await vi.waitFor(() => expect(store.getState().hostSources?.filter((s) => s.connection === "live")).toHaveLength(3));
+  return { store, directory: store.directory, selected, other, network };
+}
+
+it("joins account reads on just the owning Host under Save Data and publishes its readiness independently", async () => {
+  const { store, directory, selected, other, network } = await accountDirectory();
+  const binding = {
+    id: "only-b",
+    executor: "codex",
+    scope: { kind: "workspace", workspaceId: "same-workspace" },
+    target: { kind: "native_default" },
+    envOverrides: {},
+    customBinary: null,
+    updatedAt: 1,
+  } as const;
+  selected.mockResolvedValue({ ...emptyAccounts, executorBindings: [binding] });
+  const ready = vi.fn();
+  cleanup.push(
+    store.subscribeTree!(() => {
+      if (directory.hostState!("accounts-b")?.accountsHydrated) ready();
+    }),
+  );
+  const load = () => directory.ensureHostAccounts!("accounts-b");
+  await Promise.all([load(), load()]);
+  await load();
+  expect(selected.mock.calls.map(([groups]) => groups)).toEqual([["accounts"]]);
+  expect(ready).toHaveBeenCalled();
+  expect(directory.hostState!("accounts-b")).toMatchObject({
+    accountsHydrated: true,
+    deferredSlicesHydrated: false,
+    executorBindings: [binding],
+  });
+  expect(directory.hostState!("accounts-a")).toMatchObject({ accountsHydrated: false, executorBindings: [] });
+  expect(store.getState()).toMatchObject({ accountsHydrated: false, executorBindings: [] });
+  expect(other).not.toHaveBeenCalled();
+  expect(network).not.toHaveBeenCalled();
+});
+
+it("keeps failed or incomplete account reads retryable and caches a confirmed empty group", async () => {
+  const { directory, selected, other } = await accountDirectory();
+  const failed = new HostRequestError(503, "busy", "busy");
+  selected.mockRejectedValueOnce(failed).mockResolvedValueOnce({ agentProfiles: [] });
+  const load = () => directory.ensureHostAccounts!("accounts-b");
+  await expect(load()).rejects.toBe(failed);
+  await expect(load()).rejects.toMatchObject({ code: "snapshot_unavailable" });
+  expect(directory.hostState!("accounts-b")?.accountsHydrated).toBe(false);
+  await load();
+  await load();
+  expect(directory.hostState!("accounts-b")).toMatchObject({ ...emptyAccounts, accountsHydrated: true });
+  expect(selected).toHaveBeenCalledTimes(3);
+  await expect(directory.ensureHostAccounts!("missing")).rejects.toMatchObject({ status: 404 });
+  await expect(directory.ensureHostAccounts!("viewer")).rejects.toMatchObject({ status: 403 });
+  await directory.connect("accounts-b", false);
+  await expect(load()).rejects.toMatchObject({ code: "host_disconnected" });
+  expect(other).not.toHaveBeenCalled();
+});
+
+it("rejects a pending account read when the same Host key is paired again under a different grant", async () => {
+  const { directory, selected, other } = await accountDirectory();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  selected.mockImplementationOnce(async () => {
+    await gate;
+    return emptyAccounts;
+  });
+  const rejected = expect(directory.ensureHostAccounts!("accounts-b")).rejects.toMatchObject({
+    code: "host_resource_missing",
+  });
+  await vi.waitFor(() => expect(selected).toHaveBeenCalledOnce());
+  await directory.replaceBindings!([source("accounts-b", "replacement")]);
+  release();
+  await rejected;
+  expect(directory.hostState!("accounts-b")?.accountsHydrated).toBe(false);
+  expect(other).not.toHaveBeenCalled();
+});
+
 it("refreshes only the owning Host when two catalogs share an executor ID", async () => {
   const a = source("host-a");
   const b = source("host-b");
@@ -754,6 +887,65 @@ it("sends only local Companion executors to the selected Host and rejects mixed 
     store.command("companion.configure", { companionId: id("cat"), patch: { mainExec: { executor: other } } }),
   ).rejects.toMatchObject({ code: "cross_host_resource" });
   expect(commands).toHaveLength(3);
+  expect(network).not.toHaveBeenCalled();
+});
+
+it("reconciles a scoped draft using the same local agent, mentions and text as dispatch", async () => {
+  const { store, client, commands, network, workspace, entry, second, other } = pairedLibraryDirectory();
+  const where = store.directory.sourceForWorkspace(workspace)!;
+  const command = {
+    type: "agent.send" as const,
+    commandId: "c-draft-receipt",
+    agentId: entry,
+    text: `Reply to @${second}`,
+    mode: "queue" as const,
+    mentions: [{ kind: "agent" as const, ref: second, label: "Second" }],
+  };
+  const { type, commandId, ...input } = command;
+  await store.command(type, input, commandId);
+  const recover = vi.fn(async () => ({
+    commandId,
+    at: 1,
+    status: "accepted" as const,
+    result: { agentId: "lib-1" },
+    error: null,
+  }));
+  client.recoverSubmission = recover;
+  client.getReceipt = vi.fn(async () => null);
+  const onSource = (id: string) => store.directory.recoverOn(where.key, where.reference!, id, command);
+  await expect(onSource("other")).rejects.toMatchObject({ code: "command_conflict" });
+  await expect(onSource(commandId)).resolves.toMatchObject({ result: { agentId: entry } });
+  await expect(store.recoverReceipt!(command)).resolves.toMatchObject({ result: { agentId: entry } });
+  const original = { hostId: "library-b", dataEpoch: "epoch", grantId: "grant" };
+  await expect(store.client.recoverSubmission!(command, undefined, original)).resolves.toMatchObject({
+    result: { agentId: entry },
+  });
+  await expect(
+    store.client.recoverSubmission!(command, undefined, { ...original, grantId: "changed" }),
+  ).rejects.toMatchObject({ code: "host_resource_missing" });
+  for (const ref of [other.replace("lib-1", "lib-2"), "missing~lib-2"]) {
+    const edited = { ...input, text: `Reply to @${ref}`, mentions: [{ kind: "agent" as const, ref, label: "Second" }] };
+    await expect(store.command(type, edited, commandId)).rejects.toMatchObject({
+      code: ref === "missing~lib-2" ? "host_resource_missing" : "cross_host_resource",
+    });
+    await expect(
+      store.directory.recoverOn(where.key, where.reference!, commandId, { type, commandId, ...edited }),
+    ).rejects.toMatchObject({ code: ref === "missing~lib-2" ? "host_resource_missing" : "cross_host_resource" });
+  }
+  const local = {
+    ...command,
+    agentId: "lib-1",
+    text: "Reply to @lib-2",
+    mentions: [{ kind: "agent", ref: "lib-2", label: "Second" }],
+  };
+  const { type: _type, commandId: _id, ...sent } = local;
+  expect(commands).toEqual([{ type, input: sent, id: commandId }]);
+  expect(recover.mock.calls).toEqual([
+    [local, undefined, original],
+    [local, undefined, original],
+    [local, undefined, original],
+  ]);
+  expect(client.getReceipt).not.toHaveBeenCalled();
   expect(network).not.toHaveBeenCalled();
 });
 
@@ -2675,6 +2867,27 @@ it("supports remoteOnly mode without local 401 leakage, routes fallbacks to prim
   expect(store.getState().hostSources![0]?.alias).toBe("Studio Pro");
   expect(notifications).toBeGreaterThanOrEqual(1);
 
+  // Old versions stored an unowned alias in this binding. Even an empty
+  // signed-in partition must hide it, and edits must not reach saveBindings.
+  const saved = savedRowsHistory.length;
+  const edit = vi.fn();
+  store.directory.setCloudAliases?.({}, edit);
+  expect(store.getState().hostSources![0]?.alias).toBeUndefined();
+  await store.directory.setAlias("host-remote-mobile", "  Alice  ");
+  expect(edit).toHaveBeenCalledWith("host-remote-mobile", "Alice");
+  store.directory.setCloudAliases?.({ "host-remote-mobile": "Alice" }, edit);
+  expect(store.getState().hostSources![0]).toMatchObject({ alias: "Alice", cloudAlias: true });
+  await store.directory.setAlias("host-remote-mobile", " ");
+  expect(edit).toHaveBeenLastCalledWith("host-remote-mobile", null);
+  store.directory.setCloudAliases?.({});
+  expect(store.getState().hostSources![0]?.alias).toBeUndefined();
+  await expect(store.directory.setAlias("host-remote-mobile", "Bob")).rejects.toMatchObject({
+    code: "cloud_session_changed",
+  });
+  expect(savedRowsHistory).toHaveLength(saved);
+  store.directory.setCloudAliases?.(null);
+  expect(store.getState().hostSources![0]?.alias).toBe("Studio Pro");
+
   // Re-pairing (directory.add replacing same hostId) preserves alias & valid mode!
   const repairedBinding: RemoteHostBinding = {
     ...remoteBinding,
@@ -3084,6 +3297,10 @@ it("hard-evicts only the invalidated remote Host's cached resources while preser
   const scope = store.getState().hostSources?.find((s) => s.key === "host-revoked")?.reference;
   if (!scope) throw new Error("Missing remote Host reference");
   const remoteUsage = `usageSummary:${scope}:30d:ramulus:0`;
+  for (const prefix of ["accountQuotas:", "vault:status:"]) {
+    store.resources.prime(`${prefix}${scope}:account`, ["remote"]);
+    store.resources.prime(`${prefix}local:account`, ["local"]);
+  }
   store.resources.prime(remoteUsage, {}, { tags: [scope] });
   store.resources.prime("usageSummary:local:30d:ramulus:0", {}, { tags: ["local"] });
 
@@ -3101,6 +3318,10 @@ it("hard-evicts only the invalidated remote Host's cached resources while preser
   expect(store.resources.peek(`files:${scopedRemoteWsId}`)).toBeNull();
   expect(store.resources.peek("agentSoftware:host-revoked")).toBeNull();
   expect(store.resources.peek(remoteUsage)).toBeNull();
+  for (const prefix of ["accountQuotas:", "vault:status:"]) {
+    expect(store.resources.peek(`${prefix}${scope}:account`)).toBeNull();
+    expect(store.resources.peek(`${prefix}local:account`)?.data).toEqual(["local"]);
+  }
   expect(store.resources.peek("usageSummary:local:30d:ramulus:0")?.data).toEqual({});
   expect(store.resources.peek("files:local-w1")?.data).toEqual(["local.ts"]);
   expect(store.resources.peek("host:authorizedDevices")?.data).toEqual([{ id: "dev-local" }]);
