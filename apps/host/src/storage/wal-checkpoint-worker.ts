@@ -14,10 +14,10 @@ function runCheckpoints() {
   const filePath: unknown = workerData;
   if (!port || typeof filePath !== "string") throw new Error("WAL checkpoint worker requires a Host database path");
 
-  // Opening the existing WAL can overlap a short exclusive lock during
-  // Host restart. Only this worker may wait, and only during initialization.
-  // The writer keeps automatic checkpoints until it receives "ready".
-  const db = new Database(filePath, { fileMustExist: true, timeout: 500 });
+  // Allow a short exclusive lock to clear during Host restart. Only this worker
+  // waits. The writer keeps automatic checkpoints until "ready", and subsequent
+  // ticks still skip busy databases immediately.
+  const db = new Database(filePath, { fileMustExist: true, timeout: 3_000 });
   try {
     if (db.pragma("journal_mode", { simple: true }) !== "wal") throw new Error("Host database is not in WAL mode");
     db.pragma("synchronous = NORMAL");

@@ -88,7 +88,8 @@ it("survives a short exclusive lock while opening the checkpoint connection", as
     const ready = once(worker, "message");
     void ready.catch(() => {});
     await once(worker, "online");
-    await sleep(140);
+    // A delayed shutdown can hold the exclusive lock past the old 500 ms timeout.
+    await sleep(1_000);
     writer.close();
     await expect(ready).resolves.toEqual(["ready"]);
     const closed = once(worker, "exit");
