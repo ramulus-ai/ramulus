@@ -1866,8 +1866,9 @@ button.inline-material:active {
 /* A line wrap changes the height of the row, not the styles of every
    paragraph and rich block inside it. */
 @property --reply-height {
-  syntax: "*";
+  syntax: "<length>";
   inherits: false;
+  initial-value: 0px;
 }
 /* An answer uses the full column like the activity, plan and cards around it; the document-page
    `.prose` measure would otherwise leave its right edge short of theirs. */
@@ -1878,13 +1879,22 @@ button.inline-material:active {
 }
 @media (prefers-reduced-motion: no-preference) {
   .scroll[data-pin="latest"] .m.prose[data-line-wrap]:not(:focus-within) {
-    max-height: var(--reply-height, none);
+    max-height: var(--reply-height);
     /* Let the leading glyph fade into the existing gap as the row grows. */
     overflow-y: clip;
     overflow-clip-margin: 0.85em;
   }
+  /* The action strip replaces the live strip in one frame. Only the
+     Markdown height glides. Leave extra cards and multi-row footers free. */
+  .scroll[data-pin="latest"] .m.prose[data-line-wrap][data-has-foot]:not(:focus-within) {
+    max-height: none;
+  }
+  .scroll[data-pin="latest"]
+    .m.prose[data-line-wrap]:has(> .md + .turn-foot > .msg-acts:only-child):not(:focus-within) {
+    max-height: calc(var(--reply-height) + var(--thread-live-height, 28px) + 4px);
+  }
   .scroll[data-pin="latest"] .m.prose[data-line-wrap="glide"]:not(:focus-within) {
-    transition: max-height var(--motion-surface) var(--ease-standard);
+    transition: --reply-height var(--motion-surface) var(--ease-standard);
   }
   .scroll[data-pin="latest"] .prose-a > .md-block-enter[data-flow-text]:not(:first-child) {
     --md-entry-opacity: 0;
@@ -2626,7 +2636,7 @@ button.compact-pill:active {
 @media (prefers-reduced-motion: no-preference) {
   .m.prose[data-stream-start="true"],
   .proc-body > :is(.tool-wrap, .think-wrap)[data-fresh="true"]:has(> button:only-child),
-  .m.tight[data-fresh="true"]:has(> .tool-wrap:only-child) {
+  .m.tight[data-fresh="true"]:not(.turn-group):has(> :is(.tool-wrap, .act-line):only-child) {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
@@ -2661,6 +2671,7 @@ button.compact-pill:active {
 @keyframes step-arrive {
   from {
     grid-template-rows: minmax(0, 0fr);
+    margin-bottom: 0;
     overflow-y: clip;
     opacity: 0;
   }
@@ -2707,6 +2718,11 @@ button.compact-pill:active {
 .proc-pending,
 .tool {
   min-height: max(28px, calc(1.5 * var(--text-meta)));
+}
+/* The summary replaces a standalone step in place. Nested steps stay compact. */
+.m.tight > .tool-wrap > .tool,
+.m.tight:not(.turn-group) > .act-line {
+  min-height: max(32px, calc(1.5 * var(--text-meta)));
 }
 .proc-pending {
   display: flex;
@@ -3906,14 +3922,13 @@ button.compact-pill:active {
   /* Match the single-line footer including its margins and taller touch actions. */
   min-height: var(--thread-live-height, 28px);
 }
-/* The virtual row wrappers keep adjacent margins from collapsing. Count the
-   preceding message's bottom margin toward the live strip's 10px gap, just
-   as in a short thread, so the reply footer can take over in place. */
-.thread-vrow:has(> .m.prose) + .thread-vrow > .live {
+/* A new reply starts at zero height and zero margin. Keep the previous
+   message's spacing through that handoff, including the separate flow
+   roots around virtual messages and the wrapper around activity steps. */
+.m + .live,
+.col > div:has(> .m.tight) + .live,
+.thread-vrow:has(> .m, > div > .m.tight) + .thread-vrow > .live {
   margin-top: 0;
-}
-.thread-vrow:has(> .turn-group) + .thread-vrow > .live {
-  margin-top: 4px;
 }
 .live b {
   color: var(--text);

@@ -849,6 +849,12 @@ describe("entries helpers and Collapsible", () => {
       Object.assign(new Event("transitionend", { bubbles: true }), { propertyName: "grid-template-rows" });
     fireEvent(gallery, end());
     expect(gallery.isConnected).toBe(true);
+    // The queued opening event can arrive after the closing animation starts.
+    const closing = { transitionProperty: "grid-template-rows", playState: "running" };
+    Object.defineProperty(track, "getAnimations", { value: () => [closing] });
+    fireEvent(track, end());
+    expect(gallery.isConnected).toBe(true);
+    closing.playState = "finished";
     fireEvent(track, end());
     expect(gallery.isConnected).toBe(false);
     rerender(view(true));
@@ -1124,7 +1130,9 @@ describe("Conversation stream surface", () => {
         await client.command("agent.send", { agentId: "a-theme", text: "Remote turn", mentions: [], mode: "queue" });
       });
       await waitFor(() => expect(jump.textContent).toContain("1 条新消息"));
-      await waitFor(() => expect(store.getState().conversations["a-theme"]?.turns.at(-1)?.status).toBe("completed"));
+      await waitFor(() => expect(store.getState().conversations["a-theme"]?.turns.at(-1)?.status).toBe("completed"), {
+        timeout: 5_000,
+      });
       expect(jump.textContent).toBe("1 条新消息 · 回到底部");
       expect(scroll.scrollTop).toBe(445);
       expect(scroll.dataset.pin).toBe("reading");

@@ -920,6 +920,33 @@ describe("Step 6 rich rendering primitives", () => {
     expect(body.textContent).toBe("one\n\nthree");
   });
 
+  it("reverses a code fold from its visible height and releases the full text after closing", () => {
+    const code = "one\ntwo\nthree\nfour";
+    const { container } = render(wrap(<CodeBlock code={code} foldThreshold={3} foldVisible={2} />));
+    const body = container.querySelector<HTMLElement>(".rich-code-body")!;
+    const toggle = container.querySelector(".rich-fold-btn")!;
+    let height = 0;
+    Object.defineProperty(body, "offsetHeight", {
+      get: () => height || (body.textContent === code ? 100 : 60),
+    });
+    const animate = vi.fn(() => ({ cancel: vi.fn(), onfinish: null as (() => void) | null }));
+    Object.defineProperty(body, "animate", { value: animate });
+    fireEvent.click(toggle);
+    expect(body.textContent).toBe(code);
+    expect(animate).toHaveBeenCalledTimes(1);
+    height = 78;
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(body.textContent).toBe(code);
+    expect(animate.mock.results[0]?.value.cancel).toHaveBeenCalled();
+    expect(animate).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ height: "78px" }), expect.objectContaining({ height: "60px" })],
+      expect.anything(),
+    );
+    act(() => animate.mock.results[1]?.value.onfinish?.());
+    expect(body.textContent).toBe("one\ntwo");
+  });
+
   it("releases hidden incremental parsers and resumes with the latest text", async () => {
     const update = vi.spyOn(StreamingCodeHighlighter.prototype, "update");
     const view = (hidden: boolean, code: string) =>

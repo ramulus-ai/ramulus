@@ -37,6 +37,10 @@ const SHORT_PANE_HEIGHT = 560;
 const NARROW_COMPOSER_WIDTH = 480;
 const RESTORE_GAP = 28;
 
+// A tab rebuilt after eviction has no measurements of its own. Reuse the
+// last visible reply box in this pane until its observer confirms the size.
+const paneSizes = new WeakMap<HTMLElement, { width: number; height: number }>();
+
 function needsCapsule(size: number, limit: number, compact: boolean) {
   return size > 0 && (compact ? size < limit + RESTORE_GAP : size <= limit);
 }
@@ -126,6 +130,8 @@ function measureShape(box: HTMLElement) {
 }
 
 export interface UseCompactComposerOptions {
+  /** Suspend tab observers without replacing the resting capsule with a full toolbar. */
+  hidden?: boolean | undefined;
   /** Keep the composer in compact capsule mode across all container dimensions whenever `enabled` is true. */
   alwaysCompact?: boolean | undefined;
   /** A tall tablet pane can keep its full toolbar even in a narrow split. */
@@ -275,6 +281,7 @@ export function useFoldedDraftCaretLock({
 }
 
 export function useCompactComposer(enabled: boolean, options?: UseCompactComposerOptions) {
+  const hidden = Boolean(options?.hidden);
   const alwaysCompact = Boolean(options?.alwaysCompact);
   const compactOnNarrow = options?.compactOnNarrow !== false;
   const expandOnFocus = options?.expandOnFocus !== false;
@@ -307,6 +314,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       setCompact(false);
       return;
     }
+    if (hidden) return;
     if (alwaysCompact) {
       setCompact(true);
       return;
@@ -314,15 +322,19 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
     // Create lives outside Stage. Its preview must follow the same short-pane threshold as the thread.
     const pane = composer.closest<HTMLElement>(".pane-body, .mob-create-stage");
     const app = composer.closest<HTMLElement>(".app");
+    const applySize = (width: number, height: number) => {
+      setCompact(
+        (prev) =>
+          needsCapsule(height, SHORT_PANE_HEIGHT, prev) ||
+          (compactOnNarrow && needsCapsule(width, NARROW_COMPOSER_WIDTH, prev)),
+      );
+    };
     const measure = () => {
       const width = composer.clientWidth;
       if (width <= 0) return;
-      const paneHeight = pane?.clientHeight ?? 0;
-      setCompact(
-        (prev) =>
-          needsCapsule(paneHeight, SHORT_PANE_HEIGHT, prev) ||
-          (compactOnNarrow && needsCapsule(width, NARROW_COMPOSER_WIDTH, prev)),
-      );
+      const height = pane?.clientHeight ?? 0;
+      if (pane && height > 0) paneSizes.set(pane, { width, height });
+      applySize(width, height);
     };
     let pendingResize = false;
     const flushDeferred = () => {
@@ -338,8 +350,13 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       measure();
     };
     // Mobile Create measures the reply capsule in a microtask for its handoff.
-    // Elsewhere the observer's initial delivery avoids forcing layout during send.
+    // On a tab switch, seed the layout before paint without a synchronous
+    // width read. In particular, don't move a pinned reply by a toolbar row.
     if (app?.dataset.tier === "mobile") measure();
+    else if (pane) {
+      const saved = paneSizes.get(pane);
+      if (saved) applySize(saved.width, saved.height);
+    }
     const observer = new ResizeObserver(onResize);
     observer.observe(composer);
     if (pane) observer.observe(pane);
@@ -359,10 +376,17 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       stopKeyboardAnim();
       attrObserver.disconnect();
     };
-  }, [alwaysCompact, compactOnNarrow, enabled]);
+  }, [alwaysCompact, compactOnNarrow, enabled, hidden]);
 
   useLayoutEffect(() => {
     const composer = box.current;
+    if (hidden) {
+      // Focus belongs to the next tab. Don't replay a blur animation when
+      // this one returns, or discard an explicitly expanded editor.
+      wantsExpansion.current = forceExpanded;
+      setExpanded(forceExpanded);
+      return;
+    }
     if (!compact || !composer) return;
     let inEffect = true;
     let deferredCollapse = false;
@@ -496,7 +520,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       foldedRow.current = null;
       motion.current?.stop({ aborted: true });
     };
-  }, [compact, expandOnFocus, forceExpanded]);
+  }, [compact, expandOnFocus, forceExpanded, hidden]);
 
   useLayoutEffect(() => {
     const from = before.current;

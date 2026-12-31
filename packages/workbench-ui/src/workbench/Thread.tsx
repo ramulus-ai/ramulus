@@ -194,7 +194,9 @@ import {
   readScrollMemory,
   rememberVirtualCorrection,
   THREAD_DISCLOSURE_SELECTOR,
+  THREAD_SETTLE_MS,
   type ThreadReadingAnchor,
+  threadReadingInset,
   threadScrollScale,
   useWorkFoldReady,
 } from "./use-thread-scroll.ts";
@@ -223,6 +225,7 @@ export type ThreadAgentIdentity = Pick<Agent, "id" | "workspaceId" | "executor" 
 /** Stable action callbacks passed through the thread without changing on every streaming delta. */
 export interface ThreadActions {
   agent: ThreadAgentIdentity;
+  paneId?: string;
   openFile: (path: string, line?: number, opts?: FileOpenTargetOptions) => void;
   focusPin?: (att: AttachmentRef) => void;
   openDiff: OpenDiffHandler;
@@ -298,7 +301,8 @@ export interface ThreadActions {
 interface ThreadEntryScrollOptions {
   instant?: boolean;
   align?: "start" | "center";
-  scrollToMatch?: (entry: HTMLElement) => boolean;
+  /** Return true to handle a measured target instead of the default entry alignment. */
+  scrollTarget?: (entry: HTMLElement) => boolean;
 }
 
 /** Imperative handle exposed by ThreadView for virtualized & non-virtualized entry navigation. */
@@ -420,6 +424,11 @@ function itemAutoExpandKey(id: string, meta: ThreadMeta): string | null {
 }
 
 function findAutoExpandTargetInEntry(entry: Entry, meta: ThreadMeta): string | null {
+  // A turn jump also paints the prompt's focus ring. Only a text match
+  // needs to open it, or dismissing the ring would collapse it mid-read.
+  if (entry.k === "user") {
+    return meta.findMatchEntryIds?.has(entry.id) || meta.findAutoExpandEntryIds?.has(entry.id) ? entry.id : null;
+  }
   if (meta.activeFindEntryId && entryContainsId(entry, meta.activeFindEntryId)) {
     return meta.activeFindEntryId;
   }
@@ -692,6 +701,7 @@ function UserBubble({
   fresh,
   canRestore,
   findState,
+  revealMatch = false,
   branch,
   showBranch,
   forkingTurn,
@@ -701,6 +711,7 @@ function UserBubble({
   fresh: boolean;
   canRestore: boolean;
   findState?: "active" | "match" | undefined;
+  revealMatch?: boolean;
   branch?: TurnBranchInfo | undefined;
   showBranch?: boolean | undefined;
   forkingTurn?: boolean | undefined;
@@ -900,7 +911,7 @@ function UserBubble({
               text={e.item.text}
               mentions={e.item.mentions}
               rawMode={rawMode}
-              forceExpanded={findState === "active" || findState === "match"}
+              forceExpanded={revealMatch}
               workspaceId={actions.agent?.workspaceId}
               workspacePath={actions.agent?.workspacePath}
               workspaces={actions.workspaces}
@@ -2090,7 +2101,7 @@ function DeferredTool({
   );
 }
 
-function usePendingTools(steps: readonly ProcessStep[], agentId: string, active: boolean, open: boolean) {
+function usePendingTools(steps: readonly ProcessStep[], actions: ThreadActions, active: boolean, open: boolean) {
   const [queue] = useState(() => {
     if (
       active ||
@@ -2099,7 +2110,7 @@ function usePendingTools(steps: readonly ProcessStep[], agentId: string, active:
     ) {
       return null;
     }
-    const bookmark = readScrollMemory(agentId);
+    const bookmark = readScrollMemory(actions.agent.id, actions.paneId);
     const anchor = !bookmark?.pinned && bookmark?.anchor?.entryId;
     const start = anchor ? steps.findIndex((step) => step.id === anchor) : -1;
     // Only defer rows that were offscreen at mount. Do not introduce
@@ -2198,7 +2209,7 @@ function ProcessSteps({
   const tasks = meta.nativeTasks;
   const api = useShell();
   const hidden = useTabHidden();
-  const queue = usePendingTools(steps, actions.agent.id, active, open && !hidden);
+  const queue = usePendingTools(steps, actions, active, open && !hidden);
   const choices = queue && api.ui.getState().open;
   return (
     <div className="act-body proc-body">
@@ -2288,8 +2299,9 @@ function ProcessSteps({
   );
 }
 
-function isReadingProcess(steps: readonly ProcessStep[], agentId: string, choices: Record<string, boolean>) {
-  const bookmark = readScrollMemory(agentId);
+function isReadingProcess(steps: readonly ProcessStep[], actions: ThreadActions, choices: Record<string, boolean>) {
+  const agentId = actions.agent.id;
+  const bookmark = readScrollMemory(agentId, actions.paneId);
   const anchor = !bookmark?.pinned && bookmark?.anchor?.entryId;
   return steps.some((step) => step.id === anchor || isStepOpen(step, agentId, choices));
 }
@@ -2395,7 +2407,7 @@ function ProcessGroup({
     setMode("following");
   } else if (!follow && following) {
     if (e.active || !ui) setMode("idle");
-    else setMode(isReadingProcess(e.steps, actions.agent.id, ui.getState().open) ? "reading" : "folding");
+    else setMode(isReadingProcess(e.steps, actions, ui.getState().open) ? "reading" : "folding");
   } else if (open && mode === "folding") {
     setMode("idle");
   }
@@ -3863,7 +3875,9 @@ function LiveProseEntry(props: ProseEntryProps) {
   const item = useStreamingItem(props.e.item, props.e.item.streaming);
   const e = item === props.e.item ? props.e : { ...props.e, item };
   const hidden = useStreamHidden(item.streaming);
-  return <ProseEntryBody {...props} e={e} followLines={item.streaming && !hidden} />;
+  // The last buffered text may wrap after the Host has finished the turn.
+  const settled = useDelayedPending(!item.streaming, THREAD_SETTLE_MS);
+  return <ProseEntryBody {...props} e={e} followLines={!settled && !hidden} />;
 }
 
 const ProseEntry = memo(function ProseEntry(props: ProseEntryProps) {
@@ -4144,6 +4158,7 @@ const EntryView = memo(
             fresh={fresh}
             canRestore={canRestore}
             findState={findState}
+            revealMatch={findAutoExpandKey !== null}
             branch={branch}
             showBranch={showBranchOnUser}
             forkingTurn={forkingTurn}
@@ -4816,7 +4831,7 @@ const ThreadUnitContent = memo(
 );
 
 function scrollDomTargetIntoView(targetEl: HTMLElement, opts?: ThreadEntryScrollOptions): void {
-  if (opts?.scrollToMatch?.(targetEl)) return;
+  if (opts?.scrollTarget?.(targetEl)) return;
   if (typeof targetEl.scrollIntoView !== "function") return;
   const reduced =
     opts?.instant ||
@@ -4832,7 +4847,7 @@ function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor):
   const viewport = scroller.getBoundingClientRect();
   const scale = threadScrollScale(scroller, viewport.height);
   const offset = Math.max(anchor.offset, 1 - rect.height / scale);
-  return scroller.scrollTop + (rect.top - viewport.top) / scale - offset;
+  return scroller.scrollTop + (rect.top - viewport.top) / scale - threadReadingInset(scroller) - offset;
 }
 
 interface VirtualThreadWindow {
@@ -4882,6 +4897,7 @@ const VirtualizedThreadUnits = forwardRef<
   const refineRafRef = useRef<number | null>(null);
   const agentIdRef = useRef(actions.agent.id);
   agentIdRef.current = actions.agent.id;
+  const paneId = actions.paneId;
 
   useEffect(() => {
     if (scrollRef.current !== mountedScrollEl) {
@@ -5015,26 +5031,35 @@ const VirtualizedThreadUnits = forwardRef<
   const previousFirstKey = useRef(firstKey);
   const observedTop = useRef<number | null>(null);
   const pendingTravel = useRef(0);
-  const observeOffset = useCallback<typeof observeElementOffset>((instance, notify) => {
-    observedTop.current = null;
-    pendingTravel.current = 0;
-    // The tab may have hidden between a native scroll and its event. Seed
-    // the last confirmed reading position before attachment writes a stale
-    // offset. A collapsed viewport or cold mount still uses the saved anchor.
-    const scroller = instance.scrollElement;
-    if (scroller?.getAttribute("data-pin") === "reading") {
-      const top = scroller.scrollTop;
-      if (top !== instance.scrollOffset) {
-        const saved = readScrollMemory(agentIdRef.current);
-        if (saved && !saved.pinned && saved.scrollTop === top) notify(top, false);
-      }
-    }
-    return observeElementOffset(instance, (top, scrolling) => {
-      observedTop.current = top;
+  const observeOffset = useCallback<typeof observeElementOffset>(
+    (instance, notify) => {
+      observedTop.current = null;
       pendingTravel.current = 0;
-      notify(top, scrolling);
-    });
-  }, []);
+      const scroller = instance.scrollElement;
+      const mode = scroller?.getAttribute("data-pin");
+      if (mode === "latest" && instance.getVirtualIndexes().at(-1) !== instance.options.count - 1) {
+        // A hidden tab can gain more rows than the overscan covers. Seed
+        // the new range on attachment, before the column observer pins the
+        // viewport. Otherwise the first paint shows only the bottom spacer.
+        const height = instance.scrollRect?.height || instance.options.initialRect.height;
+        notify(Math.max(0, instance.getTotalSize() + instance.options.scrollMargin - height), false);
+      } else if (scroller && mode === "reading") {
+        // The tab may have hidden between a native scroll and its event.
+        // Preserve that last gesture before attachment writes a stale offset.
+        const top = scroller.scrollTop;
+        if (top !== instance.scrollOffset) {
+          const saved = readScrollMemory(agentIdRef.current, paneId);
+          if (saved && !saved.pinned && saved.scrollTop === top) notify(top, false);
+        }
+      }
+      return observeElementOffset(instance, (top, scrolling) => {
+        observedTop.current = top;
+        pendingTravel.current = 0;
+        notify(top, scrolling);
+      });
+    },
+    [paneId],
+  );
   const scrollToFn = useCallback<typeof elementScroll>(
     (offset, options, instance) => {
       const scroller = scrollRef.current;
@@ -5194,7 +5219,7 @@ const VirtualizedThreadUnits = forwardRef<
     // A tab evicted from the keep-alive pool has no mounted rows. Start
     // around the saved message so the first layout can anchor its real DOM
     // position, even when the pane width or loaded history has changed.
-    const saved = readScrollMemory(agentIdRef.current);
+    const saved = readScrollMemory(agentIdRef.current, paneId);
     if (!saved || saved.pinned) return 0;
     const anchor = saved.anchor;
     if (anchor) {
@@ -5202,11 +5227,11 @@ const VirtualizedThreadUnits = forwardRef<
       if (index >= 0) {
         let top = 0;
         for (let i = 0; i < index; i++) top += estimateUnit(i);
-        return Math.max(0, top - Math.max(anchor.offset, 1 - estimateUnit(index)));
+        return Math.max(0, top - (el ? threadReadingInset(el) : 0) - Math.max(anchor.offset, 1 - estimateUnit(index)));
       }
     }
     return saved.scrollTop;
-  }, [computeEstimatedTailOffset, estimateUnit, initialPinned, mountedScrollEl, scrollRef, units]);
+  }, [computeEstimatedTailOffset, estimateUnit, initialPinned, mountedScrollEl, paneId, scrollRef, units]);
 
   // Retain the mounted rows only while they cover the viewport. A stale
   // minimum height would hide a shrinking fold from the column observer,
@@ -5298,7 +5323,7 @@ const VirtualizedThreadUnits = forwardRef<
         const index = units.findIndex((unit) => unitContainsId(unit, anchor.entryId));
         if (index < 0) return undefined;
         const offset = virtualizer.getOffsetForIndex(index, "start")?.[0];
-        return offset === undefined ? undefined : offset - anchor.offset;
+        return offset === undefined ? undefined : offset - threadReadingInset(scroller) - anchor.offset;
       },
       scrollToEntry(entryId: string, opts?: ThreadEntryScrollOptions): boolean {
         const unitIndex = units.findIndex((u) => unitContainsId(u, entryId));
@@ -5308,9 +5333,14 @@ const VirtualizedThreadUnits = forwardRef<
           refineRafRef.current = null;
         }
         const selector = `[data-find-entry="${escapeFindAttr(entryId)}"]`;
-        // Nearby turns can scroll directly without a preliminary virtual jump.
-        const mounted = opts?.align === "start" && scrollRef.current?.querySelector<HTMLElement>(selector);
-        if (mounted) {
+        // Measuring a newly exposed row above a jump writes scrollTop, which
+        // cancels native smooth scrolling. Include the destination's leading
+        // overscan even if the target itself is already on screen.
+        const mounted =
+          opts?.align === "start" && !opts.instant && scrollRef.current?.querySelector<HTMLElement>(selector);
+        // The prompt's scroll margin exposes the preceding row as well.
+        const first = Math.max(0, unitIndex - 1 - virtualizer.options.overscan);
+        if (mounted && units.slice(first, unitIndex + 1).every((unit) => virtualizer.itemSizeCache.has(unit.key))) {
           virtualizer.cancelScroll();
           scrollDomTargetIntoView(mounted, opts);
           return true;
@@ -5387,7 +5417,7 @@ const VirtualizedThreadUnits = forwardRef<
   const first = vItems[0];
   const last = vItems.at(-1);
   const tail = units.at(-1);
-  const followingTail = pinned && last?.index === units.length - 1;
+  const alignTail = (pinned || !!meta.activeFindEntryId) && last?.index === units.length - 1;
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
   // The final reply replaces the live row before the group finishes
@@ -5457,10 +5487,10 @@ const VirtualizedThreadUnits = forwardRef<
         }
       }}
       style={{
-        // Once the tail is mounted, its rows already set the exact bottom.
-        // An overestimated floor would show a gap on entry or tab reveal
-        // until the next measurement, then move the whole reply down.
-        minHeight: followingTail || indexes === foldWindow ? undefined : minHeight,
+        // A mounted tail supplies its exact bottom. During a jump the old
+        // page's deferred floor would make a short last turn look scrollable,
+        // then clamp it after alignment and leave follow mode detached.
+        minHeight: alignTail || indexes === foldWindow ? undefined : minHeight,
         paddingTop: Math.max(0, before),
         paddingBottom: after,
       }}
