@@ -4,6 +4,8 @@
 
 export interface ConversationJumpRequest {
   agentId: string;
+  /** A fresh list selection, distinct from resuming an open tab or following a search hit. */
+  latestInPane?: string;
   turnIndex?: number | null;
   itemId?: string | null;
   query?: string | null;

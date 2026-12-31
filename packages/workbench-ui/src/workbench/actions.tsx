@@ -73,6 +73,7 @@ import {
 import { openLinkProjectDialog } from "./LinkProjectDialog.tsx";
 import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
 import { sidebarAgentWorktrees } from "./model/agent-ownership.ts";
+import { requestConversationJump } from "./model/conversation-jump.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
 import { promoteIdInOrder } from "./model/sidebar-order.ts";
 import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
@@ -110,6 +111,17 @@ export function currentWs(api: ShellApi, paneId?: string): string | null {
   return work.find((w) => w.primary)?.id ?? work[0]?.id ?? usable[0]?.id ?? s.workspaces[0]?.id ?? null;
 }
 
+/** Opening a session from a list starts at the latest reply. Tab focus keeps the reader's place. */
+export function openListedTab(api: ShellApi, key: string, options?: { paneId?: string; forceWorkspace?: boolean }) {
+  const enter =
+    key.startsWith("agent:") &&
+    (api.activeKey() !== key || (getShellFormTier(api) === "mobile" && api.ui.getState().mobileView === "hub"));
+  api.openTab(key, { dest: "workbench", ...options });
+  // openTab resolves workspace and split routing synchronously. Only the
+  // destination pane should consume this request if both show the same chat.
+  if (enter) requestConversationJump({ agentId: key.slice(6), latestInPane: api.group().focus });
+}
+
 /**
  * Deterministically switches the Workbench to `workspaceId`:
  * 1. Restores the workspace's focused (or first) usable tab belonging to `workspaceId`,
@@ -141,12 +153,12 @@ export function switchWorkspace(api: ShellApi, workspaceId: string): void {
     const focused = focusedPane(storedGroup);
     const focusedKey = focused.tabs[focused.act] ?? null;
     if (isUsableTabForTarget(focusedKey)) {
-      api.openTab(focusedKey, { dest: "workbench", forceWorkspace: true });
+      openListedTab(api, focusedKey, { forceWorkspace: true });
       return;
     }
     const ownTab = allKeys(storedGroup).find(isUsableTabForTarget);
     if (ownTab) {
-      api.openTab(ownTab, { dest: "workbench", forceWorkspace: true });
+      openListedTab(api, ownTab, { forceWorkspace: true });
       return;
     }
   }
@@ -155,7 +167,7 @@ export function switchWorkspace(api: ShellApi, workspaceId: string): void {
     .filter((a) => a.workspaceId === workspaceId && !a.archived && !a.parentId)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)[0];
   if (primaryAgent) {
-    api.openTab(agentKey(primaryAgent.id), { dest: "workbench", forceWorkspace: true });
+    openListedTab(api, agentKey(primaryAgent.id), { forceWorkspace: true });
     return;
   }
 

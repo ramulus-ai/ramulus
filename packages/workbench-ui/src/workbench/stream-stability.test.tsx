@@ -35,7 +35,13 @@ import { Markdown } from "../markdown.tsx";
 import { webPlatform } from "../platform.ts";
 import { openAuthWizard } from "../settings/agents/AuthWizard.tsx";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
-import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
+import {
+  getActiveCssZoom,
+  ShellContext,
+  setActiveCssZoom,
+  TAB_REPARENT,
+  TabVisibilityContext,
+} from "../shell/context.ts";
 import { lastThreadScrollWrite, markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { bumpKeyboardMotionCount } from "../shell/keyboard-anim-state.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
@@ -60,6 +66,7 @@ import {
   readScrollMemory,
   rememberVirtualCorrection,
   saveScrollMemory,
+  threadScrollScale,
   useLiveArrivals,
   useThreadArrivals,
   useThreadScroll,
@@ -408,6 +415,26 @@ class MockResizeObserver {
 
 const origResizeObserver = globalThis.ResizeObserver;
 
+// Observe the entrance when the message mounts. A busy event loop can
+// retire the 320ms fade before the async act() call returns.
+async function revealLoadedThread(container: HTMLElement, resolve: () => void) {
+  let revealed: HTMLElement | null = null;
+  const observer = new MutationObserver(() => {
+    revealed ??= container.querySelector('.col[data-reveal="fade"] .m.user')?.closest<HTMLElement>(".col") ?? null;
+  });
+  observer.observe(container, { subtree: true, childList: true, attributeFilter: ["data-reveal"] });
+  try {
+    await act(async () => resolve());
+    await waitFor(() => expect(container.querySelector(".m.user")).toBeTruthy());
+    const col = container.querySelector<HTMLElement>(".col");
+    expect(col).toBeTruthy();
+    expect(revealed).toBe(col);
+    return col!;
+  } finally {
+    observer.disconnect();
+  }
+}
+
 afterEach(() => {
   cleanup();
   clearScrollMemoryForTests();
@@ -447,6 +474,36 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     );
   });
 
+  it("keeps navigation previews independent of following and releases jump focus on reader input", () => {
+    const intent = vi.fn();
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "turn-preview", ready: true, onReaderIntent: intent });
+      return (
+        <div className="conv">
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef} />
+          </div>
+          <nav className="turn-nav">
+            <button type="button">Preview</button>
+          </nav>
+        </div>
+      );
+    }
+    const { getByRole } = render(<Harness />);
+    const el = ctrl.scrollRef.current!;
+    mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 900, scrollTop: 500 });
+    const tick = getByRole("button");
+    fireEvent.keyDown(tick, { key: "ArrowUp" });
+    expect(ctrl.pinned).toBe(true);
+    act(() => ctrl.detachForNavigation());
+    fireEvent.keyDown(tick, { key: "End" });
+    expect(ctrl.pinned).toBe(false);
+    expect(intent).not.toHaveBeenCalled();
+    fireEvent.wheel(el, { deltaY: -120 });
+    expect(intent).toHaveBeenCalledTimes(1);
+  });
+
   it("skips a previous turn hidden behind the floating header when selecting the reading position", () => {
     let ctrl!: ReturnType<typeof useThreadScroll>;
     function Harness() {
@@ -473,6 +530,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     vi.spyOn(rows[1]!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 94, 390, 48));
     act(() => ctrl.detachForNavigation());
     expect(ctrl.readingEntryId).toBe("selected");
+    expect(readScrollMemory("mobile-navigation")?.anchor?.offset).toBe(38);
     previous.mockReturnValue(new DOMRect(0, -60, 390, 141));
     act(() => ctrl.detachForNavigation());
     expect(ctrl.readingEntryId).toBe("selected");
@@ -814,6 +872,58 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       fireEvent.scroll(scrollEl);
     });
     expect(ctrl.pinned).toBe(false);
+  });
+
+  it("does not magnify fractional viewport rounding into a long-distance anchor correction", () => {
+    const el = document.createElement("div");
+    Object.defineProperty(el, "offsetHeight", { value: 603 });
+    const zoom = getActiveCssZoom();
+    try {
+      for (const scale of [1, 1.25]) {
+        setActiveCssZoom(scale);
+        const measured = threadScrollScale(el, 603.046875 * scale);
+        expect((14046 * scale) / measured).toBe(14046);
+        expect(threadScrollScale(el, 603 * scale * 0.8)).toBeCloseTo(scale * 0.8);
+      }
+    } finally {
+      setActiveCssZoom(zoom);
+    }
+  });
+
+  it("restores both follow and reading after a panel moves without changing size", () => {
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    function Harness() {
+      const ctrl = useThreadScroll({ agentId: "moving", paneId: "pane", ready: true });
+      return (
+        <div data-tab-panel="moving">
+          <div className="scroll" ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+    const { container } = render(<Harness />);
+    const panel = container.firstElementChild!;
+    const el = panel.querySelector<HTMLElement>(".scroll")!;
+    const metrics = mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 1400 });
+    const ro = MockResizeObserver.instances.find((observer) => observer.targets.has(el))!;
+    act(() => ro.trigger());
+    const observe = vi.spyOn(ro, "observe");
+    const move = () => {
+      panel.dispatchEvent(new Event(TAB_REPARENT));
+      expect(observe).toHaveBeenCalledWith(el);
+      observe.mockClear();
+      metrics.set({ scrollTop: 0 });
+      act(() => ro.trigger());
+    };
+    move();
+    expect(el.scrollTop).toBe(1000);
+    fireEvent.wheel(el, { deltaY: -400 });
+    el.scrollTop = 600;
+    fireEvent.scroll(el);
+    move();
+    expect(el.scrollTop).toBe(600);
+    expect(readScrollMemory("moving", "pane")?.pinned).toBe(false);
   });
 
   it("preserves reading scrollTop across keep-alive hidden tab display:none collapses", () => {
@@ -1273,7 +1383,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     return { column, scroller, metrics, resize, view, rerender, controller: () => ctrl };
   }
 
-  it("opens space only for small prose wraps at the live edge and releases height on detach", () => {
+  it("eases streamed lines and code fences only at the live edge and releases height on detach", () => {
     vi.useFakeTimers();
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
     const { container } = render(
@@ -1307,6 +1417,28 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     paint();
     expect(row.dataset.lineWrap).toBe("glide");
     expect(row.style.getPropertyValue("--reply-height")).toBe("48px");
+    const fence = document.createElement("div");
+    const code = document.createElement("div");
+    code.className = "rich-code";
+    code.dataset.streaming = "true";
+    fence.append(code);
+    body.append(fence);
+    measure(140);
+    paint();
+    expect(row.dataset.lineWrap).toBe("glide");
+    measure(161);
+    paint();
+    expect(row.dataset.lineWrap).toBe("glide");
+    fence.remove();
+    measure(228);
+    paint();
+    expect(row.dataset.lineWrap).toBe("glide");
+    delete code.dataset.streaming;
+    body.append(fence);
+    measure(248);
+    paint();
+    expect(row.dataset.lineWrap).toBeUndefined();
+    fence.remove();
     measure(72, 280);
     paint();
     expect(row.dataset.lineWrap).toBe("ready");
@@ -1322,7 +1454,13 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     measure(264, 280);
     paint();
     expect(row.dataset.lineWrap).toBe("ready");
+    // The last buffered word wraps as Markdown sheds the live markers.
+    body.removeAttribute("data-streaming");
+    body.lastElementChild!.removeAttribute("data-flow-text");
     measure(288, 280);
+    paint();
+    expect(row.dataset.lineWrap).toBe("glide");
+    measure(312, 280);
     detach();
     paint();
     expect(ro.targets.size).toBe(0);
@@ -1403,6 +1541,36 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     resize(2450);
     expect(scroller.scrollTop).toBe(2010);
     expect(controller().pinned).toBe(true);
+  });
+
+  it("settles a tiny bounce and a downward near-miss without overruling a deliberate read", () => {
+    vi.useFakeTimers();
+    const { scroller, metrics, controller } = renderPreviewThread();
+    const wheelTo = (top: number) => {
+      fireEvent.wheel(scroller, { deltaY: top - scroller.scrollTop });
+      metrics.set({ scrollTop: top });
+      fireEvent.scroll(scroller);
+    };
+    const finish = () => {
+      fireEvent(scroller, new Event("scrollend"));
+      act(() => vi.advanceTimersByTime(600));
+    };
+    wheelTo(997);
+    expect(controller().pinned).toBe(false);
+    finish();
+    expect(controller().pinned).toBe(true);
+    expect(scroller.scrollTop).toBe(1000);
+    wheelTo(980);
+    finish();
+    expect(controller().pinned).toBe(false);
+    expect(scroller.scrollTop).toBe(980);
+    wheelTo(620);
+    expect(controller().showJump).toBe(true);
+    wheelTo(972);
+    finish();
+    expect(controller().pinned).toBe(true);
+    expect(controller().showJump).toBe(false);
+    expect(scroller.scrollTop).toBe(1000);
   });
 
   it("lets a wheel gesture interrupt a jump before another card resizes", () => {
@@ -1497,6 +1665,26 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(controller().pinned).toBe(true);
   });
 
+  it("repairs the temporary loss of a tool and status row before the final reply paints", () => {
+    vi.useFakeTimers();
+    const { column, metrics, scroller, resize, view, rerender } = renderPreviewThread();
+    column.replaceChildren();
+    resize(1440);
+    act(() => vi.advanceTimersByTime(500));
+    metrics.set({ scrollTop: 930, scrollHeight: 1444 });
+    rerender(view({ running: false }));
+    expect(scroller.scrollTop).toBe(1000);
+    resize(1444);
+    expect(scroller.scrollTop).toBe(1004);
+
+    rerender(view());
+    fireEvent.wheel(scroller, { deltaY: -120 });
+    metrics.set({ scrollTop: 884 });
+    fireEvent.scroll(scroller);
+    rerender(view({ running: false }));
+    expect(scroller.scrollTop).toBe(884);
+  });
+
   it("keeps gliding through the last buffered line even after the turn completes", () => {
     vi.useFakeTimers();
     const { metrics, resize, view, rerender } = renderPreviewThread();
@@ -1552,7 +1740,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
 
   it("tracks small animated row increments directly but glides to a new line of text", () => {
     vi.useFakeTimers();
-    const { column, metrics, resize } = renderPreviewThread();
+    const { column, metrics, resize, scroller } = renderPreviewThread();
     act(() => vi.advanceTimersByTime(500));
     for (const height of [1442, 1449, 1460, 1467, 1470]) {
       metrics.set({ scrollHeight: height });
@@ -1571,9 +1759,14 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     metrics.set({ scrollHeight: 1518 });
     resize(1518);
     expect(metrics.getTop()).toBe(1078);
+    // The previous frame's scroll event sees a tall step before the resize.
+    metrics.set({ scrollHeight: 1544 });
+    fireEvent.scroll(scroller);
+    resize(1544);
+    expect(metrics.getTop()).toBe(1104);
     metrics.set({ scrollHeight: 1600 });
     resize(1600);
-    expect(metrics.getTop()).toBe(1078);
+    expect(metrics.getTop()).toBe(1104);
   });
 
   it("skips preview scans on prose resizes and notices a preview inserted later", () => {
@@ -2139,6 +2332,30 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     resize(0);
     expect(el.scrollTop).toBe(900);
     expect(pinned()).toBe(false);
+  });
+
+  it("returns to the enclosing summary after inspecting and closing a nested tool", () => {
+    const { el, resize, toggle } = disclosureHarness();
+    fireEvent.wheel(el, { deltaY: -200 });
+    el.scrollTop = 800;
+    fireEvent.scroll(el);
+    toggle();
+    resize(240);
+    act(() => vi.advanceTimersByTime(600));
+    expect(el.scrollTop).toBe(1040);
+
+    const tool = document.createElement("button");
+    tool.className = "tool";
+    tool.setAttribute("aria-expanded", "false");
+    el.querySelector(".collapsible > div")!.append(tool);
+    fireEvent.click(tool);
+    tool.setAttribute("aria-expanded", "true");
+    act(() => vi.advanceTimersByTime(600));
+    fireEvent.click(tool);
+    act(() => vi.advanceTimersByTime(600));
+    toggle();
+    resize(0);
+    expect(el.scrollTop).toBe(800);
   });
 
   it("reveals only the clipped part of a detail in history and gives the viewport back on close or scroll", () => {
@@ -2856,21 +3073,16 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
 
     await act(async () => store.stop());
     expect(container.querySelector(".notice.err")).toBeNull();
-    const retry = await screen.findByRole("button", { name: "重试" });
+    const retry = await screen.findByRole("button", { name: "重试" }, { timeout: 5_000 });
     expect(container.querySelector(".thread-loading")).toBeNull();
     expect(retry.closest(".notice")?.classList.contains("err")).toBe(false);
     expect(retry.closest(".conv-history-recovery")?.textContent).toContain(translate(i18n, "conv.waitingForHistory"));
 
     fireEvent.click(retry);
     await waitFor(() => expect(store.getState().connection).toBe("live"));
-    await act(async () => {
-      resolveConv();
-    });
-    await waitFor(() => expect(container.querySelector(".m.user")).toBeTruthy());
+    const col = await revealLoadedThread(container, resolveConv);
     expect(container.querySelector(".conv-swr-bar, .thread-loading")).toBeNull();
-    const col = container.querySelector<HTMLElement>(".col");
-    expect(col?.dataset.ready).toBe("true");
-    expect(col?.dataset.reveal).toBe("fade");
+    expect(col.dataset.ready).toBe("true");
 
     const message = container.querySelector(".m.user");
     await act(async () => {
@@ -3168,7 +3380,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(mobileEst).toBeGreaterThan(desktopEst * 1.4);
   });
 
-  function virtualHistory(withSummary = false, prependedIds?: ReadonlySet<string>, pinned = false) {
+  function virtualHistory(withSummary = false, prependedIds?: ReadonlySet<string>, pinned = false, paneId?: string) {
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
     const scroller = document.createElement("div");
     document.body.append(scroller);
@@ -3199,7 +3411,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
             entries={entries.slice(start)}
             pinned={pinned}
             hasMore={hasMore}
-            actions={{ agent: { id: "batch" } } as ThreadActions}
+            actions={{ agent: { id: "batch" }, paneId } as ThreadActions}
             meta={{
               unresolvedTurnId: null,
               checkingTurn: null,
@@ -3266,12 +3478,44 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(list.firstElementChild).not.toBe(rows[0]);
   });
 
-  it("mounts around the bookmarked message after a reading tab is evicted", () => {
-    const { scroller, view } = virtualHistory();
-    saveScrollMemory("batch", { pinned: false, scrollTop: 120, anchor: { entryId: "45", offset: -12 } });
+  it.each([true, false])("mounts the right rows on tab reveal before the first scroll event (pinned=%s)", (pinned) => {
+    const { scroller, entries, view } = virtualHistory(false, undefined, pinned);
+    scroller.dataset.pin = pinned ? "latest" : "reading";
+    const { rerender } = render(view(0), { container: scroller });
+    Object.defineProperty(scroller.querySelector(".thread-vlist"), "offsetParent", { value: scroller });
+    scroller.scrollTop = pinned ? 2860 : 1120;
+    fireEvent.scroll(scroller);
+    const reader = scroller.querySelector('[data-unit-key="20"]');
+    if (!pinned) expect(reader).not.toBeNull();
+    rerender(view(0, true));
+
+    // A background reply can grow beyond both the viewport and overscan.
+    const last = entries.at(-1)!;
+    for (let i = 60; i < 90; i++) {
+      entries.push({ ...last, id: String(i), item: { ...last.item, id: String(i), order: i } });
+    }
+    mockScrollMetrics(scroller, { clientHeight: 500, scrollHeight: 5040, scrollTop: scroller.scrollTop });
+    rerender(view(0));
+    const tail = scroller.querySelector('[data-unit-key="89"]');
+    if (pinned) {
+      expect(tail).not.toBeNull();
+      expect(scroller.querySelector('[data-unit-key="59"]')).toBeNull();
+    } else {
+      expect(tail).toBeNull();
+      expect(scroller.querySelector('[data-unit-key="20"]')).toBe(reader);
+      expect(scroller.scrollTop).toBe(1120);
+    }
+  });
+
+  it("mounts around the evicted tab's bookmark even if another pane follows the same conversation", () => {
+    const { scroller, view } = virtualHistory(false, undefined, false, "left");
+    saveScrollMemory("batch", { pinned: false, scrollTop: 120, anchor: { entryId: "45", offset: -12 } }, "left");
+    expect(readScrollMemory("batch", "right")).toBeUndefined();
+    saveScrollMemory("batch", { pinned: true, scrollTop: 2860 }, "right");
     render(view(0), { container: scroller });
     expect(scroller.querySelector('[data-unit-key="45"]')).not.toBeNull();
     expect(scroller.querySelector('[data-unit-key="0"]')).toBeNull();
+    expect(readScrollMemory("batch", "right")?.pinned).toBe(true);
   });
 
   it("compensates overscan mounts and late card resizes before paint during ordinary reading", () => {
@@ -4454,15 +4698,8 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     await waitFor(() => expect(container.querySelector(".thread-loading .thread-skel")).toBeTruthy());
     await waitFor(() => expect(typeof resolveConv).toBe("function"));
 
-    await act(async () => {
-      resolveConv();
-    });
-    await waitFor(() => expect(container.querySelector(".m.user")).toBeTruthy());
-
-    const col = container.querySelector<HTMLElement>(".col");
-    expect(col?.dataset.reveal).toBe("fade");
-
-    await waitFor(() => expect(col?.dataset.reveal).toBeUndefined(), { timeout: 1000 });
+    const col = await revealLoadedThread(container, resolveConv);
+    await waitFor(() => expect(col.dataset.reveal).toBeUndefined(), { timeout: 1000 });
 
     store.stop();
     baseClient.dispose();

@@ -216,7 +216,8 @@ describe("window ownership", () => {
     source.setState({ groups: { [scope]: group }, drafts: { [key]: "selected text" } });
     const selection = { from: 1, to: 9 };
     const bookmark = { pinned: false, scrollTop: 807, anchor: { entryId: "entry-3", offset: -27 } };
-    saveScrollMemory("abc", bookmark);
+    saveScrollMemory("abc", bookmark, group.focus);
+    saveScrollMemory("abc", { pinned: true, scrollTop: 1700 }, "other-pane");
     rememberSelection(key, selection);
     flushWindow(source, main.id);
     const copy = snapshotTransfer(source, host, main, scope, group, true, "ws");
@@ -224,6 +225,7 @@ describe("window ownership", () => {
     expect(copy.extras.bookmarks).toEqual({});
     const transfer = snapshotTransfer(source, host, main, scope, group, false, "ws");
     expect(copy.views[key]).not.toBe(transfer.views[key]);
+    expect(transfer.extras.bookmarks.abc).toEqual(bookmark);
     stageSource("mix", transfer);
     const target = open(floating.id);
     const otherScope = "workbench@other";
@@ -237,7 +239,7 @@ describe("window ownership", () => {
     clearScrollMemoryForTests();
     resolveTransfer(target, floating.id, "mix", host);
     expect(composerSelection(key)).toEqual(selection);
-    expect(readScrollMemory("abc")).toEqual(bookmark);
+    expect(readScrollMemory("abc", into.group.focus)).toEqual(bookmark);
     clearScrollMemoryForTests();
     const restored = open(floating.id);
     expect(readScrollMemory("abc")).toEqual(bookmark);

@@ -109,6 +109,7 @@ import {
   computerSessionMenuItems,
   deleteWorktreeImmediately,
   deviceCapabilityReason,
+  openListedTab,
   projectMenuItems,
   terminalMenuItems,
   toggleArchive,
@@ -1930,8 +1931,10 @@ function MobileSubAgentRow({
       }}
       onClick={() => {
         triggerHaptic(api.platform, api.ui, "selection");
-        if (!sub.archived) void api.host.loadConversation(sub.id, { silent: true, reuseCurrent: true });
-        api.openTab(agentKey(sub.id), { dest: "workbench" });
+        if (!sub.archived && !api.host.getState().conversations[sub.id]?.hasNewer) {
+          void api.host.loadConversation(sub.id, { silent: true, reuseCurrent: true });
+        }
+        openListedTab(api, agentKey(sub.id));
       }}
     >
       <span className="mob-subagent-mark">
@@ -2409,8 +2412,10 @@ const MobileAgentCard = memo(function MobileAgentCard({
               }
             }}
             onClick={() => {
-              if (!agent.archived) void api.host.loadConversation(agent.id, { silent: true, reuseCurrent: true });
-              api.openTab(agentKey(agent.id), { dest: "workbench" });
+              if (!agent.archived && !api.host.getState().conversations[agent.id]?.hasNewer) {
+                void api.host.loadConversation(agent.id, { silent: true, reuseCurrent: true });
+              }
+              openListedTab(api, agentKey(agent.id));
             }}
           >
             <span className={`mob-pill ${statusCls}`}>{label.state(displayAgent)}</span>

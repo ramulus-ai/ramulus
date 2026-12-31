@@ -72,6 +72,17 @@ export function Collapsible({
       inert={!open ? true : undefined}
       onTransitionEnd={(e) => {
         if (e.target !== e.currentTarget || e.propertyName !== "grid-template-rows") return;
+        // An opening event may already be queued when the tool finishes.
+        // Let the reverse transition own cleanup, even on its first frame.
+        const reversing = e.currentTarget
+          .getAnimations?.()
+          .some(
+            (animation) =>
+              "transitionProperty" in animation &&
+              animation.transitionProperty === e.propertyName &&
+              (animation.pending || animation.playState === "running"),
+          );
+        if (reversing) return;
         setPhase(open ? "open" : "closed");
       }}
     >

@@ -601,6 +601,43 @@ describe("atomic openTab, tab-info isolation, divider 50/50 reset, and stage-mot
     }
   });
 
+  it("keeps keyboard focus on the selected tab across shortcuts and arrow navigation", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    setViewport(1440, 900);
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const host = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={host} platform={webPlatform()} storageKey={null} synthetic />);
+      for (const id of ["a-wiki", "a-review"]) {
+        const row = await waitFor(() => {
+          const el = document.querySelector<HTMLElement>(`[data-node="a:${id}"]`);
+          expect(el).toBeTruthy();
+          return el!;
+        });
+        fireEvent.click(row);
+      }
+      const selected = () => document.querySelector<HTMLElement>('.stage .tab[aria-selected="true"]')!;
+      const original = selected();
+      original.focus();
+      fireEvent.keyDown(original, { key: "Tab", ctrlKey: true });
+      expect(selected()).not.toBe(original);
+      expect(document.activeElement).toBe(selected());
+      fireEvent.keyDown(selected(), { key: "ArrowLeft" });
+      expect(selected()).toBe(original);
+      expect(document.activeElement).toBe(original);
+      const split = document.querySelector<HTMLElement>('.stage [data-act="split"]')!;
+      split.focus();
+      fireEvent.keyDown(split, { key: "Tab", ctrlKey: true });
+      expect(selected()).not.toBe(original);
+      expect(document.activeElement).toBe(split);
+    } finally {
+      setViewport(prevW, prevH);
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("resets split divider to 50/50 on double-click", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;

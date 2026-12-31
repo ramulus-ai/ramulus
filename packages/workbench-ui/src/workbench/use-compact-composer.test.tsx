@@ -52,6 +52,7 @@ function setBoxSize(el: HTMLElement, { width, height }: { width: number; height:
 
 function Harness({
   enabled = true,
+  hidden = false,
   tier = "wide",
   surface = "pane-body",
   alwaysCompact = false,
@@ -61,6 +62,7 @@ function Harness({
   resetKey,
 }: {
   enabled?: boolean;
+  hidden?: boolean;
   tier?: string;
   surface?: string;
   alwaysCompact?: boolean;
@@ -70,6 +72,7 @@ function Harness({
   resetKey?: string;
 }) {
   const { box, compact, expanded } = useCompactComposer(enabled, {
+    hidden,
     alwaysCompact,
     compactOnNarrow,
     expandOnFocus,
@@ -177,6 +180,47 @@ describe("useCompactComposer responsive sizing", () => {
     expect(width).not.toHaveBeenCalled();
     triggerResize();
     expect(composer.dataset.compact).toBe("auto");
+  });
+
+  it("keeps a short tab folded on return without replaying its interrupted focus expansion", () => {
+    const { getByTestId, rerender } = render(<Harness />);
+    const composer = getByTestId("composer");
+    setBoxSize(composer, { width: 720, height: 108 });
+    setBoxSize(composer.parentElement!, { width: 900, height: 530 });
+    triggerResize();
+    act(() => getByTestId("editor").focus());
+    expect(composer.dataset.expanded).toBe("true");
+
+    rerender(<Harness hidden />);
+    expect(observers.every((obs) => !obs.targets.includes(composer))).toBe(true);
+    expect(composer.dataset.compact).toBe("auto");
+    act(() => getByTestId("editor").blur());
+    rerender(<Harness />);
+    expect(composer.dataset.compact).toBe("auto");
+    expect(composer.dataset.expanded).toBe("false");
+    expect(composer.dataset.morphing).toBeUndefined();
+  });
+
+  it("uses the visible pane's size for a rebuilt tab before observation and rechecks on resize", () => {
+    const view = (tab: string) => (
+      <div className="pane-body">
+        <Harness key={tab} surface="tab-panel" />
+      </div>
+    );
+    const { getByTestId, rerender } = render(view("first"));
+    const first = getByTestId("composer");
+    const pane = first.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(first, { width: 720, height: 108 });
+    setBoxSize(pane, { width: 900, height: 530 });
+    triggerResize();
+    rerender(view("second"));
+    const second = getByTestId("composer");
+    expect(second).not.toBe(first);
+    expect(second.dataset.compact).toBe("auto");
+    setBoxSize(second, { width: 720, height: 54 });
+    setBoxSize(pane, { width: 900, height: 740 });
+    triggerResize();
+    expect(second.dataset.compact).toBe("off");
   });
 
   it("collapses narrow fine-pointer windows even when shell tier is mobile", () => {

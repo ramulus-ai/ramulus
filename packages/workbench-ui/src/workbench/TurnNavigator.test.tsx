@@ -44,28 +44,39 @@ function setup(conversation = page(1, 2, 3), live = true, scope = "host:a") {
   const toast = vi.fn();
   const shell = { overlays: { toast } } as unknown as ShellApi;
   const onJump = vi.fn();
+  const viewportRef = { current: document.createElement("div") };
   const i18n = createI18n("en");
-  const view = (data: ConversationState) => (
+  const view = (data: ConversationState, hidden = false) => (
     <HostContext.Provider value={host}>
       <ShellContext.Provider value={shell}>
         <I18nProvider i18n={i18n}>
-          <TurnNavigator agentId={agentId} scope={scope} conversation={data} reading={2} live={live} onJump={onJump} />
+          <TurnNavigator
+            agentId={agentId}
+            scope={scope}
+            conversation={data}
+            viewportRef={viewportRef}
+            hidden={hidden}
+            reading={2}
+            live={live}
+            onJump={onJump}
+          />
         </I18nProvider>
       </ShellContext.Provider>
     </HostContext.Provider>
   );
   const { container, unmount, rerender } = render(view(conversation));
   const tick = (n: number) => container.querySelector<HTMLButtonElement>(`.turn-tick[data-index="${n}"]`)!;
-  const hover = (n: number) => fireEvent.pointerOver(tick(n), { pointerType: "mouse" });
+  const hover = (n: number) => fireEvent.pointerMove(tick(n), { pointerType: "mouse" });
   return {
     container,
     read,
     toast,
     onJump,
     tick,
+    viewport: viewportRef.current,
     hover,
     unmount,
-    update: (data: ConversationState) => rerender(view(data)),
+    update: (data: ConversationState, hidden = false) => rerender(view(data, hidden)),
   };
 }
 
@@ -340,6 +351,121 @@ describe("conversation turn navigator", () => {
     expect(read).toHaveBeenCalledWith(agentId, expect.objectContaining({ aroundTurn: 978 }));
     expect(screen.getByText("Answer 978")).toBeTruthy();
     expect(onJump).not.toHaveBeenCalled();
+  });
+
+  it("drops the controls in a narrow or short split and cancels its pending preview", async () => {
+    vi.useFakeTimers();
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private measure: () => void;
+        constructor(measure: () => void) {
+          this.measure = measure;
+        }
+        observe(el: Element) {
+          observers.set(el, this.measure);
+        }
+        disconnect() {
+          for (const [el, measure] of observers) if (measure === this.measure) observers.delete(el);
+        }
+      },
+    );
+    const { container, viewport, hover, tick, read, onJump } = setup(page(2, 3));
+    const resize = (width: number, height: number) => {
+      Object.defineProperties(viewport, {
+        offsetWidth: { configurable: true, value: width },
+        offsetHeight: { configurable: true, value: height },
+      });
+      act(() => observers.get(viewport)?.());
+    };
+    resize(761, 320);
+    hover(1);
+    expect(container.querySelector(".turn-preview")).toBeTruthy();
+    resize(760, 600);
+    expect(container.querySelector(".turn-nav")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(read).not.toHaveBeenCalled();
+    resize(900, 319);
+    expect(container.querySelector(".turn-handle")).toBeNull();
+    resize(900, 500);
+    expect(container.querySelector(".turn-preview")).toBeNull();
+    expect(tick(2).getAttribute("aria-current")).toBe("location");
+    expect(onJump).not.toHaveBeenCalled();
+  });
+
+  it("follows a wheel sweep but ignores marks moving under a still pointer after a jump or key press", () => {
+    const { tick, hover, onJump } = setup();
+    const enter = (i: number) => fireEvent.pointerOver(tick(i), { pointerType: "mouse" });
+    hover(1);
+    enter(2);
+    expect(screen.getByText("Answer 2")).toBeTruthy();
+    fireEvent.click(tick(2));
+    enter(1);
+    expect(screen.getByRole("navigation").dataset.open).toBe("false");
+    expect(onJump).toHaveBeenCalledExactlyOnceWith(2);
+    fireEvent.wheel(tick(1), { deltaY: 10 });
+    expect(screen.getByText("Answer 1")).toBeTruthy();
+    fireEvent.keyDown(tick(1), { key: "End" });
+    enter(2);
+    expect(screen.getByText("Answer 3")).toBeTruthy();
+    expect(document.activeElement).toBe(tick(3));
+  });
+
+  it("keeps the rail still when hovering a partly clipped tick and reveals keyboard focus", () => {
+    const { container, hover, tick } = setup(page(2, 3, 10, 20, 24));
+    const track = container.querySelector<HTMLElement>(".turn-track")!;
+    Object.defineProperty(track, "clientHeight", { configurable: true, value: 64 });
+    track.scrollTop = 86;
+    fireEvent.scroll(track);
+    hover(10);
+    expect(track.scrollTop).toBe(86);
+    expect(screen.getByText("Answer 10")).toBeTruthy();
+    fireEvent.keyDown(tick(10), { key: "End" });
+    expect(track.scrollTop).toBeGreaterThan(86);
+    expect(document.activeElement).toBe(tick(24));
+  });
+
+  it("expands neighbouring targets around a fixed centre without gaps or extra scroll range", () => {
+    const { container, tick, hover, onJump } = setup(page(...Array.from({ length: 21 }, (_, i) => i + 1)));
+    const top = (i: number) => Number.parseFloat(tick(i).style.top);
+    const height = (i: number) => Number.parseFloat(tick(i).style.height);
+    const centre = (i: number) => top(i) + height(i) / 2;
+    const track = container.querySelector<HTMLElement>(".turn-track")!;
+    const initialHeight = track.style.height;
+    const initial = Array.from({ length: 21 }, (_, i) => centre(i + 1));
+    const step = height(1);
+    expect(step).toBeLessThan(12);
+    for (const n of [1, 11, 12, 21]) {
+      hover(n);
+      expect(centre(n)).toBe(initial[n - 1]);
+      expect(height(n)).toBeGreaterThan(step);
+      const far = n > 10 ? 1 : 21;
+      expect(centre(far)).toBe(initial[far - 1]);
+      expect(top(1)).toBeGreaterThanOrEqual(0);
+      for (let i = 1; i < 21; i++) expect(top(i) + height(i)).toBe(top(i + 1));
+      expect(track.style.height).toBe(initialHeight);
+      expect(top(21) + height(21)).toBeLessThanOrEqual(Number.parseFloat(initialHeight));
+    }
+    expect(onJump).not.toHaveBeenCalled();
+    fireEvent.keyDown(tick(21), { key: "Escape" });
+    expect(height(21)).toBe(step);
+  });
+
+  it("keeps the known end across hidden history windows but dismisses the old preview", () => {
+    const { container, update, hover, tick } = setup(page(11, 12));
+    const history = { ...page(1, 2, 3), hasNewer: true };
+    update(history);
+    hover(1);
+    expect(screen.getByText("Question 1")).toBeTruthy();
+    update(history, true);
+    expect(container.querySelector(".turn-nav")).toBeNull();
+    update(history);
+    expect(container.querySelector(".turn-preview")).toBeNull();
+    expect(tick(12)).toBeTruthy();
+    expect(tick(2).getAttribute("aria-current")).toBe("location");
+    update(page(1, 2, 3));
+    expect(tick(12)).toBeNull();
   });
 
   it("bounds the number of mounted ticks in a long conversation", () => {
